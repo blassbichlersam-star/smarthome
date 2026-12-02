@@ -1,4 +1,6 @@
 const $ = (s, el = document) => el.querySelector(s);
+const { logoSvg, svgIcon } = window.SHIcons;
+
 function h(tag, attrs = {}, ...kids) {
   const e = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs)) {
@@ -7,8 +9,21 @@ function h(tag, attrs = {}, ...kids) {
     else if (v === true) e.setAttribute(k, "");
     else if (v !== false && v != null) e.setAttribute(k, v);
   }
-  for (const k of kids.flat()) if (k != null && k !== false) e.append(k);
+  for (const k of kids.flat(Infinity)) if (k != null && k !== false) e.append(k);
   return e;
+}
+
+function setChildren(el, ...kids) {
+  el.replaceChildren(...kids.flat(Infinity).filter((k) => k != null && k !== false));
+}
+
+function announce(msg) {
+  const live = $("#a11yLive");
+  if (!live) return;
+  live.textContent = "";
+  requestAnimationFrame(() => {
+    live.textContent = msg;
+  });
 }
 
 let toastT;
@@ -23,11 +38,20 @@ function toast(msg) {
 let memTok = "";
 function getTok() {
   if (memTok) return memTok;
-  try { return sessionStorage.getItem("sh_tok") || ""; } catch { return ""; }
+  try {
+    return sessionStorage.getItem("sh_tok") || "";
+  } catch {
+    return "";
+  }
 }
 function setTok(t) {
   memTok = t || "";
-  try { if (t) sessionStorage.setItem("sh_tok", t); else sessionStorage.removeItem("sh_tok"); } catch {}
+  try {
+    if (t) sessionStorage.setItem("sh_tok", t);
+    else sessionStorage.removeItem("sh_tok");
+  } catch {
+    // ignore
+  }
 }
 
 async function api(path, method = "GET", body) {
@@ -55,38 +79,57 @@ async function api(path, method = "GET", body) {
   return d;
 }
 
-const act = (fn) => async (...a) => {
-  try {
-    await fn(...a);
-  } catch (e) {
-    toast(e.message);
-  }
-};
+const act =
+  (fn) =>
+  async (...a) => {
+    try {
+      await fn(...a);
+    } catch (e) {
+      toast(e.message);
+    }
+  };
 
-// --- Theme (M1/M2) ---
+// --- Einheitliches Theme (Sonne/Mond + aria-pressed) ---
 try {
   const savedTheme = localStorage.getItem("theme");
   if (savedTheme) document.documentElement.dataset.theme = savedTheme;
 } catch {
   // ignore
 }
-function toggleTheme() {
-  const dark = document.documentElement.dataset.theme
+
+function isDarkTheme() {
+  return document.documentElement.dataset.theme
     ? document.documentElement.dataset.theme === "dark"
     : matchMedia("(prefers-color-scheme: dark)").matches;
-  const next = dark ? "light" : "dark";
+}
+
+function syncThemeButtons() {
+  const dark = isDarkTheme();
+  const label = dark ? "Dunkelmodus" : "Hellmodus";
+  const ariaLabel = dark ? "Dunkelmodus aktiv – zu Hellmodus wechseln" : "Hellmodus aktiv – zu Dunkelmodus wechseln";
+  for (const btn of document.querySelectorAll(".theme-btn")) {
+    btn.setAttribute("aria-pressed", String(dark));
+    btn.setAttribute("aria-label", ariaLabel);
+    setChildren(btn, svgIcon(dark ? "moon" : "sun", 17), h("span", {}, label));
+  }
+}
+
+function toggleTheme() {
+  const next = isDarkTheme() ? "light" : "dark";
   document.documentElement.dataset.theme = next;
   try {
     localStorage.setItem("theme", next);
   } catch {
     // ignore
   }
+  syncThemeButtons();
+  announce(next === "dark" ? "Dunkelmodus aktiviert." : "Hellmodus aktiviert.");
 }
-$("#loginTheme")?.addEventListener("click", toggleTheme);
 
-// --- Modal Helper ---
+// --- Modal-Helfer ---
 function openDialog(title, fields, submitLabel, onSubmit) {
   const dlg = $("#dlg");
+  dlg.className = "";
   const err = h("p", { class: "err", role: "alert" });
   const form = h(
     "form",
@@ -112,23 +155,118 @@ function openDialog(title, fields, submitLabel, onSubmit) {
       h("button", { class: "primary", type: "submit" }, submitLabel),
     ),
   );
-  dlg.replaceChildren(form);
+  setChildren(dlg, form);
   dlg.showModal();
 }
 
-// --- Zustand ---
-let me, ws, sse, retry = 1000;
-let adminTab = "users";
-const store = new Map();
-const view = { type: "group", gid: null, layout: [], items: [], editing: false };
+function confirmDialog(title, text, okLabel = "Bestätigen", danger = false) {
+  return new Promise((resolve) => {
+    const dlg = $("#dlg");
+    dlg.className = "";
+    let settled = false;
+    const finish = (val) => {
+      if (settled) return;
+      settled = true;
+      dlg.close();
+      resolve(val);
+    };
+    const form = h(
+      "form",
+      { method: "dialog" },
+      h("h2", {}, title),
+      h("p", { class: "muted" }, text),
+      h(
+        "div",
+        { class: "btns", style: "justify-content:flex-end" },
+        h("button", { type: "button", onclick: () => finish(false) }, "Abbrechen"),
+        h("button", { type: "button", class: danger ? "danger" : "primary", onclick: () => finish(true) }, okLabel),
+      ),
+    );
+    dlg.addEventListener("cancel", () => finish(false), { once: true });
+    setChildren(dlg, form);
+    dlg.showModal();
+  });
+}
 
-function showLogin() {
+// --- Zustand ---
+let me,
+  ws,
+  sse,
+  boardApi = null,
+  optionsOpen = false,
+  retry = 1000;
+let adminTab = "users";
+let addDeviceMode = "usb";
+const store = new Map();
+const view = { type: "group", gid: null, deviceId: null, layout: [], items: [], editing: false };
+const ctlState = new Map(); // bundle_id -> { status: '', timer: 0, timeout: 0, mode: '' }
+
+function formatOfflineSince(iso) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  const now = new Date();
+  const sameDay = d.toDateString() === now.toDateString();
+  return sameDay
+    ? d.toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit" })
+    : d.toLocaleString("de-DE", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+}
+
+function initStaticBrandAndTheme() {
+  setChildren($("#setupBrand"), logoSvg(24), h("span", {}, "Smarthome"));
+  setChildren($("#loginBrand"), logoSvg(24), h("span", {}, "Smarthome"));
+  setChildren($("#logoHome"), logoSvg(24), h("span", {}, "Smarthome"));
+  $("#logoHome").addEventListener("click", goHomeDashboard);
+  $("#setupTheme").addEventListener("click", toggleTheme);
+  $("#loginTheme").addEventListener("click", toggleTheme);
+  $("#themeToggle").addEventListener("click", toggleTheme);
+  syncThemeButtons();
+}
+
+async function loadAuthConfig() {
+  try {
+    const cfg = await fetch("/api/auth/config").then((r) => (r.ok ? r.json() : {}));
+    return cfg || {};
+  } catch {
+    return {};
+  }
+}
+
+async function showLogin() {
   $("#app").hidden = true;
-  $("#login").hidden = false;
+  optionsOpen = false;
   ws?.close();
   sse?.close();
   sse = null;
+  const cfg = await loadAuthConfig();
+  if (cfg.setupRequired) {
+    $("#login").hidden = true;
+    $("#setup").hidden = false;
+  } else {
+    $("#setup").hidden = true;
+    $("#login").hidden = false;
+  }
 }
+
+$("#setupForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const f = new FormData(e.target);
+  const pw = String(f.get("password") || "");
+  const confirmPw = String(f.get("confirm") || "");
+  if (pw !== confirmPw) {
+    $("#setupErr").textContent = "Die Passwörter stimmen nicht überein.";
+    return;
+  }
+  try {
+    const res = await api("/api/setup", "POST", { name: f.get("name"), password: pw });
+    if (res.token) setTok(res.token);
+    $("#setupErr").textContent = "";
+    e.target.reset();
+    await boot();
+  } catch (err) {
+    $("#setupErr").textContent = err.message;
+  }
+});
 
 $("#loginForm").addEventListener("submit", async (e) => {
   e.preventDefault();
@@ -144,23 +282,44 @@ $("#loginForm").addEventListener("submit", async (e) => {
   }
 });
 
+function initialRouteForUser() {
+  const boardMatch = location.hash.match(/^#\/boards(?:\/(\d+))?$/);
+  const wantsBoards = location.pathname.startsWith("/boards") || Boolean(boardMatch);
+  if (wantsBoards && me.role === "admin") {
+    return { type: "boards", deviceId: boardMatch?.[1] ? Number(boardMatch[1]) : null };
+  }
+  if (location.hash === "#/devices" && me.role === "admin") return { type: "devices" };
+  if (location.hash === "#/admin" && me.role === "admin") return { type: "admin" };
+  return me.groups[0]
+    ? { type: "group", gid: me.groups[0].id }
+    : me.role === "admin"
+      ? { type: "devices" }
+      : { type: "none" };
+}
+
+function goHomeDashboard() {
+  if (!me) return;
+  const target = me.groups[0]
+    ? { type: "group", gid: me.groups[0].id }
+    : me.role === "admin"
+      ? { type: "admin" }
+      : { type: "none" };
+  go(target);
+}
+
 async function boot() {
   try {
     me = await api("/api/me");
   } catch {
-    showLogin();
+    await showLogin();
     return;
   }
+  $("#setup").hidden = true;
   $("#login").hidden = true;
   $("#app").hidden = false;
+  syncThemeButtons();
   connect();
-  go(
-    me.groups[0]
-      ? { type: "group", gid: me.groups[0].id }
-      : me.role === "admin"
-        ? { type: "admin" }
-        : { type: "none" },
-  );
+  go(initialRouteForUser());
 }
 
 function connect() {
@@ -179,41 +338,128 @@ function connect() {
   };
 }
 
+function setControlStatus(bundleId, text, mode = "") {
+  let st = ctlState.get(bundleId);
+  if (!st) ctlState.set(bundleId, (st = { text: "", mode: "", clearTimer: 0, ackTimer: 0 }));
+  clearTimeout(st.clearTimer);
+  st.text = text;
+  st.mode = mode;
+
+  const el = $(`[data-ctl-status="${bundleId}"]`);
+  if (el) {
+    el.className = "ctl-status" + (mode ? " " + mode : "");
+    if (mode === "ok") setChildren(el, svgIcon("check", 14), h("span", {}, text));
+    else if (mode === "err") setChildren(el, svgIcon("warn", 14), h("span", {}, text));
+    else el.textContent = text;
+  }
+
+  if (mode === "ok") {
+    st.clearTimer = setTimeout(() => {
+      st.text = "";
+      st.mode = "";
+      const node = $(`[data-ctl-status="${bundleId}"]`);
+      if (node) {
+        node.className = "ctl-status";
+        node.textContent = "";
+      }
+    }, 1800);
+  }
+}
+
 async function onMsg(m) {
   if (m.type === "snapshot") {
     store.clear();
     m.bundles.forEach((b) => store.set(b.id, b));
     me = await api("/api/me");
     renderNav();
+    renderOptionsDock();
     if (view.type === "group" && !me.groups.some((g) => g.id === view.gid)) {
       go(me.groups[0] ? { type: "group", gid: me.groups[0].id } : { type: "none" });
     } else if (view.type === "group" && !view.editing) {
       view.items = items();
       draw();
     }
+  } else if (m.type === "ack") {
+    const st = ctlState.get(m.bundle_id);
+    if (st) clearTimeout(st.ackTimer);
+    setControlStatus(m.bundle_id, "Gesendet", "ok");
   } else if (m.type === "state") {
+    const prev = store.get(m.bundle.id);
     store.set(m.bundle.id, m.bundle);
-    paint(m.bundle.id);
+    const st = ctlState.get(m.bundle.id);
+    if (st && st.text === "Sendet…") {
+      clearTimeout(st.ackTimer);
+      setControlStatus(m.bundle.id, "Gesendet", "ok");
+    }
+    paint(m.bundle.id, prev?.online !== m.bundle.online);
   } else if (m.type === "error") {
+    if (m.bundle_id) {
+      const st = ctlState.get(m.bundle_id);
+      if (st) clearTimeout(st.ackTimer);
+      setControlStatus(m.bundle_id, m.message || "Fehler", "err");
+    }
     toast(m.message);
   }
 }
 
-// --- Navigation ---
+// --- Navigation & Shell ---
+function syncLocationHash(v) {
+  const nextHash =
+    v.type === "boards"
+      ? v.deviceId
+        ? `#/boards/${v.deviceId}`
+        : "#/boards"
+      : v.type === "devices"
+        ? "#/devices"
+        : v.type === "admin"
+          ? "#/admin"
+          : v.type === "group" && v.gid
+            ? `#/group/${v.gid}`
+            : "#/";
+  if (location.pathname.startsWith("/boards") && v.type !== "boards") {
+    history.replaceState(null, "", "/" + nextHash);
+  } else if (location.hash !== nextHash) {
+    history.replaceState(null, "", nextHash);
+  }
+}
+
 function go(v) {
-  Object.assign(view, { type: "group", gid: null, editing: false }, v);
-  if (v.type !== "admin" && sse) {
+  Object.assign(view, { type: "group", gid: null, deviceId: null, editing: false }, v);
+  if (v.type !== "devices" && sse) {
     sse.close();
     sse = null;
   }
+  if (v.type !== "boards") boardApi = null;
+  optionsOpen = false;
+  syncLocationHash(view);
   renderNav();
+  renderTopbarContext();
+  renderOptionsDock();
   if (v.type === "group") loadGroup();
+  else if (v.type === "devices") loadDevicesView();
   else if (v.type === "admin") loadAdmin();
+  else if (v.type === "boards") loadBoardEditorView();
   else {
-    $("#view").replaceChildren(
+    setChildren(
+      $("#view"),
       h("p", { class: "empty" }, "Für dich ist noch keine Gruppe freigegeben. Bitte einen Administrator um Zugriff."),
     );
   }
+}
+
+function renderTopbarContext() {
+  const crumb =
+    view.type === "devices"
+      ? "/ Geräte"
+      : view.type === "admin"
+        ? "/ Verwaltung"
+        : view.type === "boards"
+          ? "/ Platinen-Editor"
+          : view.type === "group" && view.name
+            ? `/ ${view.name}`
+            : "";
+  $("#topbarCrumb").textContent = crumb;
+  $("#topbarUser").textContent = me ? `${me.name} · ${me.role === "admin" ? "Admin" : "Benutzer"}` : "";
 }
 
 function passwordDialog() {
@@ -238,23 +484,14 @@ function passwordDialog() {
 }
 
 function renderNav() {
-  $("#nav").replaceChildren(
-    h(
-      "div",
-      { class: "nav-brand" },
-      h("span", { class: "brand-mark", "aria-hidden": "true" }, "◈"),
-      h(
-        "div",
-        { class: "nav-brand-text" },
-        h("span", { class: "nav-brand-title" }, "Smarthome"),
-        h("span", { class: "nav-brand-who" }, `${me.name} · ${me.role === "admin" ? "Admin" : "Benutzer"}`),
-      ),
-    ),
+  setChildren(
+    $("#nav"),
     me.groups.length ? h("div", { class: "nav-sec" }, "Gruppen") : null,
     me.groups.map((g) =>
       h(
         "button",
         {
+          type: "button",
           "aria-current": view.type === "group" && view.gid === g.id ? "page" : null,
           onclick: () => go({ type: "group", gid: g.id }),
         },
@@ -262,41 +499,164 @@ function renderNav() {
       ),
     ),
     h("div", { class: "sp" }),
-    me.role === "admin" ? h("div", { class: "nav-sec" }, "System") : null,
+    me.role === "admin" ? h("div", { class: "nav-sec" }, "Administration") : null,
     me.role === "admin"
       ? h(
           "button",
           {
+            type: "button",
+            "aria-current": view.type === "devices" ? "page" : null,
+            onclick: () => go({ type: "devices" }),
+          },
+          "Geräte",
+        )
+      : null,
+    me.role === "admin"
+      ? h(
+          "button",
+          {
+            type: "button",
+            "aria-current": view.type === "boards" ? "page" : null,
+            onclick: () => go({ type: "boards" }),
+          },
+          "Platinen-Editor",
+        )
+      : null,
+    me.role === "admin"
+      ? h(
+          "button",
+          {
+            type: "button",
             "aria-current": view.type === "admin" ? "page" : null,
             onclick: () => go({ type: "admin" }),
           },
           "Verwaltung",
         )
       : null,
-    me.role === "admin"
-      ? h("button", { onclick: () => { location.href = "/boards/"; } }, "Board-Editor & Pins")
-      : null,
-    h(
-      "div",
-      { class: "nav-foot" },
-      h("button", { onclick: passwordDialog }, "Passwort ändern"),
-      h("button", { onclick: toggleTheme }, "Hell / Dunkel"),
-      h(
-        "button",
-        {
-          onclick: async () => {
-            await api("/api/logout", "POST").catch(() => {});
-            setTok("");
-            showLogin();
-          },
-        },
-        "Abmelden",
-      ),
-    ),
   );
 }
 
-// --- Dashboard (M4) ---
+// --- Fixe Seitenoptionen unten rechts (Abschnitt 3) ---
+function renderOptionsDock() {
+  const dock = $("#optionsDock");
+  if (!me || $("#app").hidden) {
+    dock.hidden = true;
+    return;
+  }
+  dock.hidden = false;
+
+  const pageActions = [];
+  if (view.type === "group" && me.role === "admin") {
+    if (view.editing) {
+      pageActions.push(
+        h(
+          "button",
+          {
+            type: "button",
+            onclick: () => {
+              view.editing = false;
+              loadGroup();
+            },
+          },
+          "Abbrechen",
+        ),
+        h("button", { type: "button", class: "primary", onclick: saveLayout }, "Layout speichern"),
+      );
+    } else {
+      pageActions.push(
+        h(
+          "button",
+          {
+            type: "button",
+            onclick: () => {
+              view.editing = true;
+              draw();
+              renderOptionsDock();
+            },
+          },
+          "Layout bearbeiten",
+        ),
+      );
+    }
+  } else if (view.type === "devices") {
+    pageActions.push(
+      h("button", { type: "button", onclick: () => loadDevicesView() }, "Aktualisieren"),
+      h("button", { type: "button", class: "primary", onclick: () => go({ type: "boards" }) }, "Platinen-Editor"),
+    );
+  } else if (view.type === "admin") {
+    pageActions.push(
+      h("button", { type: "button", onclick: () => loadAdmin() }, "Aktualisieren"),
+      h("button", { type: "button", class: "primary", onclick: () => go({ type: "devices" }) }, "Geräte"),
+    );
+  } else if (view.type === "boards") {
+    pageActions.push(
+      h("button", { type: "button", onclick: () => go({ type: "devices" }) }, svgIcon("back", 16), "Alle Geräte"),
+      h("button", { type: "button", onclick: goHomeDashboard }, "Dashboard"),
+    );
+    if (boardApi?.hasDevice()) {
+      pageActions.push(
+        h("button", { type: "button", onclick: () => boardApi.fit() }, svgIcon("fit", 16), "Einpassen"),
+      );
+    }
+  }
+
+  const menu = optionsOpen
+    ? h(
+        "div",
+        { id: "optionsMenu", class: "options-menu", role: "region", "aria-label": "Konto-Optionen" },
+        h("button", { type: "button", onclick: () => { optionsOpen = false; renderOptionsDock(); passwordDialog(); } }, "Passwort ändern"),
+        h(
+          "button",
+          {
+            type: "button",
+            class: "danger",
+            onclick: async () => {
+              await api("/api/logout", "POST").catch(() => {});
+              setTok("");
+              showLogin();
+            },
+          },
+          "Abmelden",
+        ),
+      )
+    : null;
+
+  const optBtn = h(
+    "button",
+    {
+      type: "button",
+      "aria-expanded": String(optionsOpen),
+      "aria-controls": "optionsMenu",
+      onclick: () => {
+        optionsOpen = !optionsOpen;
+        renderOptionsDock();
+      },
+    },
+    svgIcon("sliders", 17),
+    "Optionen",
+  );
+
+  setChildren(
+    dock,
+    menu,
+    h("div", { class: "options-bar" }, ...pageActions, optBtn),
+  );
+}
+
+document.addEventListener("click", (e) => {
+  if (optionsOpen && !$("#optionsDock").contains(e.target)) {
+    optionsOpen = false;
+    renderOptionsDock();
+  }
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && optionsOpen) {
+    optionsOpen = false;
+    renderOptionsDock();
+  }
+});
+
+// --- Dashboard & Widget-Logik (M4 + Priorität 1) ---
 const hit = (a, c) => a.x < c.x + c.w && c.x < a.x + a.w && a.y < c.y + c.h && c.y < a.y + a.h;
 function fit(it, others) {
   for (let y = 0; ; y++) {
@@ -306,11 +666,14 @@ function fit(it, others) {
     }
   }
 }
+function bundleInGroup(b, gid) {
+  return Boolean(b && (b.group_id === gid || b.secondary_group_id === gid));
+}
 function items() {
-  const out = view.layout.filter((i) => store.get(i.bundle_id)?.group_id === view.gid);
+  const out = view.layout.filter((i) => bundleInGroup(store.get(i.bundle_id), view.gid));
   const have = new Set(out.map((i) => i.bundle_id));
   for (const b of store.values()) {
-    if (b.group_id === view.gid && !have.has(b.id)) {
+    if (bundleInGroup(b, view.gid) && !have.has(b.id)) {
       out.push(fit({ bundle_id: b.id, x: 0, y: 0, w: 3, h: 2, label: "" }, out));
     }
   }
@@ -328,6 +691,7 @@ const loadGroup = act(async () => {
   view.level = d.group.level;
   view.name = d.group.name;
   view.items = items();
+  renderTopbarContext();
   draw();
 });
 
@@ -335,7 +699,8 @@ function draw() {
   const canEdit = me.role === "admin";
   const ed = view.editing;
   const count = view.items.length;
-  $("#view").replaceChildren(
+  setChildren(
+    $("#view"),
     h(
       "div",
       { class: "bar" },
@@ -343,7 +708,7 @@ function draw() {
         "div",
         { class: "bar-title" },
         h("h1", {}, view.name || ""),
-        h("span", { class: "bar-meta" }, `${count} ${count === 1 ? "Bundle" : "Bundles"} · ${view.level === "steuern" ? "Steuern" : "Ansehen"}`),
+        h("span", { class: "bar-meta" }, `${count} Bündel · ${view.level === "steuern" ? "Steuern" : "Ansehen"}`),
       ),
       canEdit
         ? h(
@@ -351,17 +716,40 @@ function draw() {
             { class: "bar-actions" },
             ed
               ? [
-                  h("button", { onclick: () => { view.editing = false; loadGroup(); } }, "Abbrechen"),
-                  h("button", { class: "primary", onclick: saveLayout }, "Layout speichern"),
+                  h(
+                    "button",
+                    {
+                      type: "button",
+                      onclick: () => {
+                        view.editing = false;
+                        loadGroup();
+                      },
+                    },
+                    "Abbrechen",
+                  ),
+                  h("button", { type: "button", class: "primary", onclick: saveLayout }, "Layout speichern"),
                 ]
-              : h("button", { id: "editBtn", onclick: () => { view.editing = true; draw(); } }, "Layout bearbeiten"),
+              : h(
+                  "button",
+                  {
+                    type: "button",
+                    id: "editBtn",
+                    onclick: () => {
+                      view.editing = true;
+                      draw();
+                      renderOptionsDock();
+                    },
+                  },
+                  "Layout bearbeiten",
+                ),
           )
         : null,
     ),
     count
       ? h("div", { class: "grid" + (ed ? " edit" : "") }, view.items.map(widget))
-      : h("p", { class: "empty" }, "In dieser Gruppe gibt es noch keine Bundles."),
+      : h("p", { class: "empty" }, "In dieser Gruppe gibt es noch keine Bündel."),
   );
+  renderOptionsDock();
 }
 
 const saveLayout = act(async () => {
@@ -371,12 +759,86 @@ const saveLayout = act(async () => {
   await loadGroup();
 });
 
+function presetFor(it) {
+  if (it.w >= 9) return "L";
+  if (it.w >= 5) return "M";
+  return "S";
+}
+
+function applySizePreset(it, preset) {
+  const dims = preset === "L" ? { w: 12, h: 3 } : preset === "M" ? { w: 6, h: 2 } : { w: 3, h: 2 };
+  const n = { ...it, w: dims.w, h: dims.h, x: Math.min(it.x, 12 - dims.w) };
+  Object.assign(
+    it,
+    view.items.some((o) => o !== it && hit(n, o)) ? fit(n, view.items.filter((o) => o !== it)) : n,
+  );
+  draw();
+  announce(`Größe auf ${preset} geändert.`);
+}
+
+function moveWidgetOrder(it, delta) {
+  const idx = view.items.indexOf(it);
+  const nextIdx = idx + delta;
+  if (nextIdx < 0 || nextIdx >= view.items.length) return;
+  const swap = view.items[nextIdx];
+  view.items[idx] = swap;
+  view.items[nextIdx] = it;
+
+  // Neu anordnen im Raster ohne Überlappung
+  const placed = [];
+  for (const item of view.items) {
+    const pos = fit({ ...item, x: 0, y: 0 }, placed);
+    item.x = pos.x;
+    item.y = pos.y;
+    placed.push(item);
+  }
+  draw();
+  const title = it.label || store.get(it.bundle_id)?.name || "Widget";
+  announce(`${title} an Position ${nextIdx + 1} verschoben.`);
+}
+
+function moveWidgetStep(it, dx, dy, gripEl) {
+  const others = view.items.filter((o) => o !== it);
+  let nx = Math.max(0, Math.min(12 - it.w, it.x + dx));
+  let ny = Math.max(0, it.y + dy);
+  let candidate = { ...it, x: nx, y: ny };
+
+  if (others.some((o) => hit(candidate, o))) {
+    // Freie Nachbarposition in Bewegungsrichtung suchen
+    let found = null;
+    for (let step = 1; step <= 8 && !found; step++) {
+      const tx = Math.max(0, Math.min(12 - it.w, it.x + dx * step));
+      const ty = Math.max(0, it.y + dy * step);
+      const test = { ...it, x: tx, y: ty };
+      if (!others.some((o) => hit(test, o))) found = test;
+    }
+    if (!found) {
+      announce("Verschieben in diese Richtung durch anderes Widget blockiert.");
+      return;
+    }
+    candidate = found;
+  }
+
+  it.x = candidate.x;
+  it.y = candidate.y;
+  const el = gripEl.closest(".w");
+  if (el) place(el, it);
+  const title = it.label || store.get(it.bundle_id)?.name || "Widget";
+  gripEl.setAttribute(
+    "aria-label",
+    `Widget „${title}“ verschieben, aktuell Spalte ${it.x + 1}, Zeile ${it.y + 1}. Pfeiltasten verwenden.`,
+  );
+  announce(`„${title}“ verschoben auf Spalte ${it.x + 1}, Zeile ${it.y + 1}.`);
+}
+
 function widget(it) {
   const b = store.get(it.bundle_id);
   const ed = view.editing;
+  const title = it.label || b.name;
   const el = h("article", { class: "w" + (b.online ? "" : " off"), "data-b": b.id });
   place(el, it);
-  const size = (k, max) =>
+
+  const sizeInput = (k, max) =>
     h(
       "label",
       {},
@@ -389,30 +851,113 @@ function widget(it) {
         onchange: (e) => resize(it, k, +e.target.value, max),
       }),
     );
+
+  let gripBtn = null;
+  if (ed) {
+    gripBtn = h(
+      "button",
+      {
+        type: "button",
+        class: "grip",
+        "aria-label": `Widget „${title}“ verschieben, aktuell Spalte ${it.x + 1}, Zeile ${it.y + 1}. Pfeiltasten verwenden.`,
+        onpointerdown: (e) => drag(e, it, el, gripBtn),
+        onkeydown: (e) => {
+          if (e.key === "ArrowLeft") {
+            e.preventDefault();
+            moveWidgetStep(it, -1, 0, gripBtn);
+          } else if (e.key === "ArrowRight") {
+            e.preventDefault();
+            moveWidgetStep(it, 1, 0, gripBtn);
+          } else if (e.key === "ArrowUp") {
+            e.preventDefault();
+            moveWidgetStep(it, 0, -1, gripBtn);
+          } else if (e.key === "ArrowDown") {
+            e.preventDefault();
+            moveWidgetStep(it, 0, 1, gripBtn);
+          }
+        },
+      },
+      svgIcon("grip", 20),
+    );
+  }
+
+  const headerStatus = b.online
+    ? h("span", { class: "w-online-dot", title: "Online", "aria-label": "Online" }, svgIcon("check", 13))
+    : h("span", { class: "meta-warn" }, svgIcon("warn", 15), "Offline");
+
+  const idx = view.items.indexOf(it);
+  const curPreset = presetFor(it);
+  const editBody = ed
+    ? h(
+        "div",
+        { class: "edit-controls" },
+        h("div", { class: "size" }, sizeInput("w", 12), sizeInput("h", 6)),
+        h(
+          "div",
+          { class: "mobile-edit-row" },
+          h(
+            "div",
+            { class: "btns" },
+            h(
+              "button",
+              {
+                type: "button",
+                disabled: idx <= 0,
+                "aria-label": `„${title}“ nach oben verschieben`,
+                onclick: () => moveWidgetOrder(it, -1),
+              },
+              svgIcon("up", 17),
+              "Hoch",
+            ),
+            h(
+              "button",
+              {
+                type: "button",
+                disabled: idx >= view.items.length - 1,
+                "aria-label": `„${title}“ nach unten verschieben`,
+                onclick: () => moveWidgetOrder(it, 1),
+              },
+              svgIcon("down", 17),
+              "Runter",
+            ),
+          ),
+          h(
+            "div",
+            { class: "size-presets", role: "group", "aria-label": "Widget-Größe" },
+            ["S", "M", "L"].map((p) =>
+              h(
+                "button",
+                {
+                  type: "button",
+                  "aria-pressed": String(curPreset === p),
+                  onclick: () => applySizePreset(it, p),
+                },
+                p,
+              ),
+            ),
+          ),
+        ),
+      )
+    : null;
+
   el.append(
     h(
       "header",
       {},
-      ed ? h("span", { class: "grip", title: "Verschieben", onpointerdown: (e) => drag(e, it, el) }, "⠿") : null,
+      gripBtn,
       ed
         ? h("input", {
             class: "lbl",
-            value: it.label || b.name,
+            value: title,
             "aria-label": "Beschriftung",
             oninput: (e) => {
               it.label = e.target.value;
             },
           })
-        : h("h3", {}, it.label || b.name),
-      !ed && b.assumed ? h("span", { class: "meta-inline", title: b.last_hex || "Angenommener Zustand" }, "angenommen") : null,
-      h(
-        "span",
-        { class: "w-state", title: b.online ? "Verbunden" : "Nicht erreichbar" },
-        h("span", { class: "dot", "aria-hidden": "true" }),
-        b.online ? "online" : "offline",
-      ),
+        : h("h3", {}, title),
+      headerStatus,
     ),
-    ed ? h("div", { class: "size" }, size("w", 12), size("h", 6)) : controls(b),
+    ed ? editBody : widgetBody(b),
   );
   return el;
 }
@@ -427,7 +972,7 @@ function resize(it, k, v, max) {
   draw();
 }
 
-function drag(ev, it, el) {
+function drag(ev, it, el, gripBtn) {
   const r = el.parentElement.getBoundingClientRect();
   const cw = r.width / 12;
   const s = { x: it.x, y: it.y, px: ev.clientX, py: ev.clientY };
@@ -447,31 +992,99 @@ function drag(ev, it, el) {
   const up = () => {
     el.removeEventListener("pointermove", mv);
     el.removeEventListener("pointerup", up);
+    const title = it.label || store.get(it.bundle_id)?.name || "Widget";
+    gripBtn?.setAttribute(
+      "aria-label",
+      `Widget „${title}“ verschieben, aktuell Spalte ${it.x + 1}, Zeile ${it.y + 1}. Pfeiltasten verwenden.`,
+    );
+    announce(`„${title}“ abgelegt auf Spalte ${it.x + 1}, Zeile ${it.y + 1}.`);
   };
   el.addEventListener("pointermove", mv);
   el.addEventListener("pointerup", up);
 }
 
+function widgetBody(b) {
+  const since = formatOfflineSince(b.offline_since);
+  const offlineBanner = !b.online
+    ? h(
+        "div",
+        { class: "offline-banner", role: "status" },
+        svgIcon("warn", 16),
+        h("span", {}, since ? `Offline seit ${since} – Steuerung deaktiviert` : "Offline – Gerät nicht erreichbar"),
+      )
+    : null;
+
+  const assumedNotice = b.assumed
+    ? h(
+        "div",
+        { class: "assumed-box" },
+        svgIcon("question", 16),
+        h("span", {}, h("strong", {}, "Angenommener Zustand: "), "Gerät liefert keine Rückmeldung zum tatsächlichen Status."),
+      )
+    : null;
+
+  return h("div", { class: "ctl-wrap", style: "display:grid;gap:8px" }, offlineBanner, controls(b), assumedNotice);
+}
+
 function controls(b) {
   const s = b.state;
   const t = b.type;
-  const ro = !b.can_control;
+  const ro = !b.can_control || !b.online;
   if (t === "sensor") return h("div", { class: "val" }, s.value == null ? "–" : String(s.value));
   if (t === "button") return h("div", { class: "val" }, s.pressed ? "Gedrückt" : "Losgelassen");
-  const range = (key, label) =>
-    h(
-      "label",
-      { class: "row" },
-      label,
-      h("input", {
-        type: "range",
-        min: 0,
-        max: 100,
-        value: s[key],
-        disabled: ro,
-        oninput: (e) => push(b.id, { [key]: +e.target.value }),
-      }),
-    );
+
+  const st = ctlState.get(b.id);
+  const statusEl = h(
+    "span",
+    { class: "ctl-status" + (st?.mode ? " " + st.mode : ""), "data-ctl-status": b.id, role: "status", "aria-live": "polite" },
+    st?.mode === "ok" ? svgIcon("check", 14) : st?.mode === "err" ? svgIcon("warn", 14) : null,
+    st?.text || "",
+  );
+
+  const range = (key, label) => {
+    const valEl = h("span", { class: "range-val mono", "data-range-val": `${b.id}:${key}` }, `${s[key]} %`);
+    const slider = h("input", {
+      type: "range",
+      min: 0,
+      max: 100,
+      value: s[key],
+      disabled: ro,
+      "aria-label": `${b.name} ${label}`,
+      oninput: (e) => {
+        const nextVal = +e.target.value;
+        valEl.textContent = `${nextVal} %`;
+        push(b.id, { [key]: nextVal }, false);
+      },
+      onchange: (e) => {
+        const nextVal = +e.target.value;
+        valEl.textContent = `${nextVal} %`;
+        push(b.id, { [key]: nextVal }, true);
+      },
+    });
+    return h("label", { class: "row" }, label, slider, valEl);
+  };
+
+  const isOn = Boolean(s.on);
+  const switchBtn = h(
+    "button",
+    {
+      type: "button",
+      role: "switch",
+      "aria-checked": String(isOn),
+      "aria-label": `${b.name} schalten`,
+      class: "switch-ctl",
+      disabled: ro,
+      onclick: () => {
+        if (ro) return;
+        const next = !Boolean(store.get(b.id).state.on);
+        push(b.id, { on: next }, true);
+        paint(b.id, true);
+      },
+    },
+    h("span", { class: "switch-track", "aria-hidden": "true" }, h("span", { class: "switch-thumb" })),
+    h("span", {}, isOn ? "Eingeschaltet" : "Ausgeschaltet"),
+  );
+
   return h(
     "div",
     { class: "ctl" },
@@ -480,63 +1093,95 @@ function controls(b) {
           type: "color",
           value: s.color,
           disabled: ro,
-          "aria-label": "Farbe",
-          oninput: (e) => push(b.id, { color: e.target.value }),
+          "aria-label": `${b.name} Farbe`,
+          oninput: (e) => push(b.id, { color: e.target.value }, false),
+          onchange: (e) => push(b.id, { color: e.target.value }, true),
         })
       : null,
-    h(
-      "button",
-      {
-        class: "tog" + (s.on ? " on" : ""),
-        disabled: ro,
-        "aria-pressed": String(!!s.on),
-        onclick: () => {
-          push(b.id, { on: !s.on });
-          paint(b.id);
-        },
-      },
-      s.on ? "An" : "Aus",
-    ),
+    switchBtn,
     t !== "switch" ? range("brightness", "Helligkeit") : null,
     t === "rgbw" ? range("white", "Weißanteil") : null,
+    statusEl,
   );
 }
 
-function paint(id) {
+function paint(id, force = false) {
   const el = $(`[data-b="${id}"]`);
   const b = store.get(id);
-  if (!el || view.editing || (el.contains(document.activeElement) && document.activeElement.tagName === "INPUT")) return;
+  if (!el || !b || view.editing) return;
+  if (!force && el.contains(document.activeElement) && document.activeElement.tagName === "INPUT") return;
+
   el.classList.toggle("off", !b.online);
-  const st = el.querySelector(".w-state");
-  if (st) {
-    st.title = b.online ? "Verbunden" : "Nicht erreichbar";
-    st.lastChild.textContent = b.online ? "online" : "offline";
+  const header = el.querySelector("header");
+  const nextStatus = b.online
+    ? h("span", { class: "w-online-dot", title: "Online", "aria-label": "Online" }, svgIcon("check", 13))
+    : h("span", { class: "meta-warn" }, svgIcon("warn", 15), "Offline");
+  if (header && header.lastElementChild) {
+    header.replaceChild(nextStatus, header.lastElementChild);
   }
-  el.replaceChild(controls(b), el.lastElementChild);
+  el.replaceChild(widgetBody(b), el.lastElementChild);
 }
 
 const pend = new Map();
-function push(id, value) {
+let reqSeq = 1;
+
+function push(id, value, immediate = false) {
   const b = store.get(id);
+  if (!b || !b.online) {
+    setControlStatus(id, "Gerät ist offline", "err");
+    return;
+  }
   b.state = { ...b.state, ...value };
+
   let p = pend.get(id);
-  if (!p) pend.set(id, (p = { value: null, timer: 0 }));
+  if (!p) pend.set(id, (p = { value: null, timer: 0, lastSentJson: "" }));
   p.value = { ...p.value, ...value };
-  if (!p.timer) flush(id);
-}
-function flush(id) {
-  const p = pend.get(id);
-  const v = p.value;
-  p.value = null;
-  if (ws?.readyState === 1) ws.send(JSON.stringify({ type: "set", bundle_id: id, value: v }));
-  else toast("Keine Verbindung zum Server.");
-  p.timer = setTimeout(() => {
+  setControlStatus(id, "Sendet…");
+
+  clearTimeout(p.timer);
+  if (immediate) {
     p.timer = 0;
-    if (p.value) flush(id);
-  }, 80);
+    flush(id);
+  } else {
+    p.timer = setTimeout(() => {
+      p.timer = 0;
+      flush(id);
+    }, 120);
+  }
 }
 
-// --- Verwaltung (M1 + M3 + M4 + M5) ---
+function flush(id) {
+  const p = pend.get(id);
+  if (!p || !p.value) return;
+  const v = p.value;
+  p.value = null;
+
+  const json = JSON.stringify(v);
+  if (json === p.lastSentJson) {
+    setControlStatus(id, "Gesendet", "ok");
+    return;
+  }
+
+  if (ws?.readyState === 1) {
+    const rid = reqSeq++;
+    p.lastSentJson = json;
+    ws.send(JSON.stringify({ type: "set", bundle_id: id, value: v, req_id: rid }));
+    const st = ctlState.get(id);
+    if (st) {
+      clearTimeout(st.ackTimer);
+      st.ackTimer = setTimeout(() => {
+        if (st.text === "Sendet…") {
+          setControlStatus(id, "Verzögerung bei Übertragung", "err");
+        }
+      }, 4500);
+    }
+  } else {
+    setControlStatus(id, "Keine Verbindung", "err");
+    toast("Keine Verbindung zum Server.");
+  }
+}
+
+// --- Verwaltung (ARIA Tabs: Benutzer & Gruppen + Bündel & Geräte) ---
 const LV = ["keine", "ansehen", "steuern"];
 const UNASSIGNED_ID = 1;
 
@@ -549,50 +1194,73 @@ const sel = (opts, cur, on) =>
 const field = (label, el) => h("label", {}, label, el);
 
 const loadAdmin = act(async () => {
+  if (adminTab !== "users" && adminTab !== "bundles") adminTab = "users";
   const tabs = [
     ["users", "Benutzer & Gruppen"],
-    ["devices", "Geräte, USB & Flashen"],
-    ["bundles", "Bundles & Simulation"],
-    ["ble", "BLE-Scanner"],
+    ["bundles", "Bündel & Geräte"],
   ];
-  const body = h("div");
-  $("#view").replaceChildren(
+
+  const panelId = `panel-${adminTab}`;
+  const tabId = `tab-${adminTab}`;
+  const body = h("div", { id: panelId, role: "tabpanel", "aria-labelledby": tabId, tabindex: "0" });
+
+  const tabBtns = tabs.map(([id, label], idx) =>
+    h(
+      "button",
+      {
+        type: "button",
+        id: `tab-${id}`,
+        role: "tab",
+        "aria-selected": String(adminTab === id),
+        "aria-controls": `panel-${id}`,
+        tabindex: adminTab === id ? "0" : "-1",
+        onclick: () => {
+          adminTab = id;
+          loadAdmin();
+        },
+        onkeydown: (e) => {
+          let next = null;
+          if (e.key === "ArrowRight") next = (idx + 1) % tabs.length;
+          else if (e.key === "ArrowLeft") next = (idx - 1 + tabs.length) % tabs.length;
+          else if (e.key === "Home") next = 0;
+          else if (e.key === "End") next = tabs.length - 1;
+          if (next === null) return;
+          e.preventDefault();
+          adminTab = tabs[next][0];
+          loadAdmin().then(() => {
+            $(`#tab-${adminTab}`)?.focus();
+          });
+        },
+      },
+      label,
+    ),
+  );
+
+  setChildren(
+    $("#view"),
     h(
       "div",
       { class: "bar" },
-      h("div", { class: "bar-title" }, h("h1", {}, "Verwaltung")),
-      h("div", { class: "bar-actions" }, h("button", { class: "primary", onclick: () => { location.href = "/boards/"; } }, "Board-Editor öffnen")),
-    ),
-    h(
-      "div",
-      { class: "tabs", role: "tablist" },
-      tabs.map(([id, label]) =>
-        h(
-          "button",
-          {
-            role: "tab",
-            "aria-selected": String(adminTab === id),
-            onclick: () => {
-              adminTab = id;
-              loadAdmin();
-            },
-          },
-          label,
-        ),
+      h(
+        "div",
+        { class: "bar-title" },
+        h("h1", {}, "Verwaltung"),
+        h("span", { class: "bar-meta" }, "Benutzer, Gruppenrechte und Bündel-Steuerung"),
+      ),
+      h(
+        "div",
+        { class: "bar-actions" },
+        h("button", { type: "button", onclick: () => go({ type: "devices" }) }, "Geräte verwalten"),
+        h("button", { type: "button", class: "primary", onclick: () => go({ type: "boards" }) }, "Platinen-Editor öffnen"),
       ),
     ),
+    h("div", { class: "tabs", role: "tablist", "aria-label": "Verwaltungsbereiche" }, tabBtns),
     body,
   );
 
-  if (adminTab !== "devices" && sse) {
-    sse.close();
-    sse = null;
-  }
-
   if (adminTab === "users") await renderAdminUsersGroups(body);
-  else if (adminTab === "devices") await renderAdminDevicesUsb(body);
   else if (adminTab === "bundles") await renderAdminBundles(body);
-  else if (adminTab === "ble") await renderAdminBle(body);
+  renderOptionsDock();
 });
 
 async function renderAdminUsersGroups(body) {
@@ -613,10 +1281,10 @@ async function renderAdminUsersGroups(body) {
     () => {},
   );
   const ng = h("input", { required: true });
-
   const matrixGroups = d.groups.filter((g) => g.id !== UNASSIGNED_ID);
 
-  body.replaceChildren(
+  setChildren(
+    body,
     h(
       "section",
       { class: "panel" },
@@ -634,87 +1302,97 @@ async function renderAdminUsersGroups(body) {
               {},
               h("td", {}, u.name),
               h("td", {}, u.role === "admin" ? "Administrator" : "Benutzer"),
-              h("td", {}, u.active ? h("span", { class: "meta-ok" }, "Aktiv") : h("span", { class: "meta-warn" }, "Deaktiviert")),
-            h(
-              "td",
-              {},
               h(
-                "div",
-                { class: "btns" },
+                "td",
+                {},
+                u.active
+                  ? h("span", { class: "meta-ok" }, svgIcon("check", 14), "Aktiv")
+                  : h("span", { class: "meta-warn" }, svgIcon("warn", 14), "Deaktiviert"),
+              ),
+              h(
+                "td",
+                {},
                 h(
-                  "button",
-                  {
-                    onclick: () => {
-                      const n = h("input", { value: u.name, maxlength: 40, required: true });
-                      const r = sel(
-                        [
-                          ["user", "Benutzer"],
-                          ["admin", "Administrator"],
-                        ],
-                        u.role,
-                        () => {},
-                      );
-                      openDialog(
-                        `Benutzer „${u.name}“ bearbeiten`,
-                        [field("Name", n), field("Rolle", r)],
-                        "Speichern",
-                        async () => {
-                          await api(`/api/admin/users/${u.id}`, "PATCH", { name: n.value, role: r.value });
-                          toast("Benutzer aktualisiert.");
-                          await loadAdmin();
-                        },
-                      );
+                  "div",
+                  { class: "btns" },
+                  h(
+                    "button",
+                    {
+                      type: "button",
+                      onclick: () => {
+                        const n = h("input", { value: u.name, maxlength: 40, required: true });
+                        const r = sel(
+                          [
+                            ["user", "Benutzer"],
+                            ["admin", "Administrator"],
+                          ],
+                          u.role,
+                          () => {},
+                        );
+                        openDialog(
+                          `Benutzer „${u.name}“ bearbeiten`,
+                          [field("Name", n), field("Rolle", r)],
+                          "Speichern",
+                          async () => {
+                            await api(`/api/admin/users/${u.id}`, "PATCH", { name: n.value, role: r.value });
+                            toast("Benutzer aktualisiert.");
+                            await loadAdmin();
+                          },
+                        );
+                      },
                     },
-                  },
-                  "Bearbeiten",
-                ),
-                h(
-                  "button",
-                  {
-                    onclick: () => {
-                      const pw = h("input", { type: "password", minlength: 10, required: true });
-                      openDialog(
-                        `Passwort für „${u.name}“ setzen`,
-                        [field("Neues Passwort (mind. 10 Zeichen)", pw)],
-                        "Passwort setzen",
-                        async () => {
-                          await api(`/api/admin/users/${u.id}/password`, "POST", { password: pw.value });
-                          toast("Passwort gesetzt, Sitzungen beendet.");
-                          await loadAdmin();
-                        },
-                      );
+                    "Bearbeiten",
+                  ),
+                  h(
+                    "button",
+                    {
+                      type: "button",
+                      onclick: () => {
+                        const pw = h("input", { type: "password", minlength: 10, required: true });
+                        openDialog(
+                          `Passwort für „${u.name}“ setzen`,
+                          [field("Neues Passwort (mind. 10 Zeichen)", pw)],
+                          "Passwort setzen",
+                          async () => {
+                            await api(`/api/admin/users/${u.id}/password`, "POST", { password: pw.value });
+                            toast("Passwort gesetzt, Sitzungen beendet.");
+                            await loadAdmin();
+                          },
+                        );
+                      },
                     },
-                  },
-                  "Passwort setzen",
-                ),
-                h(
-                  "button",
-                  {
-                    onclick: () =>
-                      reload(async () => {
-                        await api(`/api/admin/users/${u.id}`, "PATCH", { active: !u.active });
-                        toast(u.active ? "Benutzer deaktiviert." : "Benutzer aktiviert.");
-                      }),
-                  },
-                  u.active ? "Deaktivieren" : "Aktivieren",
-                ),
-                h(
-                  "button",
-                  {
-                    class: "danger",
-                    onclick: () =>
-                      reload(async () => {
-                        await api(`/api/admin/users/${u.id}`, "DELETE");
-                        toast("Benutzer gelöscht.");
-                      }),
-                  },
-                  "Löschen",
+                    "Passwort setzen",
+                  ),
+                  h(
+                    "button",
+                    {
+                      type: "button",
+                      onclick: () =>
+                        reload(async () => {
+                          await api(`/api/admin/users/${u.id}`, "PATCH", { active: !u.active });
+                          toast(u.active ? "Benutzer deaktiviert." : "Benutzer aktiviert.");
+                        }),
+                    },
+                    u.active ? "Deaktivieren" : "Aktivieren",
+                  ),
+                  h(
+                    "button",
+                    {
+                      type: "button",
+                      class: "danger",
+                      onclick: () =>
+                        reload(async () => {
+                          await api(`/api/admin/users/${u.id}`, "DELETE");
+                          toast("Benutzer gelöscht.");
+                        }),
+                    },
+                    "Löschen",
+                  ),
                 ),
               ),
             ),
           ),
         ),
-      ),
       ),
       h(
         "form",
@@ -752,50 +1430,52 @@ async function renderAdminUsersGroups(body) {
                 g.name,
                 g.id === UNASSIGNED_ID ? h("span", { class: "meta-inline" }, " · Standardgruppe (nur Admins)") : null,
               ),
-            h(
-              "td",
-              {},
-              g.id !== UNASSIGNED_ID
-                ? h(
-                    "div",
-                    { class: "btns" },
-                    h(
-                      "button",
-                      {
-                        onclick: () => {
-                          const rn = h("input", { value: g.name, maxlength: 40, required: true });
-                          openDialog(
-                            "Gruppe umbenennen",
-                            [field("Neuer Name", rn)],
-                            "Speichern",
-                            async () => {
-                              await api(`/api/admin/groups/${g.id}`, "PATCH", { name: rn.value });
-                              toast("Gruppe umbenannt.");
-                              await loadAdmin();
-                            },
-                          );
+              h(
+                "td",
+                {},
+                g.id !== UNASSIGNED_ID
+                  ? h(
+                      "div",
+                      { class: "btns" },
+                      h(
+                        "button",
+                        {
+                          type: "button",
+                          onclick: () => {
+                            const rn = h("input", { value: g.name, maxlength: 40, required: true });
+                            openDialog(
+                              "Gruppe umbenennen",
+                              [field("Neuer Name", rn)],
+                              "Speichern",
+                              async () => {
+                                await api(`/api/admin/groups/${g.id}`, "PATCH", { name: rn.value });
+                                toast("Gruppe umbenannt.");
+                                await loadAdmin();
+                              },
+                            );
+                          },
                         },
-                      },
-                      "Umbenennen",
-                    ),
-                    h(
-                      "button",
-                      {
-                        class: "danger",
-                        onclick: () =>
-                          reload(async () => {
-                            await api(`/api/admin/groups/${g.id}`, "DELETE");
-                            toast("Gruppe gelöscht; Geräte nach „Unzugeordnet“ verschoben.");
-                          }),
-                      },
-                      "Löschen",
-                    ),
-                  )
-                : h("span", { class: "muted" }, "–"),
+                        "Umbenennen",
+                      ),
+                      h(
+                        "button",
+                        {
+                          type: "button",
+                          class: "danger",
+                          onclick: () =>
+                            reload(async () => {
+                              await api(`/api/admin/groups/${g.id}`, "DELETE");
+                              toast("Gruppe gelöscht; Geräte nach „Unzugeordnet“ verschoben.");
+                            }),
+                        },
+                        "Löschen",
+                      ),
+                    )
+                  : h("span", { class: "muted" }, "–"),
+              ),
             ),
           ),
         ),
-      ),
       ),
       h(
         "form",
@@ -827,7 +1507,7 @@ async function renderAdminUsersGroups(body) {
                       "td",
                       {},
                       u.role === "admin"
-                        ? h("span", { class: "meta-ok" }, "steuern")
+                        ? h("span", { class: "meta-ok" }, svgIcon("check", 14), "steuern")
                         : sel(
                             LV.map((l) => [l, l]),
                             LV[u.levels[g.id] || 0],
@@ -847,317 +1527,6 @@ async function renderAdminUsersGroups(body) {
   );
 }
 
-async function renderAdminDevicesUsb(body) {
-  const [u, fw, wifi, devList, ov] = await Promise.all([
-    api("/api/admin/usb"),
-    api("/api/admin/firmware"),
-    api("/api/admin/settings/wifi"),
-    api("/api/admin/devices"),
-    api("/api/admin/overview"),
-  ]);
-  const gopts = ov.groups.map((g) => [g.id, g.name]);
-  let detected = u.detected || [];
-  let flashJobId = null;
-
-  const usbList = h("ul", { class: "usb-list" });
-  const usbEmpty = h("p", { class: "muted" }, "Kein ESP32 erkannt. Per USB anschließen oder Demo-ESP32 simulieren.");
-  const devTableBody = h("tbody");
-
-  function openFlashDialog(d) {
-    flashJobId = null;
-    const varSel = h(
-      "select",
-      {},
-      fw.variants.filter((v) => v.chip === d.chip).map((v) => h("option", { value: v.name }, v.label)),
-    );
-    const wifiSsid = h("input", { value: wifi.ssid || "", autocomplete: "off" });
-    const wifiPass = h("input", { type: "password", autocomplete: "off" });
-    const wifiWrap = h("div", { hidden: wifi.configured }, h("p", { class: "muted" }, "WLAN-Daten für die Provisionierung (einmalig gespeichert):"), field("SSID", wifiSsid), field("Passwort", wifiPass));
-    const bar = h("progress", { max: 100, value: 0, hidden: true });
-    const msg = h("p", { class: "muted", role: "status" });
-    const tokOut = h("p", { style: "word-break:break-all;font-family:monospace;font-size:12px" });
-    const goBtn = h(
-      "button",
-      {
-        class: "primary",
-        type: "button",
-        onclick: async () => {
-          const payload = { port: d.port, variant: varSel.value };
-          if (!wifiWrap.hidden || !wifi.configured) {
-            payload.wifi_ssid = wifiSsid.value;
-            payload.wifi_pass = wifiPass.value;
-          }
-          try {
-            const res = await api("/api/admin/flash", "POST", payload);
-            flashJobId = res.job;
-            bar.hidden = false;
-            goBtn.disabled = true;
-            msg.textContent = "Flash-Job gestartet...";
-          } catch (err) {
-            if (err.status === 409) {
-              wifiWrap.hidden = false;
-              msg.textContent = "Bitte WLAN-Zugangsdaten eingeben.";
-            } else {
-              msg.textContent = err.message;
-            }
-          }
-        },
-      },
-      "Flashen",
-    );
-
-    const dlg = $("#dlg");
-    dlg.replaceChildren(
-      h(
-        "form",
-        { method: "dialog", onsubmit: (e) => e.preventDefault() },
-        h("h2", {}, `${d.chip} (${d.mac}) flashen`),
-        field("Firmware-Variante", varSel),
-        wifiWrap,
-        bar,
-        msg,
-        tokOut,
-        h(
-          "div",
-          { class: "btns", style: "justify-content:flex-end" },
-          h("button", { type: "button", onclick: () => dlg.close() }, "Schließen"),
-          goBtn,
-        ),
-      ),
-    );
-    dlg._onFlash = (j) => {
-      if (j.id !== flashJobId) return;
-      bar.value = j.pct;
-      msg.textContent = j.msg;
-      if (j.token) tokOut.textContent = `Geräte-Token (/ws/device): ${j.token}`;
-      if (j.state !== "running") {
-        goBtn.disabled = false;
-        refreshDevicesTable();
-      }
-    };
-    dlg.showModal();
-  }
-
-  function paintUsb() {
-    usbEmpty.hidden = detected.length > 0;
-    usbList.replaceChildren(
-      ...detected.map((d) =>
-        h(
-          "li",
-          {},
-          `ESP32 erkannt: ${d.chip} · ${d.mac} · ${d.port}${d.device ? " (bekannt)" : ""} `,
-          h("button", { onclick: () => openFlashDialog(d) }, d.device ? "Neu flashen" : "Flashen"),
-        ),
-      ),
-    );
-  }
-
-  async function refreshDevicesTable() {
-    const latest = await api("/api/admin/devices");
-    const ovNow = await api("/api/admin/overview");
-    const byId = new Map(ovNow.devices.map((x) => [x.id, x]));
-    devTableBody.replaceChildren(
-      ...latest.map((d) => {
-        const meta = byId.get(d.id);
-        return h(
-          "tr",
-          {},
-          h("td", {}, d.name, h("span", { class: "meta-inline mono" }, ` · ${d.kind.toUpperCase()}`)),
-          h("td", { class: "mono" }, d.chip || "–"),
-          h(
-            "td",
-            {},
-            sel(gopts, meta?.group_id ?? 1, act(async (gid) => {
-              await api(`/api/admin/devices/${d.id}/group`, "PUT", { group_id: +gid });
-              toast("Gruppe geändert.");
-            })),
-          ),
-          h(
-            "td",
-            {},
-            d.token_revoked
-              ? h("span", { class: "meta-warn" }, "Token widerrufen")
-              : d.online
-                ? h("span", { class: "meta-ok" }, "online")
-                : h("span", { class: "meta-warn" }, "offline"),
-          ),
-          h(
-            "td",
-            {},
-            h(
-              "div",
-              { class: "btns" },
-              d.kind === "esp32"
-                ? h(
-                    "button",
-                    {
-                      onclick: act(async () => {
-                        const r = await api(`/api/admin/devices/${d.id}/token`, "POST");
-                        openDialog(
-                          `Token für „${d.name}“`,
-                          [h("p", { style: "word-break:break-all;font-family:monospace" }, r.token)],
-                          "OK",
-                          async () => {},
-                        );
-                      }),
-                    },
-                    "Token erzeugen",
-                  )
-                : null,
-              d.kind === "esp32" && !d.token_revoked
-                ? h(
-                    "button",
-                    {
-                      onclick: act(async () => {
-                        await api(`/api/admin/devices/${d.id}/revoke`, "POST");
-                        toast("Token widerrufen.");
-                        refreshDevicesTable();
-                      }),
-                    },
-                    "Token widerrufen",
-                  )
-                : null,
-              h(
-                "button",
-                {
-                  onclick: act(async () => {
-                    await api(`/api/admin/sim/devices/${d.id}/online`, "POST", { online: !d.online });
-                    refreshDevicesTable();
-                  }),
-                },
-                d.online ? "Offline setzen" : "Online setzen",
-              ),
-              h(
-                "button",
-                {
-                  class: "danger",
-                  onclick: act(async () => {
-                    await api(`/api/admin/devices/${d.id}`, "DELETE");
-                    toast("Gerät gelöscht.");
-                    refreshDevicesTable();
-                  }),
-                },
-                "Löschen",
-              ),
-            ),
-          ),
-        );
-      }),
-    );
-  }
-
-  const simChip = sel(
-    [
-      ["ESP32-C3", "ESP32-C3 Super Mini"],
-      ["ESP32-C6", "ESP32-C6 DevKit"],
-      ["ESP32", "ESP32 DevKit"],
-      ["ESP32-S3", "ESP32-S3 DevKit"],
-    ],
-    "ESP32-C3",
-    () => {},
-  );
-  const ssidIn = h("input", { value: wifi.ssid || "", placeholder: "MeinWLAN" });
-  const passIn = h("input", { type: "password", placeholder: wifi.configured ? "•••••• (gespeichert)" : "WLAN-Passwort" });
-
-  body.replaceChildren(
-    h(
-      "section",
-      { class: "panel" },
-      h("h2", {}, "USB-Erkennung & Flashen"),
-      h(
-        "div",
-        { class: "inline" },
-        h(
-          "label",
-          { class: "check" },
-          h("input", {
-            type: "checkbox",
-            checked: u.enabled,
-            onchange: act(async (e) => {
-              await api("/api/admin/settings/usb-detect", "PUT", { enabled: e.target.checked });
-              if (!e.target.checked) {
-                detected = [];
-                paintUsb();
-              }
-            }),
-          }),
-          "USB-Erkennung aktiv",
-        ),
-        field("Demo-Chip", simChip),
-        h(
-          "button",
-          {
-            onclick: act(async () => {
-              const info = await api("/api/admin/usb/simulate", "POST", { chip: simChip.value });
-              detected = detected.filter((x) => x.port !== info.port).concat(info);
-              paintUsb();
-              toast(`ESP32 erkannt (${info.chip})`);
-            }),
-          },
-          "Virtuellen ESP32 per USB anschließen (Demo)",
-        ),
-      ),
-      usbList,
-      usbEmpty,
-      h(
-        "form",
-        {
-          class: "inline",
-          onsubmit: (e) => {
-            e.preventDefault();
-            act(async () => {
-              await api("/api/admin/settings/wifi", "PUT", { ssid: ssidIn.value, password: passIn.value });
-              toast("WLAN-Daten gespeichert.");
-            })();
-          },
-        },
-        field("WLAN SSID", ssidIn),
-        field("WLAN Passwort", passIn),
-        h("button", {}, "WLAN speichern"),
-      ),
-    ),
-    h(
-      "section",
-      { class: "panel" },
-      h("h2", {}, "Alle Geräte"),
-      h(
-        "div",
-        { class: "table-wrap" },
-        h(
-          "table",
-          {},
-          h("thead", {}, h("tr", {}, h("th", {}, "Name"), h("th", {}, "Chip"), h("th", {}, "Gruppe"), h("th", {}, "Status"), h("th", {}, "Aktionen"))),
-          devTableBody,
-        ),
-      ),
-    ),
-  );
-
-  paintUsb();
-  await refreshDevicesTable();
-
-  sse?.close();
-  const tok = getTok();
-  sse = new EventSource(`/api/admin/stream${tok ? `?token=${encodeURIComponent(tok)}` : ""}`);
-  sse.addEventListener("usb.found", (e) => {
-    const info = JSON.parse(e.data);
-    detected = detected.filter((x) => x.port !== info.port).concat(info);
-    paintUsb();
-  });
-  sse.addEventListener("usb.lost", (e) => {
-    const info = JSON.parse(e.data);
-    detected = detected.filter((x) => x.port !== info.port);
-    paintUsb();
-  });
-  sse.addEventListener("device.online", () => refreshDevicesTable());
-  sse.addEventListener("device.offline", () => refreshDevicesTable());
-  sse.addEventListener("flash", (e) => {
-    const j = JSON.parse(e.data);
-    const dlg = $("#dlg");
-    if (dlg._onFlash) dlg._onFlash(j);
-  });
-}
-
 async function renderAdminBundles(body) {
   const d = await api("/api/admin/overview");
   const reload = act(async (fn) => {
@@ -1165,7 +1534,11 @@ async function renderAdminBundles(body) {
     await loadAdmin();
   });
   const gopts = d.groups.map((g) => [g.id, g.name]);
-  const dv = sel(d.devices.map((x) => [x.id, x.name]), d.devices[0]?.id, () => {});
+  const dv = sel(
+    d.devices.map((x) => [x.id, x.name]),
+    d.devices[0]?.id,
+    () => {},
+  );
   const bn = h("input", { placeholder: "Deckenstreifen" });
   const bt = sel(
     [
@@ -1185,120 +1558,114 @@ async function renderAdminBundles(body) {
   const bg = h("input", { placeholder: "2.2", size: 4 });
   const bf = h("input", { placeholder: "0", size: 4 });
 
-  body.replaceChildren(
+  setChildren(
+    body,
     h(
       "section",
       { class: "panel" },
-      h("h2", {}, "Geräte und Bundles"),
-      d.devices.map((x) =>
-        h(
-          "div",
-          { class: "dev-group-block" },
-          h(
-            "div",
-            { class: "inline" },
-            h("strong", {}, x.name),
-            sel(gopts, x.group_id, (v) => reload(() => api(`/api/admin/devices/${x.id}/group`, "PUT", { group_id: +v }))),
+      h("h2", {}, "Geräte und Bündel"),
+      d.devices.length === 0
+        ? h("p", { class: "muted" }, "Noch keine Geräte angelegt. Im Bereich „Geräte“ können BLE-Geräte und Mikrocontroller hinzugefügt werden.")
+        : d.devices.map((x) =>
             h(
-              "label",
-              { class: "check" },
-              h("input", {
-                type: "checkbox",
-                checked: x.online,
-                onchange: (e) => reload(() => api(`/api/admin/sim/devices/${x.id}/online`, "POST", { online: e.target.checked })),
-              }),
-              "online (Simulation)",
-            ),
-          ),
-          h(
-            "div",
-            { class: "table-wrap" },
-            h(
-              "table",
-              {},
-              d.bundles
-                .filter((b) => b.device_id === x.id)
-                .map((b) =>
-                  h(
-                    "tr",
-                    {},
-                    h("td", {}, b.name, b.assumed ? h("span", { class: "meta-inline" }, " · angenommen") : null),
-                    h("td", { class: "mono" }, b.type),
-                    h("td", { class: "mono" }, x.kind === "ble" ? "BLE" : "Pin " + b.pins.join(", ")),
-                    h("td", {}, sel(gopts, b.group_id, (v) => reload(() => api(`/api/admin/bundles/${b.id}/group`, "PUT", { group_id: +v })))),
-                    h(
-                      "td",
-                      {},
+              "div",
+              { class: "dev-group-block" },
+              h(
+                "div",
+                { class: "inline" },
+                x.kind === "microcontroller"
+                  ? h(
+                      "button",
+                      {
+                        type: "button",
+                        class: "dev-link-btn",
+                        onclick: () => go({ type: "boards", deviceId: x.id }),
+                      },
+                      x.name,
+                    )
+                  : h("strong", {}, x.name),
+                h("span", { class: "meta-inline" }, x.online ? "Online" : "Offline"),
+                sel(gopts, x.group_id, (v) =>
+                  reload(() => api(`/api/admin/devices/${x.id}/group`, "PUT", { group_id: +v })),
+                ),
+                x.secondary_group_name
+                  ? h("span", { class: "meta-inline" }, `Sekundär: ${x.secondary_group_name}`)
+                  : null,
+              ),
+              h(
+                "div",
+                { class: "table-wrap" },
+                h(
+                  "table",
+                  {},
+                  d.bundles
+                    .filter((b) => b.device_id === x.id)
+                    .map((b) =>
                       h(
-                        "div",
-                        { class: "btns" },
-                        b.type === "sensor" || b.type === "button"
-                          ? sel(
-                              b.type === "sensor"
-                                ? [
-                                    ["", "Wert senden…"],
-                                    ["21.5", "21,5"],
-                                    ["23", "23"],
-                                    ["26.4", "26,4"],
-                                  ]
-                                : [
-                                    ["", "Taster…"],
-                                    ["true", "gedrückt"],
-                                    ["false", "losgelassen"],
-                                  ],
-                              "",
-                              (v) =>
-                                v &&
-                                act(() =>
-                                  api(`/api/admin/sim/bundles/${b.id}/value`, "POST", {
-                                    value: b.type === "sensor" ? +v : v === "true",
-                                  }),
-                                )(),
-                            )
-                          : null,
+                        "tr",
+                        {},
+                        h("td", {}, b.name, b.assumed ? h("span", { class: "meta-inline" }, " · angenommen") : null),
+                        h("td", { class: "mono" }, b.type),
+                        h("td", { class: "mono" }, x.kind === "ble" ? "BLE" : "Pin " + b.pins.join(", ")),
                         h(
-                          "button",
-                          {
-                            class: "danger",
-                            onclick: () => reload(() => api(`/api/admin/bundles/${b.id}`, "DELETE")),
-                          },
-                          "Entfernen",
+                          "td",
+                          {},
+                          sel(gopts, b.group_id, (v) =>
+                            reload(() => api(`/api/admin/bundles/${b.id}/group`, "PUT", { group_id: +v })),
+                          ),
+                        ),
+                        h(
+                          "td",
+                          {},
+                          h(
+                            "div",
+                            { class: "btns" },
+                            h(
+                              "button",
+                              {
+                                type: "button",
+                                class: "danger",
+                                onclick: () => reload(() => api(`/api/admin/bundles/${b.id}`, "DELETE")),
+                              },
+                              "Entfernen",
+                            ),
+                          ),
                         ),
                       ),
                     ),
-                  ),
                 ),
+              ),
             ),
           ),
-        ),
-      ),
-      h(
-        "form",
-        {
-          class: "inline",
-          onsubmit: (e) => {
-            e.preventDefault();
-            reload(() =>
-              api("/api/admin/bundles", "POST", {
-                device_id: +dv.value,
-                name: bn.value,
-                type: bt.value,
-                pins: bp.value.split(",").map((p) => parseInt(p, 10)),
-                options: { order: bo.value, invert: bi.checked, gamma: bg.value, fade_ms: bf.value },
-              }),
-            );
-          },
-        },
-        field("Gerät", dv),
-        field("Name", bn),
-        field("Typ", bt),
-        field("Pins", bp),
-        field("Kanalreihenfolge", bo),
-        field("Gamma", bg),
-        field("Fade (ms)", bf),
-        h("label", { class: "check" }, bi, "Ausgänge invertieren"),
-        h("button", { class: "primary" }, "Bundle anlegen"),
-      ),
+      d.devices.length
+        ? h(
+            "form",
+            {
+              class: "inline",
+              onsubmit: (e) => {
+                e.preventDefault();
+                reload(() =>
+                  api("/api/admin/bundles", "POST", {
+                    device_id: +dv.value,
+                    name: bn.value,
+                    type: bt.value,
+                    pins: bp.value.split(",").map((p) => parseInt(p, 10)),
+                    options: { order: bo.value, invert: bi.checked, gamma: bg.value, fade_ms: bf.value },
+                  }),
+                );
+              },
+            },
+            field("Gerät", dv),
+            field("Name", bn),
+            field("Typ", bt),
+            field("Pins", bp),
+            field("Kanalreihenfolge", bo),
+            field("Gamma", bg),
+            field("Fade (ms)", bf),
+            h("label", { class: "check" }, bi, "Ausgänge invertieren"),
+            h("button", { class: "primary" }, "Bündel anlegen"),
+          )
+        : null,
     ),
     h(
       "section",
@@ -1312,151 +1679,1210 @@ async function renderAdminBundles(body) {
           checked: d.settings.buffer_offline,
           onchange: (e) => act(() => api("/api/admin/settings", "PUT", { buffer_offline: e.target.checked }))(),
         }),
-        "Befehle für Offline-Geräte speichern und beim Verbinden anwenden",
+        "Befehle für Offline-Geräte vormerken und beim Wiederverbinden anwenden",
       ),
     ),
   );
 }
 
-async function renderAdminBle(body) {
-  const [cfg, st, disc, ov] = await Promise.all([
-    api("/api/ble/config"),
-    api("/api/ble/status"),
-    api("/api/ble/discovered"),
-    api("/api/admin/overview"),
-  ]);
-  const gopts = ov.groups.map((g) => [g.id, g.name]);
-  const en = h("input", { type: "checkbox", checked: cfg.enabled });
-  const iv = h("input", { type: "number", min: 5, value: cfg.interval_s, style: "width:80px" });
-  const du = h("input", { type: "number", min: 1, value: cfg.duration_s, style: "width:80px" });
-  const ad = h("input", { value: cfg.adapter || "", placeholder: "hci0" });
+// --- Geräte-Tab (Kompakte 3-Zeilen-Karten, +/^ Button, Popups & einheitliche Konfiguration) ---
+const loadDevicesView = act(async () => {
+  if (me.role !== "admin") {
+    setChildren($("#view"), h("p", { class: "empty" }, "Die Geräteverwaltung ist nur für Administratoren verfügbar."));
+    return;
+  }
 
-  body.replaceChildren(
-    h(
-      "section",
-      { class: "panel" },
-      h("h2", {}, "BLE-Autoscan & Plugins"),
+  let [devices, ov, profiles] = await Promise.all([
+    api("/api/admin/devices"),
+    api("/api/admin/overview"),
+    api("/api/hardware/profiles"),
+  ]);
+  let groups = ov.groups || [];
+  let addMenuOpen = false;
+
+  const outerBox = h("section", { class: "devices-outer-box", "aria-label": "Geräteübersicht" });
+  const addWrap = h("div", { class: "add-device-wrap" });
+
+  function groupOptions(includeNone = false) {
+    const opts = groups.map((g) => [g.id, g.name]);
+    return includeNone ? [["", "Keine sekundäre Gruppe"], ...opts] : opts;
+  }
+
+  function formatAddr(d) {
+    const val = d.address || d.mac || "";
+    if (!val) return "Keine Adresse";
+    switch (d.address_type) {
+      case "ble_mac":
+        return `BLE: ${val}`;
+      case "ip":
+        return `IP/Host: ${val}`;
+      case "serial":
+        return `Port: ${val}`;
+      case "mqtt_topic":
+        return `MQTT: ${val}`;
+      case "mac":
+        return `MAC: ${val}`;
+      default:
+        return `ID: ${val}`;
+    }
+  }
+
+  function renderAddCombo() {
+    const btn = h(
+      "button",
+      {
+        type: "button",
+        class: "add-device-combo",
+        "aria-label": "Gerät hinzufügen",
+        "aria-haspopup": "menu",
+        "aria-expanded": String(addMenuOpen),
+        onclick: (e) => {
+          e.stopPropagation();
+          addMenuOpen = !addMenuOpen;
+          renderAddCombo();
+        },
+      },
+      h("span", { class: "add-plus-circle", "aria-hidden": "true" }, svgIcon("plus", 18)),
+      h("span", { class: "add-arrow-up", "aria-hidden": "true" }, svgIcon("chevronUp", 15)),
+    );
+
+    const menu = addMenuOpen
+      ? h(
+          "div",
+          { class: "add-device-menu", role: "menu", "aria-label": "Gerätetyp auswählen" },
+          h(
+            "button",
+            {
+              type: "button",
+              role: "menuitem",
+              onclick: () => {
+                addMenuOpen = false;
+                renderAddCombo();
+                openAddBlePopup();
+              },
+            },
+            svgIcon("bluetooth", 17),
+            "BLE-Gerät hinzufügen",
+          ),
+          h(
+            "button",
+            {
+              type: "button",
+              role: "menuitem",
+              onclick: () => {
+                addMenuOpen = false;
+                renderAddCombo();
+                openAddMcuPopup();
+              },
+            },
+            svgIcon("cpu", 17),
+            "Angeschlossenen Microcontroller hinzufügen",
+          ),
+        )
+      : null;
+
+    setChildren(addWrap, btn, menu);
+  }
+
+  async function refreshDevices() {
+    const [latestDevs, ovNow] = await Promise.all([api("/api/admin/devices"), api("/api/admin/overview")]);
+    devices = latestDevs;
+    groups = ovNow.groups || groups;
+    renderDevicesBox();
+  }
+
+  function renderDevicesBox() {
+    const tiles = devices.map((d) => {
+      const stCls = d.status === "error" ? "error" : d.online ? "online" : "offline";
+      const stText = d.status === "error" ? "Fehler" : d.online ? "Online" : "Offline";
+      const grpText = d.secondary_group_name
+        ? `${d.group_name} · Sekundär: ${d.secondary_group_name}`
+        : d.group_name || "Unzugeordnet";
+
+      return h(
+        "button",
+        {
+          type: "button",
+          class: "device-tile",
+          "data-device-id": d.id,
+          onclick: () => openDeviceConfigModal(d.id),
+        },
+        h(
+          "div",
+          { class: "dt-row1" },
+          h("span", { class: `dt-status-pill ${stCls}` }, stText),
+          h("span", { class: "dt-name" }, d.name),
+        ),
+        h("div", { class: "dt-row2" }, `Gruppe: ${grpText}`),
+        h("div", { class: "dt-row3" }, formatAddr(d)),
+      );
+    });
+
+    setChildren(
+      outerBox,
       h(
         "div",
-        { class: "inline" },
-        h("span", {}, "Scanner-Status: ", h("span", { class: "meta-ok mono" }, st.status)),
-        h("span", { class: "muted" }, `· Geladene Plugins: ${st.plugins.map((p) => p.label).join(", ")}`),
+        { class: "devices-outer-head" },
+        h("h2", {}, "Verbundene & konfigurierte Geräte"),
+        h("span", { class: "meta-inline" }, `${devices.length} Gerät${devices.length === 1 ? "" : "e"}`),
       ),
+      devices.length
+        ? h("div", { class: "devices-grid" }, tiles)
+        : h(
+            "p",
+            { class: "empty" },
+            "Noch keine Geräte eingerichtet. Nutze oben rechts das blaue „+“ mit Pfeil, um ein BLE-Gerät oder einen Mikrocontroller hinzuzufügen.",
+          ),
+    );
+  }
+
+  function renderGattEditor(services, container) {
+    const repaint = () => {
+      setChildren(
+        container,
+        services.map((svc, sIdx) => {
+          const svcUuidIn = h("input", {
+            class: "mono",
+            value: svc.uuid,
+            placeholder: "Service UUID",
+            oninput: (e) => {
+              svc.uuid = e.target.value;
+            },
+          });
+          const svcLabelIn = h("input", {
+            value: svc.label || "",
+            placeholder: "Dienstname",
+            oninput: (e) => {
+              svc.label = e.target.value;
+            },
+          });
+          return h(
+            "div",
+            { class: "gatt-card" },
+            h(
+              "div",
+              { class: "cfg-grid" },
+              field("Service UUID", svcUuidIn),
+              field("Dienstbezeichnung", svcLabelIn),
+            ),
+            (svc.characteristics || []).map((ch, cIdx) => {
+              const chUuidIn = h("input", {
+                class: "mono",
+                value: ch.uuid,
+                placeholder: "Characteristic UUID",
+                oninput: (e) => {
+                  ch.uuid = e.target.value;
+                },
+              });
+              const chLabelIn = h("input", {
+                value: ch.label || "",
+                placeholder: "Merkmal",
+                oninput: (e) => {
+                  ch.label = e.target.value;
+                },
+              });
+              const fmtSel = sel(
+                (profiles.ble_data_formats || ["utf8", "hex", "uint8", "int16le", "uint16le", "float32le", "json"]).map((f) => [
+                  f,
+                  f,
+                ]),
+                ch.data_format || "hex",
+                (v) => {
+                  ch.data_format = v;
+                },
+              );
+              const propsIn = h("input", {
+                class: "mono",
+                value: (ch.properties || ["read", "write"]).join(", "),
+                placeholder: "read, write, notify, indicate",
+                oninput: (e) => {
+                  ch.properties = e.target.value
+                    .split(",")
+                    .map((s) => s.trim())
+                    .filter(Boolean);
+                },
+              });
+              return h(
+                "div",
+                { class: "cfg-grid", style: "padding-top:6px;border-top:1px dashed var(--line)" },
+                field(`Characteristic #${cIdx + 1} UUID`, chUuidIn),
+                field("Bezeichnung", chLabelIn),
+                field("Datenformat", fmtSel),
+                field("Eigenschaften", propsIn),
+              );
+            }),
+            h(
+              "div",
+              { class: "btns" },
+              h(
+                "button",
+                {
+                  type: "button",
+                  class: "sm",
+                  onclick: () => {
+                    svc.characteristics.push({
+                      uuid: "0000ffe1-0000-1000-8000-00805f9b34fb",
+                      label: "Neues Merkmal",
+                      properties: ["read", "write", "notify"],
+                      data_format: "utf8",
+                    });
+                    repaint();
+                  },
+                },
+                "+ Characteristic",
+              ),
+              services.length > 1
+                ? h(
+                    "button",
+                    {
+                      type: "button",
+                      class: "sm danger",
+                      onclick: () => {
+                        services.splice(sIdx, 1);
+                        repaint();
+                      },
+                    },
+                    "Service entfernen",
+                  )
+                : null,
+            ),
+          );
+        }),
+        h(
+          "button",
+          {
+            type: "button",
+            class: "sm",
+            onclick: () => {
+              services.push({
+                uuid: "0000ffe0-0000-1000-8000-00805f9b34fb",
+                label: "Custom Service",
+                characteristics: [
+                  {
+                    uuid: "0000ffe1-0000-1000-8000-00805f9b34fb",
+                    label: "Wert",
+                    properties: ["read", "write", "notify"],
+                    data_format: "utf8",
+                  },
+                ],
+              });
+              repaint();
+            },
+          },
+          "+ GATT-Service hinzufügen",
+        ),
+      );
+    };
+    repaint();
+  }
+
+  // --- Popup 1: BLE-Gerät hinzufügen ---
+  function openAddBlePopup() {
+    const dlg = $("#dlg");
+    dlg.className = "dlg-wide";
+    let tab = "scan";
+    let foundList = [];
+    let selectedAdv = null;
+    let probeResult = null;
+    let scanMsg = "";
+
+    const body = h("div", { style: "display:grid;gap:14px" });
+    const errEl = h("p", { class: "err", role: "alert" });
+
+    async function renderPopup() {
+      const defaultGid = groups.find((g) => g.id !== UNASSIGNED_ID)?.id ?? UNASSIGNED_ID;
+
+      const tabBar = h(
+        "div",
+        { class: "tabs", role: "tablist" },
+        h(
+          "button",
+          {
+            type: "button",
+            role: "tab",
+            "aria-selected": String(tab === "scan"),
+            onclick: () => {
+              tab = "scan";
+              renderPopup();
+            },
+          },
+          "BLE-Scan & Koppeln",
+        ),
+        h(
+          "button",
+          {
+            type: "button",
+            role: "tab",
+            "aria-selected": String(tab === "manual"),
+            onclick: () => {
+              tab = "manual";
+              renderPopup();
+            },
+          },
+          "Manuell hinzufügen",
+        ),
+      );
+
+      if (tab === "scan") {
+        const listBox = h("div", { class: "scan-list" });
+        if (foundList.length) {
+          setChildren(
+            listBox,
+            foundList.map((item) =>
+              h(
+                "div",
+                { class: "scan-item" + (selectedAdv?.address === item.address ? " selected" : "") },
+                h(
+                  "div",
+                  {},
+                  h("strong", {}, item.name || item.address),
+                  h("div", { class: "mono small muted" }, `${item.address} · ${item.rssi} dBm · ${item.plugin_label}`),
+                ),
+                h(
+                  "button",
+                  {
+                    type: "button",
+                    class: "primary sm",
+                    onclick: act(async () => {
+                      errEl.textContent = "";
+                      selectedAdv = item;
+                      probeResult = await api("/api/ble/probe", "POST", {
+                        address: item.address,
+                        name: item.name,
+                        plugin_id: item.plugin,
+                      });
+                      renderPopup();
+                    }),
+                  },
+                  selectedAdv?.address === item.address ? "Ausgewählt" : "Verbinden & Prüfen",
+                ),
+              ),
+            ),
+          );
+        }
+
+        let configForm = null;
+        if (selectedAdv && probeResult) {
+          const nameIn = h("input", { value: selectedAdv.name || selectedAdv.address, maxlength: 60, required: true });
+          const pluginSel = sel(
+            profiles.ble_plugins.map((p) => [p.id, p.label]),
+            probeResult.plugin_id,
+            (pid) => {
+              const p = profiles.ble_plugins.find((x) => x.id === pid);
+              if (p) {
+                probeResult.plugin_id = p.id;
+                probeResult.services = JSON.parse(JSON.stringify(p.default_services));
+                probeResult.device_type = p.device_type;
+                probeResult.manufacturer = p.manufacturer;
+                renderPopup();
+              }
+            },
+          );
+          const grpSel = sel(groupOptions(false), defaultGid, () => {});
+          const secSel = sel(groupOptions(true), "", () => {});
+          const fmtSel = sel(
+            profiles.ble_data_formats.map((f) => [f, f]),
+            probeResult.services?.[0]?.characteristics?.[0]?.data_format || "hex",
+            () => {},
+          );
+          const notifyChk = h("input", { type: "checkbox", checked: true });
+          const services = JSON.parse(JSON.stringify(probeResult.services || []));
+          const gattBox = h("div", { style: "display:grid;gap:8px" });
+          renderGattEditor(services, gattBox);
+
+          configForm = h(
+            "form",
+            {
+              class: "cfg-section",
+              onsubmit: async (e) => {
+                e.preventDefault();
+                errEl.textContent = "";
+                try {
+                  await api("/api/devices/ble", "POST", {
+                    name: nameIn.value.trim(),
+                    address: selectedAdv.address,
+                    plugin_id: probeResult.plugin_id,
+                    device_type: probeResult.device_type,
+                    manufacturer: probeResult.manufacturer,
+                    group_id: +grpSel.value,
+                    secondary_group_id: secSel.value ? +secSel.value : null,
+                    data_format: fmtSel.value,
+                    notifications_enabled: notifyChk.checked,
+                    services,
+                  });
+                  dlg.close();
+                  toast(`BLE-Gerät „${nameIn.value.trim()}“ hinzugefügt.`);
+                  await refreshDevices();
+                } catch (err) {
+                  errEl.textContent = err.message;
+                }
+              },
+            },
+            h("h3", {}, `Konfiguration: ${selectedAdv.address}`),
+            h("div", { class: "cfg-grid" }, field("Gerätename", nameIn), field("BLE-Profil / Plugin", pluginSel)),
+            h("div", { class: "cfg-grid" }, field("Primäre Gruppe (Pflicht)", grpSel), field("Sekundäre Gruppe (optional)", secSel)),
+            h("div", { class: "cfg-grid" }, field("Datenformat", fmtSel), h("label", { class: "check" }, notifyChk, "Notifications / Indications aktiv")),
+            h("strong", { class: "small" }, "Erkannte GATT-Services & Characteristics"),
+            gattBox,
+            h("div", { class: "btns", style: "justify-content:flex-end" }, h("button", { type: "submit", class: "primary" }, "Speichern & Hinzufügen")),
+          );
+        }
+
+        setChildren(
+          body,
+          h("div", { class: "dlg-head" }, h("h2", {}, "BLE-Gerät hinzufügen"), h("button", { type: "button", class: "ghost sm", onclick: () => dlg.close() }, svgIcon("close", 18))),
+          tabBar,
+          h(
+            "div",
+            { class: "btns" },
+            h(
+              "button",
+              {
+                type: "button",
+                class: "primary",
+                onclick: act(async () => {
+                  errEl.textContent = "";
+                  const r = await api("/api/ble/scan", "POST", {});
+                  foundList = r.discovered || [];
+                  scanMsg = r.message || "";
+                  renderPopup();
+                }),
+              },
+              svgIcon("refresh", 16),
+              "BLE-Geräte scannen",
+            ),
+            navigator.bluetooth
+              ? h(
+                  "button",
+                  {
+                    type: "button",
+                    onclick: async () => {
+                      try {
+                        const dev = await navigator.bluetooth.requestDevice({ acceptAllDevices: true });
+                        foundList = foundList.concat({
+                          address: dev.id || "WEB-BLE",
+                          name: dev.name || "Web-Bluetooth-Gerät",
+                          rssi: -60,
+                          plugin: "generic_gatt",
+                          plugin_label: "Generisches GATT-Profil",
+                        });
+                        renderPopup();
+                      } catch (e) {
+                        errEl.textContent = e.message || "Web Bluetooth abgebrochen.";
+                      }
+                    },
+                  },
+                  "Browser Web Bluetooth",
+                )
+              : null,
+          ),
+          scanMsg ? h("div", { class: "notice-box" + (foundList.length ? "" : " warn") }, scanMsg) : null,
+          listBox,
+          configForm,
+          errEl,
+        );
+      } else {
+        const nameIn = h("input", { placeholder: "z. B. Wohnzimmer BLE Sensor", maxlength: 60, required: true });
+        const addrIn = h("input", { class: "mono", placeholder: "AA:BB:CC:DD:EE:FF", required: true });
+        const profileOpts = [
+          ...profiles.ble_plugins.map((p) => [`plugin:${p.id}`, `${p.label} (${p.manufacturer})`]),
+          ...Object.entries(profiles.gatt_profiles || {}).map(([k, v]) => [`gatt:${k}`, `Standard: ${v.label}`]),
+        ];
+        let activePluginId = "generic_gatt";
+        let activeDeviceType = "ble_generic";
+        let activeManufacturer = "Generisch (GATT)";
+        let services = JSON.parse(JSON.stringify(profiles.ble_plugins.find((p) => p.id === "generic_gatt")?.default_services || []));
+        const gattBox = h("div", { style: "display:grid;gap:8px" });
+        renderGattEditor(services, gattBox);
+
+        const profSel = sel(profileOpts, "plugin:generic_gatt", (val) => {
+          if (val.startsWith("plugin:")) {
+            const p = profiles.ble_plugins.find((x) => x.id === val.slice(7));
+            if (p) {
+              activePluginId = p.id;
+              activeDeviceType = p.device_type;
+              activeManufacturer = p.manufacturer;
+              services = JSON.parse(JSON.stringify(p.default_services));
+            }
+          } else if (val.startsWith("gatt:")) {
+            const g = profiles.gatt_profiles[val.slice(5)];
+            if (g) {
+              activePluginId = "generic_gatt";
+              activeDeviceType = g.device_type;
+              activeManufacturer = "Standard GATT";
+              services = JSON.parse(JSON.stringify(g.services));
+            }
+          }
+          renderGattEditor(services, gattBox);
+        });
+        const grpSel = sel(groupOptions(false), defaultGid, () => {});
+        const secSel = sel(groupOptions(true), "", () => {});
+        const fmtSel = sel(profiles.ble_data_formats.map((f) => [f, f]), "hex", () => {});
+        const notifyChk = h("input", { type: "checkbox", checked: true });
+
+        setChildren(
+          body,
+          h("div", { class: "dlg-head" }, h("h2", {}, "BLE-Gerät manuell hinzufügen"), h("button", { type: "button", class: "ghost sm", onclick: () => dlg.close() }, svgIcon("close", 18))),
+          tabBar,
+          h(
+            "form",
+            {
+              style: "display:grid;gap:12px",
+              onsubmit: async (e) => {
+                e.preventDefault();
+                errEl.textContent = "";
+                try {
+                  await api("/api/devices/ble", "POST", {
+                    name: nameIn.value.trim(),
+                    address: addrIn.value.trim(),
+                    plugin_id: activePluginId,
+                    device_type: activeDeviceType,
+                    manufacturer: activeManufacturer,
+                    group_id: +grpSel.value,
+                    secondary_group_id: secSel.value ? +secSel.value : null,
+                    data_format: fmtSel.value,
+                    notifications_enabled: notifyChk.checked,
+                    services,
+                  });
+                  dlg.close();
+                  toast(`BLE-Gerät „${nameIn.value.trim()}“ angelegt.`);
+                  await refreshDevices();
+                } catch (err) {
+                  errEl.textContent = err.message;
+                }
+              },
+            },
+            h("div", { class: "cfg-grid" }, field("Gerätename", nameIn), field("BLE-MAC / Geräte-ID", addrIn)),
+            h("div", { class: "cfg-grid" }, field("BLE-Profil / GATT-Vorlage", profSel), field("Datenformat", fmtSel)),
+            h("div", { class: "cfg-grid" }, field("Primäre Gruppe (Pflicht)", grpSel), field("Sekundäre Gruppe (optional)", secSel)),
+            h("label", { class: "check" }, notifyChk, "Notifications / Indications aktiv"),
+            h("strong", { class: "small" }, "GATT-Services & Characteristics"),
+            gattBox,
+            errEl,
+            h(
+              "div",
+              { class: "btns", style: "justify-content:flex-end" },
+              h("button", { type: "button", onclick: () => dlg.close() }, "Abbrechen"),
+              h("button", { type: "submit", class: "primary" }, "Speichern"),
+            ),
+          ),
+        );
+      }
+    }
+
+    setChildren(dlg, body);
+    renderPopup();
+    dlg.showModal();
+  }
+
+  // --- Popup 2: Angeschlossenen Microcontroller hinzufügen ---
+  function openAddMcuPopup() {
+    const dlg = $("#dlg");
+    dlg.className = "dlg-wide";
+    let tab = "search";
+    let foundMcus = [];
+    let searchMsg = "";
+    let selectedMcu = null;
+
+    const body = h("div", { style: "display:grid;gap:14px" });
+    const errEl = h("p", { class: "err", role: "alert" });
+    const defaultGid = groups.find((g) => g.id !== UNASSIGNED_ID)?.id ?? UNASSIGNED_ID;
+
+    function buildMcuForm(preset) {
+      const initialBoardId = preset?.board_id && profiles.boards.some((b) => b.id === preset.board_id)
+        ? preset.board_id
+        : profiles.boards[0]?.id || "esp32-devkit-30";
+      const nameIn = h("input", { value: preset?.name || "", placeholder: "z. B. Flur ESP32", maxlength: 60, required: true });
+      const boardSel = h(
+        "select",
+        {},
+        profiles.boards.map((b) => h("option", { value: b.id, selected: b.id === initialBoardId }, `${b.name} (${b.manufacturer})`)),
+      );
+      const varSel = h("select", {});
+      const connSel = h("select", {});
+      const protoInfo = h("div", { class: "notice-box" });
+      const addrIn = h("input", { class: "mono", value: preset?.address || "/dev/ttyUSB0", required: true });
+      const hostIn = h("input", { class: "mono", value: preset?.address && !preset.address.startsWith("/dev") ? preset.address : "", placeholder: "192.168.1.50" });
+      const portIn = h("input", { type: "number", value: "81", placeholder: "81 / 1883" });
+      const baudIn = h("input", { type: "number", value: "115200" });
+      const mqttTopicIn = h("input", { class: "mono", placeholder: "smarthome/mcu1" });
+      const grpSel = sel(groupOptions(false), defaultGid, () => {});
+      const secSel = sel(groupOptions(true), "", () => {});
+      const openEdChk = h("input", { type: "checkbox", checked: true });
+      const probeBtn = h("button", { type: "button", class: "sm" }, "Verbindung prüfen");
+      const probeStatus = h("span", { class: "small muted" });
+
+      const syncBoardMeta = () => {
+        const b = profiles.boards.find((x) => x.id === boardSel.value);
+        if (!b) return;
+        setChildren(varSel, b.variants.map((v) => h("option", { value: v.id }, `${v.id}: ${v.name}`)));
+        const connTypes = b.connection_types || ["usb", "serial"];
+        const curConn = preset?.connection_type && connTypes.includes(preset.connection_type) ? preset.connection_type : connTypes[0];
+        setChildren(connSel, connTypes.map((c) => h("option", { value: c, selected: c === curConn }, c.toUpperCase())));
+        const missingNote =
+          !b.supported_protocols.includes("wifi") && !b.supported_protocols.includes("ble")
+            ? " Hinweis: Diese Hardware hat nativ kein WLAN und kein BLE – nur USB/Seriell verfügbar."
+            : !b.supported_protocols.includes("ble")
+              ? " Hinweis: Diese Hardware unterstützt kein BLE."
+              : "";
+        protoInfo.textContent = `Architektur: ${b.architecture} · Unterstützte Protokolle: ${b.supported_protocols.join(", ").toUpperCase()}.${missingNote}`;
+      };
+      boardSel.onchange = syncBoardMeta;
+      syncBoardMeta();
+
+      probeBtn.onclick = async () => {
+        probeStatus.textContent = "Prüfe…";
+        try {
+          const r = await api("/api/discovery/microcontrollers/probe", "POST", {
+            connection_type: connSel.value,
+            host: hostIn.value || addrIn.value,
+            port: +portIn.value || undefined,
+            serial_port: addrIn.value,
+          });
+          probeStatus.textContent = r.reachable ? "Erreichbar" : r.error || "Nicht erreichbar";
+          probeStatus.className = r.reachable ? "small meta-ok" : "small meta-warn";
+        } catch (e) {
+          probeStatus.textContent = e.message;
+          probeStatus.className = "small meta-warn";
+        }
+      };
+
+      return h(
+        "form",
+        {
+          class: "cfg-section",
+          onsubmit: async (e) => {
+            e.preventDefault();
+            errEl.textContent = "";
+            try {
+              const res = await api("/api/devices/microcontroller", "POST", {
+                name: nameIn.value.trim(),
+                board_id: boardSel.value,
+                variant: varSel.value,
+                group_id: +grpSel.value,
+                secondary_group_id: secSel.value ? +secSel.value : null,
+                connection_type: connSel.value,
+                address: addrIn.value.trim(),
+                mac: preset?.mac,
+                discovery_id: preset?.id,
+                connection: {
+                  host: hostIn.value.trim() || undefined,
+                  port: portIn.value ? +portIn.value : undefined,
+                  serial_port: addrIn.value.trim(),
+                  baud_rate: +baudIn.value || 115200,
+                  mqtt_topic: mqttTopicIn.value.trim() || undefined,
+                },
+              });
+              dlg.close();
+              toast(`Mikrocontroller „${res.device.name}“ gespeichert.`);
+              if (res.token) {
+                openDialog(
+                  `Geräte-Token für „${res.device.name}“`,
+                  [
+                    h("p", { class: "muted small" }, "Diesen Token einmalig in die Mikrocontroller-Firmware (/ws/device) übernehmen:"),
+                    h("p", { class: "mono", style: "word-break:break-all" }, res.token),
+                  ],
+                  openEdChk.checked ? "Zum Platinen-Editor" : "OK",
+                  async () => {
+                    if (openEdChk.checked) go({ type: "boards", deviceId: res.device.id });
+                  },
+                );
+              } else if (openEdChk.checked) {
+                go({ type: "boards", deviceId: res.device.id });
+              }
+              await refreshDevices();
+            } catch (err) {
+              errEl.textContent = err.message;
+            }
+          },
+        },
+        h("div", { class: "cfg-grid" }, field("Gerätename", nameIn), field("Platine / Modell", boardSel), field("Variante", varSel)),
+        protoInfo,
+        h("div", { class: "cfg-grid" }, field("Verbindungsart", connSel), field("Adresse (Port / Host / ID)", addrIn)),
+        h("div", { class: "cfg-grid" }, field("Host / IP (optional)", hostIn), field("Port", portIn), field("Baudrate", baudIn), field("MQTT-Topic (optional)", mqttTopicIn)),
+        h("div", { class: "btns" }, probeBtn, probeStatus),
+        h("div", { class: "cfg-grid" }, field("Primäre Gruppe (Pflicht)", grpSel), field("Sekundäre Gruppe (optional)", secSel)),
+        h("label", { class: "check" }, openEdChk, "Nach dem Speichern direkt im Platinen-Editor öffnen"),
+        h("div", { class: "btns", style: "justify-content:flex-end" }, h("button", { type: "submit", class: "primary" }, "Speichern")),
+      );
+    }
+
+    function renderMcuPopup() {
+      const tabBar = h(
+        "div",
+        { class: "tabs", role: "tablist" },
+        h(
+          "button",
+          {
+            type: "button",
+            role: "tab",
+            "aria-selected": String(tab === "search"),
+            onclick: () => {
+              tab = "search";
+              renderMcuPopup();
+            },
+          },
+          "Geräte suchen & verbinden",
+        ),
+        h(
+          "button",
+          {
+            type: "button",
+            role: "tab",
+            "aria-selected": String(tab === "manual"),
+            onclick: () => {
+              tab = "manual";
+              renderMcuPopup();
+            },
+          },
+          "Manuell konfigurieren",
+        ),
+      );
+
+      if (tab === "search") {
+        const listBox = h("div", { class: "scan-list" });
+        setChildren(
+          listBox,
+          foundMcus.map((m) =>
+            h(
+              "div",
+              { class: "scan-item" + (selectedMcu?.id === m.id ? " selected" : "") },
+              h(
+                "div",
+                {},
+                h("strong", {}, m.name),
+                h("div", { class: "mono small muted" }, `${m.chip} · ${m.connection_type.toUpperCase()} · ${m.address}`),
+              ),
+              h(
+                "button",
+                {
+                  type: "button",
+                  class: "primary sm",
+                  onclick: () => {
+                    selectedMcu = m;
+                    renderMcuPopup();
+                  },
+                },
+                selectedMcu?.id === m.id ? "Ausgewählt" : "Auswählen",
+              ),
+            ),
+          ),
+        );
+
+        setChildren(
+          body,
+          h("div", { class: "dlg-head" }, h("h2", {}, "Angeschlossenen Microcontroller hinzufügen"), h("button", { type: "button", class: "ghost sm", onclick: () => dlg.close() }, svgIcon("close", 18))),
+          tabBar,
+          h(
+            "div",
+            { class: "btns" },
+            h(
+              "button",
+              {
+                type: "button",
+                class: "primary",
+                onclick: act(async () => {
+                  errEl.textContent = "";
+                  const r = await api("/api/discovery/microcontrollers");
+                  foundMcus = r.items || [];
+                  searchMsg = r.reason || `${foundMcus.length} Gerät(e) gefunden.`;
+                  renderMcuPopup();
+                }),
+              },
+              svgIcon("refresh", 16),
+              "Angeschlossene Geräte suchen",
+            ),
+            navigator.serial
+              ? h(
+                  "button",
+                  {
+                    type: "button",
+                    onclick: async () => {
+                      try {
+                        await navigator.serial.requestPort();
+                        foundMcus = foundMcus.concat({
+                          id: `webserial:${Date.now()}`,
+                          name: "Web-Serial Mikrocontroller",
+                          board_id: "esp32-devkit-30",
+                          chip: "ESP32 / Seriell",
+                          connection_type: "usb",
+                          address: "WebSerial",
+                        });
+                        renderMcuPopup();
+                      } catch (e) {
+                        errEl.textContent = e.message || "Web-Serial-Auswahl abgebrochen.";
+                      }
+                    },
+                  },
+                  "Browser Web Serial",
+                )
+              : null,
+          ),
+          searchMsg ? h("div", { class: "notice-box" + (foundMcus.length ? "" : " warn") }, searchMsg) : null,
+          listBox,
+          selectedMcu ? buildMcuForm(selectedMcu) : null,
+          errEl,
+        );
+      } else {
+        setChildren(
+          body,
+          h("div", { class: "dlg-head" }, h("h2", {}, "Microcontroller manuell konfigurieren"), h("button", { type: "button", class: "ghost sm", onclick: () => dlg.close() }, svgIcon("close", 18))),
+          tabBar,
+          buildMcuForm(null),
+          errEl,
+        );
+      }
+    }
+
+    setChildren(dlg, body);
+    renderMcuPopup();
+    dlg.showModal();
+  }
+
+  // --- Einheitliche Geräte-Konfigurationsansicht (BLE & Microcontroller) ---
+  async function openDeviceConfigModal(did) {
+    const dlg = $("#dlg");
+    dlg.className = "dlg-wide";
+    const errEl = h("p", { class: "err", role: "alert" });
+    const [detail, ovNow] = await Promise.all([api(`/api/admin/devices/${did}`), api("/api/admin/overview")]);
+    groups = ovNow.groups || groups;
+    const dev = detail.device;
+    const devBundles = detail.bundles || [];
+
+    const nameIn = h("input", { value: dev.name, maxlength: 60, required: true });
+    const grpSel = sel(groupOptions(false), dev.group_id, () => {});
+    const secSel = sel(groupOptions(true), dev.secondary_group_id || "", () => {});
+    const allowedConns = dev.kind === "ble" ? ["ble"] : (dev.supported_protocols || ["usb", "serial"]).filter((p) => ["usb", "serial", "wifi", "websocket", "mqtt", "http", "ble"].includes(p));
+    const connSel = sel(allowedConns.map((c) => [c, c.toUpperCase()]), dev.connection_type, () => {});
+    const addrIn = h("input", { class: "mono", value: dev.address || "", required: true });
+    const hostIn = h("input", { class: "mono", value: dev.connection?.host || "" });
+    const portIn = h("input", { type: "number", value: dev.connection?.port ?? "" });
+    const baudIn = h("input", { type: "number", value: dev.connection?.baud_rate ?? 115200 });
+    const mqttTopicIn = h("input", { class: "mono", value: dev.connection?.mqtt_topic || "" });
+
+    // BLE specific state
+    const bleFmtSel = sel(
+      profiles.ble_data_formats.map((f) => [f, f]),
+      dev.ble?.data_format || "hex",
+      () => {},
+    );
+    const bleNotifyChk = h("input", { type: "checkbox", checked: dev.ble?.notifications_enabled !== false });
+    const bleServices = JSON.parse(JSON.stringify(dev.ble?.services || []));
+    const gattBox = h("div", { style: "display:grid;gap:8px" });
+    if (dev.kind === "ble") renderGattEditor(bleServices, gattBox);
+
+    // MCU specific sensors/outputs
+    const mcuSensors = JSON.parse(JSON.stringify(dev.mcu?.sensors || []));
+    const mcuOutputs = JSON.parse(JSON.stringify(dev.mcu?.outputs || []));
+    const mcuIoBox = h("div", { style: "display:grid;gap:8px" });
+    function paintMcuIo() {
+      if (dev.kind !== "microcontroller") return;
+      setChildren(
+        mcuIoBox,
+        h("div", { class: "small muted" }, `Sensoren: ${mcuSensors.map((s) => `${s.name} (Pin ${s.pin})`).join(", ") || "keine"} · Ausgänge: ${mcuOutputs.map((o) => `${o.name} (Pin ${o.pin})`).join(", ") || "keine"}`),
+      );
+    }
+    paintMcuIo();
+
+    const statusBadge = h(
+      "span",
+      { class: `dt-status-pill ${dev.status === "error" ? "error" : dev.online ? "online" : "offline"}` },
+      dev.status === "error" ? `Fehler: ${dev.error_message || "Unbekannt"}` : dev.online ? "Online" : "Offline",
+    );
+
+    const gattTestOut = h("p", { class: "mono small muted" });
+
+    setChildren(
+      dlg,
       h(
         "form",
         {
-          class: "inline",
-          onsubmit: (e) => {
+          style: "display:grid;gap:14px",
+          onsubmit: async (e) => {
             e.preventDefault();
-            act(async () => {
-              await api("/api/ble/config", "PUT", {
-                enabled: en.checked,
-                interval_s: +iv.value,
-                duration_s: +du.value,
-                adapter: ad.value,
-              });
-              toast("BLE-Konfiguration gespeichert.");
-            })();
+            errEl.textContent = "";
+            try {
+              const payload = {
+                name: nameIn.value.trim(),
+                group_id: +grpSel.value,
+                secondary_group_id: secSel.value ? +secSel.value : null,
+                connection_type: connSel.value,
+                address: addrIn.value.trim(),
+                connection: {
+                  host: hostIn.value.trim() || undefined,
+                  port: portIn.value ? +portIn.value : undefined,
+                  baud_rate: baudIn.value ? +baudIn.value : 115200,
+                  mqtt_topic: mqttTopicIn.value.trim() || undefined,
+                },
+              };
+              if (dev.kind === "ble") {
+                payload.ble = {
+                  plugin_id: dev.ble?.plugin_id || "generic_gatt",
+                  data_format: bleFmtSel.value,
+                  notifications_enabled: bleNotifyChk.checked,
+                  services: bleServices,
+                };
+              } else {
+                payload.mcu = { sensors: mcuSensors, outputs: mcuOutputs };
+              }
+              await api(`/api/admin/devices/${did}`, "PATCH", payload);
+              dlg.close();
+              toast("Gerätekonfiguration gespeichert.");
+              await refreshDevices();
+            } catch (err) {
+              errEl.textContent = err.message;
+            }
           },
         },
-        h("label", { class: "check" }, en, "Periodischer Scan aktiv"),
-        field("Intervall (s)", iv),
-        field("Dauer (s)", du),
-        field("Adapter", ad),
-        h("button", {}, "Speichern"),
+        h(
+          "div",
+          { class: "dlg-head" },
+          h("div", { style: "display:flex;align-items:center;gap:10px;flex-wrap:wrap" }, h("h2", {}, dev.name), statusBadge),
+          h("button", { type: "button", class: "ghost sm", onclick: () => dlg.close() }, svgIcon("close", 18)),
+        ),
+        h(
+          "div",
+          { class: "cfg-section" },
+          h("h3", {}, "Allgemein & Gruppen"),
+          h("div", { class: "small muted" }, `${dev.manufacturer} · ${dev.model} · Typ: ${dev.device_type} · UID: ${dev.device_uid}`),
+          h("div", { class: "cfg-grid" }, field("Gerätename", nameIn), field("Primäre Gruppe (Pflicht)", grpSel), field("Sekundäre Gruppe (optional)", secSel)),
+          h(
+            "div",
+            { class: "btns" },
+            h(
+              "button",
+              {
+                type: "button",
+                class: "sm",
+                onclick: act(async () => {
+                  await api(`/api/admin/devices/${did}/connect`, "POST");
+                  toast("Verbindung erfolgreich.");
+                  await refreshDevices();
+                  openDeviceConfigModal(did);
+                }),
+              },
+              "Verbindung prüfen / verbinden",
+            ),
+            dev.online
+              ? h(
+                  "button",
+                  {
+                    type: "button",
+                    class: "sm",
+                    onclick: act(async () => {
+                      await api(`/api/admin/devices/${did}/disconnect`, "POST");
+                      toast("Verbindung getrennt.");
+                      await refreshDevices();
+                      openDeviceConfigModal(did);
+                    }),
+                  },
+                  "Trennen",
+                )
+              : null,
+          ),
+        ),
+        h(
+          "div",
+          { class: "cfg-section" },
+          h("h3", {}, "Adresse & Verbindung"),
+          h("div", { class: "cfg-grid" }, field("Verbindungsart", connSel), field("Adresse", addrIn), field("Host / IP", hostIn), field("Port", portIn), field("Baudrate", baudIn), field("MQTT-Topic", mqttTopicIn)),
+          dev.kind === "microcontroller"
+            ? h(
+                "div",
+                { class: "btns" },
+                h(
+                  "button",
+                  {
+                    type: "button",
+                    class: "sm",
+                    onclick: act(async () => {
+                      const r = await api(`/api/admin/devices/${did}/token`, "POST");
+                      gattTestOut.textContent = `Neuer Geräte-Token (/ws/device): ${r.token}`;
+                    }),
+                  },
+                  "Neuen Geräte-Token erzeugen",
+                ),
+                !dev.token_revoked && dev.has_token
+                  ? h(
+                      "button",
+                      {
+                        type: "button",
+                        class: "sm danger",
+                        onclick: act(async () => {
+                          await api(`/api/admin/devices/${did}/revoke`, "POST");
+                          toast("Geräte-Token widerrufen.");
+                          await refreshDevices();
+                          openDeviceConfigModal(did);
+                        }),
+                      },
+                      "Token widerrufen",
+                    )
+                  : null,
+              )
+            : null,
+        ),
+        h(
+          "div",
+          { class: "cfg-section" },
+          h("h3", {}, "Verfügbare Funktionen & Protokolle"),
+          h("div", { class: "tags" }, (dev.supported_protocols || []).map((p) => h("span", { class: "tag" }, p.toUpperCase())), (dev.capabilities || []).map((c) => h("span", { class: "tag" }, c))),
+          h("div", { class: "small muted" }, `Verknüpfte Dashboard-Bündel: ${devBundles.map((b) => `${b.name} (${b.type})`).join(", ") || "keine"}`),
+        ),
+        dev.kind === "ble"
+          ? h(
+              "div",
+              { class: "cfg-section" },
+              h("h3", {}, "BLE GATT-Services, UUIDs & Datenformat"),
+              h("div", { class: "cfg-grid" }, field("Standard-Datenformat", bleFmtSel), h("label", { class: "check" }, bleNotifyChk, "Notifications / Indications aktiv")),
+              gattBox,
+              bleServices[0]?.characteristics?.[0]
+                ? h(
+                    "div",
+                    { class: "btns" },
+                    h(
+                      "button",
+                      {
+                        type: "button",
+                        class: "sm",
+                        onclick: act(async () => {
+                          const r = await api(`/api/admin/devices/${did}/ble/read`, "POST", {
+                            service_uuid: bleServices[0].uuid,
+                            characteristic_uuid: bleServices[0].characteristics[0].uuid,
+                            data_format: bleFmtSel.value,
+                          });
+                          gattTestOut.textContent = `GATT Read: ${r.hex} (${r.decoded})`;
+                        }),
+                      },
+                      "Characteristic lesen",
+                    ),
+                  )
+                : null,
+              gattTestOut,
+            )
+          : h(
+              "div",
+              { class: "cfg-section" },
+              h("h3", {}, "Mikrocontroller & Pin-Konfiguration"),
+              h("div", { class: "small muted" }, `Architektur: ${dev.mcu?.architecture || dev.chip} · Belegte Pins: ${dev.pins?.length || 0}`),
+              mcuIoBox,
+              gattTestOut,
+              h(
+                "div",
+                { class: "btns" },
+                h(
+                  "button",
+                  {
+                    type: "button",
+                    class: "primary",
+                    onclick: () => {
+                      dlg.close();
+                      go({ type: "boards", deviceId: dev.id });
+                    },
+                  },
+                  svgIcon("cpu", 16),
+                  "Platinen-Editor öffnen",
+                ),
+              ),
+            ),
+        errEl,
+        h(
+          "div",
+          { class: "btns", style: "justify-content:space-between" },
+          h(
+            "button",
+            {
+              type: "button",
+              class: "danger",
+              onclick: act(async () => {
+                const ok = await confirmDialog(
+                  `Gerät „${dev.name}“ löschen?`,
+                  "Das Gerät und alle zugehörigen Bündel werden entfernt.",
+                  "Löschen",
+                  true,
+                );
+                if (!ok) return;
+                await api(`/api/admin/devices/${did}`, "DELETE");
+                toast("Gerät gelöscht.");
+                await refreshDevices();
+              }),
+            },
+            "Gerät löschen",
+          ),
+          h(
+            "div",
+            { class: "btns" },
+            h("button", { type: "button", onclick: () => dlg.close() }, "Abbrechen"),
+            h("button", { type: "submit", class: "primary" }, "Speichern"),
+          ),
+        ),
       ),
+    );
+    dlg.showModal();
+  }
+
+  const closeAddMenu = (e) => {
+    if (addMenuOpen && !addWrap.contains(e.target)) {
+      addMenuOpen = false;
+      renderAddCombo();
+    }
+  };
+  document.addEventListener("click", closeAddMenu);
+
+  renderAddCombo();
+  renderDevicesBox();
+
+  setChildren(
+    $("#view"),
+    h(
+      "div",
+      { class: "bar" },
       h(
         "div",
-        { class: "btns" },
-        h(
-          "button",
-          {
-            onclick: act(async () => {
-              const r = await api("/api/ble/scan", "POST", { simulate: false });
-              toast(r.message || `Status: ${r.status}`);
-              await loadAdmin();
-            }),
-          },
-          "Hardware-Scan prüfen",
-        ),
-        h(
-          "button",
-          {
-            class: "primary",
-            onclick: act(async () => {
-              await api("/api/ble/scan", "POST", { simulate: true });
-              toast("Demo-BLE-Geräte (Govee H617A, duoCo Strip) entdeckt.");
-              await loadAdmin();
-            }),
-          },
-          "Demo-BLE-Scan ausführen",
-        ),
+        { class: "bar-title" },
+        h("h1", {}, "Geräte"),
+        h("span", { class: "bar-meta" }, "Klick auf ein Gerät öffnet die vollständige Konfiguration"),
       ),
+      h("div", { class: "bar-actions" }, addWrap),
     ),
-    h(
-      "section",
-      { class: "panel" },
-      h("h2", {}, "Neu entdeckt"),
-      disc.length
-        ? h(
-            "div",
-            { class: "table-wrap" },
-            h(
-              "table",
-              {},
-              h("tr", {}, h("th", {}, "Gerät"), h("th", {}, "Adresse"), h("th", {}, "RSSI"), h("th", {}, "Plugin"), h("th", {}, "Name & Gruppe"), h("th", {}, "Aktionen")),
-              disc.map((item) => {
-                const nameIn = h("input", { value: item.name, maxlength: 60 });
-                const grpSel = sel(gopts, ov.groups.find((g) => g.name === "Home")?.id ?? 1, () => {});
-                return h(
-                  "tr",
-                  {},
-                  h("td", {}, item.name),
-                  h("td", { class: "mono" }, item.address),
-                  h("td", { class: "mono" }, `${item.rssi} dBm`),
-                  h("td", {}, item.plugin_label),
-                  h("td", {}, h("div", { class: "inline" }, nameIn, grpSel)),
-                  h(
-                    "td",
-                    {},
-                    h(
-                      "div",
-                      { class: "btns" },
-                      h(
-                        "button",
-                        {
-                          class: "primary",
-                          onclick: act(async () => {
-                            await api(`/api/ble/discovered/${encodeURIComponent(item.address)}/add`, "POST", {
-                              name: nameIn.value,
-                              group_id: +grpSel.value,
-                            });
-                            toast(`BLE-Gerät „${nameIn.value}“ hinzugefügt.`);
-                            await loadAdmin();
-                          }),
-                        },
-                        "Hinzufügen",
-                      ),
-                      h(
-                        "button",
-                        {
-                          onclick: act(async () => {
-                            await api(`/api/ble/discovered/${encodeURIComponent(item.address)}/ignore`, "POST");
-                            toast("Adresse ignoriert.");
-                            await loadAdmin();
-                          }),
-                        },
-                        "Ignorieren",
-                      ),
-                    ),
-                  ),
-                );
-              }),
-            ),
-          )
-        : h("p", { class: "muted" }, "Keine neuen BLE-Geräte entdeckt."),
-    ),
+    outerBox,
   );
-}
 
+  sse?.close();
+  const tok = getTok();
+  sse = new EventSource(`/api/admin/stream${tok ? `?token=${encodeURIComponent(tok)}` : ""}`);
+  sse.addEventListener("device.online", () => refreshDevices());
+  sse.addEventListener("device.offline", () => refreshDevices());
+
+  renderOptionsDock();
+});
+
+// --- Integrierter Platinen-Editor ---
+const loadBoardEditorView = act(async () => {
+  if (me.role !== "admin") {
+    setChildren($("#view"), h("p", { class: "empty" }, "Der Platinen-Editor ist nur für Administratoren verfügbar."));
+    return;
+  }
+  const host = h("div");
+  setChildren($("#view"), host);
+  boardApi = await window.mountBoardEditor(host, {
+    api,
+    toast,
+    announce,
+    confirmDialog,
+    svgIcon,
+    initialDeviceId: view.deviceId ?? null,
+    onBackToDevices: () => go({ type: "devices" }),
+    onStateChange: (d) => {
+      if (d?.id) {
+        view.deviceId = d.id;
+        syncLocationHash(view);
+      }
+      renderOptionsDock();
+    },
+  });
+  renderOptionsDock();
+});
+
+initStaticBrandAndTheme();
+loadAuthConfig();
 boot();

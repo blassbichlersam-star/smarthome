@@ -1,0 +1,41 @@
+{
+  "id": "arduino-nano",
+  "name": "Arduino Nano (ATmega328P)",
+  "chip": "atmega328p",
+  "manufacturer": "Arduino",
+  "architecture": "AVR (ATmega328P)",
+  "supported_protocols": ["usb", "serial", "gpio", "pwm", "adc", "i2c", "spi", "uart"],
+  "variants": [
+    { "id": "a", "name": "Nano V3 (5V)", "diff": "Kompakter Breadboard-Formfaktor mit USB-Seriell-Adapter" }
+  ],
+  "size": { "w": 210, "h": 380 },
+  "usb_edge": "top",
+  "pins": [
+    { "gpio": 13, "label": "D13", "x": 26, "y": 64, "side": "left", "capabilities": ["digital_in", "digital_out", "spi"], "flags": ["onboard_led"], "notes": "Onboard-LED / SPI SCK.", "verified": false },
+    { "gpio": null, "label": "3V3", "x": 26, "y": 88, "side": "left", "capabilities": [], "flags": [], "notes": "", "verified": false },
+    { "gpio": 14, "label": "A0", "x": 26, "y": 112, "side": "left", "capabilities": ["digital_in", "digital_out", "adc"], "flags": [], "notes": "", "verified": false },
+    { "gpio": 15, "label": "A1", "x": 26, "y": 136, "side": "left", "capabilities": ["digital_in", "digital_out", "adc"], "flags": [], "notes": "", "verified": false },
+    { "gpio": 16, "label": "A2", "x": 26, "y": 160, "side": "left", "capabilities": ["digital_in", "digital_out", "adc"], "flags": [], "notes": "", "verified": false },
+    { "gpio": 17, "label": "A3", "x": 26, "y": 184, "side": "left", "capabilities": ["digital_in", "digital_out", "adc"], "flags": [], "notes": "", "verified": false },
+    { "gpio": 18, "label": "A4", "x": 26, "y": 208, "side": "left", "capabilities": ["digital_in", "digital_out", "adc", "i2c"], "flags": [], "notes": "I²C SDA.", "verified": false },
+    { "gpio": 19, "label": "A5", "x": 26, "y": 232, "side": "left", "capabilities": ["digital_in", "digital_out", "adc", "i2c"], "flags": [], "notes": "I²C SCL.", "verified": false },
+    { "gpio": null, "label": "5V", "x": 26, "y": 280, "side": "left", "capabilities": [], "flags": [], "notes": "", "verified": false },
+    { "gpio": null, "label": "GND", "x": 26, "y": 304, "side": "left", "capabilities": [], "flags": [], "notes": "", "verified": false },
+    { "gpio": 1, "label": "TX1", "x": 184, "y": 64, "side": "right", "capabilities": ["digital_in", "digital_out", "uart"], "flags": ["usb"], "notes": "UART TX.", "verified": false },
+    { "gpio": 0, "label": "RX0", "x": 184, "y": 88, "side": "right", "capabilities": ["digital_in", "digital_out", "uart"], "flags": ["usb"], "notes": "UART RX.", "verified": false },
+    { "gpio": 2, "label": "D2", "x": 184, "y": 112, "side": "right", "capabilities": ["digital_in", "digital_out"], "flags": [], "notes": "", "verified": false },
+    { "gpio": 3, "label": "D3~", "x": 184, "y": 136, "side": "right", "capabilities": ["digital_in", "digital_out", "pwm"], "flags": [], "notes": "PWM.", "verified": false },
+    { "gpio": 4, "label": "D4", "x": 184, "y": 160, "side": "right", "capabilities": ["digital_in", "digital_out"], "flags": [], "notes": "", "verified": false },
+    { "gpio": 5, "label": "D5~", "x": 184, "y": 184, "side": "right", "capabilities": ["digital_in", "digital_out", "pwm"], "flags": [], "notes": "PWM.", "verified": false },
+    { "gpio": 6, "label": "D6~", "x": 184, "y": 208, "side": "right", "capabilities": ["digital_in", "digital_out", "pwm"], "flags": [], "notes": "PWM.", "verified": false },
+    { "gpio": 7, "label": "D7", "x": 184, "y": 232, "side": "right", "capabilities": ["digital_in", "digital_out"], "flags": [], "notes": "", "verified": false },
+    { "gpio": 8, "label": "D8", "x": 184, "y": 256, "side": "right", "capabilities": ["digital_in", "digital_out"], "flags": [], "notes": "", "verified": false },
+    { "gpio": 9, "label": "D9~", "x": 184, "y": 280, "side": "right", "capabilities": ["digital_in", "digital_out", "pwm"], "flags": [], "notes": "PWM.", "verified": false },
+    { "gpio": 10, "label": "D10~", "x": 184, "y": 304, "side": "right", "capabilities": ["digital_in", "digital_out", "pwm", "spi"], "flags": [], "notes": "PWM / SPI SS.", "verified": false },
+    { "gpio": 11, "label": "D11~", "x": 184, "y": 328, "side": "right", "capabilities": ["digital_in", "digital_out", "pwm", "spi"], "flags": [], "notes": "PWM / SPI MOSI.", "verified": false },
+    { "gpio": 12, "label": "D12", "x": 184, "y": 352, "side": "right", "capabilities": ["digital_in", "digital_out", "spi"], "flags": [], "notes": "SPI MISO.", "verified": false }
+  ],
+  "notes": "Arduino Nano (ATmega328P) unterstützt USB und serielle Kommunikation, jedoch kein integriertes WLAN oder BLE.",
+  "sources": [],
+  "verified": false
+}

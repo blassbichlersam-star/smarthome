@@ -1,0 +1,34 @@
+{
+  "id": "esp8266-nodemcu",
+  "name": "ESP8266 NodeMCU v2/v3",
+  "chip": "esp8266",
+  "manufacturer": "Espressif",
+  "architecture": "ESP8266 (Xtensa L106)",
+  "supported_protocols": ["wifi", "mqtt", "http", "websocket", "serial", "usb", "gpio", "pwm", "adc", "i2c", "spi", "uart"],
+  "variants": [
+    { "id": "a", "name": "NodeMCU v2 (CP2102)", "diff": "Kompaktes Amica-Layout, CP2102 USB-Brücke" },
+    { "id": "b", "name": "NodeMCU v3 / Wemos D1 Mini", "diff": "CH340 USB-Brücke, identische ESP8266-GPIOs" }
+  ],
+  "size": { "w": 230, "h": 410 },
+  "usb_edge": "bottom",
+  "pins": [
+    { "gpio": 17, "label": "A0", "x": 26, "y": 64, "side": "left", "capabilities": ["adc"], "flags": ["input_only"], "notes": "10-Bit ADC (0–1,0 V nativ / 0–3,3 V über Spannungsteiler).", "verified": false },
+    { "gpio": null, "label": "GND", "x": 26, "y": 88, "side": "left", "capabilities": [], "flags": [], "notes": "", "verified": false },
+    { "gpio": null, "label": "3V3", "x": 26, "y": 112, "side": "left", "capabilities": [], "flags": [], "notes": "", "verified": false },
+    { "gpio": 16, "label": "D0", "x": 26, "y": 160, "side": "left", "capabilities": ["digital_in", "digital_out"], "flags": ["strapping"], "notes": "Wake-up aus Deep-Sleep; kein PWM/Interrupt.", "verified": false },
+    { "gpio": 5, "label": "D1", "x": 26, "y": 184, "side": "left", "capabilities": ["digital_in", "digital_out", "pwm", "i2c"], "flags": [], "notes": "Standard I²C SCL.", "verified": false },
+    { "gpio": 4, "label": "D2", "x": 26, "y": 208, "side": "left", "capabilities": ["digital_in", "digital_out", "pwm", "i2c"], "flags": [], "notes": "Standard I²C SDA.", "verified": false },
+    { "gpio": 0, "label": "D3", "x": 26, "y": 232, "side": "left", "capabilities": ["digital_in", "digital_out", "pwm"], "flags": ["strapping"], "notes": "Strapping (FLASH-Taste); LOW beim Start = Bootloader.", "verified": false },
+    { "gpio": 2, "label": "D4", "x": 26, "y": 256, "side": "left", "capabilities": ["digital_in", "digital_out", "pwm", "uart"], "flags": ["strapping", "onboard_led"], "notes": "Strapping + Onboard-LED (invertiert); UART1 TX.", "verified": false },
+    { "gpio": 14, "label": "D5", "x": 204, "y": 64, "side": "right", "capabilities": ["digital_in", "digital_out", "pwm", "spi", "i2c"], "flags": [], "notes": "SPI SCLK.", "verified": false },
+    { "gpio": 12, "label": "D6", "x": 204, "y": 88, "side": "right", "capabilities": ["digital_in", "digital_out", "pwm", "spi", "i2c"], "flags": [], "notes": "SPI MISO.", "verified": false },
+    { "gpio": 13, "label": "D7", "x": 204, "y": 112, "side": "right", "capabilities": ["digital_in", "digital_out", "pwm", "spi", "uart"], "flags": [], "notes": "SPI MOSI / RXD2.", "verified": false },
+    { "gpio": 15, "label": "D8", "x": 204, "y": 136, "side": "right", "capabilities": ["digital_in", "digital_out", "pwm", "spi"], "flags": ["strapping"], "notes": "Strapping: muss beim Start LOW sein (Pull-Down vorhanden).", "verified": false },
+    { "gpio": 3, "label": "RX", "x": 204, "y": 160, "side": "right", "capabilities": ["digital_in", "digital_out", "uart"], "flags": ["usb"], "notes": "UART0 RX (USB-Konsole).", "verified": false },
+    { "gpio": 1, "label": "TX", "x": 204, "y": 184, "side": "right", "capabilities": ["digital_in", "digital_out", "uart"], "flags": ["usb"], "notes": "UART0 TX (USB-Konsole).", "verified": false },
+    { "gpio": null, "label": "VIN", "x": 204, "y": 232, "side": "right", "capabilities": [], "flags": [], "notes": "", "verified": false }
+  ],
+  "notes": "ESP8266 besitzt kein Bluetooth/BLE. WLAN, MQTT, HTTP, WebSocket sowie USB/Serial werden unterstützt.",
+  "sources": [],
+  "verified": false
+}

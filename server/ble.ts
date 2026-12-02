@@ -1,21 +1,168 @@
+import { BleDataFormat, BleServiceConfig, DeviceType } from "./devices.js";
+import { BundleType } from "./bundles.js";
+
 export interface BleAdvert {
   address: string;
   name: string | null;
   rssi: number;
   service_uuids?: string[];
   manufacturer_data?: Record<number, number[]>;
+  services?: BleServiceConfig[];
 }
 
 export interface BlePlugin {
   id: string;
   label: string;
-  bundle: "rgb" | "rgbw" | "dimmer" | "switch";
+  manufacturer: string;
+  device_type: DeviceType;
+  bundle: BundleType;
+  default_services: BleServiceConfig[];
   match(adv: BleAdvert): boolean;
   capabilities(): string[];
-  encode(state: { on?: boolean; brightness?: number; color?: string }): {
+  encode(state: { on?: boolean; brightness?: number; color?: string; white?: number }, format?: BleDataFormat): {
     packetsHex: string[];
     note?: string;
   };
+  decode?(rawHex: string, format?: BleDataFormat): Record<string, unknown>;
+}
+
+export const STANDARD_GATT_PROFILES: Record<string, { label: string; device_type: DeviceType; services: BleServiceConfig[] }> = {
+  environmental_sensing: {
+    label: "Environmental Sensing (0x181A)",
+    device_type: "ble_temp_humidity",
+    services: [
+      {
+        uuid: "0000181a-0000-1000-8000-00805f9b34fb",
+        label: "Environmental Sensing",
+        characteristics: [
+          {
+            uuid: "00002a6e-0000-1000-8000-00805f9b34fb",
+            label: "Temperatur",
+            properties: ["read", "notify"],
+            data_format: "int16le",
+          },
+          {
+            uuid: "00002a6f-0000-1000-8000-00805f9b34fb",
+            label: "Luftfeuchtigkeit",
+            properties: ["read", "notify"],
+            data_format: "uint16le",
+          },
+        ],
+      },
+    ],
+  },
+  health_thermometer: {
+    label: "Thermometer (0x1809)",
+    device_type: "ble_thermometer",
+    services: [
+      {
+        uuid: "00001809-0000-1000-8000-00805f9b34fb",
+        label: "Health Thermometer",
+        characteristics: [
+          {
+            uuid: "00002a1c-0000-1000-8000-00805f9b34fb",
+            label: "Temperaturmessung",
+            properties: ["indicate", "read"],
+            data_format: "float32le",
+          },
+        ],
+      },
+    ],
+  },
+  automation_io: {
+    label: "Automation IO (0x1815)",
+    device_type: "ble_switch",
+    services: [
+      {
+        uuid: "00001815-0000-1000-8000-00805f9b34fb",
+        label: "Automation IO",
+        characteristics: [
+          {
+            uuid: "00002a56-0000-1000-8000-00805f9b34fb",
+            label: "Digital IO",
+            properties: ["read", "write", "notify"],
+            data_format: "uint8",
+          },
+        ],
+      },
+    ],
+  },
+  beacon: {
+    label: "BLE Beacon (Eddystone / iBeacon)",
+    device_type: "ble_beacon",
+    services: [
+      {
+        uuid: "0000feaa-0000-1000-8000-00805f9b34fb",
+        label: "Beacon Broadcast",
+        characteristics: [
+          {
+            uuid: "a3c87501-8ed3-4bdf-8a39-a01bebede295",
+            label: "Beacon-Payload",
+            properties: ["read", "notify"],
+            data_format: "hex",
+          },
+        ],
+      },
+    ],
+  },
+};
+
+export function encodeBleValue(value: unknown, format: BleDataFormat): string {
+  if (format === "hex") {
+    const clean = String(value ?? "").replace(/[^0-9a-fA-F]/g, "");
+    const padded = clean.length % 2 === 1 ? "0" + clean : clean;
+    const pairs = padded.match(/.{1,2}/g) || ["00"];
+    return pairs.map((p) => p.toLowerCase()).join(" ");
+  }
+  if (format === "utf8") {
+    return toHexBytes(Array.from(Buffer.from(String(value ?? ""), "utf8")));
+  }
+  if (format === "json") {
+    const txt = typeof value === "string" ? value : JSON.stringify(value ?? {});
+    return toHexBytes(Array.from(Buffer.from(txt, "utf8")));
+  }
+  if (format === "uint8") {
+    const n = typeof value === "boolean" ? (value ? 1 : 0) : Math.max(0, Math.min(255, Math.round(Number(value) || 0)));
+    return toHexBytes([n]);
+  }
+  if (format === "int16le") {
+    const buf = Buffer.alloc(2);
+    buf.writeInt16LE(Math.max(-32768, Math.min(32767, Math.round(Number(value) || 0))), 0);
+    return toHexBytes(Array.from(buf));
+  }
+  if (format === "uint16le") {
+    const buf = Buffer.alloc(2);
+    buf.writeUInt16LE(Math.max(0, Math.min(65535, Math.round(Number(value) || 0))), 0);
+    return toHexBytes(Array.from(buf));
+  }
+  if (format === "float32le") {
+    const buf = Buffer.alloc(4);
+    buf.writeFloatLE(Number(value) || 0, 0);
+    return toHexBytes(Array.from(buf));
+  }
+  return "00";
+}
+
+export function decodeBleValue(rawHex: string, format: BleDataFormat): string | number | boolean | null {
+  const clean = String(rawHex || "").replace(/[^0-9a-fA-F]/g, "");
+  if (!clean) return null;
+  const buf = Buffer.from(clean.length % 2 === 1 ? "0" + clean : clean, "hex");
+  switch (format) {
+    case "hex":
+      return toHexBytes(Array.from(buf));
+    case "utf8":
+      return buf.toString("utf8");
+    case "json":
+      return buf.toString("utf8");
+    case "uint8":
+      return buf.length >= 1 ? buf.readUInt8(0) : null;
+    case "int16le":
+      return buf.length >= 2 ? buf.readInt16LE(0) : null;
+    case "uint16le":
+      return buf.length >= 2 ? buf.readUInt16LE(0) : null;
+    case "float32le":
+      return buf.length >= 4 ? Number(buf.readFloatLE(0).toFixed(3)) : null;
+  }
 }
 
 function parseHexColor(hex?: string): [number, number, number] {
@@ -34,17 +181,37 @@ function toHexBytes(bytes: number[]): string {
 
 export const GoveeH617APlugin: BlePlugin = {
   id: "govee_h617a",
-  label: "Govee H617A",
+  label: "Govee H617A LED",
+  manufacturer: "Govee",
+  device_type: "ble_light",
   bundle: "rgb",
+  default_services: [
+    {
+      uuid: "00010203-0405-0607-0809-0a0b0c0d1910",
+      label: "Govee Light Control",
+      characteristics: [
+        {
+          uuid: "00010203-0405-0607-0809-0a0b0c0d2b11",
+          label: "Befehl (Write)",
+          properties: ["write", "writeWithoutResponse"],
+          data_format: "hex",
+        },
+        {
+          uuid: "00010203-0405-0607-0809-0a0b0c0d2b10",
+          label: "Status (Notify)",
+          properties: ["read", "notify"],
+          data_format: "hex",
+        },
+      ],
+    },
+  ],
   match(adv: BleAdvert): boolean {
     return Boolean(adv.name && adv.name.toUpperCase().includes("H617A"));
   },
   capabilities(): string[] {
-    return ["rgb", "brightness"];
+    return ["switch", "rgb", "brightness", "gatt_write", "gatt_notify"];
   },
   encode(state) {
-    // Hinweis aus smarthome-m5/plugins/govee_h617a.py:
-    // Govee-Protokoll-Rahmen (0x33 Header, XOR-Checksumme am Ende)
     const [r, g, b] = parseHexColor(state.color);
     const br = state.on ? Math.max(0, Math.min(100, Math.round(state.brightness ?? 100))) : 0;
     const scale = br / 100;
@@ -60,68 +227,184 @@ export const GoveeH617APlugin: BlePlugin = {
     pktColor[19] = xor;
     return {
       packetsHex: [toHexBytes(pktColor)],
-      note: "Angenommener Zustand (Govee H617A BLE-Paket)",
+      note: "Govee H617A BLE-Paket",
     };
   },
 };
 
 export const DuoCoStripPlugin: BlePlugin = {
   id: "duoco_strip",
-  label: "duoCo Strip",
+  label: "duoCo / ELK-BLEDOM Strip",
+  manufacturer: "duoCo / ELK",
+  device_type: "ble_light",
   bundle: "rgb",
+  default_services: [
+    {
+      uuid: "0000fff0-0000-1000-8000-00805f9b34fb",
+      label: "ELK-BLEDOM Light Service",
+      characteristics: [
+        {
+          uuid: "0000fff3-0000-1000-8000-00805f9b34fb",
+          label: "RGB-Steuerung",
+          properties: ["write", "writeWithoutResponse"],
+          data_format: "hex",
+        },
+      ],
+    },
+  ],
   match(adv: BleAdvert): boolean {
     const upper = (adv.name || "").toUpperCase();
     return upper.includes("DUOCO") || upper.includes("ELK-BLEDOM");
   },
   capabilities(): string[] {
-    // Kein 'power' in capabilities() (siehe docs/ble.md: Aus wird als Helligkeit 0 gesendet)
-    return ["rgb", "brightness"];
+    return ["rgb", "brightness", "gatt_write"];
   },
   encode(state) {
     const [r, g, b] = parseHexColor(state.color);
     const br = state.on ? Math.max(0, Math.min(100, Math.round(state.brightness ?? 100))) : 0;
     const scale = br / 100;
-    const pkt = [
-      0x7e,
-      0x00,
-      0x05,
-      0x03,
-      Math.round(r * scale),
-      Math.round(g * scale),
-      Math.round(b * scale),
-      0x00,
-      0xef,
-    ];
+    const pkt = [0x7e, 0x00, 0x05, 0x03, Math.round(r * scale), Math.round(g * scale), Math.round(b * scale), 0x00, 0xef];
     return {
       packetsHex: [toHexBytes(pkt)],
-      note: "Angenommener Zustand (duoCo ohne belegten Power-Befehl: Aus = Helligkeit 0)",
+      note: "duoCo-Befehl (Aus = Helligkeit 0)",
     };
+  },
+};
+
+export const XiaomiAtcTempPlugin: BlePlugin = {
+  id: "xiaomi_atc_env",
+  label: "Temperatur- & Feuchtesensor (ATC/Env)",
+  manufacturer: "Xiaomi / Standard Env",
+  device_type: "ble_temp_humidity",
+  bundle: "sensor",
+  default_services: STANDARD_GATT_PROFILES.environmental_sensing.services,
+  match(adv: BleAdvert): boolean {
+    const upper = (adv.name || "").toUpperCase();
+    const hasEnv = (adv.service_uuids || []).some((u) => u.toLowerCase().includes("181a") || u.toLowerCase().includes("1809"));
+    return upper.includes("LYWSD") || upper.includes("ATC_") || upper.includes("THERMO") || hasEnv;
+  },
+  capabilities(): string[] {
+    return ["temperature", "humidity", "gatt_read", "gatt_notify"];
+  },
+  encode() {
+    return { packetsHex: [] };
+  },
+  decode(rawHex, format = "int16le") {
+    const v = decodeBleValue(rawHex, format);
+    if (typeof v === "number" && (format === "int16le" || format === "uint16le")) {
+      return { value: Number((v / 100).toFixed(1)) };
+    }
+    return { value: v };
+  },
+};
+
+export const SwitchBotRelayPlugin: BlePlugin = {
+  id: "switchbot_relay",
+  label: "BLE Schalter / Relais",
+  manufacturer: "SwitchBot / Automation IO",
+  device_type: "ble_relay",
+  bundle: "switch",
+  default_services: STANDARD_GATT_PROFILES.automation_io.services,
+  match(adv: BleAdvert): boolean {
+    const upper = (adv.name || "").toUpperCase();
+    const hasIo = (adv.service_uuids || []).some((u) => u.toLowerCase().includes("1815") || u.toLowerCase().includes("cba20d00"));
+    return upper.includes("SWITCHBOT") || upper.includes("RELAY") || upper.includes("PLUG") || hasIo;
+  },
+  capabilities(): string[] {
+    return ["switch", "relay", "gatt_read", "gatt_write", "gatt_notify"];
+  },
+  encode(state) {
+    return { packetsHex: [state.on ? "01" : "00"] };
+  },
+  decode(rawHex) {
+    const val = decodeBleValue(rawHex, "uint8");
+    return { on: Boolean(val) };
+  },
+};
+
+export const ShellyBluSensorPlugin: BlePlugin = {
+  id: "shelly_blu",
+  label: "BLE Taster / Bewegung / Türkontakt",
+  manufacturer: "Shelly BLU / BTHome",
+  device_type: "ble_motion",
+  bundle: "button",
+  default_services: [
+    {
+      uuid: "0000fcd2-0000-1000-8000-00805f9b34fb",
+      label: "BTHome / Contact & Motion",
+      characteristics: [
+        {
+          uuid: "00002a56-0000-1000-8000-00805f9b34fb",
+          label: "Auslöser / Zustand",
+          properties: ["read", "notify", "indicate"],
+          data_format: "uint8",
+        },
+      ],
+    },
+  ],
+  match(adv: BleAdvert): boolean {
+    const upper = (adv.name || "").toUpperCase();
+    const hasBth = (adv.service_uuids || []).some((u) => u.toLowerCase().includes("fcd2"));
+    return upper.includes("SBHT") || upper.includes("SBBT") || upper.includes("SBDW") || upper.includes("SBMO") || upper.includes("SHELLYBLU") || hasBth;
+  },
+  capabilities(): string[] {
+    return ["button", "motion", "contact", "gatt_notify"];
+  },
+  encode() {
+    return { packetsHex: [] };
+  },
+  decode(rawHex) {
+    const val = decodeBleValue(rawHex, "uint8");
+    return { pressed: Boolean(val) };
+  },
+};
+
+export const GenericGattPlugin: BlePlugin = {
+  id: "generic_gatt",
+  label: "Generisches GATT-Profil",
+  manufacturer: "Generisch (GATT)",
+  device_type: "ble_generic",
+  bundle: "switch",
+  default_services: [
+    {
+      uuid: "0000ffe0-0000-1000-8000-00805f9b34fb",
+      label: "Custom GATT Service",
+      characteristics: [
+        {
+          uuid: "0000ffe1-0000-1000-8000-00805f9b34fb",
+          label: "Read/Write/Notify",
+          properties: ["read", "write", "notify"],
+          data_format: "utf8",
+        },
+      ],
+    },
+  ],
+  match(): boolean {
+    return false;
+  },
+  capabilities(): string[] {
+    return ["gatt_read", "gatt_write", "gatt_notify", "gatt_indicate"];
+  },
+  encode(state, format = "uint8") {
+    return { packetsHex: [encodeBleValue(state.on ? 1 : 0, format)] };
+  },
+  decode(rawHex, format = "utf8") {
+    return { value: decodeBleValue(rawHex, format) };
   },
 };
 
 export const BLE_PLUGINS: Record<string, BlePlugin> = {
   [GoveeH617APlugin.id]: GoveeH617APlugin,
   [DuoCoStripPlugin.id]: DuoCoStripPlugin,
+  [XiaomiAtcTempPlugin.id]: XiaomiAtcTempPlugin,
+  [SwitchBotRelayPlugin.id]: SwitchBotRelayPlugin,
+  [ShellyBluSensorPlugin.id]: ShellyBluSensorPlugin,
+  [GenericGattPlugin.id]: GenericGattPlugin,
 };
 
-export function matchPlugin(adv: BleAdvert): BlePlugin | null {
+export function matchPlugin(adv: BleAdvert): BlePlugin {
   for (const plugin of Object.values(BLE_PLUGINS)) {
-    if (plugin.match(adv)) return plugin;
+    if (plugin.id !== "generic_gatt" && plugin.match(adv)) return plugin;
   }
-  return null;
+  return GenericGattPlugin;
 }
-
-export const DEMO_BLE_ADVERTS: BleAdvert[] = [
-  {
-    address: "A4:C1:38:92:10:44",
-    name: "ihoment_H617A_1044",
-    rssi: -58,
-    service_uuids: ["00010203-0405-0607-0809-0a0b0c0d1910"],
-  },
-  {
-    address: "BE:FF:22:01:7A:19",
-    name: "ELK-BLEDOM-duoCo",
-    rssi: -67,
-    service_uuids: ["0000fff0-0000-1000-8000-00805f9b34fb"],
-  },
-];

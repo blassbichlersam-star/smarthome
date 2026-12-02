@@ -4,48 +4,76 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Smarthome</title>
-<meta name="description" content="Smart-Home-Service mit Gruppen-Dashboards, Bundles, Rechteverwaltung und ESP32 Board-Editor.">
+<meta name="description" content="Smart-Home-Service mit Gruppen-Dashboards, Bündeln, Rechteverwaltung und Platinen-Editor.">
 <meta property="og:title" content="Smarthome">
-<meta property="og:description" content="Smart-Home-Service mit Gruppen-Dashboards, Bundles, Rechteverwaltung und ESP32 Board-Editor.">
+<meta property="og:description" content="Smart-Home-Service mit Gruppen-Dashboards, Bündeln, Rechteverwaltung und Platinen-Editor.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Outfit:wght@500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="/style.css">
 </head>
 <body>
+<main id="setup" hidden>
+  <div class="login-shell">
+    <div class="login-top">
+      <div class="brand" id="setupBrand"></div>
+      <button id="setupTheme" type="button" class="ghost sm theme-btn" aria-pressed="false"></button>
+    </div>
+    <form id="setupForm">
+      <div class="login-head">
+        <h1>Ersteinrichtung</h1>
+        <p class="muted">Erstes Administratorkonto für dieses produktive SmartHome-System anlegen.</p>
+      </div>
+      <label>Administratorname<input name="name" autocomplete="username" value="admin" maxlength="40" required></label>
+      <label>Passwort (mind. 10 Zeichen)<input name="password" type="password" autocomplete="new-password" minlength="10" placeholder="••••••••••" required></label>
+      <label>Passwort wiederholen<input name="confirm" type="password" autocomplete="new-password" minlength="10" placeholder="••••••••••" required></label>
+      <p id="setupErr" class="err" role="alert"></p>
+      <button class="primary full" type="submit">Administrator einrichten</button>
+    </form>
+  </div>
+</main>
+
 <main id="login" hidden>
   <div class="login-shell">
     <div class="login-top">
-      <div class="brand">
-        <svg class="brand-mark" width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-          <rect x="3" y="3" width="18" height="18" rx="4" stroke="currentColor" stroke-width="1.8"/>
-          <circle cx="9" cy="9" r="1.6" fill="currentColor"/>
-          <circle cx="15" cy="9" r="1.6" fill="currentColor"/>
-          <path d="M8 15h8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
-        </svg>
-        <span>Smarthome</span>
-      </div>
-      <button id="loginTheme" type="button" class="ghost sm">Hell/Dunkel</button>
+      <div class="brand" id="loginBrand"></div>
+      <button id="loginTheme" type="button" class="ghost sm theme-btn" aria-pressed="false"></button>
     </div>
     <form id="loginForm">
       <div class="login-head">
         <h1>Anmelden</h1>
-        <p class="muted">Steuerzentrale für ESP32-Boards und BLE-Geräte.</p>
+        <p class="muted">Steuerzentrale für Mikrocontroller und BLE-Geräte.</p>
       </div>
-      <label>Benutzername<input name="name" autocomplete="username" placeholder="z. B. admin" required></label>
+      <label>Benutzername<input name="name" autocomplete="username" placeholder="Benutzername" required></label>
       <label>Passwort<input name="password" type="password" autocomplete="current-password" placeholder="••••••••••" required></label>
       <p id="loginErr" class="err" role="alert"></p>
       <button class="primary full" type="submit">Anmelden</button>
-      <p class="demo-hint">Demo-Zugänge · <span class="mono">admin / admin123456</span> · <span class="mono">user1 / user12345678</span></p>
     </form>
   </div>
 </main>
+
 <div id="app" hidden>
-  <nav id="nav" aria-label="Gruppen"></nav>
-  <section id="view"></section>
+  <header id="topbar" class="topbar">
+    <button id="logoHome" type="button" class="brand-link" aria-label="Smarthome – zum Dashboard"></button>
+    <span class="topbar-crumb" id="topbarCrumb"></span>
+    <span class="sp"></span>
+    <span class="topbar-user" id="topbarUser"></span>
+    <button id="themeToggle" type="button" class="ghost sm theme-btn" aria-pressed="false"></button>
+  </header>
+
+  <div class="shell-body">
+    <nav id="nav" aria-label="Hauptnavigation"></nav>
+    <main id="view" tabindex="-1"></main>
+  </div>
+
+  <aside id="optionsDock" class="options-dock" aria-label="Seitenoptionen"></aside>
 </div>
+
+<div id="a11yLive" class="sr-only" aria-live="polite" aria-atomic="true"></div>
 <dialog id="dlg"></dialog>
 <div id="toast" role="status" aria-live="polite"></div>
-<script src="app.js"></script>
+<script src="/icons.js"></script>
+<script src="/board-editor.js"></script>
+<script src="/app.js"></script>
 </body>
 </html>

@@ -22,10 +22,28 @@ export interface BoardVariant {
   [key: string]: unknown;
 }
 
+export type HardwareProtocol =
+  | "wifi"
+  | "ble"
+  | "mqtt"
+  | "http"
+  | "websocket"
+  | "serial"
+  | "usb"
+  | "gpio"
+  | "pwm"
+  | "adc"
+  | "i2c"
+  | "spi"
+  | "uart";
+
 export interface BoardDef {
   id: string;
   name: string;
   chip: string;
+  manufacturer?: string;
+  architecture?: string;
+  supported_protocols?: HardwareProtocol[];
   verified: boolean;
   notes?: string;
   variants: BoardVariant[];
@@ -54,6 +72,67 @@ export const FUNCTIONS: Record<string, { label: string; cap: string; roles: stri
 
 export const RISKY = ["strapping", "flash", "usb"] as const;
 
+function defaultHardwareMeta(board: BoardDef): {
+  manufacturer: string;
+  architecture: string;
+  supported_protocols: HardwareProtocol[];
+} {
+  const chip = String(board.chip || "").toLowerCase();
+  if (chip === "esp32s2") {
+    return {
+      manufacturer: "Espressif",
+      architecture: "ESP32-S2 (Xtensa LX7)",
+      supported_protocols: ["wifi", "mqtt", "http", "websocket", "serial", "usb", "gpio", "pwm", "adc", "i2c", "spi", "uart"],
+    };
+  }
+  if (chip.startsWith("esp32")) {
+    const archMap: Record<string, string> = {
+      esp32: "ESP32 (Xtensa LX6)",
+      esp32s3: "ESP32-S3 (Xtensa LX7)",
+      esp32c3: "ESP32-C3 (RISC-V)",
+      esp32c6: "ESP32-C6 (RISC-V Wi-Fi 6 / BLE 5)",
+    };
+    return {
+      manufacturer: "Espressif",
+      architecture: archMap[chip] || chip.toUpperCase(),
+      supported_protocols: ["wifi", "ble", "mqtt", "http", "websocket", "serial", "usb", "gpio", "pwm", "adc", "i2c", "spi", "uart"],
+    };
+  }
+  if (chip === "esp8266") {
+    return {
+      manufacturer: "Espressif",
+      architecture: "ESP8266 (Xtensa L106)",
+      supported_protocols: ["wifi", "mqtt", "http", "websocket", "serial", "usb", "gpio", "pwm", "adc", "i2c", "spi", "uart"],
+    };
+  }
+  if (chip === "atmega328p") {
+    return {
+      manufacturer: "Arduino",
+      architecture: "AVR (ATmega328P)",
+      supported_protocols: ["usb", "serial", "gpio", "pwm", "adc", "i2c", "spi", "uart"],
+    };
+  }
+  if (chip === "rp2040w") {
+    return {
+      manufacturer: "Raspberry Pi",
+      architecture: "ARM Cortex-M0+ (RP2040 + CYW43439)",
+      supported_protocols: ["wifi", "ble", "mqtt", "http", "websocket", "usb", "serial", "gpio", "pwm", "adc", "i2c", "spi", "uart"],
+    };
+  }
+  if (chip === "rp2040") {
+    return {
+      manufacturer: "Raspberry Pi",
+      architecture: "ARM Cortex-M0+ (RP2040)",
+      supported_protocols: ["usb", "serial", "gpio", "pwm", "adc", "i2c", "spi", "uart"],
+    };
+  }
+  return {
+    manufacturer: "Generisch",
+    architecture: chip.toUpperCase() || "Mikrocontroller",
+    supported_protocols: ["usb", "serial", "gpio", "uart"],
+  };
+}
+
 export function loadBoards(directory?: string): Record<string, BoardDef> {
   const dir = directory || path.resolve(process.cwd(), "boards");
   const out: Record<string, BoardDef> = {};
@@ -62,6 +141,13 @@ export function loadBoards(directory?: string): Record<string, BoardDef> {
     if (!file.endsWith(".json")) continue;
     const raw = fs.readFileSync(path.join(dir, file), "utf-8");
     const board = JSON.parse(raw) as BoardDef;
+    const defaults = defaultHardwareMeta(board);
+    board.manufacturer = board.manufacturer || defaults.manufacturer;
+    board.architecture = board.architecture || defaults.architecture;
+    board.supported_protocols =
+      Array.isArray(board.supported_protocols) && board.supported_protocols.length > 0
+        ? board.supported_protocols
+        : defaults.supported_protocols;
     out[board.id] = board;
   }
   return out;

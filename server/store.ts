@@ -1,10 +1,22 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import { BundleOptions, BundleState, BundleType, defaultState } from "./bundles.js";
-import { PinAssignment } from "./boards.js";
+import { HardwareProtocol, PinAssignment } from "./boards.js";
+import {
+  AddressType,
+  BleDeviceConfig,
+  ConnectionConfig,
+  ConnectionType,
+  DeviceStatus,
+  DeviceType,
+  McuDeviceConfig,
+} from "./devices.js";
 
 export type Role = "admin" | "user";
 export type PermLevelNum = 0 | 1 | 2;
 export type PermLevelName = "keine" | "ansehen" | "steuern";
+export type InstanceMode = "production" | "test";
 
 export const LEVELS: Record<PermLevelName, PermLevelNum> = {
   keine: 0,
@@ -35,13 +47,28 @@ export interface Group {
 
 export interface Device {
   id: number;
+  device_uid: string;
   name: string;
-  kind: "esp32" | "ble";
+  kind: "microcontroller" | "ble";
+  device_type: DeviceType;
+  manufacturer: string;
+  model: string;
+  connection_type: ConnectionType;
+  status: DeviceStatus;
+  online: boolean;
+  offline_since?: string;
+  error_message?: string;
+  group_id: number;
+  secondary_group_id: number | null;
+  address: string;
+  address_type: AddressType;
+  capabilities: string[];
+  supported_protocols: HardwareProtocol[];
+  connection: ConnectionConfig;
+  ble?: BleDeviceConfig;
+  mcu?: McuDeviceConfig;
   board_id: string;
   variant: string;
-  virtual: boolean;
-  group_id: number;
-  online: boolean;
   pins: PinAssignment[];
   mac?: string;
   chip?: string;
@@ -99,7 +126,74 @@ export function sha256(val: string): string {
   return crypto.createHash("sha256").update(val).digest("hex");
 }
 
-class InMemoryStore {
+const BANNED_DEFAULT_PASSWORDS = new Set([
+  "admin123456",
+  "password123",
+  "1234567890",
+  "changeme123",
+  "user12345678",
+]);
+
+export function isProductionEnv(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.NODE_ENV === "production";
+}
+
+export function getInstanceMode(env: NodeJS.ProcessEnv = process.env): InstanceMode {
+  return env.SMARTHOME_INSTANCE === "test" ? "test" : "production";
+}
+
+export function resolveStartupAdminPassword(env: NodeJS.ProcessEnv = process.env): string | null {
+  const raw = env.SMARTHOME_ADMIN_PASSWORD?.trim() || "";
+  if (isProductionEnv(env) && getInstanceMode(env) === "production") {
+    if (!raw) {
+      throw new Error(
+        "SICHERHEITSFEHLER: Im Produktionsbetrieb muss SMARTHOME_ADMIN_PASSWORD gesetzt sein. Serverstart abgebrochen.",
+      );
+    }
+    if (raw.length < 10) {
+      throw new Error(
+        "SICHERHEITSFEHLER: SMARTHOME_ADMIN_PASSWORD muss im Produktionsbetrieb mindestens 10 Zeichen lang sein. Serverstart abgebrochen.",
+      );
+    }
+    if (BANNED_DEFAULT_PASSWORDS.has(raw.toLowerCase())) {
+      throw new Error(
+        "SICHERHEITSFEHLER: Unsicheres Standard-Passwort ist im Produktionsbetrieb nicht erlaubt. Bitte eigenes SMARTHOME_ADMIN_PASSWORD setzen.",
+      );
+    }
+    return raw;
+  }
+  if (raw) {
+    if (raw.length < 10) {
+      console.warn(
+        "WARNUNG: SMARTHOME_ADMIN_PASSWORD aus Umgebung ist kürzer als 10 Zeichen und wird im Entwicklungsmodus ignoriert (bitte Ersteinrichtung nutzen).",
+      );
+      return null;
+    }
+    return raw;
+  }
+  return null;
+}
+
+interface PersistedSnapshot {
+  nextUserId: number;
+  nextGroupId: number;
+  nextDeviceId: number;
+  nextBundleId: number;
+  users: User[];
+  groups: Group[];
+  perms: Array<[string, PermLevelNum]>;
+  devices: Device[];
+  bundles: Bundle[];
+  layouts: Array<[number, LayoutWidget[]]>;
+  settings: Array<[string, string]>;
+  bleConfig: { enabled: boolean; interval_s: number; duration_s: number; adapter: string };
+  bleIgnored: string[];
+}
+
+export class Store {
+  readonly mode: InstanceMode;
+  readonly dbPath: string | null;
+
   nextUserId = 1;
   nextGroupId = 1;
   nextDeviceId = 1;
@@ -116,105 +210,122 @@ class InMemoryStore {
     ["buffer_offline", "0"],
     ["usb_detect", "1"],
   ]);
-  simPins = new Map<number, Record<number, number>>();
+  pinStates = new Map<number, Record<number, number>>();
   fails = new Map<string, { count: number; lockedUntil: number; lastAt: number }>();
 
-  // M5 BLE scanner state
   bleConfig = { enabled: false, interval_s: 30, duration_s: 5, adapter: "" };
   bleStatus: "idle" | "scanning" | "no_bluetooth" | "no_permission" | "error" = "no_bluetooth";
   bleDiscovered = new Map<
     string,
-    { address: string; name: string; rssi: number; plugin: string; plugin_label: string }
+    {
+      address: string;
+      name: string;
+      rssi: number;
+      plugin: string;
+      plugin_label: string;
+      device_type: DeviceType;
+      manufacturer: string;
+      service_uuids?: string[];
+      services?: BleDeviceConfig["services"];
+    }
   >();
   bleIgnored = new Set<string>();
 
-  constructor() {
-    this.seed();
+  constructor(env: NodeJS.ProcessEnv = process.env) {
+    this.mode = getInstanceMode(env);
+    if (env.SMARTHOME_MEMORY_ONLY === "1") {
+      this.dbPath = null;
+    } else {
+      const baseDir = env.SMARTHOME_DATA_DIR
+        ? path.resolve(env.SMARTHOME_DATA_DIR)
+        : path.resolve(process.cwd(), "data", this.mode === "test" ? "test" : "prod");
+      this.dbPath = path.join(baseDir, `smarthome-${this.mode}.json`);
+    }
+
+    const loaded = this.loadFromDisk();
+    if (!loaded) {
+      this.initializeEmpty(env);
+    } else {
+      // Ensure env-configured admin password overrides/ensures admin exists if set
+      const envPw = resolveStartupAdminPassword(env);
+      if (envPw) {
+        const existingAdmin = this.findUserByName("admin");
+        if (!existingAdmin) {
+          this.createUser("admin", envPw, "admin");
+        }
+      }
+    }
   }
 
-  seed() {
-    const envPw = process.env.SMARTHOME_ADMIN_PASSWORD?.trim();
-    const adminPw = envPw && envPw.length >= 10 ? envPw : "admin123456";
-    const userPw = "user12345678";
-
-    this.createUser("admin", adminPw, "admin");
-    const user1 = this.createUser("user1", userPw, "user");
-
+  private initializeEmpty(env: NodeJS.ProcessEnv) {
     this.createGroup("Unzugeordnet"); // id=1 fixed
-    const home = this.createGroup("Home");
-    const garage = this.createGroup("Garage");
+    const envPw = resolveStartupAdminPassword(env);
+    if (envPw) {
+      this.createUser("admin", envPw, "admin");
+    }
+    this.save();
+  }
 
-    this.setPerm(user1.id, home.id, 2);
+  private loadFromDisk(): boolean {
+    if (!this.dbPath || !fs.existsSync(this.dbPath)) return false;
+    try {
+      const raw = JSON.parse(fs.readFileSync(this.dbPath, "utf8")) as PersistedSnapshot;
+      this.nextUserId = raw.nextUserId || 1;
+      this.nextGroupId = raw.nextGroupId || 1;
+      this.nextDeviceId = raw.nextDeviceId || 1;
+      this.nextBundleId = raw.nextBundleId || 1;
+      this.users = new Map((raw.users || []).map((u) => [u.id, u]));
+      this.groups = new Map((raw.groups || []).map((g) => [g.id, g]));
+      if (!this.groups.has(UNASSIGNED_GROUP_ID)) {
+        this.groups.set(UNASSIGNED_GROUP_ID, { id: UNASSIGNED_GROUP_ID, name: "Unzugeordnet" });
+      }
+      this.perms = new Map(raw.perms || []);
+      this.devices = new Map(
+        (raw.devices || []).map((d) => [
+          d.id,
+          {
+            ...d,
+            secondary_group_id: d.secondary_group_id ?? null,
+            // Real hardware connections start offline until re-connected
+            online: false,
+            status: "offline",
+            offline_since: d.offline_since || new Date().toISOString(),
+          },
+        ]),
+      );
+      this.bundles = new Map((raw.bundles || []).map((b) => [b.id, b]));
+      this.layouts = new Map(raw.layouts || []);
+      if (raw.settings) this.settings = new Map(raw.settings);
+      if (raw.bleConfig) this.bleConfig = raw.bleConfig;
+      if (raw.bleIgnored) this.bleIgnored = new Set(raw.bleIgnored);
+      return true;
+    } catch {
+      return false;
+    }
+  }
 
-    const dev1 = this.createDevice({
-      name: "ESP32-C3 Wohnzimmer",
-      kind: "esp32",
-      board_id: "esp32c3-supermini",
-      variant: "a",
-      virtual: true,
-      group_id: home.id,
-      online: true,
-      pins: [
-        { gpio: 4, function: "pwm_out", label: "R" },
-        { gpio: 5, function: "pwm_out", label: "G" },
-        { gpio: 6, function: "pwm_out", label: "B" },
-        { gpio: 3, function: "digital_out", label: "Stehlampe" },
-      ],
-      mac: "a0:b7:65:11:22:33",
-      chip: "ESP32-C3",
-      fw_version: "1.0.0",
-    });
-
-    const dev2 = this.createDevice({
-      name: "ESP32 Werkstatt",
-      kind: "esp32",
-      board_id: "esp32-devkit-30",
-      variant: "a",
-      virtual: true,
-      group_id: garage.id,
-      online: true,
-      pins: [
-        { gpio: 5, function: "pwm_out", label: "Werkbank" },
-        { gpio: 1, function: "adc", label: "Temperatur" },
-      ],
-      mac: "a0:b7:65:44:55:66",
-      chip: "ESP32",
-      fw_version: "1.0.0",
-    });
-
-    this.createBundle({
-      device_id: dev1.id,
-      group_id: home.id,
-      name: "Deckenstreifen",
-      type: "rgb",
-      pins: [4, 5, 6],
-      options: { order: "RGB" },
-    });
-    this.createBundle({
-      device_id: dev1.id,
-      group_id: home.id,
-      name: "Stehlampe",
-      type: "switch",
-      pins: [3],
-      options: {},
-    });
-    this.createBundle({
-      device_id: dev2.id,
-      group_id: garage.id,
-      name: "Werkbank",
-      type: "dimmer",
-      pins: [5],
-      options: {},
-    });
-    const temp = this.createBundle({
-      device_id: dev2.id,
-      group_id: garage.id,
-      name: "Temperatur",
-      type: "sensor",
-      pins: [1],
-      options: {},
-    });
-    temp.state = { value: 21.5 };
+  save() {
+    if (!this.dbPath) return;
+    const dir = path.dirname(this.dbPath);
+    fs.mkdirSync(dir, { recursive: true });
+    const snap: PersistedSnapshot = {
+      nextUserId: this.nextUserId,
+      nextGroupId: this.nextGroupId,
+      nextDeviceId: this.nextDeviceId,
+      nextBundleId: this.nextBundleId,
+      users: Array.from(this.users.values()),
+      groups: Array.from(this.groups.values()),
+      perms: Array.from(this.perms.entries()),
+      devices: Array.from(this.devices.values()),
+      bundles: Array.from(this.bundles.values()),
+      layouts: Array.from(this.layouts.entries()),
+      settings: Array.from(this.settings.entries()),
+      bleConfig: this.bleConfig,
+      bleIgnored: Array.from(this.bleIgnored.values()),
+    };
+    const tmp = `${this.dbPath}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(snap, null, 2), "utf8");
+    fs.renameSync(tmp, this.dbPath);
   }
 
   createUser(name: string, password: string, role: Role = "user"): User {
@@ -228,6 +339,7 @@ class InMemoryStore {
       createdAt: new Date().toISOString(),
     };
     this.users.set(id, user);
+    this.save();
     return user;
   }
 
@@ -257,6 +369,7 @@ class InMemoryStore {
     const id = this.nextGroupId++;
     const group: Group = { id, name };
     this.groups.set(id, group);
+    this.save();
     return group;
   }
 
@@ -275,12 +388,53 @@ class InMemoryStore {
     } else {
       this.perms.set(key, level);
     }
+    this.save();
   }
 
   getLevel(user: User | undefined, groupId: number): PermLevelNum {
     if (!user || !user.active) return 0;
     if (user.role === "admin") return 2;
     return this.perms.get(`${user.id}:${groupId}`) ?? 0;
+  }
+
+  getDeviceGroupIds(dev: Device | undefined): number[] {
+    if (!dev) return [];
+    const ids = [dev.group_id];
+    if (dev.secondary_group_id && dev.secondary_group_id !== dev.group_id && this.groups.has(dev.secondary_group_id)) {
+      ids.push(dev.secondary_group_id);
+    }
+    return ids;
+  }
+
+  getBundleGroupIds(b: Bundle): number[] {
+    const dev = this.devices.get(b.device_id);
+    if (!dev) return [b.group_id];
+    const ids = [b.group_id];
+    if (dev.secondary_group_id && dev.secondary_group_id !== b.group_id && this.groups.has(dev.secondary_group_id)) {
+      ids.push(dev.secondary_group_id);
+    }
+    return ids;
+  }
+
+  getLevelForBundle(user: User | undefined, b: Bundle): PermLevelNum {
+    if (!user || !user.active) return 0;
+    if (user.role === "admin") return 2;
+    let best: PermLevelNum = 0;
+    for (const gid of this.getBundleGroupIds(b)) {
+      const lv = this.getLevel(user, gid);
+      if (lv > best) best = lv;
+    }
+    return best;
+  }
+
+  bundlesForGroup(gid: number): Bundle[] {
+    const out: Bundle[] = [];
+    for (const b of this.bundles.values()) {
+      if (this.getBundleGroupIds(b).includes(gid)) {
+        out.push(b);
+      }
+    }
+    return out;
   }
 
   groupsForUser(user: User): Array<{ id: number; name: string; level: PermLevelNum }> {
@@ -295,10 +449,19 @@ class InMemoryStore {
     return out;
   }
 
-  createDevice(input: Omit<Device, "id">): Device {
+  createDevice(input: Omit<Device, "id" | "device_uid"> & { device_uid?: string }): Device {
     const id = this.nextDeviceId++;
-    const device: Device = { id, ...input };
+    const device_uid = input.device_uid || `dev_${crypto.randomUUID()}`;
+    const secondary =
+      input.secondary_group_id && input.secondary_group_id !== input.group_id ? input.secondary_group_id : null;
+    const device: Device = {
+      ...input,
+      id,
+      device_uid,
+      secondary_group_id: secondary,
+    };
     this.devices.set(id, device);
+    this.save();
     return device;
   }
 
@@ -308,6 +471,7 @@ class InMemoryStore {
     const secret = crypto.randomBytes(24).toString("base64url");
     dev.token_hash = sha256(secret);
     dev.token_revoked = false;
+    this.save();
     return `${dev.id}.${secret}`;
   }
 
@@ -319,6 +483,7 @@ class InMemoryStore {
       state: defaultState(input.type),
     };
     this.bundles.set(id, bundle);
+    this.save();
     return bundle;
   }
 
@@ -326,10 +491,11 @@ class InMemoryStore {
     for (const [gid, widgets] of this.layouts.entries()) {
       const kept = widgets.filter((w) => {
         const b = this.bundles.get(w.bundle_id);
-        return b && b.group_id === gid;
+        return b && this.getBundleGroupIds(b).includes(gid);
       });
       this.layouts.set(gid, kept);
     }
+    this.save();
   }
 
   createSession(userId: number): { rawToken: string; csrfToken: string } {
@@ -365,4 +531,5 @@ class InMemoryStore {
   }
 }
 
-export const store = new InMemoryStore();
+export const InMemoryStore = Store;
+export const store = new Store();

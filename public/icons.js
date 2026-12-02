@@ -1,0 +1,132 @@
+(function () {
+  const NS = "http://www.w3.org/2000/svg";
+
+  function svgEl(tag, attrs = {}, kids = []) {
+    const el = document.createElementNS(NS, tag);
+    for (const [k, v] of Object.entries(attrs)) {
+      if (v != null) el.setAttribute(k, String(v));
+    }
+    for (const k of kids) el.append(k);
+    return el;
+  }
+
+  function logoSvg(size = 24) {
+    return svgEl(
+      "svg",
+      {
+        class: "brand-mark",
+        width: size,
+        height: size,
+        viewBox: "0 0 24 24",
+        fill: "none",
+        "aria-hidden": "true",
+      },
+      [
+        svgEl("rect", { x: 3, y: 3, width: 18, height: 18, rx: 4.5, stroke: "currentColor", "stroke-width": 1.9 }),
+        svgEl("circle", { cx: 9, cy: 9.5, r: 1.7, fill: "currentColor" }),
+        svgEl("circle", { cx: 15, cy: 9.5, r: 1.7, fill: "currentColor" }),
+        svgEl("path", { d: "M7.5 15.25h9", stroke: "currentColor", "stroke-width": 1.9, "stroke-linecap": "round" }),
+      ],
+    );
+  }
+
+  const PATHS = {
+    grip: [
+      ["circle", { cx: 9, cy: 6, r: 1.5, fill: "currentColor", stroke: "none" }],
+      ["circle", { cx: 15, cy: 6, r: 1.5, fill: "currentColor", stroke: "none" }],
+      ["circle", { cx: 9, cy: 12, r: 1.5, fill: "currentColor", stroke: "none" }],
+      ["circle", { cx: 15, cy: 12, r: 1.5, fill: "currentColor", stroke: "none" }],
+      ["circle", { cx: 9, cy: 18, r: 1.5, fill: "currentColor", stroke: "none" }],
+      ["circle", { cx: 15, cy: 18, r: 1.5, fill: "currentColor", stroke: "none" }],
+    ],
+    sun: [
+      ["circle", { cx: 12, cy: 12, r: 4 }],
+      ["path", { d: "M12 2v2.5M12 19.5V22M4.93 4.93l1.77 1.77M17.3 17.3l1.77 1.77M2 12h2.5M19.5 12H22M4.93 19.07l1.77-1.77M17.3 6.7l1.77-1.77" }],
+    ],
+    moon: [
+      ["path", { d: "M20.2 14.5A8.5 8.5 0 0 1 9.5 3.8a8.5 8.5 0 1 0 10.7 10.7z" }],
+    ],
+    check: [
+      ["path", { d: "M5 12.5l4.2 4.2L19 7" }],
+    ],
+    warn: [
+      ["path", { d: "M12 3.5L2.8 19.5h18.4L12 3.5z" }],
+      ["path", { d: "M12 9.5v4.5" }],
+      ["circle", { cx: 12, cy: 16.8, r: 0.9, fill: "currentColor", stroke: "none" }],
+    ],
+    question: [
+      ["circle", { cx: 12, cy: 12, r: 9 }],
+      ["path", { d: "M9.6 9.3a2.6 2.6 0 0 1 4.9.9c0 1.7-2.5 2.1-2.5 3.6" }],
+      ["circle", { cx: 12, cy: 16.9, r: 0.9, fill: "currentColor", stroke: "none" }],
+    ],
+    plus: [
+      ["path", { d: "M12 5v14M5 12h14" }],
+    ],
+    minus: [
+      ["path", { d: "M5 12h14" }],
+    ],
+    chevronUp: [
+      ["path", { d: "M6 15l6-6 6 6" }],
+    ],
+    fit: [
+      ["path", { d: "M4 9V5h4M20 9V5h-4M4 15v4h4M20 15v4h-4" }],
+    ],
+    up: [
+      ["path", { d: "M12 19V5M6 11l6-6 6 6" }],
+    ],
+    down: [
+      ["path", { d: "M12 5v14M6 13l6 6 6-6" }],
+    ],
+    back: [
+      ["path", { d: "M19 12H5M11 6l-6 6 6 6" }],
+    ],
+    close: [
+      ["path", { d: "M6 6l12 12M18 6L6 18" }],
+    ],
+    sliders: [
+      ["path", { d: "M4 7h10M18 7h2M4 17h2M10 17h10" }],
+      ["circle", { cx: 16, cy: 7, r: 2 }],
+      ["circle", { cx: 8, cy: 17, r: 2 }],
+    ],
+    bluetooth: [
+      ["path", { d: "M7 7l10 10-5 5V2l5 5L7 17" }],
+    ],
+    cpu: [
+      ["rect", { x: 6, y: 6, width: 12, height: 12, rx: 2 }],
+      ["rect", { x: 9, y: 9, width: 6, height: 6 }],
+      ["path", { d: "M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4" }],
+    ],
+    wifi: [
+      ["path", { d: "M5 12.55a11 11 0 0 1 14.08 0" }],
+      ["path", { d: "M8.53 16.11a6 6 0 0 1 6.95 0" }],
+      ["circle", { cx: 12, cy: 19.5, r: 1, fill: "currentColor", stroke: "none" }],
+    ],
+    refresh: [
+      ["path", { d: "M21 12a9 9 0 1 1-2.64-6.36" }],
+      ["path", { d: "M21 3v6h-6" }],
+    ],
+  };
+
+  function svgIcon(name, size = 18, extraClass = "") {
+    const items = PATHS[name] || [];
+    const svg = svgEl(
+      "svg",
+      {
+        class: "icon" + (extraClass ? " " + extraClass : ""),
+        width: size,
+        height: size,
+        viewBox: "0 0 24 24",
+        fill: "none",
+        stroke: "currentColor",
+        "stroke-width": 1.9,
+        "stroke-linecap": "round",
+        "stroke-linejoin": "round",
+        "aria-hidden": "true",
+      },
+      items.map(([tag, attrs]) => svgEl(tag, attrs)),
+    );
+    return svg;
+  }
+
+  window.SHIcons = { logoSvg, svgIcon };
+})();

@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>SmartHome Testsoftware — Isolierte Test-Umgebung</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <header class="lab-top">
+    <div class="lab-brand">
+      <span class="lab-badge">ISOLIERTE TESTSOFTWARE</span>
+      <h1>SmartHome Hardware- &amp; Protokoll-Simulator</h1>
+    </div>
+    <div class="lab-conn-bar">
+      <span id="connStatus" class="status-pill warn">Getrennt</span>
+      <button id="refreshBtn" class="btn small">Aktualisieren</button>
+    </div>
+  </header>
+
+  <main class="lab-wrap">
+    <section class="panel target-panel">
+      <div class="panel-head">
+        <div>
+          <h2>1. Verbindung zur SmartHome Test-Instanz</h2>
+          <p class="muted">Verbindet sich ausschließlich mit einer SmartHome-Instanz im Modus <code>SMARTHOME_INSTANCE=test</code> (niemals mit dem Produktivsystem).</p>
+        </div>
+        <div class="row-actions">
+          <button id="startManagedBtn" class="btn primary">Test-Instanz lokal starten (Port 3001)</button>
+          <button id="stopManagedBtn" class="btn danger hidden">Test-Instanz stoppen</button>
+          <a id="openTestUiLink" href="http://127.0.0.1:3001" target="_blank" rel="noopener noreferrer" class="btn hidden">Test-UI öffnen</a>
+        </div>
+      </div>
+
+      <form id="targetForm" class="target-grid">
+        <label>
+          <span>Test-Instanz URL</span>
+          <input id="targetUrl" type="url" required placeholder="http://127.0.0.1:3001" />
+        </label>
+        <label>
+          <span>Test-Bridge API-Key</span>
+          <input id="targetKey" type="text" required placeholder="smarthome-local-test-key" />
+        </label>
+        <div class="target-submit">
+          <button type="submit" class="btn">Verbinden &amp; Synchronisieren</button>
+        </div>
+      </form>
+      <div id="connFeedback" class="feedback"></div>
+    </section>
+
+    <div class="two-col">
+      <!-- BLE SIMULATOR -->
+      <section class="panel">
+        <div class="panel-head">
+          <div>
+            <h2>2. Virtuelle BLE-Geräte</h2>
+            <p class="muted">Simuliere Werbepakete, RSSI, GATT-UUIDs, Datenformate, Benachrichtigungen und Fehlerfälle.</p>
+          </div>
+        </div>
+
+        <form id="bleCreateForm" class="sub-form">
+          <div class="form-row">
+            <label>
+              <span>Vorlage / Profil</span>
+              <select id="bleTemplate"></select>
+            </label>
+            <label>
+              <span>Gerätename</span>
+              <input id="bleName" placeholder="z. B. Govee_Test_01" />
+            </label>
+            <label>
+              <span>BLE MAC-Adresse</span>
+              <input id="bleAddr" placeholder="leer = automatisch" />
+            </label>
+            <label>
+              <span>RSSI (dBm)</span>
+              <input id="bleRssi" type="number" min="-100" max="-20" value="-58" />
+            </label>
+          </div>
+          <details class="adv-details">
+            <summary>Benutzerdefinierte GATT-Services &amp; UUIDs (optional)</summary>
+            <div class="form-row" style="margin-top:8px">
+              <label>
+                <span>Service-UUID</span>
+                <input id="bleCustomSvc" placeholder="0000181a-0000-1000-8000-00805f9b34fb" />
+              </label>
+              <label>
+                <span>Characteristic-UUID</span>
+                <input id="bleCustomChar" placeholder="00002a6e-0000-1000-8000-00805f9b34fb" />
+              </label>
+              <label>
+                <span>Datenformat</span>
+                <select id="bleCustomFmt">
+                  <option value="utf8">UTF-8 Text</option>
+                  <option value="hex">Hex-Bytes</option>
+                  <option value="uint8">UInt8</option>
+                  <option value="int16le">Int16 LE</option>
+                  <option value="uint16le">UInt16 LE</option>
+                  <option value="float32le">Float32 LE</option>
+                  <option value="json">JSON</option>
+                </select>
+              </label>
+            </div>
+          </details>
+          <div class="row-actions">
+            <button type="submit" class="btn primary">+ Virtuelles BLE-Gerät erstellen</button>
+          </div>
+        </form>
+
+        <div id="bleList" class="sim-list"></div>
+      </section>
+
+      <!-- MCU SIMULATOR -->
+      <section class="panel">
+        <div class="panel-head">
+          <div>
+            <h2>3. Virtuelle Microcontroller</h2>
+            <p class="muted">Simuliere ESP32, ESP8266, Arduino, Raspberry Pi Pico per USB/Seriell, WLAN/WebSocket oder MQTT.</p>
+          </div>
+        </div>
+
+        <form id="mcuCreateForm" class="sub-form">
+          <div class="form-row">
+            <label>
+              <span>Board / Hardware</span>
+              <select id="mcuBoard"></select>
+            </label>
+            <label>
+              <span>Protokoll</span>
+              <select id="mcuProto"></select>
+            </label>
+            <label>
+              <span>Gerätename</span>
+              <input id="mcuName" placeholder="z. B. ESP32-Testboard" />
+            </label>
+            <label>
+              <span>Adresse / Port / IP</span>
+              <input id="mcuAddr" placeholder="leer = automatisch" />
+            </label>
+          </div>
+          <div class="row-actions">
+            <button type="submit" class="btn primary">+ Virtuellen Microcontroller erstellen</button>
+          </div>
+        </form>
+
+        <div id="mcuList" class="sim-list"></div>
+      </section>
+    </div>
+
+    <div class="two-col">
+      <!-- PRESETS -->
+      <section class="panel">
+        <div class="panel-head">
+          <div>
+            <h2>4. Test-Szenarien &amp; Presets</h2>
+            <p class="muted">Speichere komplette Geräte-Setups oder lade vordefinierte Testszenarien.</p>
+          </div>
+        </div>
+        <form id="presetForm" class="row-actions" style="margin-bottom:12px">
+          <input id="presetName" placeholder="Name des neuen Presets…" required style="flex:1" />
+          <input id="presetDesc" placeholder="Kurzbeschreibung (optional)" style="flex:1" />
+          <button type="submit" class="btn primary">Aktuelles Setup speichern</button>
+        </form>
+        <div id="presetList" class="preset-list"></div>
+      </section>
+
+      <!-- LIVE LOGS & BLE WRITES -->
+      <section class="panel">
+        <div class="panel-head">
+          <div>
+            <h2>5. Live-Protokoll &amp; GATT-Schreibbefehle</h2>
+            <p class="muted">Eingehende Befehle von der SmartHome Test-Instanz und Ereignisse der Simulatoren.</p>
+          </div>
+        </div>
+        <div class="log-split">
+          <div>
+            <h3>GATT Writes (von SmartHome)</h3>
+            <div id="bleWriteLog" class="log-box"></div>
+          </div>
+          <div>
+            <h3>Simulator-Ereignisse</h3>
+            <div id="simLog" class="log-box"></div>
+          </div>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,41 @@
+{
+  "id": "rpi-pico",
+  "name": "Raspberry Pi Pico (RP2040)",
+  "chip": "rp2040",
+  "manufacturer": "Raspberry Pi",
+  "architecture": "ARM Cortex-M0+ (RP2040)",
+  "supported_protocols": ["usb", "serial", "gpio", "pwm", "adc", "i2c", "spi", "uart"],
+  "variants": [
+    { "id": "a", "name": "Pico (Standard)", "diff": "RP2040 ohne Funkmodul, Onboard-LED an GP25" }
+  ],
+  "size": { "w": 220, "h": 450 },
+  "usb_edge": "top",
+  "pins": [
+    { "gpio": 0, "label": "GP0", "x": 26, "y": 64, "side": "left", "capabilities": ["digital_in", "digital_out", "pwm", "i2c", "spi", "uart"], "flags": [], "notes": "UART0 TX / I2C0 SDA.", "verified": false },
+    { "gpio": 1, "label": "GP1", "x": 26, "y": 88, "side": "left", "capabilities": ["digital_in", "digital_out", "pwm", "i2c", "spi", "uart"], "flags": [], "notes": "UART0 RX / I2C0 SCL.", "verified": false },
+    { "gpio": null, "label": "GND", "x": 26, "y": 112, "side": "left", "capabilities": [], "flags": [], "notes": "", "verified": false },
+    { "gpio": 2, "label": "GP2", "x": 26, "y": 136, "side": "left", "capabilities": ["digital_in", "digital_out", "pwm", "i2c", "spi"], "flags": [], "notes": "", "verified": false },
+    { "gpio": 3, "label": "GP3", "x": 26, "y": 160, "side": "left", "capabilities": ["digital_in", "digital_out", "pwm", "i2c", "spi"], "flags": [], "notes": "", "verified": false },
+    { "gpio": 4, "label": "GP4", "x": 26, "y": 184, "side": "left", "capabilities": ["digital_in", "digital_out", "pwm", "i2c", "spi", "uart"], "flags": [], "notes": "", "verified": false },
+    { "gpio": 5, "label": "GP5", "x": 26, "y": 208, "side": "left", "capabilities": ["digital_in", "digital_out", "pwm", "i2c", "spi", "uart"], "flags": [], "notes": "", "verified": false },
+    { "gpio": 6, "label": "GP6", "x": 26, "y": 232, "side": "left", "capabilities": ["digital_in", "digital_out", "pwm", "i2c", "spi"], "flags": [], "notes": "", "verified": false },
+    { "gpio": 7, "label": "GP7", "x": 26, "y": 256, "side": "left", "capabilities": ["digital_in", "digital_out", "pwm", "i2c", "spi"], "flags": [], "notes": "", "verified": false },
+    { "gpio": 14, "label": "GP14", "x": 26, "y": 328, "side": "left", "capabilities": ["digital_in", "digital_out", "pwm", "i2c", "spi"], "flags": [], "notes": "", "verified": false },
+    { "gpio": 15, "label": "GP15", "x": 26, "y": 352, "side": "left", "capabilities": ["digital_in", "digital_out", "pwm", "i2c", "spi"], "flags": [], "notes": "", "verified": false },
+    { "gpio": null, "label": "VBUS", "x": 194, "y": 64, "side": "right", "capabilities": [], "flags": [], "notes": "", "verified": false },
+    { "gpio": null, "label": "3V3", "x": 194, "y": 88, "side": "right", "capabilities": [], "flags": [], "notes": "", "verified": false },
+    { "gpio": 28, "label": "GP28/A2", "x": 194, "y": 136, "side": "right", "capabilities": ["digital_in", "digital_out", "pwm", "adc", "i2c"], "flags": [], "notes": "12-Bit ADC2.", "verified": false },
+    { "gpio": 27, "label": "GP27/A1", "x": 194, "y": 160, "side": "right", "capabilities": ["digital_in", "digital_out", "pwm", "adc", "i2c"], "flags": [], "notes": "12-Bit ADC1.", "verified": false },
+    { "gpio": 26, "label": "GP26/A0", "x": 194, "y": 184, "side": "right", "capabilities": ["digital_in", "digital_out", "pwm", "adc", "i2c"], "flags": [], "notes": "12-Bit ADC0.", "verified": false },
+    { "gpio": 22, "label": "GP22", "x": 194, "y": 232, "side": "right", "capabilities": ["digital_in", "digital_out", "pwm"], "flags": [], "notes": "", "verified": false },
+    { "gpio": 21, "label": "GP21", "x": 194, "y": 256, "side": "right", "capabilities": ["digital_in", "digital_out", "pwm", "i2c"], "flags": [], "notes": "", "verified": false },
+    { "gpio": 20, "label": "GP20", "x": 194, "y": 280, "side": "right", "capabilities": ["digital_in", "digital_out", "pwm", "i2c"], "flags": [], "notes": "", "verified": false },
+    { "gpio": 19, "label": "GP19", "x": 194, "y": 304, "side": "right", "capabilities": ["digital_in", "digital_out", "pwm", "spi", "i2c"], "flags": [], "notes": "", "verified": false },
+    { "gpio": 18, "label": "GP18", "x": 194, "y": 328, "side": "right", "capabilities": ["digital_in", "digital_out", "pwm", "spi", "i2c"], "flags": [], "notes": "", "verified": false },
+    { "gpio": 17, "label": "GP17", "x": 194, "y": 352, "side": "right", "capabilities": ["digital_in", "digital_out", "pwm", "spi", "uart"], "flags": [], "notes": "", "verified": false },
+    { "gpio": 16, "label": "GP16", "x": 194, "y": 376, "side": "right", "capabilities": ["digital_in", "digital_out", "pwm", "spi", "uart"], "flags": [], "notes": "", "verified": false }
+  ],
+  "notes": "Raspberry Pi Pico (ohne W) besitzt kein integriertes WLAN oder BLE. Nutzung über USB/Seriell.",
+  "sources": [],
+  "verified": false
+}
