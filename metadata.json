@@ -1,0 +1,5 @@
+{
+  "name": "Smarthome",
+  "description": "Smart-Home-Service mit Gruppen-Dashboards, Bundles, Rechteverwaltung und ESP32 Board-Editor.",
+  "requestFramePermissions": []
+}

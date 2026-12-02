@@ -1,0 +1,578 @@
+{
+ "id": "esp32s2-mini",
+ "name": "ESP32-S2 Mini (LOLIN S2 Mini)",
+ "chip": "esp32s2",
+ "variants": [
+  {
+   "id": "a",
+   "name": "LOLIN S2 Mini",
+   "diff": "ESP32-S2FN4R2, 4 MB Flash, 2 MB PSRAM"
+  }
+ ],
+ "size": {
+  "w": 240,
+  "h": 464
+ },
+ "usb_edge": "top",
+ "pins": [
+  {
+   "gpio": null,
+   "label": "3V3",
+   "x": 26,
+   "y": 64,
+   "side": "left",
+   "capabilities": [],
+   "flags": [],
+   "notes": "",
+   "verified": false
+  },
+  {
+   "gpio": null,
+   "label": "5V",
+   "x": 26,
+   "y": 88,
+   "side": "left",
+   "capabilities": [],
+   "flags": [],
+   "notes": "",
+   "verified": false
+  },
+  {
+   "gpio": null,
+   "label": "GND",
+   "x": 26,
+   "y": 112,
+   "side": "left",
+   "capabilities": [],
+   "flags": [],
+   "notes": "",
+   "verified": false
+  },
+  {
+   "gpio": 1,
+   "label": "GPIO1",
+   "x": 26,
+   "y": 136,
+   "side": "left",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "adc",
+    "touch",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [],
+   "notes": "",
+   "verified": false
+  },
+  {
+   "gpio": 2,
+   "label": "GPIO2",
+   "x": 26,
+   "y": 160,
+   "side": "left",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "adc",
+    "touch",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [],
+   "notes": "",
+   "verified": false
+  },
+  {
+   "gpio": 3,
+   "label": "GPIO3",
+   "x": 26,
+   "y": 184,
+   "side": "left",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "adc",
+    "touch",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [],
+   "notes": "",
+   "verified": false
+  },
+  {
+   "gpio": 4,
+   "label": "GPIO4",
+   "x": 26,
+   "y": 208,
+   "side": "left",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "adc",
+    "touch",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [],
+   "notes": "",
+   "verified": false
+  },
+  {
+   "gpio": 5,
+   "label": "GPIO5",
+   "x": 26,
+   "y": 232,
+   "side": "left",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "adc",
+    "touch",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [],
+   "notes": "",
+   "verified": false
+  },
+  {
+   "gpio": 6,
+   "label": "GPIO6",
+   "x": 26,
+   "y": 256,
+   "side": "left",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "adc",
+    "touch",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [],
+   "notes": "",
+   "verified": false
+  },
+  {
+   "gpio": 7,
+   "label": "GPIO7",
+   "x": 26,
+   "y": 280,
+   "side": "left",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "adc",
+    "touch",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [],
+   "notes": "",
+   "verified": false
+  },
+  {
+   "gpio": 8,
+   "label": "GPIO8",
+   "x": 26,
+   "y": 304,
+   "side": "left",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "adc",
+    "touch",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [],
+   "notes": "",
+   "verified": false
+  },
+  {
+   "gpio": 9,
+   "label": "GPIO9",
+   "x": 26,
+   "y": 328,
+   "side": "left",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "adc",
+    "touch",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [],
+   "notes": "",
+   "verified": false
+  },
+  {
+   "gpio": 10,
+   "label": "GPIO10",
+   "x": 26,
+   "y": 352,
+   "side": "left",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "adc",
+    "touch",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [],
+   "notes": "",
+   "verified": false
+  },
+  {
+   "gpio": 11,
+   "label": "GPIO11",
+   "x": 26,
+   "y": 376,
+   "side": "left",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "adc",
+    "touch",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [],
+   "notes": "",
+   "verified": false
+  },
+  {
+   "gpio": 12,
+   "label": "GPIO12",
+   "x": 26,
+   "y": 400,
+   "side": "left",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "adc",
+    "touch",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [],
+   "notes": "",
+   "verified": false
+  },
+  {
+   "gpio": 13,
+   "label": "GPIO13",
+   "x": 214,
+   "y": 64,
+   "side": "right",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "adc",
+    "touch",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [],
+   "notes": "",
+   "verified": false
+  },
+  {
+   "gpio": 14,
+   "label": "GPIO14",
+   "x": 214,
+   "y": 88,
+   "side": "right",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "adc",
+    "touch",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [],
+   "notes": "",
+   "verified": false
+  },
+  {
+   "gpio": 15,
+   "label": "GPIO15",
+   "x": 214,
+   "y": 112,
+   "side": "right",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "adc",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [
+    "onboard_led"
+   ],
+   "notes": "",
+   "verified": false
+  },
+  {
+   "gpio": 16,
+   "label": "GPIO16",
+   "x": 214,
+   "y": 136,
+   "side": "right",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "adc",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [],
+   "notes": "",
+   "verified": false
+  },
+  {
+   "gpio": 17,
+   "label": "GPIO17",
+   "x": 214,
+   "y": 160,
+   "side": "right",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "adc",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [],
+   "notes": "",
+   "verified": false
+  },
+  {
+   "gpio": 18,
+   "label": "GPIO18",
+   "x": 214,
+   "y": 184,
+   "side": "right",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "adc",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [],
+   "notes": "",
+   "verified": false
+  },
+  {
+   "gpio": 21,
+   "label": "GPIO21",
+   "x": 214,
+   "y": 208,
+   "side": "right",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [],
+   "notes": "",
+   "verified": false
+  },
+  {
+   "gpio": 33,
+   "label": "SDA",
+   "x": 214,
+   "y": 232,
+   "side": "right",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [],
+   "notes": "",
+   "verified": false
+  },
+  {
+   "gpio": 34,
+   "label": "GPIO34",
+   "x": 214,
+   "y": 256,
+   "side": "right",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [],
+   "notes": "",
+   "verified": false
+  },
+  {
+   "gpio": 35,
+   "label": "SCL",
+   "x": 214,
+   "y": 280,
+   "side": "right",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [],
+   "notes": "",
+   "verified": false
+  },
+  {
+   "gpio": 36,
+   "label": "GPIO36",
+   "x": 214,
+   "y": 304,
+   "side": "right",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [],
+   "notes": "",
+   "verified": false
+  },
+  {
+   "gpio": 37,
+   "label": "GPIO37",
+   "x": 214,
+   "y": 328,
+   "side": "right",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [],
+   "notes": "",
+   "verified": false
+  },
+  {
+   "gpio": 38,
+   "label": "GPIO38",
+   "x": 214,
+   "y": 352,
+   "side": "right",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [],
+   "notes": "",
+   "verified": false
+  },
+  {
+   "gpio": 39,
+   "label": "GPIO39",
+   "x": 214,
+   "y": 376,
+   "side": "right",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [],
+   "notes": "",
+   "verified": false
+  },
+  {
+   "gpio": 40,
+   "label": "GPIO40",
+   "x": 214,
+   "y": 400,
+   "side": "right",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [],
+   "notes": "",
+   "verified": false
+  }
+ ],
+ "notes": "PLATZHALTER-Anordnung: Es gibt 27 nutzbare GPIOs (1-18, 21, 33-40), die Reihenfolge und die zweite Pinreihe des D1-mini-Footprints sind NICHT abgebildet/verifiziert. Blaue LED an GPIO15 und BOOT an GPIO0 (nicht herausgeführt) sind belegt; Standard-I2C bei LOLIN: SDA 33, SCL 35.",
+ "sources": [
+  "https://espboards.dev/esp32/lolin-s2-mini",
+  "https://www.wemos.cc/en/latest/s2/s2_mini.html"
+ ],
+ "verified": false
+}

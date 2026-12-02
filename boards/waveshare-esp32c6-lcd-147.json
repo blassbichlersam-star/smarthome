@@ -1,0 +1,464 @@
+{
+ "id": "waveshare-esp32c6-lcd-147",
+ "name": "Waveshare ESP32-C6-LCD-1.47",
+ "chip": "esp32c6",
+ "variants": [
+  {
+   "id": "a",
+   "name": "Standard",
+   "diff": "Ohne vorgelötete Header"
+  },
+  {
+   "id": "b",
+   "name": "-M",
+   "diff": "Mit vorgelöteten Headern, gleiche Pins"
+  }
+ ],
+ "size": {
+  "w": 240,
+  "h": 392
+ },
+ "usb_edge": "top",
+ "pins": [
+  {
+   "gpio": null,
+   "label": "3V3",
+   "x": 26,
+   "y": 64,
+   "side": "left",
+   "capabilities": [],
+   "flags": [],
+   "notes": "",
+   "verified": false
+  },
+  {
+   "gpio": null,
+   "label": "5V",
+   "x": 26,
+   "y": 88,
+   "side": "left",
+   "capabilities": [],
+   "flags": [],
+   "notes": "",
+   "verified": false
+  },
+  {
+   "gpio": null,
+   "label": "GND",
+   "x": 26,
+   "y": 112,
+   "side": "left",
+   "capabilities": [],
+   "flags": [],
+   "notes": "",
+   "verified": false
+  },
+  {
+   "gpio": 0,
+   "label": "GPIO0",
+   "x": 26,
+   "y": 136,
+   "side": "left",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "adc",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [],
+   "notes": "",
+   "verified": false
+  },
+  {
+   "gpio": 1,
+   "label": "GPIO1",
+   "x": 26,
+   "y": 160,
+   "side": "left",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "adc",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [],
+   "notes": "",
+   "verified": false
+  },
+  {
+   "gpio": 2,
+   "label": "GPIO2",
+   "x": 26,
+   "y": 184,
+   "side": "left",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "adc",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [],
+   "notes": "",
+   "verified": false
+  },
+  {
+   "gpio": 3,
+   "label": "GPIO3",
+   "x": 26,
+   "y": 208,
+   "side": "left",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "adc",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [],
+   "notes": "",
+   "verified": false
+  },
+  {
+   "gpio": 4,
+   "label": "GPIO4",
+   "x": 26,
+   "y": 232,
+   "side": "left",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "adc",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [
+    "strapping"
+   ],
+   "notes": "Strapping (JTAG-Quelle). Laut Erinnerung SD-Karten-CS (unverifiziert).",
+   "verified": false
+  },
+  {
+   "gpio": 5,
+   "label": "GPIO5",
+   "x": 26,
+   "y": 256,
+   "side": "left",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "adc",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [
+    "strapping"
+   ],
+   "notes": "Strapping (JTAG-Quelle).",
+   "verified": false
+  },
+  {
+   "gpio": 6,
+   "label": "GPIO6",
+   "x": 26,
+   "y": 280,
+   "side": "left",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "adc",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [],
+   "notes": "Laut Erinnerung vom Display belegt (unverifiziert).",
+   "verified": false
+  },
+  {
+   "gpio": 7,
+   "label": "GPIO7",
+   "x": 26,
+   "y": 304,
+   "side": "left",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [],
+   "notes": "Laut Erinnerung vom Display belegt (unverifiziert).",
+   "verified": false
+  },
+  {
+   "gpio": 8,
+   "label": "GPIO8",
+   "x": 26,
+   "y": 328,
+   "side": "left",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [
+    "strapping",
+    "onboard_led"
+   ],
+   "notes": "Strapping: Pegel beim Start beeinflusst den Boot-Modus.",
+   "verified": false
+  },
+  {
+   "gpio": 9,
+   "label": "GPIO9",
+   "x": 214,
+   "y": 64,
+   "side": "right",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [
+    "strapping",
+    "onboard_button"
+   ],
+   "notes": "Strapping: LOW beim Start = Download-Modus (BOOT-Taste).",
+   "verified": false
+  },
+  {
+   "gpio": 10,
+   "label": "GPIO10",
+   "x": 214,
+   "y": 88,
+   "side": "right",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [],
+   "notes": "",
+   "verified": false
+  },
+  {
+   "gpio": 11,
+   "label": "GPIO11",
+   "x": 214,
+   "y": 112,
+   "side": "right",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [],
+   "notes": "",
+   "verified": false
+  },
+  {
+   "gpio": 12,
+   "label": "GPIO12",
+   "x": 214,
+   "y": 136,
+   "side": "right",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [
+    "usb"
+   ],
+   "notes": "USB-Serial/JTAG D−.",
+   "verified": false
+  },
+  {
+   "gpio": 13,
+   "label": "GPIO13",
+   "x": 214,
+   "y": 160,
+   "side": "right",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [
+    "usb"
+   ],
+   "notes": "USB-Serial/JTAG D+.",
+   "verified": false
+  },
+  {
+   "gpio": 14,
+   "label": "GPIO14",
+   "x": 214,
+   "y": 184,
+   "side": "right",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [],
+   "notes": "Laut Erinnerung vom Display belegt (unverifiziert).",
+   "verified": false
+  },
+  {
+   "gpio": 15,
+   "label": "GPIO15",
+   "x": 214,
+   "y": 208,
+   "side": "right",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [
+    "strapping"
+   ],
+   "notes": "Strapping (Boot-Log). Laut Erinnerung vom Display belegt (unverifiziert).",
+   "verified": false
+  },
+  {
+   "gpio": 16,
+   "label": "GPIO16",
+   "x": 214,
+   "y": 232,
+   "side": "right",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [],
+   "notes": "UART0 TX (Konsole).",
+   "verified": false
+  },
+  {
+   "gpio": 17,
+   "label": "GPIO17",
+   "x": 214,
+   "y": 256,
+   "side": "right",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [],
+   "notes": "UART0 RX (Konsole).",
+   "verified": false
+  },
+  {
+   "gpio": 18,
+   "label": "GPIO18",
+   "x": 214,
+   "y": 280,
+   "side": "right",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [],
+   "notes": "",
+   "verified": false
+  },
+  {
+   "gpio": 19,
+   "label": "GPIO19",
+   "x": 214,
+   "y": 304,
+   "side": "right",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [],
+   "notes": "",
+   "verified": false
+  },
+  {
+   "gpio": 20,
+   "label": "GPIO20",
+   "x": 214,
+   "y": 328,
+   "side": "right",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [],
+   "notes": "",
+   "verified": false
+  }
+ ],
+ "notes": "PLATZHALTER: Welche GPIOs auf den Pfostenleisten liegen und in welcher Reihenfolge, ist nicht verifiziert (numerische Reihenfolge angenommen). GPIO21/22/23 fehlen bewusst, bitte gegen das Waveshare-Wiki prüfen.",
+ "sources": [
+  "https://docs.waveshare.com/ESP32-C6-Touch-LCD-1.47 (Schwesterboard mit Touch, nur Teilinfos)",
+  "https://docs.zephyrproject.org/latest/boards/waveshare/esp32c6_lcd_1_47/doc/index.html"
+ ],
+ "verified": false
+}

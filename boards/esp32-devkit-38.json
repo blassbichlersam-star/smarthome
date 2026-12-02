@@ -1,0 +1,720 @@
+{
+ "id": "esp32-devkit-38",
+ "name": "ESP32-DevKit (38 Pins)",
+ "chip": "esp32",
+ "variants": [
+  {
+   "id": "a",
+   "name": "DevKitC V4",
+   "diff": "Ohne Benutzer-LED"
+  },
+  {
+   "id": "b",
+   "name": "NodeMCU-32S-Klon",
+   "diff": "Blaue LED an GPIO2"
+  },
+  {
+   "id": "c",
+   "name": "WROVER",
+   "diff": "PSRAM-Modul: GPIO16/17 intern belegt"
+  }
+ ],
+ "size": {
+  "w": 240,
+  "h": 560
+ },
+ "usb_edge": "bottom",
+ "pins": [
+  {
+   "gpio": null,
+   "label": "3V3",
+   "x": 26,
+   "y": 64,
+   "side": "left",
+   "capabilities": [],
+   "flags": [],
+   "notes": "",
+   "verified": false
+  },
+  {
+   "gpio": null,
+   "label": "EN",
+   "x": 26,
+   "y": 88,
+   "side": "left",
+   "capabilities": [],
+   "flags": [],
+   "notes": "",
+   "verified": false
+  },
+  {
+   "gpio": 36,
+   "label": "VP",
+   "x": 26,
+   "y": 112,
+   "side": "left",
+   "capabilities": [
+    "digital_in",
+    "adc"
+   ],
+   "flags": [
+    "input_only"
+   ],
+   "notes": "Nur Eingang, keine internen Pull-ups/-downs.",
+   "verified": false
+  },
+  {
+   "gpio": 39,
+   "label": "VN",
+   "x": 26,
+   "y": 136,
+   "side": "left",
+   "capabilities": [
+    "digital_in",
+    "adc"
+   ],
+   "flags": [
+    "input_only"
+   ],
+   "notes": "Nur Eingang, keine internen Pull-ups/-downs.",
+   "verified": false
+  },
+  {
+   "gpio": 34,
+   "label": "GPIO34",
+   "x": 26,
+   "y": 160,
+   "side": "left",
+   "capabilities": [
+    "digital_in",
+    "adc"
+   ],
+   "flags": [
+    "input_only"
+   ],
+   "notes": "Nur Eingang, keine internen Pull-ups/-downs.",
+   "verified": false
+  },
+  {
+   "gpio": 35,
+   "label": "GPIO35",
+   "x": 26,
+   "y": 184,
+   "side": "left",
+   "capabilities": [
+    "digital_in",
+    "adc"
+   ],
+   "flags": [
+    "input_only"
+   ],
+   "notes": "Nur Eingang, keine internen Pull-ups/-downs.",
+   "verified": false
+  },
+  {
+   "gpio": 32,
+   "label": "GPIO32",
+   "x": 26,
+   "y": 208,
+   "side": "left",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "adc",
+    "touch",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [],
+   "notes": "",
+   "verified": false
+  },
+  {
+   "gpio": 33,
+   "label": "GPIO33",
+   "x": 26,
+   "y": 232,
+   "side": "left",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "adc",
+    "touch",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [],
+   "notes": "",
+   "verified": false
+  },
+  {
+   "gpio": 25,
+   "label": "GPIO25",
+   "x": 26,
+   "y": 256,
+   "side": "left",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [],
+   "notes": "ADC2: bei aktivem WLAN nicht nutzbar, daher kein ADC angeboten.",
+   "verified": false
+  },
+  {
+   "gpio": 26,
+   "label": "GPIO26",
+   "x": 26,
+   "y": 280,
+   "side": "left",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [],
+   "notes": "ADC2: bei aktivem WLAN nicht nutzbar, daher kein ADC angeboten.",
+   "verified": false
+  },
+  {
+   "gpio": 27,
+   "label": "GPIO27",
+   "x": 26,
+   "y": 304,
+   "side": "left",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "touch",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [],
+   "notes": "ADC2: bei aktivem WLAN nicht nutzbar, daher kein ADC angeboten.",
+   "verified": false
+  },
+  {
+   "gpio": 14,
+   "label": "GPIO14",
+   "x": 26,
+   "y": 328,
+   "side": "left",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "touch",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [],
+   "notes": "ADC2: bei aktivem WLAN nicht nutzbar, daher kein ADC angeboten.",
+   "verified": false
+  },
+  {
+   "gpio": 12,
+   "label": "GPIO12",
+   "x": 26,
+   "y": 352,
+   "side": "left",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "touch",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [
+    "strapping"
+   ],
+   "notes": "Strapping (MTDI): HIGH beim Start wählt 1,8-V-Flash und verhindert den Boot. ADC2: bei aktivem WLAN nicht nutzbar, daher kein ADC angeboten.",
+   "verified": false
+  },
+  {
+   "gpio": null,
+   "label": "GND",
+   "x": 26,
+   "y": 376,
+   "side": "left",
+   "capabilities": [],
+   "flags": [],
+   "notes": "",
+   "verified": false
+  },
+  {
+   "gpio": 13,
+   "label": "GPIO13",
+   "x": 26,
+   "y": 400,
+   "side": "left",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "touch",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [],
+   "notes": "ADC2: bei aktivem WLAN nicht nutzbar, daher kein ADC angeboten.",
+   "verified": false
+  },
+  {
+   "gpio": 9,
+   "label": "SD2",
+   "x": 26,
+   "y": 424,
+   "side": "left",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [
+    "flash"
+   ],
+   "notes": "Intern mit dem SPI-Flash verbunden, nicht verwenden.",
+   "verified": false
+  },
+  {
+   "gpio": 10,
+   "label": "SD3",
+   "x": 26,
+   "y": 448,
+   "side": "left",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [
+    "flash"
+   ],
+   "notes": "Intern mit dem SPI-Flash verbunden, nicht verwenden.",
+   "verified": false
+  },
+  {
+   "gpio": 11,
+   "label": "CMD",
+   "x": 26,
+   "y": 472,
+   "side": "left",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [
+    "flash"
+   ],
+   "notes": "Intern mit dem SPI-Flash verbunden, nicht verwenden.",
+   "verified": false
+  },
+  {
+   "gpio": null,
+   "label": "5V",
+   "x": 26,
+   "y": 496,
+   "side": "left",
+   "capabilities": [],
+   "flags": [],
+   "notes": "",
+   "verified": false
+  },
+  {
+   "gpio": null,
+   "label": "GND",
+   "x": 214,
+   "y": 64,
+   "side": "right",
+   "capabilities": [],
+   "flags": [],
+   "notes": "",
+   "verified": false
+  },
+  {
+   "gpio": 23,
+   "label": "GPIO23",
+   "x": 214,
+   "y": 88,
+   "side": "right",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [],
+   "notes": "",
+   "verified": false
+  },
+  {
+   "gpio": 22,
+   "label": "GPIO22",
+   "x": 214,
+   "y": 112,
+   "side": "right",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [],
+   "notes": "",
+   "verified": false
+  },
+  {
+   "gpio": 1,
+   "label": "TX0",
+   "x": 214,
+   "y": 136,
+   "side": "right",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [
+    "usb"
+   ],
+   "notes": "UART0 TX / USB-Seriell-Brücke (Konsole, Flashen).",
+   "verified": false
+  },
+  {
+   "gpio": 3,
+   "label": "RX0",
+   "x": 214,
+   "y": 160,
+   "side": "right",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [
+    "usb"
+   ],
+   "notes": "UART0 RX / USB-Seriell-Brücke (Konsole, Flashen).",
+   "verified": false
+  },
+  {
+   "gpio": 21,
+   "label": "GPIO21",
+   "x": 214,
+   "y": 184,
+   "side": "right",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [],
+   "notes": "",
+   "verified": false
+  },
+  {
+   "gpio": null,
+   "label": "GND",
+   "x": 214,
+   "y": 208,
+   "side": "right",
+   "capabilities": [],
+   "flags": [],
+   "notes": "",
+   "verified": false
+  },
+  {
+   "gpio": 19,
+   "label": "GPIO19",
+   "x": 214,
+   "y": 232,
+   "side": "right",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [],
+   "notes": "",
+   "verified": false
+  },
+  {
+   "gpio": 18,
+   "label": "GPIO18",
+   "x": 214,
+   "y": 256,
+   "side": "right",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [],
+   "notes": "",
+   "verified": false
+  },
+  {
+   "gpio": 5,
+   "label": "GPIO5",
+   "x": 214,
+   "y": 280,
+   "side": "right",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [
+    "strapping"
+   ],
+   "notes": "Strapping; gibt beim Start kurz ein PWM-Signal aus.",
+   "verified": false
+  },
+  {
+   "gpio": 17,
+   "label": "TX2",
+   "x": 214,
+   "y": 304,
+   "side": "right",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [],
+   "notes": "Bei WROVER-Modul (Variante c) vom PSRAM belegt.",
+   "verified": false,
+   "variant_flags": {
+    "c": [
+     "flash"
+    ]
+   }
+  },
+  {
+   "gpio": 16,
+   "label": "RX2",
+   "x": 214,
+   "y": 328,
+   "side": "right",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [],
+   "notes": "Bei WROVER-Modul (Variante c) vom PSRAM belegt.",
+   "verified": false,
+   "variant_flags": {
+    "c": [
+     "flash"
+    ]
+   }
+  },
+  {
+   "gpio": 4,
+   "label": "GPIO4",
+   "x": 214,
+   "y": 352,
+   "side": "right",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "touch",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [],
+   "notes": "ADC2: bei aktivem WLAN nicht nutzbar, daher kein ADC angeboten.",
+   "verified": false
+  },
+  {
+   "gpio": 0,
+   "label": "GPIO0",
+   "x": 214,
+   "y": 376,
+   "side": "right",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "touch",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [
+    "strapping",
+    "onboard_button"
+   ],
+   "notes": "Strapping: LOW beim Start = Download-Modus (BOOT-Taste). ADC2: bei aktivem WLAN nicht nutzbar, daher kein ADC angeboten.",
+   "verified": false
+  },
+  {
+   "gpio": 2,
+   "label": "GPIO2",
+   "x": 214,
+   "y": 400,
+   "side": "right",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "touch",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [
+    "strapping"
+   ],
+   "notes": "Strapping: beim Start LOW/offen lassen; hängt auf vielen Boards an der Onboard-LED. ADC2: bei aktivem WLAN nicht nutzbar, daher kein ADC angeboten.",
+   "verified": false,
+   "variant_flags": {
+    "b": [
+     "onboard_led"
+    ]
+   }
+  },
+  {
+   "gpio": 15,
+   "label": "GPIO15",
+   "x": 214,
+   "y": 424,
+   "side": "right",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "touch",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [
+    "strapping"
+   ],
+   "notes": "Strapping (MTDO): LOW beim Start unterdrückt das Boot-Log. ADC2: bei aktivem WLAN nicht nutzbar, daher kein ADC angeboten.",
+   "verified": false
+  },
+  {
+   "gpio": 8,
+   "label": "SD1",
+   "x": 214,
+   "y": 448,
+   "side": "right",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [
+    "flash"
+   ],
+   "notes": "Intern mit dem SPI-Flash verbunden, nicht verwenden.",
+   "verified": false
+  },
+  {
+   "gpio": 7,
+   "label": "SD0",
+   "x": 214,
+   "y": 472,
+   "side": "right",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [
+    "flash"
+   ],
+   "notes": "Intern mit dem SPI-Flash verbunden, nicht verwenden.",
+   "verified": false
+  },
+  {
+   "gpio": 6,
+   "label": "CLK",
+   "x": 214,
+   "y": 496,
+   "side": "right",
+   "capabilities": [
+    "digital_in",
+    "digital_out",
+    "pwm",
+    "i2c",
+    "spi",
+    "uart"
+   ],
+   "flags": [
+    "flash"
+   ],
+   "notes": "Intern mit dem SPI-Flash verbunden, nicht verwenden.",
+   "verified": false
+  }
+ ],
+ "notes": "Pinout aus dem Gedächtnis, nicht gegen die offizielle Doku geprüft.",
+ "sources": [],
+ "verified": false
+}
