@@ -6,17 +6,23 @@ import { HardwareProtocol, PinAssignment } from "./boards.js";
 import {
   AddressType,
   BleDeviceConfig,
+  computeCanonicalDeviceKey,
   ConnectionConfig,
   ConnectionType,
+  ConnectivityStatus,
   DeviceStatus,
   DeviceType,
   McuDeviceConfig,
+  normalizeMac,
+  TechnicalErrorDetails,
+  WarningAck,
+  WarningInfo,
 } from "./devices.js";
 
 export type Role = "admin" | "user";
 export type PermLevelNum = 0 | 1 | 2;
 export type PermLevelName = "keine" | "ansehen" | "steuern";
-export type InstanceMode = "production";
+export type InstanceMode = "production" | "test";
 
 export const LEVELS: Record<PermLevelName, PermLevelNum> = {
   keine: 0,
@@ -48,6 +54,7 @@ export interface Group {
 export interface Device {
   id: number;
   device_uid: string;
+  canonical_key?: string;
   name: string;
   kind: "microcontroller" | "ble";
   device_type: DeviceType;
@@ -55,9 +62,16 @@ export interface Device {
   model: string;
   connection_type: ConnectionType;
   status: DeviceStatus;
+  connectivity_status?: ConnectivityStatus;
   online: boolean;
   offline_since?: string;
   error_message?: string;
+  last_error_details?: TechnicalErrorDetails | null;
+  missed_heartbeats?: number;
+  last_health_check_at?: string;
+  no_status_feedback?: boolean;
+  warning_fingerprint?: string | null;
+  warning_ack?: WarningAck | null;
   group_id: number;
   secondary_group_id: number | null;
   address: string;
@@ -138,13 +152,13 @@ export function isProductionEnv(env: NodeJS.ProcessEnv = process.env): boolean {
   return env.NODE_ENV === "production";
 }
 
-export function getInstanceMode(): InstanceMode {
-  return "production";
+export function getInstanceMode(env: NodeJS.ProcessEnv = process.env): InstanceMode {
+  return env.SMARTHOME_INSTANCE === "test" ? "test" : "production";
 }
 
 export function resolveStartupAdminPassword(env: NodeJS.ProcessEnv = process.env): string | null {
   const raw = env.SMARTHOME_ADMIN_PASSWORD?.trim() || "";
-  if (isProductionEnv(env)) {
+  if (isProductionEnv(env) && getInstanceMode(env) === "production") {
     if (!raw) {
       throw new Error(
         "SICHERHEITSFEHLER: Im Produktionsbetrieb muss SMARTHOME_ADMIN_PASSWORD gesetzt sein. Serverstart abgebrochen.",
@@ -209,6 +223,12 @@ export class Store {
   settings = new Map<string, string>([
     ["buffer_offline", "0"],
     ["usb_detect", "1"],
+    ["health_check_interval_ms", "15000"],
+    ["heartbeat_timeout_ms", "10000"],
+    ["unstable_threshold", "1"],
+    ["offline_threshold", "3"],
+    ["command_timeout_ms", "4000"],
+    ["command_max_retries", "2"],
   ]);
   pinStates = new Map<number, Record<number, number>>();
   fails = new Map<string, { count: number; lockedUntil: number; lastAt: number }>();
@@ -232,14 +252,14 @@ export class Store {
   bleIgnored = new Set<string>();
 
   constructor(env: NodeJS.ProcessEnv = process.env) {
-    this.mode = "production";
+    this.mode = getInstanceMode(env);
     if (env.SMARTHOME_MEMORY_ONLY === "1") {
       this.dbPath = null;
     } else {
       const baseDir = env.SMARTHOME_DATA_DIR
         ? path.resolve(env.SMARTHOME_DATA_DIR)
-        : path.resolve(process.cwd(), "data", "prod");
-      this.dbPath = path.join(baseDir, "smarthome-production.json");
+        : path.resolve(process.cwd(), "data", this.mode === "test" ? "test" : "prod");
+      this.dbPath = path.join(baseDir, `smarthome-${this.mode}.json`);
     }
 
     const loaded = this.loadFromDisk();
@@ -285,17 +305,30 @@ export class Store {
           d.id,
           {
             ...d,
+            canonical_key:
+              d.canonical_key ||
+              computeCanonicalDeviceKey({
+                kind: d.kind,
+                connection_type: d.connection_type,
+                address: d.address || d.ble_address,
+                mac: d.mac,
+                connection: d.connection,
+              }),
             secondary_group_id: d.secondary_group_id ?? null,
-            // Real hardware connections start offline until re-connected
+            // Real hardware connections start unverified ("unknown") until health-checked / connected
             online: false,
-            status: "offline",
-            offline_since: d.offline_since || new Date().toISOString(),
+            status: "unknown",
+            connectivity_status: "unknown",
+            missed_heartbeats: 0,
+            offline_since: d.offline_since,
           },
         ]),
       );
       this.bundles = new Map((raw.bundles || []).map((b) => [b.id, b]));
       this.layouts = new Map(raw.layouts || []);
-      if (raw.settings) this.settings = new Map(raw.settings);
+      if (raw.settings) {
+        for (const [k, v] of raw.settings) this.settings.set(k, v);
+      }
       if (raw.bleConfig) this.bleConfig = raw.bleConfig;
       if (raw.bleIgnored) this.bleIgnored = new Set(raw.bleIgnored);
       return true;
@@ -449,15 +482,108 @@ export class Store {
     return out;
   }
 
+  getHealthSettings() {
+    const num = (key: string, def: number, min: number, max: number) => {
+      const parsed = Number(this.settings.get(key));
+      if (!Number.isFinite(parsed)) return def;
+      return Math.max(min, Math.min(max, Math.round(parsed)));
+    };
+    return {
+      health_check_interval_ms: num("health_check_interval_ms", 15000, 1000, 300000),
+      heartbeat_timeout_ms: num("heartbeat_timeout_ms", 10000, 500, 120000),
+      unstable_threshold: num("unstable_threshold", 1, 1, 10),
+      offline_threshold: num("offline_threshold", 3, 1, 20),
+      command_timeout_ms: num("command_timeout_ms", 4000, 200, 30000),
+      command_max_retries: num("command_max_retries", 2, 0, 5),
+    };
+  }
+
+  findDuplicateDevice(input: {
+    device_uid?: string;
+    kind: "microcontroller" | "ble";
+    connection_type: ConnectionType;
+    address?: string;
+    mac?: string;
+    connection?: ConnectionConfig;
+  }): Device | undefined {
+    const candidateKey = computeCanonicalDeviceKey(input);
+    const candidateMac = normalizeMac(input.mac);
+    const candidateAddr = String(input.address || "").trim().toLowerCase();
+
+    for (const d of this.devices.values()) {
+      if (input.device_uid && d.device_uid === input.device_uid) return d;
+      const existingKey =
+        d.canonical_key ||
+        computeCanonicalDeviceKey({
+          kind: d.kind,
+          connection_type: d.connection_type,
+          address: d.address || d.ble_address,
+          mac: d.mac,
+          connection: d.connection,
+        });
+      if (existingKey === candidateKey) return d;
+
+      if (input.kind === "ble" && d.kind === "ble") {
+        const dAddr = (d.ble_address || d.address || "").trim().toLowerCase();
+        if (candidateAddr && dAddr && dAddr === candidateAddr) return d;
+      }
+
+      if (candidateMac && d.mac && normalizeMac(d.mac) === candidateMac) {
+        return d;
+      }
+    }
+    return undefined;
+  }
+
+  evaluateDeviceWarning(dev: Device): { active: boolean; acknowledged: boolean; info: WarningInfo | null } {
+    const noFeedback = Boolean(dev.no_status_feedback);
+    if (!noFeedback) {
+      return { active: false, acknowledged: false, info: null };
+    }
+    const reason =
+      dev.kind === "ble"
+        ? dev.ble?.notifications_enabled === false
+          ? "BLE-Notifications sind deaktiviert oder werden vom Gerät nicht unterstützt."
+          : "Das BLE-GATT-Profil liefert nach dem Schreiben keine Zustandsbestätigung."
+        : `Das Protokoll „${dev.connection_type.toUpperCase()}“ hat keine Ausführungsrückmeldung geliefert.`;
+    const fingerprint = dev.warning_fingerprint || `no_status_feedback:${dev.connection_type}:${reason}`;
+    dev.warning_fingerprint = fingerprint;
+    const acknowledged = Boolean(dev.warning_ack?.acknowledged && dev.warning_ack.fingerprint === fingerprint);
+    return {
+      active: true,
+      acknowledged,
+      info: {
+        code: "NO_STATUS_FEEDBACK",
+        title: "Gerät liefert keine Statusrückmeldung",
+        message:
+          "Das Gerät hat den Befehl möglicherweise empfangen und ausgeführt, konnte seinen aktuellen Zustand jedoch nicht an den Server zurückmelden. Der tatsächliche Gerätestatus kann deshalb nicht zuverlässig bestätigt werden.",
+        technical_reason: reason,
+        fingerprint,
+      },
+    };
+  }
+
   createDevice(input: Omit<Device, "id" | "device_uid"> & { device_uid?: string }): Device {
     const id = this.nextDeviceId++;
     const device_uid = input.device_uid || `dev_${crypto.randomUUID()}`;
+    const canonical_key =
+      input.canonical_key ||
+      computeCanonicalDeviceKey({
+        kind: input.kind,
+        connection_type: input.connection_type,
+        address: input.address || input.ble_address,
+        mac: input.mac,
+        connection: input.connection,
+      });
     const secondary =
       input.secondary_group_id && input.secondary_group_id !== input.group_id ? input.secondary_group_id : null;
     const device: Device = {
       ...input,
       id,
       device_uid,
+      canonical_key,
+      connectivity_status: input.connectivity_status || (input.online ? "online" : "unknown"),
+      missed_heartbeats: input.missed_heartbeats ?? 0,
       secondary_group_id: secondary,
     };
     this.devices.set(id, device);

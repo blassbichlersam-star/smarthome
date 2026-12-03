@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { ChildProcess, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
-import https from "node:https";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -9,8 +8,11 @@ import WebSocket from "ws";
 import { loadBoards, validatePins } from "../server/boards.js";
 import { decodeBleValue, encodeBleValue, matchPlugin } from "../server/ble.js";
 import { clean, toPins, validOptions } from "../server/bundles.js";
-import { generateMicrocontrollerFirmware } from "../server/firmware.js";
 import { InMemoryStore, resolveStartupAdminPassword, verifyPassword } from "../server/store.js";
+import { TestBridgeClient } from "../test-suite/bridge-client.js";
+import { PresetStore } from "../test-suite/presets.js";
+import { BleSimulatorManager } from "../test-suite/simulators/ble-sim.js";
+import { McuSimulatorManager } from "../test-suite/simulators/mcu-sim.js";
 
 async function startEphemeralServer(envOverrides: Record<string, string>) {
   const port = 33000 + Math.floor(Math.random() * 10000);
@@ -30,7 +32,7 @@ async function startEphemeralServer(envOverrides: Record<string, string>) {
 
   const baseUrl = `http://127.0.0.1:${port}`;
   let ready = false;
-  for (let i = 0; i < 35; i++) {
+  for (let i = 0; i < 30; i++) {
     await new Promise((r) => setTimeout(r, 200));
     try {
       const r = await fetch(`${baseUrl}/api/auth/config`);
@@ -112,8 +114,7 @@ test("production startup rejects missing, short, or default admin passwords", ()
 });
 
 test("server process aborts cleanly in production without SMARTHOME_ADMIN_PASSWORD", () => {
-  const tsxBin = path.resolve(process.cwd(), "node_modules", ".bin", "tsx");
-  const res = spawnSync(tsxBin, ["server/index.ts"], {
+  const res = spawnSync("npx", ["tsx", "server/index.ts"], {
     cwd: process.cwd(),
     env: { ...process.env, NODE_ENV: "production", SMARTHOME_ADMIN_PASSWORD: "", PORT: "0" },
     encoding: "utf8",
@@ -123,81 +124,50 @@ test("server process aborts cleanly in production without SMARTHOME_ADMIN_PASSWO
   assert.match(res.stderr + res.stdout, /SICHERHEITSFEHLER/);
 });
 
-test("workspace contains pure SmartHome app only without simulator apps or hardcoded passwords", () => {
-  assert.equal(fs.existsSync(path.resolve(process.cwd(), "test-suite")), false, "test-suite must be completely removed");
-  assert.equal(fs.existsSync(path.resolve(process.cwd(), "device-app")), false, "device-app must be completely removed");
-  assert.equal(fs.existsSync(path.resolve(process.cwd(), "server", "virtual-hub.ts")), false, "virtual-hub.ts must be completely removed");
-
-  const pkg = fs.readFileSync(path.resolve(process.cwd(), "package.json"), "utf8");
-  assert.equal(pkg.includes("test-suite"), false);
-  assert.equal(pkg.includes("device-app"), false);
-  assert.equal(pkg.includes("start:test-instance"), false);
-
+test("static productive frontend files contain no simulation controls or hardcoded demo passwords", () => {
   const publicDir = path.resolve(process.cwd(), "public");
-  const files = ["index.html", "app.js", "board-editor.js", "webserial-mcu.js", "icons.js", "style.css"];
+  const files = ["index.html", "app.js", "board-editor.js", "icons.js", "style.css"];
   for (const f of files) {
     const content = fs.readFileSync(path.join(publicDir, f), "utf8");
     assert.equal(content.includes("admin123456"), false, `${f} must not hardcode demo admin password`);
     assert.equal(content.includes("user12345678"), false, `${f} must not hardcode demo user password`);
     assert.equal(content.includes("/api/admin/sim"), false, `${f} must not reference sim routes`);
-    assert.equal(content.includes("/api/test-bridge"), false, `${f} must not reference test-bridge routes`);
+    assert.equal(content.includes("/api/admin/usb/simulate"), false, `${f} must not reference usb simulate routes`);
     assert.equal(content.includes("Online (Simulation)"), false, `${f} must not expose simulation button`);
   }
 });
 
-test("board definitions include ESP32, ESP8266, Arduino, Raspberry Pi Pico, and STM32 with honest protocols", () => {
+test("board definitions include ESP32, ESP8266, Arduino, Raspberry Pi Pico with honest protocols", () => {
   const boards = loadBoards();
   for (const id of [
     "esp32-devkit-30",
-    "esp32-wroom-d1-mini",
     "esp32s3-devkitc-1",
-    "esp32s3-xiao",
     "esp32c3-supermini",
-    "esp32c3-xiao",
-    "esp32c6-xiao",
     "esp32s2-mini",
     "esp8266-nodemcu",
-    "esp8266-d1-mini",
-    "m5stack-atom-lite",
     "arduino-uno",
-    "arduino-uno-r4-wifi",
     "arduino-nano",
-    "arduino-nano-esp32",
-    "arduino-mega-2560",
     "rpi-pico",
     "rpi-pico-w",
-    "rpi-pico-2",
-    "rpi-pico-2-w",
-    "stm32-blackpill-f411",
   ]) {
     assert.ok(boards[id], `Board ${id} must exist`);
   }
 
   assert.equal(boards["arduino-uno"].supported_protocols?.includes("wifi"), false);
   assert.equal(boards["arduino-uno"].supported_protocols?.includes("ble"), false);
-  assert.equal(boards["arduino-uno-r4-wifi"].supported_protocols?.includes("wifi"), true);
-  assert.equal(boards["arduino-uno-r4-wifi"].supported_protocols?.includes("ble"), true);
-  assert.equal(boards["arduino-mega-2560"].supported_protocols?.includes("wifi"), false);
   assert.equal(boards["esp8266-nodemcu"].supported_protocols?.includes("ble"), false);
   assert.equal(boards["esp8266-nodemcu"].supported_protocols?.includes("wifi"), true);
-  assert.equal(boards["esp8266-d1-mini"].supported_protocols?.includes("wifi"), true);
   assert.equal(boards["rpi-pico"].supported_protocols?.includes("wifi"), false);
   assert.equal(boards["rpi-pico-w"].supported_protocols?.includes("wifi"), true);
-  assert.equal(boards["rpi-pico-2"].supported_protocols?.includes("wifi"), false);
-  assert.equal(boards["rpi-pico-2-w"].supported_protocols?.includes("wifi"), true);
-  assert.equal(boards["rpi-pico-2-w"].supported_protocols?.includes("ble"), true);
-  assert.equal(boards["stm32-blackpill-f411"].supported_protocols?.includes("wifi"), false);
 
   // GPIO 34 is input_only on classic ESP32 -> pwm_out must fail
   const bad = validatePins(boards["esp32-devkit-30"], "a", [{ gpio: 34, function: "pwm_out" }]);
   assert.ok(bad.length > 0);
   const good = validatePins(boards["esp32-devkit-30"], "a", [{ gpio: 4, function: "pwm_out", label: "Licht" }]);
   assert.equal(good.length, 0);
-  const megaPwm = validatePins(boards["arduino-mega-2560"], "a", [{ gpio: 44, function: "pwm_out", label: "LED" }]);
-  assert.equal(megaPwm.length, 0);
 });
 
-test("BLE codecs and plugin matching support multiple formats, LED strips, and manufacturers", () => {
+test("BLE codecs and plugin matching support multiple formats and manufacturers", () => {
   assert.equal(decodeBleValue(encodeBleValue(2350, "int16le"), "int16le"), 2350);
   assert.equal(decodeBleValue(encodeBleValue(5120, "uint16le"), "uint16le"), 5120);
   assert.equal(decodeBleValue(encodeBleValue("HalloBLE", "utf8"), "utf8"), "HalloBLE");
@@ -205,23 +175,9 @@ test("BLE codecs and plugin matching support multiple formats, LED strips, and m
   assert.deepEqual(JSON.parse(String(decodeBleValue(encodeBleValue({ temp: 21 }, "json"), "json"))), { temp: 21 });
 
   assert.equal(matchPlugin({ address: "11:22:33:44:55:66", name: "Govee_H617A", rssi: -55 }).id, "govee_h617a");
-  assert.equal(matchPlugin({ address: "11:22:33:44:55:70", name: "Govee_H619A", rssi: -52 }).id, "govee_rgbw");
-  assert.equal(matchPlugin({ address: "11:22:33:44:55:71", name: "LEDnetWF_Zengge", rssi: -54 }).id, "magichome_zengge");
-  assert.equal(matchPlugin({ address: "11:22:33:44:55:72", name: "Tuya_Strip_01", rssi: -58 }).id, "tuya_ble_strip");
-  assert.equal(matchPlugin({ address: "11:22:33:44:55:73", name: "Yeelight_Strip_01", rssi: -56 }).id, "yeelight_ble");
-  assert.equal(matchPlugin({ address: "11:22:33:44:55:74", name: "BLE_Dimmer_01", rssi: -60 }).id, "ble_dimmer");
-  assert.equal(matchPlugin({ address: "11:22:33:44:55:75", name: "Smart_Lock_01", rssi: -62 }).id, "ble_smart_lock");
-  assert.equal(matchPlugin({ address: "11:22:33:44:55:76", name: "Curtain_Cover_01", rssi: -64 }).id, "ble_curtain_cover");
   assert.equal(matchPlugin({ address: "11:22:33:44:55:67", name: "ATC_214490", rssi: -60 }).id, "xiaomi_atc_env");
   assert.equal(matchPlugin({ address: "11:22:33:44:55:68", name: "SBBT-002C", rssi: -68 }).id, "shelly_blu");
   assert.equal(matchPlugin({ address: "11:22:33:44:55:69", name: "CustomUnknown", rssi: -70 }).id, "generic_gatt");
-
-  const goveeRgbw = matchPlugin({ address: "11:22:33:44:55:70", name: "Govee_H619A", rssi: -50 });
-  const encodedRgbw = goveeRgbw.encode({ on: true, color: "#22ff44", brightness: 80, white: 25 }, "hex");
-  const decodedRgbw = goveeRgbw.decode?.(encodedRgbw.packetsHex[0], "hex");
-  assert.equal(decodedRgbw?.on, true);
-  assert.equal(decodedRgbw?.brightness, 80);
-  assert.equal(decodedRgbw?.color, "#22ff44");
 });
 
 test("bundle state cleaning, options validation, and PWM pin calculation", () => {
@@ -233,162 +189,108 @@ test("bundle state cleaning, options validation, and PWM pin calculation", () =>
   assert.ok(pins[6] >= 190 && pins[6] <= 192);
 });
 
-test("UI exposes Geräte tab, edge resize + push + FLIP animations, Web BLE, Web Serial USB flasher, and explicit editor draft save", () => {
+test("productive UI has new Geräte tab, 3-row device tiles, unified config modal, and no editor overlay", () => {
   const publicDir = path.resolve(process.cwd(), "public");
   const editorJs = fs.readFileSync(path.join(publicDir, "board-editor.js"), "utf8");
-  const webSerialJs = fs.readFileSync(path.join(publicDir, "webserial-mcu.js"), "utf8");
   const appJs = fs.readFileSync(path.join(publicDir, "app.js"), "utf8");
   const css = fs.readFileSync(path.join(publicDir, "style.css"), "utf8");
 
-  // Board editor: no overlays + explicit device save draft workflow
   assert.equal(editorJs.includes("beNewDev"), false, "board-editor.js must not include device-add overlay");
   assert.equal(editorJs.includes("beDevices"), false, "board-editor.js must not include device-list overlay");
-  assert.equal(editorJs.includes("beSaveDeviceBtn"), true);
-  assert.equal(editorJs.includes("beDraftBar"), true);
-  assert.equal(editorJs.includes("commitDraftPins"), true);
-  assert.equal(editorJs.includes("isDirty"), true);
+  assert.equal(editorJs.includes("be-grid-clean"), true);
+  assert.equal(editorJs.includes("initialDeviceId"), true);
 
-  // Web Serial client flasher & detection
-  assert.equal(webSerialJs.includes("detectUsbMcu"), true);
-  assert.equal(webSerialJs.includes("flashFirmwareBin"), true);
-  assert.equal(webSerialJs.includes("provisionSerialConfig"), true);
-  assert.equal(webSerialJs.includes("window.SHWebSerial"), true);
-  assert.equal(fs.existsSync(path.join(publicDir, "vendor", "esptool.mjs")), true);
-
-  // App: Geräte tab, real Web BLE, Web Serial UI, edge resize & push + FLIP
   assert.equal(appJs.includes('view.type === "devices"'), true);
+  assert.equal(appJs.includes("#/devices"), true);
+  assert.equal(appJs.includes("devices-outer-box"), true);
+  assert.equal(appJs.includes("device-tile"), true);
+  assert.equal(appJs.includes("add-device-combo"), true);
+  assert.equal(appJs.includes("BLE-Gerät hinzufügen"), true);
+  assert.equal(appJs.includes("Angeschlossenen Microcontroller hinzufügen"), true);
   assert.equal(appJs.includes("openDeviceConfigModal"), true);
-  assert.equal(appJs.includes("openMcuFlashModal"), true);
-  assert.equal(appJs.includes("connectWebBluetoothDevice"), true);
-  assert.equal(appJs.includes("WEB_BLE_OPTIONAL_SERVICES"), true);
-  assert.equal(appJs.includes("buildSecureContextNotice"), true);
-  assert.equal(appJs.includes("BLE-Geräte über Server scannen"), true);
-  assert.equal(appJs.includes("Im WLAN & am Server suchen"), true);
-  assert.equal(appJs.includes("resolveGridPush"), true);
-  assert.equal(appJs.includes("animateGridLayout"), true);
-  assert.equal(appJs.includes("startResize"), true);
-  assert.equal(appJs.includes("data-resize"), true);
-
-  assert.equal(css.includes(".resize-h"), true);
-  assert.equal(css.includes(".grid-preview"), true);
-  assert.equal(css.includes(".be-draft-bar"), true);
+  assert.equal(appJs.includes('go({ type: "boards", deviceId: dev.id })'), true);
+  assert.equal(css.includes(".devices-outer-box"), true);
+  assert.equal(css.includes(".add-device-combo"), true);
 });
 
-test("firmware generator creates valid C++ sketch matching /ws/device protocol", () => {
-  const fw = generateMicrocontrollerFirmware({
-    device: {
-      id: 7,
-      device_uid: "uid-7",
-      name: "Flur ESP32",
-      kind: "microcontroller",
-      device_type: "microcontroller",
-      manufacturer: "Espressif",
-      model: "ESP32 DevKit",
-      connection_type: "websocket",
-      status: "offline",
-      online: false,
-      group_id: 2,
-      secondary_group_id: null,
-      address: "192.168.178.40",
-      address_type: "ip",
-      capabilities: ["gpio", "pwm"],
-      supported_protocols: ["websocket", "wifi", "usb", "serial"],
-      connection: {},
-      board_id: "esp32-devkit-30",
-      variant: "a",
-      pins: [{ gpio: 4, function: "pwm_out", label: "LED" }],
-    },
-    token: "7.secretToken123",
-    serverWsUrl: "ws://192.168.178.10:3000/ws/device",
-    wifiSsid: "MeinWLAN",
-    wifiPass: "SuperGeheimWLAN",
-    boardName: "ESP32 DevKit",
-    chip: "ESP32",
-  });
-
-  assert.equal(fw.filename, "smarthome-flur-esp32.ino");
-  assert.ok(fw.code.includes('doc["proto"] = 1;'));
-  assert.ok(fw.code.includes('item["mode"]'));
-  assert.ok(fw.code.includes('String wifiSsid = "MeinWLAN";'));
-  assert.ok(fw.code.includes('String devToken = "7.secretToken123";'));
-  assert.ok(fw.code.includes("SMARTHOME_INFO"));
-  assert.ok(fw.code.includes("SMARTHOME_CFG"));
-  assert.ok(fw.serial_provisioning.startsWith("SMARTHOME_CFG "));
-});
-
-test("end-to-end production flow: setup, groups WS refresh, Web BLE browser sync, MCU pins + firmware + /ws/device live sync", async () => {
-  const srv = await startEphemeralServer({
+test("productive instance isolates test endpoints and allows clean first-run admin setup", async () => {
+  const prod = await startEphemeralServer({
+    SMARTHOME_INSTANCE: "production",
     SMARTHOME_ADMIN_PASSWORD: "",
   });
-
-  let uiWs: WebSocket | null = null;
-  let devWs: WebSocket | null = null;
-
   try {
-    const cfgRes = await fetch(`${srv.baseUrl}/api/auth/config`);
-    const cfg = (await cfgRes.json()) as { setupRequired: boolean; instanceMode?: string };
+    const cfgRes = await fetch(`${prod.baseUrl}/api/auth/config`);
+    const cfg = (await cfgRes.json()) as { setupRequired: boolean; instanceMode: string };
     assert.equal(cfg.setupRequired, true);
-    assert.equal(cfg.instanceMode, undefined);
+    assert.equal(cfg.instanceMode, "production");
 
     // First-run setup creates admin and locks setup afterwards
-    const setupRes = await fetch(`${srv.baseUrl}/api/setup`, {
+    const setupRes = await fetch(`${prod.baseUrl}/api/setup`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ name: "hausadmin", password: "SicheresHausPasswort!2026" }),
     });
     assert.equal(setupRes.status, 201);
-    const setupAgain = await fetch(`${srv.baseUrl}/api/setup`, {
+    const setupAgain = await fetch(`${prod.baseUrl}/api/setup`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ name: "hacker", password: "SicheresHausPasswort!2026" }),
     });
     assert.equal(setupAgain.status, 403);
 
-    const admin = await loginAs(srv.baseUrl, "hausadmin", "SicheresHausPasswort!2026");
-    const hdrs = { Cookie: admin.cookie, "X-CSRF-Token": admin.csrf, "Content-Type": "application/json" };
+    const session = await loginAs(prod.baseUrl, "hausadmin", "SicheresHausPasswort!2026");
 
-    // Simulation and test-bridge routes do not exist (404)
+    // Zero demo devices, only "Unzugeordnet" group
+    const ovRes = await fetch(`${prod.baseUrl}/api/admin/overview`, { headers: { Cookie: session.cookie } });
+    const ov = (await ovRes.json()) as { devices: unknown[]; groups: Array<{ name: string }>; users: unknown[] };
+    assert.equal(ov.devices.length, 0);
+    assert.equal(ov.groups.length, 1);
+    assert.equal(ov.groups[0].name, "Unzugeordnet");
+    assert.equal(ov.users.length, 1);
+
+    // Simulation and test-bridge routes are completely absent (404)
     for (const p of ["/api/test-bridge/health", "/api/admin/usb/simulate", "/api/admin/sim/1/online"]) {
-      const r = await fetch(`${srv.baseUrl}${p}`, {
+      const r = await fetch(`${prod.baseUrl}${p}`, {
         method: p.includes("health") ? "GET" : "POST",
-        headers: { Cookie: admin.cookie, "X-CSRF-Token": admin.csrf },
+        headers: { Cookie: session.cookie, "X-CSRF-Token": session.csrf },
       });
-      assert.equal(r.status, 404, `${p} must not exist`);
+      assert.equal(r.status, 404, `${p} must not exist in production`);
     }
 
-    // Open UI WebSocket before creating groups to verify live refresh
-    uiWs = new WebSocket(`ws://127.0.0.1:${srv.port}/ws/ui`, {
-      headers: { Cookie: admin.cookie, Origin: srv.baseUrl },
-    });
-    const uiMessages: Array<Record<string, unknown>> = [];
-    uiWs.on("message", (raw) => {
-      try {
-        uiMessages.push(JSON.parse(raw.toString()));
-      } catch {
-        // ignore
-      }
-    });
-    await new Promise<void>((resolve) => uiWs!.once("open", resolve));
-    await new Promise((r) => setTimeout(r, 100));
-    const initialSnapshots = uiMessages.filter((m) => m.type === "snapshot").length;
+    // Standalone TestBridgeClient refuses to target productive instance
+    const bridge = new TestBridgeClient(prod.baseUrl, "any-key");
+    await assert.rejects(() => bridge.verifyTestTarget(), /Sicherheitsblockade|Produktiv/);
+  } finally {
+    await prod.stop();
+  }
+});
 
-    // Create two groups: Wohnzimmer & Flur -> must trigger hub.refresh() snapshot & appear in /api/me
+test("end-to-end test-suite simulation: BLE + MCU + dual-group sync + WS + RBAC + fault injection + presets", async () => {
+  const testKey = "test-suite-e2e-key";
+  const srv = await startEphemeralServer({
+    SMARTHOME_INSTANCE: "test",
+    SMARTHOME_TEST_API_KEY: testKey,
+    SMARTHOME_ADMIN_PASSWORD: "TestAdminPass!2026",
+  });
+
+  const presetTmp = fs.mkdtempSync(path.join(os.tmpdir(), "sh-presets-"));
+  const bleSim = new BleSimulatorManager();
+  const mcuSim = new McuSimulatorManager();
+
+  try {
+    const bridge = new TestBridgeClient(srv.baseUrl, testKey);
+    const health = await bridge.verifyTestTarget();
+    assert.equal(health.mode, "test");
+
+    const admin = await loginAs(srv.baseUrl, "admin", "TestAdminPass!2026");
+    const hdrs = { Cookie: admin.cookie, "X-CSRF-Token": admin.csrf, "Content-Type": "application/json" };
+
+    // Create two groups: Wohnzimmer (gid 2) & Flur (gid 3) and a limited user (user1 -> only Wohnzimmer steuern)
     const g1Res = await fetch(`${srv.baseUrl}/api/admin/groups`, { method: "POST", headers: hdrs, body: JSON.stringify({ name: "Wohnzimmer" }) });
     const g2Res = await fetch(`${srv.baseUrl}/api/admin/groups`, { method: "POST", headers: hdrs, body: JSON.stringify({ name: "Flur" }) });
     const gidWohn = ((await g1Res.json()) as { id: number }).id;
     const gidFlur = ((await g2Res.json()) as { id: number }).id;
 
-    await new Promise((r) => setTimeout(r, 150));
-    const afterSnapshots = uiMessages.filter((m) => m.type === "snapshot").length;
-    assert.ok(afterSnapshots > initialSnapshots, "POST /api/admin/groups must broadcast snapshot refresh");
-
-    const meRes = (await (await fetch(`${srv.baseUrl}/api/me`, { headers: { Cookie: admin.cookie } })).json()) as {
-      groups: Array<{ id: number; name: string }>;
-    };
-    assert.ok(meRes.groups.some((g) => g.id === gidWohn && g.name === "Wohnzimmer"));
-    assert.ok(meRes.groups.some((g) => g.id === gidFlur && g.name === "Flur"));
-
-    // Limited user with RBAC access only to Wohnzimmer
     const uRes = await fetch(`${srv.baseUrl}/api/admin/users`, {
       method: "POST",
       headers: hdrs,
@@ -402,7 +304,23 @@ test("end-to-end production flow: setup, groups WS refresh, Web BLE browser sync
     });
     assert.equal(permRes.status, 200);
 
-    // 1) Browser Web BLE onboarding + live browser-sync across dual groups
+    // 1) BLE Simulator -> Register Xiaomi/ATC Sensor & Generic GATT Light -> Discovery -> Probe -> Pair with Dual-Group
+    const bleSensor = bleSim.createFromInput({ template_id: "xiaomi_atc_env", name: "Klima-Dual", address: "AA:BB:CC:11:22:33" });
+    await bleSim.syncToBridge(bridge, bleSensor.address);
+
+    const discBle = (await (await fetch(`${srv.baseUrl}/api/discovery/ble`, { headers: { Cookie: admin.cookie } })).json()) as {
+      discovered: Array<{ address: string }>;
+    };
+    assert.ok(discBle.discovered.some((d) => d.address === "AA:BB:CC:11:22:33"));
+
+    const probeRes = await fetch(`${srv.baseUrl}/api/ble/probe`, {
+      method: "POST",
+      headers: hdrs,
+      body: JSON.stringify({ address: "AA:BB:CC:11:22:33" }),
+    });
+    assert.equal(probeRes.status, 200);
+
+    // Pair BLE device with primary group Wohnzimmer and secondary group Flur
     const createBleRes = await fetch(`${srv.baseUrl}/api/devices/ble`, {
       method: "POST",
       headers: hdrs,
@@ -412,27 +330,49 @@ test("end-to-end production flow: setup, groups WS refresh, Web BLE browser sync
         plugin_id: "xiaomi_atc_env",
         group_id: gidWohn,
         secondary_group_id: gidFlur,
-        browser_connected: true,
       }),
     });
     assert.equal(createBleRes.status, 201);
     const createdBle = (await createBleRes.json()) as { device: { id: number }; bundle_id: number };
 
-    const bleSyncRes = await fetch(`${srv.baseUrl}/api/admin/devices/${createdBle.device.id}/ble/browser-sync`, {
-      method: "POST",
-      headers: hdrs,
-      body: JSON.stringify({ online: true, last_hex: "9209", state: { value: "24.5 °C" } }),
-    });
-    assert.equal(bleSyncRes.status, 200);
-
-    const dFlurAfter = (await (await fetch(`${srv.baseUrl}/api/groups/${gidFlur}/dashboard`, { headers: { Cookie: admin.cookie } })).json()) as {
-      bundles: Array<{ id: number; state: { value: unknown }; online: boolean }>;
+    // Verify SAME bundle appears in BOTH groups without duplicating the device
+    const dWohn1 = (await (await fetch(`${srv.baseUrl}/api/groups/${gidWohn}/dashboard`, { headers: { Cookie: admin.cookie } })).json()) as {
+      bundles: Array<{ id: number; state: Record<string, unknown> }>;
     };
-    const flurBle = dFlurAfter.bundles.find((b) => b.id === createdBle.bundle_id);
-    assert.equal(flurBle?.online, true);
-    assert.equal(flurBle?.state?.value, "24.5 °C");
+    const dFlur1 = (await (await fetch(`${srv.baseUrl}/api/groups/${gidFlur}/dashboard`, { headers: { Cookie: admin.cookie } })).json()) as {
+      bundles: Array<{ id: number; state: Record<string, unknown> }>;
+    };
+    assert.equal(dWohn1.bundles.length, 1);
+    assert.equal(dFlur1.bundles.length, 1);
+    assert.equal(dWohn1.bundles[0].id, createdBle.bundle_id);
+    assert.equal(dFlur1.bundles[0].id, createdBle.bundle_id);
 
-    // 2) Microcontroller protocol check + creation + explicit pin save + firmware download + real /ws/device connection
+    // Notify value via BLE Simulator -> synchronized across BOTH groups
+    await bleSim.notifyValue(bridge, "AA:BB:CC:11:22:33", { data_format: "int16le", value: 2450 });
+    const dFlurAfter = (await (await fetch(`${srv.baseUrl}/api/groups/${gidFlur}/dashboard`, { headers: { Cookie: admin.cookie } })).json()) as {
+      bundles: Array<{ state: { value: unknown }; online: boolean }>;
+    };
+    assert.equal(dFlurAfter.bundles[0].online, true);
+    assert.ok(String(dFlurAfter.bundles[0].state.value).includes("24.5"));
+
+    // Fault injection: disconnect BLE -> both groups show offline/error
+    bleSim.update("AA:BB:CC:11:22:33", { fault_mode: "disconnect" });
+    await bleSim.syncToBridge(bridge, "AA:BB:CC:11:22:33");
+    const devAfterFault = (await (await fetch(`${srv.baseUrl}/api/admin/devices/${createdBle.device.id}`, { headers: { Cookie: admin.cookie } })).json()) as {
+      device: { online: boolean; status: string };
+    };
+    assert.equal(devAfterFault.device.online, false);
+    assert.equal(devAfterFault.device.status, "error");
+
+    // 2) Microcontroller Simulator -> Verify protocol validation (Arduino Uno rejects WiFi) + ESP32 WebSocket + Dual-Group Live Sync
+    assert.throws(() => mcuSim.create({ board_id: "arduino-uno", connection_type: "wifi" }), /unterstützt das Protokoll/);
+    const uno = mcuSim.create({ board_id: "arduino-uno", connection_type: "serial", name: "Uno-Test", address: "/dev/ttyACM9" });
+    assert.equal(uno.connection_type, "serial");
+
+    const esp = mcuSim.create({ board_id: "esp32-devkit-30", connection_type: "websocket", name: "ESP-Flur-Wohn", address: "192.168.178.99" });
+    await mcuSim.syncToBridge(bridge, esp.id);
+
+    // Server also rejects unsupported protocol for Arduino Uno
     const badMcuRes = await fetch(`${srv.baseUrl}/api/devices/microcontroller`, {
       method: "POST",
       headers: hdrs,
@@ -446,6 +386,7 @@ test("end-to-end production flow: setup, groups WS refresh, Web BLE browser sync
     });
     assert.equal(badMcuRes.status, 422);
 
+    // Create ESP32 in Primary=Wohnzimmer, Secondary=Flur
     const goodMcuRes = await fetch(`${srv.baseUrl}/api/devices/microcontroller`, {
       method: "POST",
       headers: hdrs,
@@ -453,8 +394,8 @@ test("end-to-end production flow: setup, groups WS refresh, Web BLE browser sync
         name: "ESP-Flur-Wohn",
         board_id: "esp32-devkit-30",
         connection_type: "websocket",
-        address: "192.168.178.99",
-        mac: "24:6F:28:11:22:33",
+        address: esp.address,
+        mac: esp.mac,
         group_id: gidWohn,
         secondary_group_id: gidFlur,
       }),
@@ -463,6 +404,7 @@ test("end-to-end production flow: setup, groups WS refresh, Web BLE browser sync
     const createdMcu = (await goodMcuRes.json()) as { device: { id: number }; token: string };
     assert.ok(createdMcu.token);
 
+    // Configure pin 4 as digital_out and create switch bundle
     const pinSaveRes = await fetch(`${srv.baseUrl}/api/devices/${createdMcu.device.id}/pins`, {
       method: "PUT",
       headers: hdrs,
@@ -486,76 +428,31 @@ test("end-to-end production flow: setup, groups WS refresh, Web BLE browser sync
     });
     assert.equal(bundleCreateRes.status, 200);
 
-    // Firmware API + .ino download
-    const fwJsonRes = await fetch(`${srv.baseUrl}/api/admin/devices/${createdMcu.device.id}/firmware`, {
-      method: "POST",
-      headers: hdrs,
-      body: JSON.stringify({ wifi_ssid: "TestWLAN", wifi_pass: "WLANPasswort123", issue_token: false }),
-    });
-    assert.equal(fwJsonRes.status, 200);
-    const fwJson = (await fwJsonRes.json()) as { filename: string; code: string; serial_provisioning: string };
-    assert.ok(fwJson.code.includes("TestWLAN"));
-    assert.ok(fwJson.serial_provisioning.includes("SMARTHOME_CFG"));
+    // Connect real simulated MCU WebSocket
+    await mcuSim.bindAndConnectSocket(bridge, esp.id, createdMcu.device.id, createdMcu.token);
+    assert.equal(mcuSim.get(esp.id)?.ws_connected, true);
 
-    const fwDlRes = await fetch(`${srv.baseUrl}/api/admin/devices/${createdMcu.device.id}/firmware/download?wifi_ssid=TestWLAN`, {
-      headers: { Cookie: admin.cookie },
-    });
-    assert.equal(fwDlRes.status, 200);
-    const fwText = await fwDlRes.text();
-    assert.ok(fwText.includes('doc["proto"] = 1;'));
-
-    // Refresh device token after firmware download issued a new one
-    const tokRes = (await (
-      await fetch(`${srv.baseUrl}/api/admin/devices/${createdMcu.device.id}/token`, { method: "POST", headers: hdrs })
-    ).json()) as { token: string };
-
-    // Connect real hardware WebSocket (/ws/device)
-    const devMsgs: Array<Record<string, unknown>> = [];
-    devWs = new WebSocket(`ws://127.0.0.1:${srv.port}/ws/device`, {
-      headers: { Authorization: `Bearer ${tokRes.token}` },
-    });
-    devWs.on("message", (raw) => {
-      try {
-        devMsgs.push(JSON.parse(raw.toString()));
-      } catch {
-        // ignore
-      }
-    });
-    await new Promise<void>((resolve) => devWs!.once("open", resolve));
-    devWs.send(JSON.stringify({ t: "hello", proto: 1, mac: "24:6F:28:11:22:33", chip: "ESP32", fw: "1.2.0" }));
-    await new Promise((r) => setTimeout(r, 150));
-
-    assert.ok(devMsgs.some((m) => m.t === "config"), "Device must receive initial config packet on hello");
-
-    // RBAC + live control via limited user1
+    // RBAC check: user1 can access Wohnzimmer, denied on Flur; switching in Wohnzimmer updates Flur synchronously via /ws/ui
     const u1 = await loginAs(srv.baseUrl, "user1", "UserPasswort!2026");
     const u1Flur = await fetch(`${srv.baseUrl}/api/groups/${gidFlur}/dashboard`, { headers: { Cookie: u1.cookie } });
     assert.equal(u1Flur.status, 403);
 
     const u1Wohn = (await (await fetch(`${srv.baseUrl}/api/groups/${gidWohn}/dashboard`, { headers: { Cookie: u1.cookie } })).json()) as {
-      bundles: Array<{ id: number; type: string }>;
+      bundles: Array<{ id: number; type: string; state: Record<string, unknown> }>;
     };
     const mcuBundle = u1Wohn.bundles.find((b) => b.type === "switch");
     assert.ok(mcuBundle);
 
-    const u1Ws = new WebSocket(`ws://127.0.0.1:${srv.port}/ws/ui`, {
+    const uiWs = new WebSocket(`ws://127.0.0.1:${srv.port}/ws/ui`, {
       headers: { Cookie: u1.cookie, Origin: srv.baseUrl },
     });
-    await new Promise<void>((resolve) => u1Ws.once("open", resolve));
-    u1Ws.send(JSON.stringify({ type: "set", bundle_id: mcuBundle.id, value: { on: true }, req_id: 1 }));
-    await new Promise((r) => setTimeout(r, 150));
-    u1Ws.close();
+    await new Promise<void>((resolve) => uiWs.once("open", resolve));
+    uiWs.send(JSON.stringify({ type: "set", bundle_id: mcuBundle.id, value: { on: true }, req_id: 1 }));
+    await new Promise((r) => setTimeout(r, 200));
+    uiWs.close();
 
-    assert.ok(
-      devMsgs.some(
-        (m) =>
-          m.t === "set" &&
-          Array.isArray(m.bundle) &&
-          (m.bundle as Array<{ pin: number; v: number }>).some((p) => p.pin === 4 && p.v === 255),
-      ),
-      "Device must receive GPIO 4 = 255",
-    );
-
+    // Verify MCU received GPIO 4 = 255 AND Flur dashboard sees on: true on the exact same bundle!
+    assert.equal(mcuSim.get(esp.id)?.pin_states[4], 255);
     const flurCheck = (await (await fetch(`${srv.baseUrl}/api/groups/${gidFlur}/dashboard`, { headers: { Cookie: admin.cookie } })).json()) as {
       bundles: Array<{ id: number; state: { on?: boolean }; online: boolean }>;
     };
@@ -563,188 +460,399 @@ test("end-to-end production flow: setup, groups WS refresh, Web BLE browser sync
     assert.equal(flurSwitch?.state?.on, true);
     assert.equal(flurSwitch?.online, true);
 
-    // Close device WebSocket -> both groups show offline immediately
-    devWs.close();
-    await new Promise((r) => setTimeout(r, 150));
+    // Fault injection on MCU -> offline across both groups -> reconnect -> online again
+    await mcuSim.injectFault(bridge, esp.id, false, "Simulierter WLAN-Abbruch");
     const flurOffline = (await (await fetch(`${srv.baseUrl}/api/groups/${gidFlur}/dashboard`, { headers: { Cookie: admin.cookie } })).json()) as {
       bundles: Array<{ id: number; online: boolean }>;
     };
     assert.equal(flurOffline.bundles.find((b) => b.id === mcuBundle.id)?.online, false);
+
+    await mcuSim.bindAndConnectSocket(bridge, esp.id);
+    await new Promise((r) => setTimeout(r, 150));
+    const flurOnline = (await (await fetch(`${srv.baseUrl}/api/groups/${gidFlur}/dashboard`, { headers: { Cookie: admin.cookie } })).json()) as {
+      bundles: Array<{ id: number; online: boolean }>;
+    };
+    assert.equal(flurOnline.bundles.find((b) => b.id === mcuBundle.id)?.online, true);
+
+    // 3) Preset save/load persistence
+    const pStore = new PresetStore(presetTmp);
+    const saved = pStore.saveCustom("Mein-Setup", "E2E Test", bleSim.exportState(), mcuSim.exportState());
+    assert.ok(pStore.get(saved.id));
+    await bleSim.importState(bridge, saved.bleDevices);
+    await mcuSim.importState(bridge, saved.mcuDevices);
+    assert.equal(bleSim.list().length, 1);
+    assert.equal(mcuSim.list().length, 2);
   } finally {
-    try {
-      uiWs?.close();
-    } catch {
-      // ignore
-    }
-    try {
-      devWs?.close();
-    } catch {
-      // ignore
-    }
+    for (const m of mcuSim.list()) mcuSim.disconnectSocket(m.id);
+    for (const b of bleSim.list()) bleSim.stopAutoStream(b.address);
+    fs.rmSync(presetTmp, { recursive: true, force: true });
     await srv.stop();
   }
 });
 
-test("Linux curl installer endpoint and bundle archive serve valid SmartHome-only package without device-app or secrets", async () => {
-  const srv = await startEphemeralServer({
-    SMARTHOME_ADMIN_PASSWORD: "",
-  });
+test("UI contains modal error center and unobtrusive top-right warning button instead of inline status-missing banners", () => {
+  const publicDir = path.resolve(process.cwd(), "public");
+  const appJs = fs.readFileSync(path.join(publicDir, "app.js"), "utf8");
+  const css = fs.readFileSync(path.join(publicDir, "style.css"), "utf8");
 
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "sh-bundle-"));
+  assert.equal(appJs.includes("createModalMessageCenter"), true);
+  assert.equal(appJs.includes("routeErrorToActiveSurface"), true);
+  assert.equal(appJs.includes("makeWarnBangBtn"), true);
+  assert.equal(appJs.includes("openWarningPopover"), true);
+  assert.equal(appJs.includes("modal-tech-details"), true);
+  assert.equal(appJs.includes("assumed-box"), false, "Inline .assumed-box warning must be replaced by top-right '!' popover");
+
+  assert.equal(css.includes(".warn-bang-btn"), true);
+  assert.equal(css.includes(".warn-popover-box"), true);
+  assert.equal(css.includes(".modal-msg-center"), true);
+  assert.equal(css.includes(".dt-status-pill"), true);
+});
+
+test("Govee H617A/H167 plugin matching and persisted devices initialize as unknown across restarts", () => {
+  assert.equal(matchPlugin({ address: "A4:C1:38:00:11:22", name: "Govee_H167_Test", rssi: -60 }).id, "govee_h617a");
+  assert.equal(matchPlugin({ address: "A4:C1:38:00:11:23", name: "ihomectrl_LED", rssi: -60 }).id, "govee_h617a");
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "sh-restart-"));
   try {
-    // Removed device-app routes must stay unavailable
-    const removedRes = await fetch(`${srv.baseUrl}/api/device-app/state`);
-    assert.equal(removedRes.status, 404);
-
-    const syntax = spawnSync("bash", ["-n", path.resolve(process.cwd(), "install.sh")], { encoding: "utf8" });
-    assert.equal(syntax.status, 0, `install.sh bash syntax check failed: ${syntax.stderr}`);
-
-    const shRes = await fetch(`${srv.baseUrl}/install.sh`, {
-      headers: { "X-Forwarded-Proto": "https", "X-Forwarded-Host": "smarthome.example.org" },
+    const s1 = new InMemoryStore({ SMARTHOME_DATA_DIR: tmpDir, SMARTHOME_ADMIN_PASSWORD: "RestartPass!2026" });
+    const dev = s1.createDevice({
+      name: "ESP-Restart",
+      kind: "microcontroller",
+      device_type: "microcontroller",
+      manufacturer: "Espressif",
+      model: "ESP32 DevKit",
+      board_id: "esp32-devkit-30",
+      variant: "a",
+      group_id: 1,
+      secondary_group_id: null,
+      connection_type: "websocket",
+      address: "192.168.1.40",
+      address_type: "ip",
+      capabilities: ["switch"],
+      supported_protocols: ["websocket", "usb", "serial", "wifi"],
+      connection: { host: "192.168.1.40", port: 81 },
+      pins: [],
+      online: true,
+      status: "online",
+      connectivity_status: "online",
+      missed_heartbeats: 0,
     });
-    assert.equal(shRes.status, 200);
-    assert.match(shRes.headers.get("content-type") || "", /shellscript/);
-    const shBody = await shRes.text();
-    assert.match(shBody, /DEFAULT_BUNDLE_URL="https:\/\/smarthome\.example\.org\/api\/install\/bundle\.tar\.gz"/);
-    assert.equal(shBody.includes("device-app"), false, "install.sh must not reference device-app");
+    s1.save();
 
-    // Unsafe Host headers must be rejected and replaced with empty string
-    const badHostRes = await fetch(`${srv.baseUrl}/install.sh`, {
-      headers: { "X-Forwarded-Host": 'evil.org"; rm -rf /' },
-    });
-    assert.equal(badHostRes.status, 200);
-    const badHostBody = await badHostRes.text();
-    assert.match(badHostBody, /DEFAULT_BUNDLE_URL=""/);
-
-    const bundleRes = await fetch(`${srv.baseUrl}/api/install/bundle.tar.gz`);
-    assert.equal(bundleRes.status, 200);
-    assert.match(bundleRes.headers.get("content-type") || "", /gzip/);
-    const tarBuf = Buffer.from(await bundleRes.arrayBuffer());
-    const tarFile = path.join(tmpDir, "bundle.tar.gz");
-    fs.writeFileSync(tarFile, tarBuf);
-
-    const listProc = spawnSync("tar", ["-tzf", tarFile], { encoding: "utf8" });
-    assert.equal(listProc.status, 0, listProc.stderr);
-    const files = listProc.stdout.split("\n").map((s) => s.trim()).filter(Boolean);
-    assert.ok(files.includes("package.json"));
-    assert.ok(files.includes("server/index.ts"));
-    assert.ok(files.includes("public/index.html"));
-    assert.ok(files.includes("install.sh"));
-    assert.equal(
-      files.some((f) => f.startsWith("device-app/") || f.includes("virtual-hub") || f === ".env" || f.startsWith("node_modules/") || f.startsWith("data/")),
-      false,
-      "bundle.tar.gz must exclude device-app, virtual-hub, secrets, node_modules, and data",
-    );
-
-    // Execute install.sh against ephemeral bundle URL with a stubbed npm binary to verify end-to-end file extraction & copy
-    const fakeBinDir = path.join(tmpDir, "bin");
-    const installDir = path.join(tmpDir, "opt-smarthome");
-    const dataDir = path.join(tmpDir, "var-smarthome");
-    const envFile = path.join(tmpDir, "etc-smarthome", "smarthome.env");
-    fs.mkdirSync(fakeBinDir, { recursive: true });
-    fs.writeFileSync(
-      path.join(fakeBinDir, "npm"),
-      "#!/usr/bin/env bash\nset -e\necho \"stub-npm $*\" >> \"$STUB_NPM_LOG\"\nexit 0\n",
-      { mode: 0o755 },
-    );
-    const npmLog = path.join(tmpDir, "npm.log");
-    const runInstall = spawnSync(
-      "bash",
-      [
-        path.resolve(process.cwd(), "install.sh"),
-        "--bundle-url",
-        `${srv.baseUrl}/api/install/bundle.tar.gz`,
-        "--dir",
-        installDir,
-        "--data-dir",
-        dataDir,
-        "--port",
-        "3099",
-        "--no-service",
-      ],
-      {
-        encoding: "utf8",
-        env: {
-          ...process.env,
-          PATH: `${fakeBinDir}:${process.env.PATH || ""}`,
-          SMARTHOME_ENV_FILE: envFile,
-          STUB_NPM_LOG: npmLog,
-        },
-      },
-    );
-    assert.equal(runInstall.status, 0, `install.sh failed:\n${runInstall.stdout}\n${runInstall.stderr}`);
-    assert.equal(fs.existsSync(path.join(installDir, "package.json")), true);
-    assert.equal(fs.existsSync(path.join(installDir, "server", "index.ts")), true);
-    assert.equal(fs.existsSync(path.join(installDir, "device-app")), false, "device-app must not be installed");
-    assert.equal(fs.existsSync(envFile), true);
-    const envTxt = fs.readFileSync(envFile, "utf8");
-    assert.match(envTxt, /PORT=3099/);
-    assert.equal(envTxt.includes("SMARTHOME_INSTANCE"), false);
-    const npmCalls = fs.readFileSync(npmLog, "utf8");
-    assert.match(npmCalls, /install --omit=dev/);
-    assert.match(npmCalls, /run build/);
+    const s2 = new InMemoryStore({ SMARTHOME_DATA_DIR: tmpDir, SMARTHOME_ADMIN_PASSWORD: "RestartPass!2026" });
+    const loaded = s2.devices.get(dev.id);
+    assert.ok(loaded);
+    assert.equal(loaded.online, false);
+    assert.equal(loaded.status, "unknown");
+    assert.equal(loaded.connectivity_status, "unknown");
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
-    await srv.stop();
   }
 });
 
-test("HTTPS listener serves UI/API alongside HTTP and microcontroller WLAN/server discovery responds cleanly", async () => {
-  const httpsPort = 43000 + Math.floor(Math.random() * 10000);
+test("duplicate prevention, Govee persistent control with drop_after_write, ack/timeout/idempotency, health recovery, and warning acks", async () => {
+  const testKey = "test-comms-suite-key";
   const srv = await startEphemeralServer({
-    SMARTHOME_ADMIN_PASSWORD: "",
-    SMARTHOME_HTTPS_PORT: String(httpsPort),
+    SMARTHOME_INSTANCE: "test",
+    SMARTHOME_TEST_API_KEY: testKey,
+    SMARTHOME_ADMIN_PASSWORD: "TestAdminPass!2026",
   });
+  const bleSim = new BleSimulatorManager();
+  const mcuSim = new McuSimulatorManager();
 
   try {
-    // Wait briefly in case openssl cert generation finishes right after HTTP listen
-    let cfg: { setupRequired: boolean; httpsEnabled?: boolean; httpsPort?: number | null } = { setupRequired: false };
-    for (let i = 0; i < 15; i++) {
-      cfg = (await (await fetch(`${srv.baseUrl}/api/auth/config`)).json()) as typeof cfg;
-      if (cfg.httpsEnabled) break;
-      await new Promise((r) => setTimeout(r, 100));
-    }
-    assert.equal(cfg.httpsEnabled, true);
-    assert.equal(cfg.httpsPort, httpsPort);
+    const bridge = new TestBridgeClient(srv.baseUrl, testKey);
+    await bridge.verifyTestTarget();
 
-    const httpsBody = await new Promise<{ status: number; body: string }>((resolve, reject) => {
-      const req = https.get(
-        `https://127.0.0.1:${httpsPort}/api/auth/config`,
-        { rejectUnauthorized: false },
-        (res) => {
-          let data = "";
-          res.setEncoding("utf8");
-          res.on("data", (chunk) => {
-            data += chunk;
-          });
-          res.on("end", () => resolve({ status: res.statusCode || 0, body: data }));
-        },
-      );
-      req.on("error", reject);
+    const admin = await loginAs(srv.baseUrl, "admin", "TestAdminPass!2026");
+    const hdrs = { Cookie: admin.cookie, "X-CSRF-Token": admin.csrf, "Content-Type": "application/json" };
+
+    // Configure short deterministic timeouts and thresholds for tests
+    const settingsRes = await fetch(`${srv.baseUrl}/api/admin/settings`, {
+      method: "PUT",
+      headers: hdrs,
+      body: JSON.stringify({
+        health_check_interval_ms: 2500,
+        heartbeat_timeout_ms: 800,
+        unstable_threshold: 1,
+        offline_threshold: 2,
+        command_timeout_ms: 350,
+        command_max_retries: 2,
+      }),
     });
-    assert.equal(httpsBody.status, 200);
-    const httpsCfg = JSON.parse(httpsBody.body) as { httpsEnabled?: boolean; httpsPort?: number | null };
-    assert.equal(httpsCfg.httpsEnabled, true);
-    assert.equal(httpsCfg.httpsPort, httpsPort);
+    assert.equal(settingsRes.status, 200);
 
-    const setupRes = await fetch(`${srv.baseUrl}/api/setup`, {
+    // 1) Duplicate Prevention (BLE + MCU)
+    const govee = bleSim.createFromInput({
+      template_id: "govee_h617a",
+      name: "Govee_H617A_Wohn",
+      address: "A4:C1:38:99:00:11",
+      drop_after_write: true,
+    });
+    await bleSim.syncToBridge(bridge, govee.address);
+
+    const addGovee1 = await fetch(`${srv.baseUrl}/api/devices/ble`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name: "admin", password: "SicheresHausPasswort!2026" }),
+      headers: hdrs,
+      body: JSON.stringify({
+        name: "Govee H617A Wohnzimmer",
+        address: govee.address,
+        plugin_id: "govee_h617a",
+        group_id: 1,
+      }),
     });
-    assert.equal(setupRes.status, 201);
-    const admin = await loginAs(srv.baseUrl, "admin", "SicheresHausPasswort!2026");
+    assert.equal(addGovee1.status, 201);
+    const createdGovee = (await addGovee1.json()) as { device: { id: number; status: string }; bundle_id: number };
 
-    const mcuDisc = await fetch(`${srv.baseUrl}/api/discovery/microcontrollers`, {
-      headers: { Cookie: admin.cookie },
+    // Attempt to add duplicate BLE with lowercase dash notation
+    const addGoveeDup = await fetch(`${srv.baseUrl}/api/devices/ble`, {
+      method: "POST",
+      headers: hdrs,
+      body: JSON.stringify({
+        name: "Govee Duplikat",
+        address: "a4-c1-38-99-00-11",
+        plugin_id: "govee_h617a",
+        group_id: 1,
+      }),
     });
-    assert.equal(mcuDisc.status, 200);
-    const mcuJson = (await mcuDisc.json()) as { available: boolean; items: unknown[] };
-    assert.equal(typeof mcuJson.available, "boolean");
-    assert.equal(Array.isArray(mcuJson.items), true);
+    assert.equal(addGoveeDup.status, 409);
+    const dupBleJson = (await addGoveeDup.json()) as { code: string; error_details: { code: string }; existing_device: { id: number } };
+    assert.equal(dupBleJson.code, "DUPLICATE_DEVICE");
+    assert.equal(dupBleJson.existing_device.id, createdGovee.device.id);
+
+    // MCU Duplicate prevention
+    const mcu1 = mcuSim.create({
+      board_id: "esp32-devkit-30",
+      connection_type: "websocket",
+      name: "ESP-Comms",
+      address: "192.168.178.120",
+      mac: "AA:11:BB:22:CC:33",
+    });
+    await mcuSim.syncToBridge(bridge, mcu1.id);
+
+    const addMcu1 = await fetch(`${srv.baseUrl}/api/devices/microcontroller`, {
+      method: "POST",
+      headers: hdrs,
+      body: JSON.stringify({
+        name: "ESP-Comms",
+        board_id: "esp32-devkit-30",
+        connection_type: "websocket",
+        address: mcu1.address,
+        mac: mcu1.mac,
+        group_id: 1,
+      }),
+    });
+    assert.equal(addMcu1.status, 201);
+    const createdMcu = (await addMcu1.json()) as { device: { id: number; status: string }; token: string };
+    // Initially added passive WS MCU without active socket must be unknown (not falsely online)
+    assert.equal(createdMcu.device.status, "unknown");
+
+    const addMcuDup = await fetch(`${srv.baseUrl}/api/devices/microcontroller`, {
+      method: "POST",
+      headers: hdrs,
+      body: JSON.stringify({
+        name: "ESP-Comms-Clone",
+        board_id: "esp32-devkit-30",
+        connection_type: "websocket",
+        address: "192.168.178.200",
+        mac: "aa-11-bb-22-cc-33",
+        group_id: 1,
+      }),
+    });
+    assert.equal(addMcuDup.status, 409);
+    const dupMcuJson = (await addMcuDup.json()) as { code: string };
+    assert.equal(dupMcuJson.code, "DUPLICATE_DEVICE");
+
+    // 2) Govee H617A Repeated Controllability Sequence (Add -> Connect -> ON -> Verify -> OFF -> Verify -> ON -> Change Color -> OFF)
+    const connGoveeRes = await fetch(`${srv.baseUrl}/api/admin/devices/${createdGovee.device.id}/connect`, {
+      method: "POST",
+      headers: hdrs,
+    });
+    assert.equal(connGoveeRes.status, 200);
+
+    const ctrl = async (value: Record<string, unknown>) => {
+      const res = await fetch(`${srv.baseUrl}/api/bundles/${createdGovee.bundle_id}/control`, {
+        method: "POST",
+        headers: hdrs,
+        body: JSON.stringify({ value }),
+      });
+      return { status: res.status, data: (await res.json()) as { ok: boolean; result: { stage: string; feedback_confirmed: boolean }; bundle: { state: Record<string, unknown> } } };
+    };
+
+    const stepOn1 = await ctrl({ on: true, brightness: 80, color: "#00ff88" });
+    assert.equal(stepOn1.status, 200);
+    assert.equal(stepOn1.data.ok, true);
+    assert.equal(stepOn1.data.result.stage, "executed");
+    assert.equal(stepOn1.data.result.feedback_confirmed, true);
+    assert.equal(stepOn1.data.bundle.state.on, true);
+
+    // Even with drop_after_write=true on bridge, turning OFF must transparently reconnect and write 33 01 00!
+    const stepOff1 = await ctrl({ on: false });
+    assert.equal(stepOff1.status, 200);
+    assert.equal(stepOff1.data.ok, true);
+    assert.equal(stepOff1.data.result.stage, "executed");
+    assert.equal(stepOff1.data.bundle.state.on, false);
+
+    // Re-turn ON, change color & brightness, then OFF again
+    const stepOn2 = await ctrl({ on: true, brightness: 50, color: "#ff3300" });
+    assert.equal(stepOn2.status, 200);
+    assert.equal(stepOn2.data.bundle.state.on, true);
+    assert.equal(stepOn2.data.bundle.state.color, "#ff3300");
+
+    const stepColor = await ctrl({ on: true, brightness: 100, color: "#2244ff" });
+    assert.equal(stepColor.status, 200);
+    assert.equal(stepColor.data.bundle.state.color, "#2244ff");
+
+    const stepOff2 = await ctrl({ on: false });
+    assert.equal(stepOff2.status, 200);
+    assert.equal(stepOff2.data.bundle.state.on, false);
+
+    const writeLog = (await (await fetch(`${srv.baseUrl}/api/test-bridge/ble/writes`, { headers: { "X-Test-Api-Key": testKey } })).json()) as Array<{ hex: string }>;
+    assert.ok(writeLog.some((w) => w.hex.startsWith("33 01 01")), "Power-ON Govee packet must be recorded");
+    assert.ok(writeLog.some((w) => w.hex.startsWith("33 01 00")), "Power-OFF Govee packet must be recorded");
+
+    // 3) Health Check Status Transitions (online -> unstable -> offline -> recovered online)
+    bleSim.update(govee.address, { fault_mode: "timeout" });
+    await bleSim.syncToBridge(bridge, govee.address);
+
+    // Trigger explicit health check endpoint -> offline on timeout fault
+    const hcTimeout = (await (
+      await fetch(`${srv.baseUrl}/api/admin/devices/${createdGovee.device.id}/health-check`, { method: "POST", headers: hdrs })
+    ).json()) as { ok: boolean; result: { reachable: boolean; connectivity_status: string }; device: { status: string } };
+    assert.equal(hcTimeout.ok, false);
+    assert.equal(hcTimeout.result.reachable, false);
+    assert.equal(hcTimeout.result.connectivity_status, "offline");
+
+    // Recover Govee back to healthy
+    bleSim.update(govee.address, { fault_mode: "none" });
+    await bleSim.syncToBridge(bridge, govee.address);
+    const hcRecover = (await (
+      await fetch(`${srv.baseUrl}/api/admin/devices/${createdGovee.device.id}/health-check`, { method: "POST", headers: hdrs })
+    ).json()) as { ok: boolean; result: { reachable: boolean; connectivity_status: string; reconnected?: boolean }; device: { online: boolean } };
+    assert.equal(hcRecover.ok, true);
+    assert.equal(hcRecover.result.reachable, true);
+    assert.equal(hcRecover.result.connectivity_status, "online");
+    assert.equal(hcRecover.device.online, true);
+
+    // Ensure duplicate attempts did NOT add extra devices
+    const allDevsRes = (await (
+      await fetch(`${srv.baseUrl}/api/admin/devices`, { headers: { Cookie: admin.cookie } })
+    ).json()) as Array<{ id: number }>;
+    assert.equal(allDevsRes.length, 2);
+
+    // Verify logs captured for device
+    const logsRes = (await (
+      await fetch(`${srv.baseUrl}/api/admin/devices/${createdGovee.device.id}/logs`, { headers: { Cookie: admin.cookie } })
+    ).json()) as { logs: Array<{ protocol: string; level: string }> };
+    assert.ok(logsRes.logs.length > 0);
+
+    // 4) MCU Command ACK, Delayed ACK, Drop ACK (Timeout + Retry Deduplication), Fail Exec, and Warning System
+    await fetch(`${srv.baseUrl}/api/devices/${createdMcu.device.id}/pins`, {
+      method: "PUT",
+      headers: hdrs,
+      body: JSON.stringify({ pins: [{ gpio: 4, function: "digital_out", label: "Relais" }] }),
+    });
+    const mcuBundleRes = await fetch(`${srv.baseUrl}/api/admin/bundles`, {
+      method: "POST",
+      headers: hdrs,
+      body: JSON.stringify({
+        device_id: createdMcu.device.id,
+        name: "Test-Relais",
+        type: "switch",
+        pins: [4],
+        group_id: 1,
+        options: {},
+      }),
+    });
+    const mcuBundle = (await mcuBundleRes.json()) as { id: number };
+    await mcuSim.bindAndConnectSocket(bridge, mcu1.id, createdMcu.device.id, createdMcu.token);
+
+    // Delayed ACK (< 350ms timeout): succeeds honestly
+    mcuSim.setFaultMode(mcu1.id, "delay_ack");
+    const delayCtrl = await fetch(`${srv.baseUrl}/api/bundles/${mcuBundle.id}/control`, {
+      method: "POST",
+      headers: hdrs,
+      body: JSON.stringify({ value: { on: true } }),
+    });
+    assert.equal(delayCtrl.status, 200);
+    const delayJson = (await delayCtrl.json()) as { ok: boolean; result: { stage: string } };
+    assert.equal(delayJson.ok, true);
+    assert.equal(delayJson.result.stage, "executed");
+    const countAfterDelay = mcuSim.get(mcu1.id)?.processed_commands_count || 0;
+
+    // fail_exec: MCU explicitly rejects -> fails immediately without flipping bundle state to false
+    mcuSim.setFaultMode(mcu1.id, "fail_exec");
+    const failCtrl = await fetch(`${srv.baseUrl}/api/bundles/${mcuBundle.id}/control`, {
+      method: "POST",
+      headers: hdrs,
+      body: JSON.stringify({ value: { on: false } }),
+    });
+    assert.equal(failCtrl.status, 502);
+    const failJson = (await failCtrl.json()) as { ok: boolean; result: { stage: string }; bundle: { state: { on: boolean } }; error_details: { code: string } };
+    assert.equal(failJson.ok, false);
+    assert.equal(failJson.result.stage, "failed");
+    assert.equal(failJson.error_details.code, "SIM_HW_FAIL");
+    assert.equal(failJson.bundle.state.on, true, "State must NOT flip on failed command");
+
+    // drop_ack: Retries happen with same cmd_id -> MCU deduplicates -> server reports no_response & activates '!' warning!
+    mcuSim.setFaultMode(mcu1.id, "drop_ack");
+    const dropCtrl = await fetch(`${srv.baseUrl}/api/bundles/${mcuBundle.id}/control`, {
+      method: "POST",
+      headers: hdrs,
+      body: JSON.stringify({ value: { on: false } }),
+    });
+    assert.equal(dropCtrl.status, 504);
+    const dropJson = (await dropCtrl.json()) as {
+      ok: boolean;
+      result: { stage: string; attempts: number };
+      error_details: { code: string };
+    };
+    assert.equal(dropJson.ok, false);
+    assert.equal(dropJson.result.stage, "no_response");
+    assert.equal(dropJson.result.attempts, 3);
+    assert.equal(dropJson.error_details.code, "ACK_TIMEOUT");
+    // Must only increment processed_commands_count by 1 despite 3 retry attempts (idempotency via cmd_id)
+    assert.equal(mcuSim.get(mcu1.id)?.processed_commands_count, countAfterDelay + 1);
+
+    // Check warning state & ack workflow
+    const devWarnRes = (await (
+      await fetch(`${srv.baseUrl}/api/admin/devices/${createdMcu.device.id}`, { headers: { Cookie: admin.cookie } })
+    ).json()) as { device: { no_status_feedback: boolean; warning_active: boolean; warning_acknowledged: boolean } };
+    assert.equal(devWarnRes.device.no_status_feedback, true);
+    assert.equal(devWarnRes.device.warning_active, true);
+    assert.equal(devWarnRes.device.warning_acknowledged, false);
+
+    // Acknowledge warning -> warning_acknowledged becomes true while monitoring & no_status_feedback stay true
+    const ackWarnRes = (await (
+      await fetch(`${srv.baseUrl}/api/devices/${createdMcu.device.id}/warning/ack`, { method: "POST", headers: hdrs, body: JSON.stringify({}) })
+    ).json()) as { device: { warning_active: boolean; warning_acknowledged: boolean; no_status_feedback: boolean } };
+    assert.equal(ackWarnRes.device.warning_active, true);
+    assert.equal(ackWarnRes.device.warning_acknowledged, true);
+    assert.equal(ackWarnRes.device.no_status_feedback, true);
+
+    // Unacknowledge warning -> warning_acknowledged returns to false
+    const unackWarnRes = (await (
+      await fetch(`${srv.baseUrl}/api/devices/${createdMcu.device.id}/warning/unack`, { method: "POST", headers: hdrs })
+    ).json()) as { device: { warning_acknowledged: boolean } };
+    assert.equal(unackWarnRes.device.warning_acknowledged, false);
+
+    // 5) Structured error details when probing unreachable microcontroller
+    const badProbe = (await (
+      await fetch(`${srv.baseUrl}/api/discovery/microcontrollers/probe`, {
+        method: "POST",
+        headers: hdrs,
+        body: JSON.stringify({ connection_type: "websocket", host: "127.0.0.1", port: 59998 }),
+      })
+    ).json()) as { reachable: boolean; error_details: { cause: string; code: string; protocol: string; timestamp: string } };
+    assert.equal(badProbe.reachable, false);
+    assert.ok(badProbe.error_details.cause);
+    assert.ok(badProbe.error_details.code);
+    assert.equal(badProbe.error_details.protocol, "websocket");
+    assert.ok(badProbe.error_details.timestamp);
   } finally {
+    for (const m of mcuSim.list()) mcuSim.disconnectSocket(m.id);
+    for (const b of bleSim.list()) bleSim.stopAutoStream(b.address);
     await srv.stop();
   }
 });
-
 

@@ -1,0 +1,1096 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import { WebSocket } from "ws";
+import {
+  ensureBleConnection,
+  probeTcpEndpoint,
+  readBleCharacteristic,
+  scanRealBluetooth,
+  testBridge,
+  writeBleCharacteristic,
+} from "./adapters.js";
+import { BLE_PLUGINS } from "./ble.js";
+import { clean, CONTROL, toPins } from "./bundles.js";
+import {
+  CommandStage,
+  ConnectivityStatus,
+  defaultPortForProtocol,
+  TechnicalErrorDetails,
+} from "./devices.js";
+import { bus } from "./flasher.js";
+import { Bundle, Device, Store } from "./store.js";
+
+export interface CommandExecutionResult {
+  ok: boolean;
+  command_id: string;
+  stage: CommandStage;
+  bundle_id: number;
+  device_id: number;
+  attempts: number;
+  assumed: boolean;
+  feedback_confirmed: boolean;
+  message: string;
+  error_details?: TechnicalErrorDetails;
+}
+
+export interface HealthCheckResult {
+  device_id: number;
+  reachable: boolean;
+  status: Device["status"];
+  connectivity_status: ConnectivityStatus;
+  rtt_ms?: number;
+  reconnected?: boolean;
+  error_details?: TechnicalErrorDetails;
+}
+
+interface PendingAckWaiter {
+  command_id: string;
+  device_id: number;
+  bundle_id: number;
+  received: boolean;
+  onStage?: (stage: CommandStage) => void;
+  resolve: (res: { ok: boolean; stage: CommandStage; error?: string; code?: string }) => void;
+  timer: NodeJS.Timeout;
+}
+
+export interface CommsLogEntry {
+  at: string;
+  device_id: number;
+  command_id?: string;
+  level: "info" | "warn" | "error" | "ok";
+  protocol: string;
+  message: string;
+  details?: TechnicalErrorDetails;
+}
+
+export interface CommsCallbacks {
+  publishBundle: (bundleId: number) => void;
+  refreshUi: (uid?: number) => void;
+  emitCommandStatus: (payload: {
+    command_id: string;
+    bundle_id: number;
+    device_id: number;
+    stage: CommandStage;
+    req_id?: string | number | null;
+    attempts?: number;
+    assumed?: boolean;
+    message?: string;
+    error_details?: TechnicalErrorDetails;
+  }) => void;
+}
+
+export class DeviceCommsManager {
+  private pendingAcks = new Map<string, PendingAckWaiter>();
+  private processedClientKeys = new Map<string, { at: number; result: CommandExecutionResult }>();
+  private lastPongAt = new Map<number, number>();
+  private checkingDevices = new Set<number>();
+  private healthTimer: NodeJS.Timeout | null = null;
+  public logs: CommsLogEntry[] = [];
+
+  constructor(
+    private readonly store: Store,
+    private readonly deviceSockets: Map<number, WebSocket>,
+    private readonly isTestInstance: boolean,
+    private readonly callbacks: CommsCallbacks,
+  ) {}
+
+  private logEvent(entry: Omit<CommsLogEntry, "at">) {
+    this.logs.unshift({ at: new Date().toISOString(), ...entry });
+    if (this.logs.length > 300) this.logs.pop();
+  }
+
+  public startHealthMonitor() {
+    this.stopHealthMonitor();
+    const tick = () => {
+      const cfg = this.store.getHealthSettings();
+      if (this.store.devices.size > 0) {
+        void this.runHealthCheckSweep();
+      }
+      this.healthTimer = setTimeout(tick, cfg.health_check_interval_ms);
+      this.healthTimer.unref?.();
+    };
+    const cfg = this.store.getHealthSettings();
+    this.healthTimer = setTimeout(tick, cfg.health_check_interval_ms);
+    this.healthTimer.unref?.();
+  }
+
+  public stopHealthMonitor() {
+    if (this.healthTimer) {
+      clearTimeout(this.healthTimer);
+      this.healthTimer = null;
+    }
+    for (const waiter of this.pendingAcks.values()) {
+      clearTimeout(waiter.timer);
+    }
+    this.pendingAcks.clear();
+  }
+
+  public recordDeviceHeartbeat(deviceId: number) {
+    this.lastPongAt.set(deviceId, Date.now());
+    const dev = this.store.devices.get(deviceId);
+    if (!dev) return;
+    const wasOfflineOrUnstable = !dev.online || dev.status !== "online";
+    dev.missed_heartbeats = 0;
+    dev.last_seen = new Date().toISOString();
+    dev.last_health_check_at = dev.last_seen;
+    dev.online = true;
+    dev.status = "online";
+    dev.connectivity_status = "online";
+    dev.offline_since = undefined;
+    dev.error_message = undefined;
+    dev.last_error_details = null;
+    if (wasOfflineOrUnstable) {
+      this.store.save();
+      bus.publish("device.online", { id: dev.id });
+      this.publishDeviceBundles(dev.id);
+    }
+  }
+
+  public handleDeviceAck(deviceId: number, msg: { cmd_id?: unknown; stage?: unknown; error?: unknown; code?: unknown }) {
+    const cmdId = String(msg.cmd_id || "").trim();
+    if (!cmdId) return;
+    this.recordDeviceHeartbeat(deviceId);
+
+    const waiter = this.pendingAcks.get(cmdId);
+    if (!waiter || waiter.device_id !== deviceId) return;
+
+    const rawStage = String(msg.stage || "executed");
+    if (rawStage === "received") {
+      waiter.received = true;
+      waiter.onStage?.("received");
+      return;
+    }
+
+    clearTimeout(waiter.timer);
+    this.pendingAcks.delete(cmdId);
+
+    if (rawStage === "failed" || rawStage === "error") {
+      waiter.resolve({
+        ok: false,
+        stage: "failed",
+        error: msg.error ? String(msg.error) : "Gerät hat Befehlsausführung abgelehnt.",
+        code: msg.code ? String(msg.code) : "DEVICE_EXEC_ERROR",
+      });
+      return;
+    }
+
+    waiter.resolve({ ok: true, stage: "executed" });
+  }
+
+  public handleDeviceDisconnect(deviceId: number, reason = "Verbindung während Befehlsausführung getrennt.") {
+    for (const [cmdId, waiter] of Array.from(this.pendingAcks.entries())) {
+      if (waiter.device_id === deviceId) {
+        clearTimeout(waiter.timer);
+        this.pendingAcks.delete(cmdId);
+        waiter.resolve({
+          ok: false,
+          stage: "failed",
+          error: reason,
+          code: "WS_DISCONNECTED",
+        });
+      }
+    }
+  }
+
+  private publishDeviceBundles(deviceId: number) {
+    for (const b of this.store.bundles.values()) {
+      if (b.device_id === deviceId) {
+        this.callbacks.publishBundle(b.id);
+      }
+    }
+  }
+
+  private applyHealthMiss(
+    dev: Device,
+    errorDetails: TechnicalErrorDetails,
+    explicitDisconnect = false,
+  ): HealthCheckResult {
+    const cfg = this.store.getHealthSettings();
+    const prevOnline = dev.online;
+    const prevStatus = dev.status;
+    dev.missed_heartbeats = (dev.missed_heartbeats || 0) + 1;
+    dev.last_health_check_at = new Date().toISOString();
+    dev.error_message = errorDetails.cause;
+    dev.last_error_details = errorDetails;
+
+    if (explicitDisconnect || dev.missed_heartbeats >= cfg.offline_threshold) {
+      dev.online = false;
+      dev.status = errorDetails.code === "DISCONNECTED" || errorDetails.code === "TIMEOUT" ? "error" : "offline";
+      dev.connectivity_status = "offline";
+      dev.offline_since = dev.offline_since || new Date().toISOString();
+
+      const sock = this.deviceSockets.get(dev.id);
+      if (sock) {
+        try {
+          sock.close(4000);
+        } catch {
+          // ignore
+        }
+        this.deviceSockets.delete(dev.id);
+      }
+
+      if (prevOnline || prevStatus !== dev.status) {
+        this.store.save();
+        bus.publish("device.offline", { id: dev.id, reason: errorDetails.cause });
+        this.publishDeviceBundles(dev.id);
+      }
+    } else if (dev.missed_heartbeats >= cfg.unstable_threshold) {
+      dev.status = "unstable";
+      dev.connectivity_status = "unstable";
+      if (prevStatus !== "unstable") {
+        this.store.save();
+        this.publishDeviceBundles(dev.id);
+      }
+    }
+
+    this.logEvent({
+      device_id: dev.id,
+      level: dev.online ? "warn" : "error",
+      protocol: dev.connection_type,
+      message: errorDetails.cause,
+      details: errorDetails,
+    });
+
+    return {
+      device_id: dev.id,
+      reachable: false,
+      status: dev.status,
+      connectivity_status: dev.connectivity_status || "offline",
+      error_details: errorDetails,
+    };
+  }
+
+  private applyHealthSuccess(dev: Device, rttMs?: number, reconnected = false): HealthCheckResult {
+    const prevOnline = dev.online;
+    const prevStatus = dev.status;
+    dev.missed_heartbeats = 0;
+    dev.last_seen = new Date().toISOString();
+    dev.last_health_check_at = dev.last_seen;
+    dev.online = true;
+    dev.status = "online";
+    dev.connectivity_status = "online";
+    dev.offline_since = undefined;
+    dev.error_message = undefined;
+    dev.last_error_details = null;
+
+    if (!prevOnline || prevStatus !== "online") {
+      this.store.save();
+      bus.publish("device.online", { id: dev.id, reconnected });
+      this.publishDeviceBundles(dev.id);
+    }
+
+    return {
+      device_id: dev.id,
+      reachable: true,
+      status: "online",
+      connectivity_status: "online",
+      rtt_ms: rttMs,
+      reconnected,
+    };
+  }
+
+  public async runHealthCheckSweep(): Promise<void> {
+    const devs = Array.from(this.store.devices.values());
+    for (const dev of devs) {
+      if (this.checkingDevices.has(dev.id)) continue;
+      // Skip passive "unknown" devices that have never connected via inbound WebSocket unless they have an active host/port or are BLE/serial
+      if (
+        dev.status === "unknown" &&
+        dev.kind === "microcontroller" &&
+        (dev.connection_type === "websocket" || dev.connection_type === "wifi") &&
+        !dev.connection?.host &&
+        !this.deviceSockets.has(dev.id)
+      ) {
+        continue;
+      }
+      await this.checkDeviceConnection(dev, { isBackgroundSweep: true });
+    }
+  }
+
+  public async checkDeviceConnection(
+    dev: Device,
+    opts: { isBackgroundSweep?: boolean } = {},
+  ): Promise<HealthCheckResult> {
+    if (this.checkingDevices.has(dev.id)) {
+      return {
+        device_id: dev.id,
+        reachable: dev.online,
+        status: dev.status,
+        connectivity_status: dev.connectivity_status || "checking",
+      };
+    }
+    this.checkingDevices.add(dev.id);
+    const cfg = this.store.getHealthSettings();
+
+    const prevStatus = dev.status;
+    if (!opts.isBackgroundSweep) {
+      dev.status = "checking";
+      dev.connectivity_status = "checking";
+    }
+
+    try {
+      // 1) BLE devices
+      if (dev.kind === "ble") {
+        const started = Date.now();
+        if (this.isTestInstance) {
+          const periph =
+            testBridge.blePeripherals.get(dev.address.toUpperCase()) || testBridge.blePeripherals.get(dev.address);
+          if (!periph) {
+            return this.applyHealthMiss(
+              dev,
+              {
+                cause: "BLE-Gerät im Test-Bridge-Scanner nicht erreichbar.",
+                code: "NOT_FOUND",
+                timestamp: new Date().toISOString(),
+                protocol: "ble",
+                device_id: dev.id,
+                address: dev.address,
+              },
+              true,
+            );
+          }
+          if (periph.fault_mode === "disconnect") {
+            periph.connected = false;
+            return this.applyHealthMiss(
+              dev,
+              {
+                cause: "BLE-Verbindung vom Gerät abgelehnt oder getrennt.",
+                code: "DISCONNECTED",
+                timestamp: new Date().toISOString(),
+                protocol: "ble",
+                device_id: dev.id,
+                address: dev.address,
+              },
+              true,
+            );
+          }
+          if (periph.fault_mode === "timeout") {
+            return this.applyHealthMiss(
+              dev,
+              {
+                cause: "BLE-Verbindungs-Timeout.",
+                code: "TIMEOUT",
+                timestamp: new Date().toISOString(),
+                protocol: "ble",
+                timeout_ms: cfg.heartbeat_timeout_ms,
+                device_id: dev.id,
+                address: dev.address,
+              },
+              !opts.isBackgroundSweep,
+            );
+          }
+          const wasConnected = Boolean(periph.connected);
+          periph.connected = true;
+          if (dev.ble) {
+            dev.ble.rssi = periph.rssi;
+            if (periph.services?.length) dev.ble.services = periph.services;
+          }
+          return this.applyHealthSuccess(dev, Date.now() - started, !wasConnected);
+        }
+
+        const bt = scanRealBluetooth(this.store.bleConfig.adapter);
+        if (!bt.available) {
+          return this.applyHealthMiss(
+            dev,
+            {
+              cause: bt.reason || "Kein Bluetooth-Adapter verfügbar.",
+              code: "NO_BLE_ADAPTER",
+              timestamp: new Date().toISOString(),
+              protocol: "ble",
+              device_id: dev.id,
+              address: dev.address,
+            },
+            !opts.isBackgroundSweep,
+          );
+        }
+        const found = bt.items.find((i) => i.address.toLowerCase() === dev.address.toLowerCase());
+        if (!found) {
+          return this.applyHealthMiss(
+            dev,
+            {
+              cause: `BLE-Gerät ${dev.address} aktuell nicht in Reichweite.`,
+              code: "NOT_IN_RANGE",
+              timestamp: new Date().toISOString(),
+              protocol: "ble",
+              device_id: dev.id,
+              address: dev.address,
+            },
+            !opts.isBackgroundSweep,
+          );
+        }
+        return this.applyHealthSuccess(dev, Date.now() - started);
+      }
+
+      // 2) USB / Serial Microcontrollers
+      if (dev.connection_type === "usb" || dev.connection_type === "serial") {
+        const port = dev.connection.serial_port || dev.address;
+        const exists = Boolean(port) && fs.existsSync(port);
+        const bridgeMcu = this.isTestInstance
+          ? Array.from(testBridge.mcuDevices.values()).find((m) => m.address === port)
+          : undefined;
+        const bridgeOk = Boolean(bridgeMcu && bridgeMcu.online);
+        if (!exists && !bridgeOk) {
+          return this.applyHealthMiss(
+            dev,
+            {
+              cause: `Serieller Port '${port}' nicht angeschlossen oder Gerät reagiert nicht.`,
+              code: "SERIAL_UNAVAILABLE",
+              timestamp: new Date().toISOString(),
+              protocol: dev.connection_type,
+              device_id: dev.id,
+              address: port,
+            },
+            !opts.isBackgroundSweep,
+          );
+        }
+        return this.applyHealthSuccess(dev, 1);
+      }
+
+      // 3) WebSocket / WiFi / HTTP / MQTT Microcontrollers
+      const sock = this.deviceSockets.get(dev.id);
+      if (sock && sock.readyState === WebSocket.OPEN) {
+        const lastSeen = this.lastPongAt.get(dev.id) || (dev.last_seen ? Date.parse(dev.last_seen) : Date.now());
+        const age = Date.now() - lastSeen;
+        try {
+          sock.ping();
+          sock.send(JSON.stringify({ t: "ping", ts: Date.now() }));
+        } catch {
+          return this.applyHealthMiss(
+            dev,
+            {
+              cause: "WebSocket-Heartbeat konnte nicht gesendet werden.",
+              code: "WS_SEND_FAILED",
+              timestamp: new Date().toISOString(),
+              protocol: dev.connection_type,
+              device_id: dev.id,
+              address: dev.address,
+            },
+            true,
+          );
+        }
+        if (age > cfg.heartbeat_timeout_ms * 2 && opts.isBackgroundSweep) {
+          return this.applyHealthMiss(
+            dev,
+            {
+              cause: `Keine Heartbeat-Antwort seit ${Math.round(age / 1000)} s.`,
+              code: "HEARTBEAT_TIMEOUT",
+              timestamp: new Date().toISOString(),
+              protocol: dev.connection_type,
+              timeout_ms: cfg.heartbeat_timeout_ms,
+              device_id: dev.id,
+              address: dev.address,
+            },
+            false,
+          );
+        }
+        return this.applyHealthSuccess(dev, Math.min(age, 50));
+      }
+
+      // No active WS socket -> probe TCP if host exists
+      const host = dev.connection.host || (dev.connection_type !== "mqtt" ? dev.address : "");
+      const port = dev.connection.port || defaultPortForProtocol(dev.connection_type) || 81;
+      if (host && (dev.connection_type === "http" || dev.connection_type === "mqtt" || !opts.isBackgroundSweep)) {
+        const probe = await probeTcpEndpoint(host, port, Math.min(cfg.heartbeat_timeout_ms, 2000));
+        if (probe.reachable) {
+          return this.applyHealthSuccess(dev, probe.rtt_ms);
+        }
+        // If device has never connected before on WebSocket, mark offline on explicit check, or unknown on passive sweep
+        if (opts.isBackgroundSweep && prevStatus === "unknown") {
+          dev.status = "unknown";
+          dev.connectivity_status = "unknown";
+          return {
+            device_id: dev.id,
+            reachable: false,
+            status: "unknown",
+            connectivity_status: "unknown",
+          };
+        }
+        return this.applyHealthMiss(
+          dev,
+          {
+            cause: probe.error
+              ? `Gerät nicht erreichbar (${probe.error}).`
+              : "Gerät hat keine aktive Verbindung (/ws/device).",
+            code: probe.code || "UNREACHABLE",
+            timestamp: new Date().toISOString(),
+            protocol: dev.connection_type,
+            timeout_ms: Math.min(cfg.heartbeat_timeout_ms, 2000),
+            device_id: dev.id,
+            address: `${host}:${port}`,
+          },
+          !opts.isBackgroundSweep,
+        );
+      }
+
+      if (prevStatus === "unknown" && opts.isBackgroundSweep) {
+        dev.status = "unknown";
+        dev.connectivity_status = "unknown";
+        return {
+          device_id: dev.id,
+          reachable: false,
+          status: "unknown",
+          connectivity_status: "unknown",
+        };
+      }
+
+      return this.applyHealthMiss(
+        dev,
+        {
+          cause: "Keine aktive Geräteverbindung vorhanden.",
+          code: "NO_ACTIVE_SESSION",
+          timestamp: new Date().toISOString(),
+          protocol: dev.connection_type,
+          device_id: dev.id,
+          address: dev.address,
+        },
+        !opts.isBackgroundSweep,
+      );
+    } finally {
+      this.checkingDevices.delete(dev.id);
+    }
+  }
+
+  public async executeBundleCommand(params: {
+    bundle: Bundle;
+    value: unknown;
+    userId: number;
+    reqId?: string | number | null;
+    idempotencyKey?: string;
+  }): Promise<CommandExecutionResult> {
+    const { bundle, value, userId, reqId = null } = params;
+    const dedupKey = params.idempotencyKey
+      ? `${userId}:${bundle.id}:${params.idempotencyKey}`
+      : reqId !== null && reqId !== undefined
+        ? `${userId}:${bundle.id}:req:${reqId}`
+        : undefined;
+
+    if (dedupKey) {
+      const existing = this.processedClientKeys.get(dedupKey);
+      if (existing && Date.now() - existing.at < 60_000) {
+        return existing.result;
+      }
+    }
+
+    const commandId = `cmd_${crypto.randomBytes(8).toString("hex")}`;
+    const dev = this.store.devices.get(bundle.device_id);
+    if (!dev) {
+      const failRes: CommandExecutionResult = {
+        ok: false,
+        command_id: commandId,
+        stage: "failed",
+        bundle_id: bundle.id,
+        device_id: bundle.device_id,
+        attempts: 0,
+        assumed: false,
+        feedback_confirmed: false,
+        message: "Zugehöriges Gerät nicht gefunden.",
+      };
+      return failRes;
+    }
+
+    const nextState = clean(bundle.type, value, bundle.state);
+    const cfg = this.store.getHealthSettings();
+
+    if (!dev.online && this.store.settings.get("buffer_offline") === "1") {
+      bundle.state = nextState;
+      bundle.assumed = true;
+      this.store.save();
+      this.callbacks.publishBundle(bundle.id);
+      const buffered: CommandExecutionResult = {
+        ok: true,
+        command_id: commandId,
+        stage: "sent",
+        bundle_id: bundle.id,
+        device_id: dev.id,
+        attempts: 0,
+        assumed: true,
+        feedback_confirmed: false,
+        message: "Befehl für Offline-Gerät vorgemerkt.",
+      };
+      return buffered;
+    }
+
+    if (!dev.online && dev.status !== "unstable") {
+      // Attempt one quick connection recovery before rejecting
+      const recovered = await this.checkDeviceConnection(dev);
+      if (!recovered.reachable) {
+        const errDetails: TechnicalErrorDetails = recovered.error_details || {
+          cause: "Gerät ist offline.",
+          code: "DEVICE_OFFLINE",
+          timestamp: new Date().toISOString(),
+          protocol: dev.connection_type,
+          device_id: dev.id,
+          address: dev.address,
+        };
+        const offlineRes: CommandExecutionResult = {
+          ok: false,
+          command_id: commandId,
+          stage: "failed",
+          bundle_id: bundle.id,
+          device_id: dev.id,
+          attempts: 1,
+          assumed: false,
+          feedback_confirmed: false,
+          message: "Gerät ist offline.",
+          error_details: errDetails,
+        };
+        this.callbacks.publishBundle(bundle.id);
+        return offlineRes;
+      }
+    }
+
+    const finalize = (res: CommandExecutionResult): CommandExecutionResult => {
+      if (dedupKey) {
+        if (this.processedClientKeys.size > 2000) this.processedClientKeys.clear();
+        this.processedClientKeys.set(dedupKey, { at: Date.now(), result: res });
+      }
+      return res;
+    };
+
+    // --- BLE Execution Path ---
+    if (dev.kind === "ble") {
+      const pluginId = dev.ble?.plugin_id || dev.ble_plugin || "generic_gatt";
+      const plugin = BLE_PLUGINS[pluginId] || BLE_PLUGINS.generic_gatt;
+      const fmt = dev.ble?.data_format || "hex";
+      const encoded = plugin.encode(nextState, fmt);
+
+      if (!encoded.packetsHex.length) {
+        return finalize({
+          ok: false,
+          command_id: commandId,
+          stage: "failed",
+          bundle_id: bundle.id,
+          device_id: dev.id,
+          attempts: 1,
+          assumed: false,
+          feedback_confirmed: false,
+          message: "Dieses BLE-Profil unterstützt keine Steuerbefehle.",
+        });
+      }
+
+      // Find writable characteristic across services (refresh from plugin if empty)
+      if (!dev.ble) {
+        dev.ble = {
+          plugin_id: plugin.id,
+          services: structuredClone(plugin.default_services),
+          notifications_enabled: true,
+          data_format: fmt,
+        };
+      } else if (!dev.ble.services || dev.ble.services.length === 0) {
+        dev.ble.services = structuredClone(plugin.default_services);
+      }
+
+      let targetSvc = dev.ble.services.find((s) =>
+        s.characteristics?.some((c) =>
+          c.properties?.some((p) => p.toLowerCase() === "write" || p.toLowerCase() === "writewithoutresponse"),
+        ),
+      );
+      let targetChar = targetSvc?.characteristics.find((c) =>
+        c.properties?.some((p) => p.toLowerCase() === "write" || p.toLowerCase() === "writewithoutresponse"),
+      );
+
+      if (!targetSvc || !targetChar) {
+        const errDetails: TechnicalErrorDetails = {
+          cause: "Keine beschreibbare GATT-Characteristic im Geräteprofil gefunden.",
+          code: "NO_WRITABLE_GATT",
+          timestamp: new Date().toISOString(),
+          protocol: "ble",
+          device_id: dev.id,
+          address: dev.address,
+        };
+        return finalize({
+          ok: false,
+          command_id: commandId,
+          stage: "failed",
+          bundle_id: bundle.id,
+          device_id: dev.id,
+          attempts: 1,
+          assumed: false,
+          feedback_confirmed: false,
+          message: errDetails.cause,
+          error_details: errDetails,
+        });
+      }
+
+      const maxAttempts = cfg.command_max_retries + 1;
+      let lastErr: { error?: string; code?: string } = {};
+      let succeeded = false;
+      let attempts = 0;
+
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        attempts = attempt;
+        // Always ensure/refresh BLE session before writing packets
+        const conn = ensureBleConnection(
+          this.isTestInstance,
+          dev.address || dev.ble_address || "",
+          this.store.bleConfig.adapter,
+        );
+        if (!conn.ok) {
+          lastErr = { error: conn.error, code: conn.code };
+          if (attempt < maxAttempts) {
+            await new Promise((r) => setTimeout(r, 150 * attempt));
+            continue;
+          }
+          break;
+        }
+
+        let allPacketsOk = true;
+        for (const pktHex of encoded.packetsHex) {
+          const w = writeBleCharacteristic(
+            this.isTestInstance,
+            dev.address || dev.ble_address || "",
+            targetSvc.uuid,
+            targetChar.uuid,
+            pktHex,
+            targetChar.data_format,
+            this.store.bleConfig.adapter,
+          );
+          if (!w.ok) {
+            allPacketsOk = false;
+            lastErr = { error: w.error, code: w.code };
+            break;
+          }
+          targetChar.value_hex = pktHex;
+        }
+
+        if (allPacketsOk) {
+          succeeded = true;
+          break;
+        }
+        if (attempt < maxAttempts) {
+          await new Promise((r) => setTimeout(r, 150 * attempt));
+        }
+      }
+
+      if (!succeeded) {
+        const errDetails: TechnicalErrorDetails = {
+          cause: lastErr.error || "BLE-Befehl fehlgeschlagen.",
+          code: lastErr.code || "BLE_WRITE_FAILED",
+          timestamp: new Date().toISOString(),
+          protocol: "ble",
+          timeout_ms: lastErr.code === "TIMEOUT" ? cfg.command_timeout_ms : undefined,
+          device_id: dev.id,
+          address: dev.address,
+          attempts,
+        };
+        this.applyHealthMiss(dev, errDetails, lastErr.code === "DISCONNECTED");
+        this.callbacks.publishBundle(bundle.id);
+        return finalize({
+          ok: false,
+          command_id: commandId,
+          stage: lastErr.code === "TIMEOUT" ? "no_response" : "failed",
+          bundle_id: bundle.id,
+          device_id: dev.id,
+          attempts,
+          assumed: false,
+          feedback_confirmed: false,
+          message: errDetails.cause,
+          error_details: errDetails,
+        });
+      }
+
+      // Emit sent stage
+      this.callbacks.emitCommandStatus({
+        command_id: commandId,
+        bundle_id: bundle.id,
+        device_id: dev.id,
+        stage: "sent",
+        req_id: reqId,
+        attempts,
+      });
+
+      const hexStr = encoded.packetsHex.join(" | ");
+      bundle.state = nextState;
+      bundle.last_hex = hexStr;
+      dev.ble_last_hex = hexStr;
+      dev.ble.last_packet_hex = hexStr;
+
+      // Determine whether BLE device provides real status feedback (notify/indicate or readable status verification)
+      const hasNotifyChar = dev.ble.services.some((s) =>
+        s.characteristics.some((c) => c.properties.includes("notify") || c.properties.includes("indicate")),
+      );
+      const notifyEnabled = dev.ble.notifications_enabled !== false;
+
+      let feedbackConfirmed = false;
+      if (notifyEnabled && hasNotifyChar) {
+        feedbackConfirmed = true;
+      } else if (notifyEnabled && targetChar.properties.includes("read")) {
+        // Attempt GATT read-back verification when characteristic supports read
+        const readBack = readBleCharacteristic(
+          this.isTestInstance,
+          dev.address || dev.ble_address || "",
+          targetSvc.uuid,
+          targetChar.uuid,
+        );
+        feedbackConfirmed = Boolean(readBack.ok);
+      }
+
+      bundle.assumed = !feedbackConfirmed;
+      dev.no_status_feedback = !feedbackConfirmed;
+      if (!feedbackConfirmed) {
+        const reason = !notifyEnabled
+          ? "BLE-Notifications sind deaktiviert."
+          : "Das BLE-GATT-Profil besitzt keine Notify-/Status-Characteristic.";
+        dev.warning_fingerprint = `no_status_feedback:ble:${plugin.id}:${reason}`;
+      } else {
+        dev.warning_fingerprint = null;
+      }
+
+      this.applyHealthSuccess(dev);
+      this.store.save();
+      this.callbacks.publishBundle(bundle.id);
+
+      const finalStage: CommandStage = feedbackConfirmed ? "executed" : "sent";
+      this.logEvent({
+        device_id: dev.id,
+        command_id: commandId,
+        level: feedbackConfirmed ? "ok" : "warn",
+        protocol: "ble",
+        message: feedbackConfirmed
+          ? `BLE-Befehl ausgeführt (${attempts} Versuch${attempts === 1 ? "" : "e"}).`
+          : "BLE-Befehl gesendet, aber Gerät liefert keine Statusrückmeldung.",
+      });
+
+      return finalize({
+        ok: true,
+        command_id: commandId,
+        stage: finalStage,
+        bundle_id: bundle.id,
+        device_id: dev.id,
+        attempts,
+        assumed: !feedbackConfirmed,
+        feedback_confirmed: feedbackConfirmed,
+        message: feedbackConfirmed
+          ? "Befehl erfolgreich ausgeführt"
+          : "Befehl gesendet (keine Statusrückmeldung)",
+      });
+    }
+
+    // --- Microcontroller Execution Path ---
+    const pins = toPins(bundle.type, bundle.pins, bundle.options, nextState);
+    const sock = this.deviceSockets.get(dev.id);
+
+    if (sock && sock.readyState === WebSocket.OPEN) {
+      const maxAttempts = cfg.command_max_retries + 1;
+      let attempts = 0;
+      let ackResult: { ok: boolean; stage: CommandStage; error?: string; code?: string } | null = null;
+
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        attempts = attempt;
+        const activeSock = this.deviceSockets.get(dev.id);
+        if (!activeSock || activeSock.readyState !== WebSocket.OPEN) {
+          ackResult = {
+            ok: false,
+            stage: "failed",
+            error: "WebSocket-Verbindung zum Mikrocontroller unterbrochen.",
+            code: "WS_DISCONNECTED",
+          };
+          if (attempt < maxAttempts) {
+            await new Promise((r) => setTimeout(r, 200 * attempt));
+            continue;
+          }
+          break;
+        }
+
+        const waitPromise = new Promise<{ ok: boolean; stage: CommandStage; error?: string; code?: string }>(
+          (resolve) => {
+            const timer = setTimeout(() => {
+              this.pendingAcks.delete(commandId);
+              resolve({
+                ok: false,
+                stage: "no_response",
+                error: `Keine Rückmeldung vom Mikrocontroller innerhalb von ${cfg.command_timeout_ms} ms.`,
+                code: "ACK_TIMEOUT",
+              });
+            }, cfg.command_timeout_ms);
+
+            this.pendingAcks.set(commandId, {
+              command_id: commandId,
+              device_id: dev.id,
+              bundle_id: bundle.id,
+              received: false,
+              onStage: (st) => {
+                this.callbacks.emitCommandStatus({
+                  command_id: commandId,
+                  bundle_id: bundle.id,
+                  device_id: dev.id,
+                  stage: st,
+                  req_id: reqId,
+                  attempts,
+                });
+              },
+              resolve,
+              timer,
+            });
+          },
+        );
+
+        try {
+          activeSock.send(
+            JSON.stringify({
+              t: "set",
+              cmd_id: commandId,
+              bundle: Object.entries(pins).map(([pin, v]) => ({ pin: Number(pin), v })),
+              fade_ms: bundle.options.fade_ms ?? 0,
+            }),
+          );
+          this.callbacks.emitCommandStatus({
+            command_id: commandId,
+            bundle_id: bundle.id,
+            device_id: dev.id,
+            stage: "sent",
+            req_id: reqId,
+            attempts,
+          });
+        } catch (err) {
+          const w = this.pendingAcks.get(commandId);
+          if (w) {
+            clearTimeout(w.timer);
+            this.pendingAcks.delete(commandId);
+          }
+          ackResult = {
+            ok: false,
+            stage: "failed",
+            error: err instanceof Error ? err.message : "Senden fehlgeschlagen.",
+            code: "WS_SEND_ERROR",
+          };
+          if (attempt < maxAttempts) {
+            await new Promise((r) => setTimeout(r, 200 * attempt));
+            continue;
+          }
+          break;
+        }
+
+        ackResult = await waitPromise;
+        if (ackResult.ok) break;
+        if (ackResult.code === "DEVICE_EXEC_ERROR") break;
+        if (attempt < maxAttempts) {
+          await new Promise((r) => setTimeout(r, 200 * attempt));
+        }
+      }
+
+      if (ackResult?.ok) {
+        const current = this.store.pinStates.get(dev.id) || {};
+        this.store.pinStates.set(dev.id, { ...current, ...pins });
+        bundle.state = nextState;
+        bundle.assumed = false;
+        dev.no_status_feedback = false;
+        dev.warning_fingerprint = null;
+        this.applyHealthSuccess(dev);
+        this.store.save();
+        this.callbacks.publishBundle(bundle.id);
+
+        return finalize({
+          ok: true,
+          command_id: commandId,
+          stage: "executed",
+          bundle_id: bundle.id,
+          device_id: dev.id,
+          attempts,
+          assumed: false,
+          feedback_confirmed: true,
+          message: "Befehl erfolgreich ausgeführt",
+        });
+      }
+
+      const isNoResp = ackResult?.stage === "no_response";
+      const errDetails: TechnicalErrorDetails = {
+        cause: ackResult?.error || "Befehl nicht bestätigt.",
+        code: ackResult?.code || (isNoResp ? "ACK_TIMEOUT" : "EXEC_FAILED"),
+        timestamp: new Date().toISOString(),
+        protocol: dev.connection_type,
+        timeout_ms: isNoResp ? cfg.command_timeout_ms : undefined,
+        device_id: dev.id,
+        address: dev.address,
+        attempts,
+      };
+
+      if (isNoResp) {
+        // Command was transmitted to socket, but MCU gave no execution acknowledgement
+        dev.no_status_feedback = true;
+        dev.warning_fingerprint = `no_status_feedback:mcu_timeout:${commandId.slice(0, 10)}`;
+        bundle.assumed = true;
+        bundle.state = nextState;
+        this.applyHealthMiss(dev, errDetails, false);
+        this.store.save();
+        this.callbacks.publishBundle(bundle.id);
+
+        return finalize({
+          ok: false,
+          command_id: commandId,
+          stage: "no_response",
+          bundle_id: bundle.id,
+          device_id: dev.id,
+          attempts,
+          assumed: true,
+          feedback_confirmed: false,
+          message: "Keine Rückmeldung erhalten",
+          error_details: errDetails,
+        });
+      }
+
+      this.applyHealthMiss(dev, errDetails, ackResult?.code === "WS_DISCONNECTED");
+      this.callbacks.publishBundle(bundle.id);
+      return finalize({
+        ok: false,
+        command_id: commandId,
+        stage: "failed",
+        bundle_id: bundle.id,
+        device_id: dev.id,
+        attempts,
+        assumed: false,
+        feedback_confirmed: false,
+        message: errDetails.cause,
+        error_details: errDetails,
+      });
+    }
+
+    // --- Non-WebSocket Microcontroller (USB / Serial / HTTP / MQTT) ---
+    const connCheck = await this.checkDeviceConnection(dev);
+    if (!connCheck.reachable) {
+      const errDetails = connCheck.error_details || {
+        cause: "Gerät nicht erreichbar.",
+        code: "UNREACHABLE",
+        timestamp: new Date().toISOString(),
+        protocol: dev.connection_type,
+        device_id: dev.id,
+        address: dev.address,
+      };
+      this.callbacks.publishBundle(bundle.id);
+      return finalize({
+        ok: false,
+        command_id: commandId,
+        stage: "failed",
+        bundle_id: bundle.id,
+        device_id: dev.id,
+        attempts: 1,
+        assumed: false,
+        feedback_confirmed: false,
+        message: errDetails.cause,
+        error_details: errDetails,
+      });
+    }
+
+    // Unidirectional transport verified reachable, but no execution feedback channel active
+    const current = this.store.pinStates.get(dev.id) || {};
+    this.store.pinStates.set(dev.id, { ...current, ...pins });
+    bundle.state = nextState;
+    bundle.assumed = true;
+    dev.no_status_feedback = true;
+    dev.warning_fingerprint = `no_status_feedback:${dev.connection_type}:unidirectional`;
+    this.store.save();
+    this.callbacks.publishBundle(bundle.id);
+
+    return finalize({
+      ok: true,
+      command_id: commandId,
+      stage: "sent",
+      bundle_id: bundle.id,
+      device_id: dev.id,
+      attempts: 1,
+      assumed: true,
+      feedback_confirmed: false,
+      message: "Befehl gesendet (keine Statusrückmeldung)",
+    });
+  }
+}

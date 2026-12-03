@@ -1,22 +1,17 @@
-import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
-import https from "node:https";
-import os from "node:os";
 import path from "node:path";
 import cookieParser from "cookie-parser";
 import express, { Request, Response, NextFunction } from "express";
 import { WebSocketServer, WebSocket } from "ws";
 import {
-  connectServerBleDevice,
   probeTcpEndpoint,
-  readServerBleGatt,
-  scanLocalNetworkMcus,
+  readBleCharacteristic,
   scanRealBluetooth,
-  scanRealBluetoothActive,
   scanRealSerialPorts,
-  writeServerBleGatt,
+  testBridge,
+  writeBleCharacteristic,
 } from "./adapters.js";
 import {
   BLE_PLUGINS,
@@ -27,19 +22,22 @@ import {
 } from "./ble.js";
 import { FUNCTIONS, HardwareProtocol, loadBoards, PinAssignment, validatePins } from "./boards.js";
 import { BundleType, clean, CONTROL, NEED, toPins, validOptions } from "./bundles.js";
+import { DeviceCommsManager } from "./comms.js";
 import {
   BleDataFormat,
   BleServiceConfig,
+  computeCanonicalDeviceKey,
   connectionTypesForBoard,
   ConnectionType,
   DeviceType,
   inferAddressType,
+  TechnicalErrorDetails,
 } from "./devices.js";
-import { generateMicrocontrollerFirmware, listFirmwareBins, resolveFirmwareBinPath } from "./firmware.js";
 import { bus, FIRMWARE_VARIANTS, flashJobs } from "./flasher.js";
 import {
   Bundle,
   Device,
+  getInstanceMode,
   hashPassword,
   LEVELS,
   PermLevelName,
@@ -53,17 +51,10 @@ import {
 } from "./store.js";
 
 const PORT = Number(process.env.PORT || process.env.SMARTHOME_PORT || 3000);
-const RAW_HTTPS_PORT = process.env.SMARTHOME_HTTPS_PORT;
-const HTTPS_PORT =
-  RAW_HTTPS_PORT === "0" || RAW_HTTPS_PORT === "false"
-    ? 0
-    : RAW_HTTPS_PORT !== undefined && RAW_HTTPS_PORT !== ""
-      ? Number(RAW_HTTPS_PORT)
-      : PORT === 3000
-        ? 3443
-        : 0;
 const HOST = process.env.SMARTHOME_HOST || "0.0.0.0";
-let activeHttpsPort: number | null = null;
+const INSTANCE_MODE = getInstanceMode();
+const IS_TEST_INSTANCE = INSTANCE_MODE === "test";
+const TEST_API_KEY = process.env.SMARTHOME_TEST_API_KEY || (IS_TEST_INSTANCE ? "smarthome-local-test-key" : "");
 
 const boards = loadBoards();
 
@@ -147,7 +138,8 @@ function clearSessionCookie(req: Request, res: Response) {
 
 app.use((req: Request, res: Response, next: NextFunction) => {
   if (req.method !== "GET" && req.method !== "HEAD" && req.method !== "OPTIONS") {
-    if (!isAllowedOrigin(req)) {
+    const isTestBridgeRoute = IS_TEST_INSTANCE && req.path.startsWith("/api/test-bridge/");
+    if (!isTestBridgeRoute && !isAllowedOrigin(req)) {
       res.status(403).json({ detail: "Ungültiger Ursprung." });
       return;
     }
@@ -232,6 +224,11 @@ function recordFail(key: string, threshold: number) {
 function bundleView(b: Bundle, lv: PermLevelNum) {
   const dev = store.devices.get(b.device_id);
   const online = dev ? dev.online : false;
+  const status = dev ? dev.status || (online ? "online" : "unknown") : "offline";
+  const connectivityStatus = dev
+    ? dev.connectivity_status || (online ? "online" : status === "error" ? "offline" : status)
+    : "offline";
+  const warn = dev ? store.evaluateDeviceWarning(dev) : { active: false, acknowledged: false, info: null };
   return {
     id: b.id,
     name: b.name,
@@ -244,9 +241,19 @@ function bundleView(b: Bundle, lv: PermLevelNum) {
     state: b.state,
     options: b.options,
     online,
+    status,
+    connectivity_status: connectivityStatus,
+    missed_heartbeats: dev?.missed_heartbeats || 0,
+    last_health_check_at: dev?.last_health_check_at || null,
+    error_message: dev?.error_message || null,
+    last_error_details: dev?.last_error_details || null,
     offline_since: !online && dev?.offline_since ? dev.offline_since : null,
     can_control: lv >= 2,
-    assumed: Boolean(b.assumed || dev?.kind === "ble"),
+    assumed: Boolean(b.assumed),
+    no_status_feedback: Boolean(dev?.no_status_feedback || b.assumed),
+    warning_active: warn.active,
+    warning_acknowledged: warn.acknowledged,
+    warning_info: warn.info,
     last_hex: b.last_hex || null,
   };
 }
@@ -275,19 +282,29 @@ function deviceEditorView(d: Device) {
 function deviceFullView(d: Device) {
   const grp = store.groups.get(d.group_id)?.name || "Unzugeordnet";
   const secGrp = d.secondary_group_id ? store.groups.get(d.secondary_group_id)?.name || null : null;
+  const warn = store.evaluateDeviceWarning(d);
   return {
     id: d.id,
     device_uid: d.device_uid,
+    canonical_key: d.canonical_key || null,
     name: d.name,
     kind: d.kind,
     device_type: d.device_type,
     manufacturer: d.manufacturer,
     model: d.model,
     connection_type: d.connection_type,
-    status: d.status || (d.online ? "online" : "offline"),
+    status: d.status || (d.online ? "online" : "unknown"),
+    connectivity_status: d.connectivity_status || (d.online ? "online" : d.status === "error" ? "offline" : d.status || "unknown"),
     online: d.online,
     offline_since: !d.online && d.offline_since ? d.offline_since : null,
     error_message: d.error_message || null,
+    last_error_details: d.last_error_details || null,
+    missed_heartbeats: d.missed_heartbeats || 0,
+    last_health_check_at: d.last_health_check_at || null,
+    no_status_feedback: Boolean(d.no_status_feedback),
+    warning_active: warn.active,
+    warning_acknowledged: warn.acknowledged,
+    warning_info: warn.info,
     group_id: d.group_id,
     group_name: grp,
     secondary_group_id: d.secondary_group_id,
@@ -415,72 +432,44 @@ class Hub {
 
 const hub = new Hub();
 
-function applyBundleToDevice(b: Bundle) {
-  const dev = store.devices.get(b.device_id);
-  if (!dev) return;
-
-  if (dev.kind === "ble") {
-    const pluginId = dev.ble?.plugin_id || dev.ble_plugin || "generic_gatt";
-    const plugin = BLE_PLUGINS[pluginId] || BLE_PLUGINS.generic_gatt;
-    const fmt = dev.ble?.data_format || "hex";
-    const encoded = plugin.encode(b.state, fmt);
-    const hexStr = encoded.packetsHex.join(" | ");
-    b.assumed = !(dev.ble?.notifications_enabled);
-    b.last_hex = hexStr;
-    dev.ble_last_hex = hexStr;
-    if (dev.ble) {
-      dev.ble.last_packet_hex = hexStr;
-      let targetCharUuid = "";
-      for (const svc of dev.ble.services || []) {
-        const writable = svc.characteristics.find(
-          (c) => c.properties.includes("write") || c.properties.includes("writeWithoutResponse"),
-        );
-        if (writable && encoded.packetsHex[0]) {
-          writable.value_hex = encoded.packetsHex[0];
-          targetCharUuid = writable.uuid;
-          break;
-        }
-      }
-      if (targetCharUuid && encoded.packetsHex[0] && /^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$/.test(dev.address)) {
-        writeServerBleGatt(dev.address, targetCharUuid, encoded.packetsHex[0]).catch(() => {});
+const comms = new DeviceCommsManager(store, deviceSockets, IS_TEST_INSTANCE, {
+  publishBundle: (bundleId) => hub.publish(bundleId),
+  refreshUi: (uid) => hub.refresh(uid),
+  emitCommandStatus: (payload) => {
+    const b = store.bundles.get(payload.bundle_id);
+    if (!b) return;
+    for (const c of [...hub.clients]) {
+      const user = store.users.get(c.uid);
+      if (store.getLevelForBundle(user, b) >= 1) {
+        hub.send(c, { type: "command_status", ...payload });
       }
     }
-    store.save();
-    return;
-  }
+  },
+});
+comms.startHealthMonitor();
 
-  const pins = toPins(b.type, b.pins, b.options, b.state);
-  const current = store.pinStates.get(b.device_id) || {};
-  store.pinStates.set(b.device_id, { ...current, ...pins });
-  sendToDevice(b.device_id, {
-    t: "set",
-    bundle: Object.entries(pins).map(([pin, v]) => ({ pin: Number(pin), v })),
-    fade_ms: b.options.fade_ms ?? 0,
+function sendDuplicateError(res: Response, dup: Device, protocol: string, address: string) {
+  const errDetails: TechnicalErrorDetails = {
+    cause: `Gerät „${dup.name}“ (${address}) ist bereits registriert (ID #${dup.id}). Doppelte Registrierung verhindert.`,
+    code: "DUPLICATE_DEVICE",
+    timestamp: new Date().toISOString(),
+    protocol,
+    device_id: dup.id,
+    address,
+  };
+  res.status(409).json({
+    detail: errDetails.cause,
+    code: "DUPLICATE_DEVICE",
+    existing_device: deviceFullView(dup),
+    error_details: errDetails,
   });
-  store.save();
-}
-
-function setBundleState(b: Bundle, value: unknown) {
-  const dev = store.devices.get(b.device_id);
-  const online = dev ? dev.online : false;
-  const nextState = clean(b.type, value, b.state);
-  if (!online && store.settings.get("buffer_offline") !== "1") {
-    throw new Error("Gerät ist offline.");
-  }
-  b.state = nextState;
-  if (online) {
-    applyBundleToDevice(b);
-  } else {
-    store.save();
-  }
 }
 
 // --- Auth & Initial Setup Routes ---
 app.get("/api/auth/config", (_req: Request, res: Response) => {
   res.json({
     setupRequired: store.users.size === 0,
-    httpsEnabled: activeHttpsPort !== null,
-    httpsPort: activeHttpsPort,
+    instanceMode: INSTANCE_MODE,
   });
 });
 
@@ -548,6 +537,7 @@ app.get("/api/me", (req: Request, res: Response) => {
     name: user.name,
     role: user.role,
     groups: store.groupsForUser(user),
+    instanceMode: INSTANCE_MODE,
   });
 });
 
@@ -719,7 +709,10 @@ app.get("/api/admin/overview", (req: Request, res: Response) => {
     groups,
     devices,
     bundles,
-    settings: { buffer_offline: store.settings.get("buffer_offline") === "1" },
+    settings: {
+      buffer_offline: store.settings.get("buffer_offline") === "1",
+      ...store.getHealthSettings(),
+    },
   });
 });
 
@@ -860,7 +853,6 @@ app.post("/api/admin/groups", (req: Request, res: Response) => {
     return;
   }
   const g = store.createGroup(name);
-  hub.refresh();
   res.json({ id: g.id });
 });
 
@@ -1051,11 +1043,128 @@ app.delete("/api/admin/bundles/:bid", (req: Request, res: Response) => {
   res.json({ ok: true });
 });
 
+app.post("/api/bundles/:bid/control", async (req: Request, res: Response) => {
+  const user = requireAuth(req, res);
+  if (!user) return;
+  const bid = Number(req.params.bid);
+  const b = store.bundles.get(bid);
+  const lv = b ? store.getLevelForBundle(user, b) : 0;
+  if (!b || lv < 2) {
+    res.status(403).json({ detail: "Keine Berechtigung für dieses Gerät." });
+    return;
+  }
+  const result = await comms.executeBundleCommand({
+    bundle: b,
+    value: req.body?.value,
+    userId: user.id,
+    reqId: req.body?.req_id ?? null,
+    idempotencyKey: req.body?.idempotency_key ? String(req.body.idempotency_key) : undefined,
+  });
+  const status = result.ok ? 200 : result.stage === "no_response" ? 504 : result.error_details?.code === "DEVICE_OFFLINE" ? 409 : 502;
+  res.status(status).json({
+    ok: result.ok,
+    detail: result.ok ? undefined : result.message,
+    result,
+    bundle: bundleView(b, lv),
+    error_details: result.error_details || null,
+  });
+});
+
+app.post("/api/devices/:did/warning/ack", (req: Request, res: Response) => {
+  const user = requireAuth(req, res);
+  if (!user) return;
+  const did = Number(req.params.did);
+  const dev = store.devices.get(did);
+  if (!dev) {
+    res.status(404).json({ detail: "Gerät nicht gefunden." });
+    return;
+  }
+  const hasAccess =
+    user.role === "admin" || store.getDeviceGroupIds(dev).some((gid) => store.getLevel(user, gid) >= 1);
+  if (!hasAccess) {
+    res.status(403).json({ detail: "Keine Berechtigung für dieses Gerät." });
+    return;
+  }
+  const warn = store.evaluateDeviceWarning(dev);
+  const fingerprint = req.body?.fingerprint
+    ? String(req.body.fingerprint)
+    : warn.info?.fingerprint || dev.warning_fingerprint || `no_status_feedback:${dev.connection_type}`;
+  dev.warning_ack = {
+    acknowledged: true,
+    fingerprint,
+    acknowledged_at: new Date().toISOString(),
+    acknowledged_by: user.id,
+  };
+  store.save();
+  for (const b of store.bundles.values()) {
+    if (b.device_id === dev.id) hub.publish(b.id);
+  }
+  res.json({ ok: true, device: deviceFullView(dev) });
+});
+
+app.post("/api/devices/:did/warning/unack", (req: Request, res: Response) => {
+  const user = requireAuth(req, res);
+  if (!user) return;
+  const did = Number(req.params.did);
+  const dev = store.devices.get(did);
+  if (!dev) {
+    res.status(404).json({ detail: "Gerät nicht gefunden." });
+    return;
+  }
+  const hasAccess =
+    user.role === "admin" || store.getDeviceGroupIds(dev).some((gid) => store.getLevel(user, gid) >= 1);
+  if (!hasAccess) {
+    res.status(403).json({ detail: "Keine Berechtigung für dieses Gerät." });
+    return;
+  }
+  dev.warning_ack = null;
+  store.save();
+  for (const b of store.bundles.values()) {
+    if (b.device_id === dev.id) hub.publish(b.id);
+  }
+  res.json({ ok: true, device: deviceFullView(dev) });
+});
+
+app.get("/api/admin/settings", (req: Request, res: Response) => {
+  if (!requireAdmin(req, res)) return;
+  res.json({
+    buffer_offline: store.settings.get("buffer_offline") === "1",
+    ...store.getHealthSettings(),
+  });
+});
+
 app.put("/api/admin/settings", (req: Request, res: Response) => {
   if (!requireAdmin(req, res)) return;
-  store.settings.set("buffer_offline", req.body?.buffer_offline ? "1" : "0");
+  if (req.body?.buffer_offline !== undefined) {
+    store.settings.set("buffer_offline", req.body.buffer_offline ? "1" : "0");
+  }
+  const numericBounds: Record<string, [number, number]> = {
+    health_check_interval_ms: [1000, 300000],
+    heartbeat_timeout_ms: [500, 120000],
+    unstable_threshold: [1, 10],
+    offline_threshold: [1, 20],
+    command_timeout_ms: [200, 30000],
+    command_max_retries: [0, 5],
+  };
+  let healthChanged = false;
+  for (const [k, [min, max]] of Object.entries(numericBounds)) {
+    if (req.body?.[k] !== undefined) {
+      const val = Number(req.body[k]);
+      if (!Number.isFinite(val)) {
+        res.status(400).json({ detail: `Ungültiger Zahlenwert für ${k}.` });
+        return;
+      }
+      store.settings.set(k, String(Math.max(min, Math.min(max, Math.round(val)))));
+      healthChanged = true;
+    }
+  }
   store.save();
-  res.json({ ok: true });
+  if (healthChanged) comms.startHealthMonitor();
+  res.json({
+    ok: true,
+    buffer_offline: store.settings.get("buffer_offline") === "1",
+    ...store.getHealthSettings(),
+  });
 });
 
 // --- Board-Editor & Hardware API ---
@@ -1123,9 +1232,10 @@ function createMicrocontrollerRecord(params: {
     manufacturer: board.manufacturer || "Generisch",
     model: board.name,
     connection_type: params.connection_type,
-    status: params.online ? "online" : "offline",
+    status: params.online ? "online" : "unknown",
+    connectivity_status: params.online ? "online" : "unknown",
     online: Boolean(params.online),
-    offline_since: params.online ? undefined : new Date().toISOString(),
+    offline_since: undefined,
     group_id: params.group_id,
     secondary_group_id: params.secondary_group_id,
     address: params.address,
@@ -1192,15 +1302,31 @@ function createMicrocontrollerRecord(params: {
 app.get("/api/discovery/microcontrollers", async (req: Request, res: Response) => {
   if (!requireAdmin(req, res)) return;
   const serialRes = scanRealSerialPorts();
-  const includeLan = req.query?.network !== "0";
-  const lanItems = includeLan ? await scanLocalNetworkMcus() : [];
-  const items = [...serialRes.items, ...lanItems];
+  const items = [...serialRes.items];
+
+  if (IS_TEST_INSTANCE) {
+    for (const m of testBridge.mcuDevices.values()) {
+      items.push({
+        id: m.id,
+        name: m.name,
+        board_id: m.board_id,
+        chip: m.chip,
+        manufacturer: m.manufacturer,
+        architecture: m.architecture,
+        connection_type: m.connection_type,
+        address: m.address,
+        mac: m.mac,
+        source: "test_bridge",
+        supported_protocols: m.supported_protocols,
+      });
+    }
+  }
 
   res.json({
     available: items.length > 0,
     reason:
       items.length === 0
-        ? "Kein Mikrocontroller per Server-USB oder lokalem WLAN-Scan gefunden. Du kannst ein WLAN-Gerät auch manuell über seine IP hinzufügen oder über HTTPS den USB-Port am PC nutzen."
+        ? serialRes.reason || "Keine lokal angeschlossenen Mikrocontroller gefunden. Manuelle Einrichtung oder Netzwerksuche nutzen."
         : undefined,
     items,
   });
@@ -1212,27 +1338,75 @@ app.post("/api/discovery/microcontrollers/probe", async (req: Request, res: Resp
   const host = String(req.body?.host || "").trim();
   const port = Number(req.body?.port || (connType === "mqtt" ? 1883 : connType === "http" ? 80 : 81));
   const serialPort = String(req.body?.serial_port || req.body?.address || "").trim();
+  const ts = new Date().toISOString();
 
   if (connType === "usb" || connType === "serial") {
     const exists = Boolean(serialPort) && fs.existsSync(serialPort);
+    const inTest = IS_TEST_INSTANCE && Array.from(testBridge.mcuDevices.values()).some((m) => m.address === serialPort && m.online);
+    const errMsg = exists || inTest ? undefined : `Serieller Port '${serialPort || "unbekannt"}' nicht gefunden oder nicht verbunden.`;
     res.json({
-      reachable: exists,
-      error: exists ? undefined : `Serieller Host-Port '${serialPort || "unbekannt"}' nicht gefunden. Für USB am Besucher-PC bitte Web Serial nutzen.`,
+      reachable: exists || inTest,
+      error: errMsg,
+      error_details: errMsg
+        ? {
+            cause: errMsg,
+            code: "SERIAL_UNAVAILABLE",
+            timestamp: ts,
+            protocol: connType,
+            address: serialPort || "unbekannt",
+          }
+        : undefined,
     });
     return;
   }
 
+  if (IS_TEST_INSTANCE) {
+    const testMatch = Array.from(testBridge.mcuDevices.values()).find(
+      (m) => m.address === host || m.address === `${host}:${port}` || m.mac === host,
+    );
+    if (testMatch) {
+      res.json({
+        reachable: testMatch.online,
+        detected: testMatch,
+        error: testMatch.online ? undefined : `Simulierter Mikrocontroller '${testMatch.name}' ist aktuell offline.`,
+        error_details: testMatch.online
+          ? undefined
+          : {
+              cause: `Simulierter Mikrocontroller '${testMatch.name}' ist offline.`,
+              code: "SIM_MCU_OFFLINE",
+              timestamp: ts,
+              protocol: connType,
+              address: testMatch.address,
+            },
+      });
+      return;
+    }
+  }
+
   const probe = await probeTcpEndpoint(host, port);
-  res.json(probe);
+  res.json({
+    ...probe,
+    error_details: probe.reachable
+      ? undefined
+      : {
+          cause: probe.error || `Endpunkt ${host}:${port} nicht erreichbar.`,
+          code: probe.code || "TCP_PROBE_FAILED",
+          timestamp: ts,
+          protocol: connType,
+          timeout_ms: 1500,
+          address: host ? `${host}:${port}` : "unbekannt",
+        },
+  });
 });
 
-app.post("/api/devices/microcontroller", (req: Request, res: Response) => {
+app.post("/api/devices/microcontroller", async (req: Request, res: Response) => {
   if (!requireAdmin(req, res)) return;
   const name = String(req.body?.name ?? "").trim().slice(0, 60);
   const boardId = String(req.body?.board_id ?? "");
   const variant = String(req.body?.variant ?? "a");
   const connectionType = String(req.body?.connection_type ?? "usb") as ConnectionType;
   const address = String(req.body?.address ?? "").trim().slice(0, 120);
+  const mac = req.body?.mac ? String(req.body.mac).trim() : undefined;
 
   if (!name) {
     res.status(422).json({ detail: "Gerätename darf nicht leer sein." });
@@ -1263,13 +1437,29 @@ app.post("/api/devices/microcontroller", (req: Request, res: Response) => {
   }
 
   if (!address) {
-    res.status(422).json({ detail: "Adresse (z. B. USB-Port, IP/Host, MQTT-Topic oder ID) ist erforderlich." });
+    res.status(422).json({ detail: "Adresse (z. B. Port, IP/Host, MQTT-Topic oder ID) ist erforderlich." });
     return;
   }
 
-  const online =
-    Boolean(req.body?.usb_verified) ||
-    ((connectionType === "usb" || connectionType === "serial") && fs.existsSync(address));
+  const connObj = (req.body?.connection || {}) as Record<string, unknown>;
+  const dup = store.findDuplicateDevice({
+    kind: "microcontroller",
+    connection_type: connectionType,
+    address,
+    mac,
+    connection: {
+      host: connObj.host ? String(connObj.host) : undefined,
+      port: connObj.port ? Number(connObj.port) : undefined,
+      serial_port: connObj.serial_port ? String(connObj.serial_port) : undefined,
+      mqtt_broker: connObj.mqtt_broker ? String(connObj.mqtt_broker) : undefined,
+      mqtt_topic: connObj.mqtt_topic ? String(connObj.mqtt_topic) : undefined,
+      http_endpoint: connObj.http_endpoint ? String(connObj.http_endpoint) : undefined,
+    },
+  });
+  if (dup) {
+    sendDuplicateError(res, dup, connectionType, address);
+    return;
+  }
 
   const created = createMicrocontrollerRecord({
     name,
@@ -1279,21 +1469,34 @@ app.post("/api/devices/microcontroller", (req: Request, res: Response) => {
     secondary_group_id: grpCheck.secondaryGroupId,
     connection_type: connectionType,
     address,
-    mac: req.body?.mac ? String(req.body.mac).trim() : undefined,
-    connection: req.body?.connection || {},
+    mac,
+    connection: connObj,
     capabilities: Array.isArray(req.body?.capabilities) ? req.body.capabilities : undefined,
-    online,
+    online: false,
     sensors: Array.isArray(req.body?.sensors) ? req.body.sensors : [],
     outputs: Array.isArray(req.body?.outputs) ? req.body.outputs : [],
   });
 
+  // Only actively verify endpoints that can be checked immediately (USB/Serial, HTTP/MQTT, or explicit host TCP)
+  let healthCheck = null;
+  if (
+    connectionType === "usb" ||
+    connectionType === "serial" ||
+    connectionType === "http" ||
+    connectionType === "mqtt" ||
+    Boolean(connObj.host)
+  ) {
+    healthCheck = await comms.checkDeviceConnection(created.device);
+  }
+
   res.status(201).json({
     device: deviceFullView(created.device),
     token: created.token || null,
+    health_check: healthCheck,
   });
 });
 
-app.post("/api/devices", (req: Request, res: Response) => {
+app.post("/api/devices", async (req: Request, res: Response) => {
   if (!requireAdmin(req, res)) return;
   const name = String(req.body?.name ?? "").trim().slice(0, 60);
   const boardId = String(req.body?.board_id ?? "");
@@ -1319,6 +1522,16 @@ app.post("/api/devices", (req: Request, res: Response) => {
   }
   const connType = (req.body?.connection_type || (connectionTypesForBoard(b).includes("websocket") ? "websocket" : "usb")) as ConnectionType;
   const address = String(req.body?.address || req.body?.mac || `/dev/ttyUSB0`).trim();
+  const dup = store.findDuplicateDevice({
+    kind: "microcontroller",
+    connection_type: connType,
+    address,
+    mac: req.body?.mac,
+  });
+  if (dup) {
+    sendDuplicateError(res, dup, connType, address);
+    return;
+  }
   const created = createMicrocontrollerRecord({
     name,
     board_id: boardId,
@@ -1329,6 +1542,9 @@ app.post("/api/devices", (req: Request, res: Response) => {
     address,
     mac: req.body?.mac,
   });
+  if (connType === "usb" || connType === "serial") {
+    await comms.checkDeviceConnection(created.device);
+  }
   res.status(201).json(deviceEditorView(created.device));
 });
 
@@ -1488,6 +1704,17 @@ app.patch("/api/admin/devices/:did", (req: Request, res: Response) => {
       res.status(400).json({ detail: "Adresse darf nicht leer sein." });
       return;
     }
+    const candidateDup = store.findDuplicateDevice({
+      kind: dev.kind,
+      connection_type: dev.connection_type,
+      address: nextAddr,
+      mac: req.body?.mac ? String(req.body.mac).trim() : dev.mac,
+      connection: typeof req.body?.connection === "object" ? { ...dev.connection, ...req.body.connection } : dev.connection,
+    });
+    if (candidateDup && candidateDup.id !== dev.id) {
+      sendDuplicateError(res, candidateDup, dev.connection_type, nextAddr);
+      return;
+    }
     dev.address = nextAddr;
     if (dev.kind === "ble") dev.ble_address = nextAddr;
     else dev.mac = req.body?.mac ? String(req.body.mac).trim() : dev.mac;
@@ -1496,6 +1723,13 @@ app.patch("/api/admin/devices/:did", (req: Request, res: Response) => {
   if (req.body?.connection && typeof req.body.connection === "object") {
     dev.connection = { ...dev.connection, ...req.body.connection };
   }
+  dev.canonical_key = computeCanonicalDeviceKey({
+    kind: dev.kind,
+    connection_type: dev.connection_type,
+    address: dev.address || dev.ble_address,
+    mac: dev.mac,
+    connection: dev.connection,
+  });
   if (Array.isArray(req.body?.capabilities)) {
     dev.capabilities = req.body.capabilities.map((c: unknown) => String(c));
   }
@@ -1538,76 +1772,43 @@ app.post("/api/admin/devices/:did/connect", async (req: Request, res: Response) 
     return;
   }
 
-  if (dev.kind === "ble") {
-    if (/^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$/.test(dev.address)) {
-      const conn = await connectServerBleDevice(dev.address);
-      if (!conn.ok) {
-        const bt = scanRealBluetooth(store.bleConfig.adapter);
-        const found = bt.items.find((i) => i.address.toLowerCase() === dev.address.toLowerCase());
-        if (!found) {
-          res.status(bt.available ? 502 : 503).json({
-            detail: conn.error || bt.reason || `BLE-Gerät ${dev.address} aktuell nicht per Server-Bluetooth erreichbar.`,
-          });
-          return;
-        }
-      }
-    } else {
-      res.status(400).json({ detail: "Dieses BLE-Gerät nutzt eine Browser-ID; bitte im Browser per Web Bluetooth verbinden oder eine echte BLE-MAC hinterlegen." });
-      return;
-    }
-    dev.online = true;
-    dev.status = "online";
-    dev.offline_since = undefined;
-    dev.last_seen = new Date().toISOString();
-    store.save();
-    hub.refresh();
-    res.json({ ok: true, device: deviceFullView(dev) });
-    return;
-  }
-
-  // Microcontroller connection check
-  if (dev.connection_type === "usb" || dev.connection_type === "serial") {
-    const port = dev.connection.serial_port || dev.address;
-    const exists = Boolean(port) && fs.existsSync(port);
-    if (!exists) {
-      dev.online = false;
-      dev.status = "offline";
-      dev.error_message = `Serieller Port '${port}' ist nicht am Server angeschlossen (USB am Besucher-PC bitte per Web Serial verbinden).`;
-      store.save();
-      hub.refresh();
-      res.status(404).json({ detail: dev.error_message });
-      return;
-    }
-    dev.online = true;
-    dev.status = "online";
-    dev.error_message = undefined;
-    dev.offline_since = undefined;
-    dev.last_seen = new Date().toISOString();
-    store.save();
-    bus.publish("device.online", { id: dev.id });
-    hub.refresh();
-    res.json({ ok: true, device: deviceFullView(dev) });
-    return;
-  }
-
-  const host = dev.connection.host || dev.address;
-  const port = dev.connection.port || (dev.connection_type === "mqtt" ? 1883 : dev.connection_type === "http" ? 80 : 81);
-  const probe = await probeTcpEndpoint(host, port);
-  if (!probe.reachable && !deviceSockets.has(dev.id)) {
-    res.status(502).json({
-      detail: probe.error
-        ? `Gerät nicht erreichbar (${probe.error}). Bei WebSocket-Geräten verbindet sich der Mikrocontroller direkt mit /ws/device.`
-        : "Gerät hat keine aktive Verbindung.",
+  const result = await comms.checkDeviceConnection(dev);
+  if (!result.reachable) {
+    const code = result.error_details?.code || "UNREACHABLE";
+    const httpStatus =
+      code === "NO_BLE_ADAPTER" ? 503 : code === "NOT_FOUND" || code === "SERIAL_UNAVAILABLE" ? 404 : 502;
+    res.status(httpStatus).json({
+      detail: result.error_details?.cause || "Verbindung fehlgeschlagen.",
+      error_details: result.error_details || null,
+      device: deviceFullView(dev),
     });
     return;
   }
-  dev.online = true;
-  dev.status = "online";
-  dev.offline_since = undefined;
-  dev.last_seen = new Date().toISOString();
-  store.save();
-  hub.refresh();
-  res.json({ ok: true, device: deviceFullView(dev) });
+  res.json({ ok: true, result, device: deviceFullView(dev) });
+});
+
+app.post("/api/admin/devices/:did/health-check", async (req: Request, res: Response) => {
+  if (!requireAdmin(req, res)) return;
+  const did = Number(req.params.did);
+  const dev = store.devices.get(did);
+  if (!dev) {
+    res.status(404).json({ detail: "Gerät nicht gefunden." });
+    return;
+  }
+  const result = await comms.checkDeviceConnection(dev);
+  res.json({ ok: result.reachable, result, device: deviceFullView(dev) });
+});
+
+app.get("/api/admin/devices/:did/logs", (req: Request, res: Response) => {
+  if (!requireAdmin(req, res)) return;
+  const did = Number(req.params.did);
+  if (!store.devices.has(did)) {
+    res.status(404).json({ detail: "Gerät nicht gefunden." });
+    return;
+  }
+  res.json({
+    logs: comms.logs.filter((l) => l.device_id === did).slice(0, 60),
+  });
 });
 
 app.post("/api/admin/devices/:did/disconnect", (req: Request, res: Response) => {
@@ -1638,7 +1839,7 @@ app.post("/api/admin/devices/:did/disconnect", (req: Request, res: Response) => 
   res.json({ ok: true, device: deviceFullView(dev) });
 });
 
-app.post("/api/admin/devices/:did/ble/read", async (req: Request, res: Response) => {
+app.post("/api/admin/devices/:did/ble/read", (req: Request, res: Response) => {
   if (!requireAdmin(req, res)) return;
   const did = Number(req.params.did);
   const dev = store.devices.get(did);
@@ -1649,29 +1850,16 @@ app.post("/api/admin/devices/:did/ble/read", async (req: Request, res: Response)
   const serviceUuid = String(req.body?.service_uuid || "");
   const charUuid = String(req.body?.characteristic_uuid || "");
   const fmt = (req.body?.data_format || dev.ble?.data_format || "hex") as BleDataFormat;
-  const svc = dev.ble?.services?.find((s) => s.uuid.toLowerCase() === serviceUuid.toLowerCase());
-  const ch = svc?.characteristics.find((c) => c.uuid.toLowerCase() === charUuid.toLowerCase());
-  if (/^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$/.test(dev.address) && charUuid) {
-    const live = await readServerBleGatt(dev.address, charUuid);
-    if (live.ok && live.hex) {
-      if (ch) {
-        ch.value_hex = live.hex;
-        ch.value_decoded = decodeBleValue(live.hex, fmt);
-      }
-      dev.ble_last_hex = live.hex;
-      store.save();
-      res.json({ ok: true, hex: live.hex, decoded: decodeBleValue(live.hex, fmt), format: fmt });
-      return;
-    }
-  }
-  if (ch?.value_hex) {
-    res.json({ ok: true, hex: ch.value_hex, decoded: decodeBleValue(ch.value_hex, fmt), format: fmt });
+  const r = readBleCharacteristic(IS_TEST_INSTANCE, dev.address, serviceUuid, charUuid);
+  if (!r.ok) {
+    res.status(502).json({ detail: r.error });
     return;
   }
-  res.status(400).json({ detail: "Keine GATT-Daten vom Server-Adapter empfangen." });
+  const decoded = decodeBleValue(r.hex || "00", fmt);
+  res.json({ ok: true, hex: r.hex, decoded, format: fmt });
 });
 
-app.post("/api/admin/devices/:did/ble/write", async (req: Request, res: Response) => {
+app.post("/api/admin/devices/:did/ble/write", (req: Request, res: Response) => {
   if (!requireAdmin(req, res)) return;
   const did = Number(req.params.did);
   const dev = store.devices.get(did);
@@ -1683,107 +1871,15 @@ app.post("/api/admin/devices/:did/ble/write", async (req: Request, res: Response
   const charUuid = String(req.body?.characteristic_uuid || "");
   const fmt = (req.body?.data_format || dev.ble?.data_format || "hex") as BleDataFormat;
   const hex = encodeBleValue(req.body?.value ?? "", fmt);
-  const svc = dev.ble?.services?.find((s) => s.uuid.toLowerCase() === serviceUuid.toLowerCase());
-  const ch = svc?.characteristics.find((c) => c.uuid.toLowerCase() === charUuid.toLowerCase());
-  if (ch) {
-    ch.value_hex = hex;
-    ch.value_decoded = decodeBleValue(hex, ch.data_format || fmt);
+  const r = writeBleCharacteristic(IS_TEST_INSTANCE, dev.address, serviceUuid, charUuid, hex, fmt);
+  if (!r.ok) {
+    res.status(502).json({ detail: r.error });
+    return;
   }
   dev.ble_last_hex = hex;
   if (dev.ble) dev.ble.last_packet_hex = hex;
-  if (/^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$/.test(dev.address) && charUuid) {
-    await writeServerBleGatt(dev.address, charUuid, hex).catch(() => {});
-  }
   store.save();
   res.json({ ok: true, hex });
-});
-
-app.post("/api/admin/devices/:did/ble/browser-sync", (req: Request, res: Response) => {
-  if (!requireAdmin(req, res)) return;
-  const did = Number(req.params.did);
-  const dev = store.devices.get(did);
-  if (!dev || dev.kind !== "ble") {
-    res.status(404).json({ detail: "BLE-Gerät nicht gefunden." });
-    return;
-  }
-  const online = req.body?.online !== false;
-  dev.online = online;
-  dev.status = online ? "online" : "offline";
-  dev.error_message = undefined;
-  dev.offline_since = online ? undefined : new Date().toISOString();
-  if (online) dev.last_seen = new Date().toISOString();
-
-  if (Array.isArray(req.body?.services) && dev.ble) {
-    dev.ble.services = req.body.services;
-  }
-  if (typeof req.body?.rssi === "number" && dev.ble) {
-    dev.ble.rssi = req.body.rssi;
-  }
-  if (typeof req.body?.last_hex === "string") {
-    dev.ble_last_hex = req.body.last_hex;
-    if (dev.ble) dev.ble.last_packet_hex = req.body.last_hex;
-  }
-
-  for (const b of store.bundles.values()) {
-    if (b.device_id === dev.id) {
-      if (typeof req.body?.last_hex === "string") {
-        b.last_hex = req.body.last_hex;
-        const plugin = BLE_PLUGINS[dev.ble?.plugin_id || dev.ble_plugin || "generic_gatt"] || BLE_PLUGINS.generic_gatt;
-        if (b.type === "sensor" && !req.body?.state && plugin.decode) {
-          const decoded = plugin.decode(req.body.last_hex, dev.ble?.data_format || "hex");
-          const rawVal = decoded?.value !== undefined ? decoded.value : decoded?.temperature;
-          if (rawVal !== undefined) {
-            const safeVal =
-              typeof rawVal === "number" || typeof rawVal === "string" || typeof rawVal === "boolean" || rawVal === null
-                ? rawVal
-                : String(rawVal);
-            b.state = { ...b.state, value: safeVal };
-          }
-        }
-      }
-      if (req.body?.state && typeof req.body.state === "object") {
-        if (CONTROL.has(b.type)) {
-          try {
-            b.state = clean(b.type, req.body.state, b.state);
-          } catch {
-            // ignore partial state mismatch
-          }
-        } else if (b.type === "sensor" && "value" in req.body.state) {
-          const v = (req.body.state as { value?: unknown }).value;
-          b.state = { ...b.state, value: typeof v === "number" || typeof v === "string" || typeof v === "boolean" || v === null ? v : String(v) };
-        } else if (b.type === "button" && "pressed" in req.body.state) {
-          b.state = { ...b.state, pressed: Boolean((req.body.state as { pressed?: unknown }).pressed) };
-        }
-      }
-      hub.publish(b.id);
-    }
-  }
-  store.save();
-  hub.refresh();
-  res.json({ ok: true, device: deviceFullView(dev) });
-});
-
-app.post("/api/admin/devices/:did/usb-sync", (req: Request, res: Response) => {
-  if (!requireAdmin(req, res)) return;
-  const did = Number(req.params.did);
-  const dev = store.devices.get(did);
-  if (!dev || dev.kind !== "microcontroller") {
-    res.status(404).json({ detail: "Mikrocontroller nicht gefunden." });
-    return;
-  }
-  const online = req.body?.online !== false;
-  dev.online = online;
-  dev.status = online ? "online" : "offline";
-  dev.error_message = undefined;
-  dev.offline_since = online ? undefined : new Date().toISOString();
-  if (online) dev.last_seen = new Date().toISOString();
-  if (typeof req.body?.chip === "string" && req.body.chip.trim()) dev.chip = req.body.chip.trim();
-  if (typeof req.body?.mac === "string" && req.body.mac.trim()) dev.mac = req.body.mac.trim();
-  if (typeof req.body?.fw_version === "string" && req.body.fw_version.trim()) dev.fw_version = req.body.fw_version.trim();
-  store.save();
-  bus.publish(online ? "device.online" : "device.offline", { id: dev.id });
-  hub.refresh();
-  res.json({ ok: true, device: deviceFullView(dev) });
 });
 
 app.post("/api/admin/devices/:did/token", (req: Request, res: Response) => {
@@ -1902,9 +1998,90 @@ app.get("/api/admin/firmware", (req: Request, res: Response) => {
 
 app.post("/api/admin/flash", (req: Request, res: Response) => {
   if (!requireAdmin(req, res)) return;
-  res.status(400).json({
-    detail: "Das USB-Flashen erfolgt direkt im Browser per Web Serial (esptool-js) auf dem angeschlossenen Gerät des Besuchers.",
-  });
+  const port = String(req.body?.port ?? "").trim();
+  const variantName = String(req.body?.variant ?? "").trim();
+  const fwVar = FIRMWARE_VARIANTS.find((v) => v.name === variantName);
+  const realPortExists = Boolean(port) && fs.existsSync(port);
+  const testMcu = IS_TEST_INSTANCE
+    ? Array.from(testBridge.mcuDevices.values()).find((m) => m.address === port)
+    : undefined;
+
+  if (!fwVar || (!realPortExists && !testMcu)) {
+    res.status(400).json({ detail: "Serieller Port nicht angeschlossen oder Firmware-Variante ungültig." });
+    return;
+  }
+
+  let ssid = store.settings.get("wifi_ssid") || "";
+  if (req.body?.wifi_ssid) {
+    ssid = String(req.body.wifi_ssid).trim();
+    store.settings.set("wifi_ssid", ssid);
+    store.settings.set("wifi_pass", String(req.body.wifi_pass ?? ""));
+    store.save();
+  }
+  if (!ssid) {
+    res.status(409).json({ detail: { need: "wifi", message: "WLAN-Daten fehlen." } });
+    return;
+  }
+
+  if (!IS_TEST_INSTANCE && realPortExists) {
+    // In production, without an installed PlatformIO/esptool binary, fail honestly rather than faking a flash job
+    res.status(501).json({
+      detail: "Für das USB-Flashen auf diesem Host ist PlatformIO/esptool nicht konfiguriert. Lege den Mikrocontroller über die direkte Verbindungskonfiguration an.",
+    });
+    return;
+  }
+
+  // Test-instance flash flow against a virtual test-bridge MCU
+  const jobId = crypto.randomBytes(6).toString("hex");
+  const job = {
+    id: jobId,
+    port,
+    variant: variantName,
+    state: "running" as "running" | "done" | "error",
+    stage: "probe",
+    pct: 10,
+    msg: "Test-Firmware wird auf virtuellen Port geflasht...",
+    device: null as number | null,
+  };
+  flashJobs.set(jobId, job);
+  bus.publish("flash", job);
+
+  setTimeout(() => {
+    const cur = flashJobs.get(jobId);
+    if (!cur || !testMcu) return;
+    const mac = testMcu.mac || "";
+    const existingId = mac ? findDeviceByMac(mac) : null;
+    let dev: Device;
+    if (existingId && store.devices.has(existingId)) {
+      dev = store.devices.get(existingId)!;
+      dev.online = true;
+      dev.status = "online";
+      dev.offline_since = undefined;
+      dev.last_seen = new Date().toISOString();
+    } else {
+      dev = createMicrocontrollerRecord({
+        name: testMcu.name || `${fwVar.chip} (${port})`,
+        board_id: fwVar.board_id,
+        variant: "a",
+        group_id: UNASSIGNED_GROUP_ID,
+        secondary_group_id: null,
+        connection_type: "websocket",
+        address: port,
+        mac: mac || undefined,
+        online: true,
+      }).device;
+    }
+    cur.pct = 100;
+    cur.stage = "hello";
+    cur.state = "done";
+    cur.device = dev.id;
+    cur.token = store.issueDeviceToken(dev.id);
+    cur.msg = "Firmware bereitgestellt → Gruppe „Unzugeordnet“.";
+    bus.publish("flash", cur);
+    hub.refresh();
+  }, 450);
+
+  res.json({ job: jobId });
 });
 
 app.get("/api/admin/flash/:job", (req: Request, res: Response) => {
@@ -1915,90 +2092,6 @@ app.get("/api/admin/flash/:job", (req: Request, res: Response) => {
     return;
   }
   res.json(j);
-});
-
-app.get("/api/admin/firmware/bins", (req: Request, res: Response) => {
-  if (!requireAdmin(req, res)) return;
-  res.json({ bins: listFirmwareBins() });
-});
-
-app.get("/api/admin/firmware/bins/:name", (req: Request, res: Response) => {
-  if (!requireAdmin(req, res)) return;
-  const full = resolveFirmwareBinPath(String(req.params.name || ""));
-  if (!full) {
-    res.status(404).json({ detail: "Firmware-Image (.bin) nicht gefunden." });
-    return;
-  }
-  res.setHeader("Content-Type", "application/octet-stream");
-  res.sendFile(full);
-});
-
-app.post("/api/admin/devices/:did/firmware", (req: Request, res: Response) => {
-  if (!requireAdmin(req, res)) return;
-  const did = Number(req.params.did);
-  const dev = store.devices.get(did);
-  if (!dev || dev.kind !== "microcontroller") {
-    res.status(404).json({ detail: "Mikrocontroller nicht gefunden." });
-    return;
-  }
-  const board = boards[dev.board_id];
-  const wifiSsid = String(req.body?.wifi_ssid ?? store.settings.get("wifi_ssid") ?? "").trim();
-  const wifiPass = String(req.body?.wifi_pass ?? store.settings.get("wifi_pass") ?? "");
-  if (wifiSsid && req.body?.save_wifi !== false) {
-    store.settings.set("wifi_ssid", wifiSsid);
-    if (req.body?.wifi_pass !== undefined) store.settings.set("wifi_pass", wifiPass);
-    store.save();
-  }
-  const issueToken = req.body?.issue_token !== false;
-  const token = issueToken || !dev.token_hash ? store.issueDeviceToken(dev.id) : String(req.body?.token || "<GERÄTE-TOKEN>");
-  const proto = isHttpsRequest(req) ? "wss" : "ws";
-  const host = String(req.headers["x-forwarded-host"] || req.headers.host || `127.0.0.1:${PORT}`).split(",")[0].trim();
-  const wsUrl = String(req.body?.ws_url || `${proto}://${host}/ws/device`).trim();
-
-  const fw = generateMicrocontrollerFirmware({
-    device: dev,
-    token,
-    serverWsUrl: wsUrl,
-    wifiSsid,
-    wifiPass,
-    boardName: board?.name || dev.model || dev.board_id,
-    chip: dev.chip || board?.chip || "ESP32",
-  });
-  res.json({
-    ...fw,
-    token,
-    ws_url: wsUrl,
-    bins: listFirmwareBins(),
-  });
-});
-
-app.get("/api/admin/devices/:did/firmware/download", (req: Request, res: Response) => {
-  if (!requireAdmin(req, res)) return;
-  const did = Number(req.params.did);
-  const dev = store.devices.get(did);
-  if (!dev || dev.kind !== "microcontroller") {
-    res.status(404).json({ detail: "Mikrocontroller nicht gefunden." });
-    return;
-  }
-  const board = boards[dev.board_id];
-  const wifiSsid = String(req.query?.wifi_ssid ?? store.settings.get("wifi_ssid") ?? "").trim();
-  const wifiPass = String(req.query?.wifi_pass ?? store.settings.get("wifi_pass") ?? "");
-  const token = store.issueDeviceToken(dev.id);
-  const proto = isHttpsRequest(req) ? "wss" : "ws";
-  const host = String(req.headers["x-forwarded-host"] || req.headers.host || `127.0.0.1:${PORT}`).split(",")[0].trim();
-  const wsUrl = `${proto}://${host}/ws/device`;
-  const fw = generateMicrocontrollerFirmware({
-    device: dev,
-    token,
-    serverWsUrl: wsUrl,
-    wifiSsid,
-    wifiPass,
-    boardName: board?.name || dev.model || dev.board_id,
-    chip: dev.chip || board?.chip || "ESP32",
-  });
-  res.setHeader("Content-Type", "text/x-c++src; charset=utf-8");
-  res.setHeader("Content-Disposition", `attachment; filename="${fw.filename}"`);
-  res.send(fw.code);
 });
 
 // --- BLE Discovery, GATT Profiles & Unified Creation ---
@@ -2022,7 +2115,7 @@ app.put("/api/ble/config", (req: Request, res: Response) => {
 app.get("/api/ble/status", (req: Request, res: Response) => {
   if (!requireAdmin(req, res)) return;
   const hw = scanRealBluetooth(store.bleConfig.adapter);
-  store.bleStatus = hw.available ? "idle" : "no_bluetooth";
+  store.bleStatus = hw.available || IS_TEST_INSTANCE ? "idle" : "no_bluetooth";
   res.json({
     status: store.bleStatus,
     adapter_available: hw.available,
@@ -2039,10 +2132,17 @@ app.get("/api/ble/status", (req: Request, res: Response) => {
   });
 });
 
-async function runBleDiscoveryScan() {
-  store.bleStatus = "scanning";
-  const hw = await scanRealBluetoothActive(store.bleConfig.adapter, Math.max(2, Math.min(8, store.bleConfig.duration_s || 4)));
+function runBleDiscoveryScan() {
+  const hw = scanRealBluetooth(store.bleConfig.adapter);
   const adverts = [...hw.items];
+
+  if (IS_TEST_INSTANCE) {
+    for (const p of testBridge.blePeripherals.values()) {
+      if (p.fault_mode !== "disconnect") {
+        adverts.push(p);
+      }
+    }
+  }
 
   const alreadyAdded = new Set(
     Array.from(store.devices.values())
@@ -2053,41 +2153,42 @@ async function runBleDiscoveryScan() {
   for (const adv of adverts) {
     if (alreadyAdded.has(adv.address.toLowerCase()) || store.bleIgnored.has(adv.address)) continue;
     const plugin = matchPlugin(adv);
+    const bridgeItem = IS_TEST_INSTANCE ? testBridge.blePeripherals.get(adv.address.toUpperCase()) || testBridge.blePeripherals.get(adv.address) : undefined;
     store.bleDiscovered.set(adv.address, {
       address: adv.address,
       name: adv.name || adv.address,
       rssi: adv.rssi,
       plugin: plugin.id,
       plugin_label: plugin.label,
-      device_type: plugin.device_type,
-      manufacturer: plugin.manufacturer,
+      device_type: bridgeItem?.device_type || plugin.device_type,
+      manufacturer: bridgeItem?.manufacturer || plugin.manufacturer,
       service_uuids: adv.service_uuids || [],
-      services: plugin.default_services,
+      services: bridgeItem?.services?.length ? bridgeItem.services : plugin.default_services,
     });
   }
 
-  store.bleStatus = hw.available ? "idle" : "no_bluetooth";
+  store.bleStatus = hw.available || IS_TEST_INSTANCE ? "idle" : "no_bluetooth";
   return {
-    available: hw.available,
+    available: hw.available || (IS_TEST_INSTANCE && testBridge.blePeripherals.size > 0),
     status: store.bleStatus,
-    reason: !hw.available ? hw.reason : undefined,
+    reason: !hw.available && !IS_TEST_INSTANCE ? hw.reason : undefined,
     discovered: Array.from(store.bleDiscovered.values()),
   };
 }
 
-app.get("/api/discovery/ble", async (req: Request, res: Response) => {
+app.get("/api/discovery/ble", (req: Request, res: Response) => {
   if (!requireAdmin(req, res)) return;
-  res.json(await runBleDiscoveryScan());
+  res.json(runBleDiscoveryScan());
 });
 
-app.post("/api/ble/scan", async (req: Request, res: Response) => {
+app.post("/api/ble/scan", (req: Request, res: Response) => {
   if (!requireAdmin(req, res)) return;
-  const result = await runBleDiscoveryScan();
+  const result = runBleDiscoveryScan();
   res.json({
     ...result,
     message:
       result.reason ||
-      (result.discovered.length ? `${result.discovered.length} BLE-Gerät(e) vom Server gefunden.` : "Keine neuen BLE-Geräte in Server-Reichweite gefunden."),
+      (result.discovered.length ? `${result.discovered.length} BLE-Gerät(e) gefunden.` : "Keine neuen BLE-Geräte gefunden."),
   });
 });
 
@@ -2101,22 +2202,32 @@ app.post("/api/ble/probe", (req: Request, res: Response) => {
   const address = String(req.body?.address || "").trim();
   const pluginId = String(req.body?.plugin_id || "");
   const disc = store.bleDiscovered.get(address);
-  const serviceUuids = Array.isArray(req.body?.service_uuids)
-    ? req.body.service_uuids.map((u: unknown) => String(u))
-    : disc?.service_uuids;
+  const bridgeItem = IS_TEST_INSTANCE
+    ? testBridge.blePeripherals.get(address.toUpperCase()) || testBridge.blePeripherals.get(address)
+    : undefined;
   const plugin =
     (pluginId && BLE_PLUGINS[pluginId]) ||
     (disc && BLE_PLUGINS[disc.plugin]) ||
-    matchPlugin({ address, name: disc?.name || req.body?.name || null, rssi: disc?.rssi ?? -65, service_uuids: serviceUuids });
+    matchPlugin({ address, name: disc?.name || req.body?.name || null, rssi: disc?.rssi ?? -65, service_uuids: disc?.service_uuids });
 
-  const services: BleServiceConfig[] = disc?.services?.length ? disc.services : plugin.default_services;
+  if (bridgeItem?.fault_mode === "disconnect" || bridgeItem?.fault_mode === "timeout") {
+    res.status(502).json({ detail: "BLE-Verbindung beim Abfragen der GATT-Dienste fehlgeschlagen." });
+    return;
+  }
+
+  const services: BleServiceConfig[] =
+    bridgeItem?.services?.length
+      ? bridgeItem.services
+      : disc?.services?.length
+        ? disc.services
+        : plugin.default_services;
 
   res.json({
     address,
     plugin_id: plugin.id,
     plugin_label: plugin.label,
-    device_type: disc?.device_type || plugin.device_type,
-    manufacturer: disc?.manufacturer || plugin.manufacturer,
+    device_type: bridgeItem?.device_type || disc?.device_type || plugin.device_type,
+    manufacturer: bridgeItem?.manufacturer || disc?.manufacturer || plugin.manufacturer,
     capabilities: plugin.capabilities(),
     services,
   });
@@ -2152,6 +2263,7 @@ function createBleDeviceRecord(input: {
           ? "button"
           : plugin.bundle);
 
+  const notificationsEnabled = input.notifications_enabled ?? true;
   const dev = store.createDevice({
     name: input.name,
     kind: "ble",
@@ -2159,9 +2271,12 @@ function createBleDeviceRecord(input: {
     manufacturer: input.manufacturer || plugin.manufacturer,
     model: input.model || plugin.label,
     connection_type: "ble",
-    status: input.online ? "online" : "offline",
+    status: input.online ? "online" : "unknown",
+    connectivity_status: input.online ? "online" : "unknown",
     online: Boolean(input.online),
-    offline_since: input.online ? undefined : new Date().toISOString(),
+    offline_since: undefined,
+    no_status_feedback: !notificationsEnabled,
+    warning_fingerprint: !notificationsEnabled ? `no_status_feedback:ble:${plugin.id}:notifications_disabled` : null,
     group_id: input.group_id,
     secondary_group_id: input.secondary_group_id,
     address: input.address,
@@ -2173,7 +2288,7 @@ function createBleDeviceRecord(input: {
       plugin_id: plugin.id,
       rssi: input.rssi,
       services,
-      notifications_enabled: input.notifications_enabled ?? true,
+      notifications_enabled: notificationsEnabled,
       data_format: input.data_format || services[0]?.characteristics[0]?.data_format || "hex",
     },
     board_id: "ble-device",
@@ -2193,17 +2308,14 @@ function createBleDeviceRecord(input: {
     type: bundleType,
     pins: bundleType === "rgb" ? [1, 2, 3] : bundleType === "rgbw" ? [1, 2, 3, 4] : [1],
     options: bundleType === "rgb" || bundleType === "rgbw" ? { order: "RGB" } : {},
-    assumed: !(input.notifications_enabled ?? true),
+    assumed: !notificationsEnabled,
   });
-  if (dev.online && CONTROL.has(bundle.type)) {
-    applyBundleToDevice(bundle);
-  }
   store.bleDiscovered.delete(input.address);
   hub.refresh();
   return { dev, bundle };
 }
 
-app.post("/api/devices/ble", (req: Request, res: Response) => {
+app.post("/api/devices/ble", async (req: Request, res: Response) => {
   if (!requireAdmin(req, res)) return;
   const address = String(req.body?.address ?? "").trim().slice(0, 60);
   const name = String(req.body?.name ?? "").trim().slice(0, 60);
@@ -2217,11 +2329,22 @@ app.post("/api/devices/ble", (req: Request, res: Response) => {
     return;
   }
 
+  const dup = store.findDuplicateDevice({
+    kind: "ble",
+    connection_type: "ble",
+    address,
+    mac: address,
+  });
+  if (dup) {
+    sendDuplicateError(res, dup, "ble", address);
+    return;
+  }
+
   const pluginId = String(req.body?.plugin_id || "generic_gatt");
   const disc = store.bleDiscovered.get(address);
-  const hw = scanRealBluetooth(store.bleConfig.adapter);
-  const hwOnline = hw.items.some((x) => x.address.toLowerCase() === address.toLowerCase());
-  const browserVerified = Boolean(req.body?.browser_connected);
+  const bridgeItem = IS_TEST_INSTANCE
+    ? testBridge.blePeripherals.get(address.toUpperCase()) || testBridge.blePeripherals.get(address)
+    : undefined;
 
   const { dev, bundle } = createBleDeviceRecord({
     name,
@@ -2232,19 +2355,20 @@ app.post("/api/devices/ble", (req: Request, res: Response) => {
     device_type: req.body?.device_type,
     manufacturer: req.body?.manufacturer || disc?.manufacturer,
     model: req.body?.model,
-    rssi: disc?.rssi,
+    rssi: disc?.rssi ?? bridgeItem?.rssi,
     services: Array.isArray(req.body?.services) ? req.body.services : disc?.services,
     data_format: req.body?.data_format,
     notifications_enabled: req.body?.notifications_enabled,
     bundle_type: req.body?.bundle_type,
     capabilities: Array.isArray(req.body?.capabilities) ? req.body.capabilities : undefined,
-    online: hwOnline || browserVerified,
+    online: false,
   });
 
-  res.status(201).json({ device: deviceFullView(dev), bundle_id: bundle.id });
+  const healthCheck = await comms.checkDeviceConnection(dev);
+  res.status(201).json({ device: deviceFullView(dev), bundle_id: bundle.id, health_check: healthCheck });
 });
 
-app.post("/api/ble/discovered/:address/add", (req: Request, res: Response) => {
+app.post("/api/ble/discovered/:address/add", async (req: Request, res: Response) => {
   if (!requireAdmin(req, res)) return;
   const address = decodeURIComponent(String(req.params.address));
   const found = store.bleDiscovered.get(address);
@@ -2255,6 +2379,16 @@ app.post("/api/ble/discovered/:address/add", (req: Request, res: Response) => {
   const grpCheck = parseGroupPair(req.body?.group_id ?? UNASSIGNED_GROUP_ID, req.body?.secondary_group_id);
   if (!grpCheck.ok) {
     res.status(400).json({ detail: grpCheck.detail });
+    return;
+  }
+  const dup = store.findDuplicateDevice({
+    kind: "ble",
+    connection_type: "ble",
+    address,
+    mac: address,
+  });
+  if (dup) {
+    sendDuplicateError(res, dup, "ble", address);
     return;
   }
   const name = String(req.body?.name ?? found.name).trim().slice(0, 60) || found.name;
@@ -2268,9 +2402,10 @@ app.post("/api/ble/discovered/:address/add", (req: Request, res: Response) => {
     manufacturer: found.manufacturer,
     rssi: found.rssi,
     services: found.services,
-    online: true,
+    online: false,
   });
-  res.json({ id: dev.id, bundle_id: bundle.id });
+  await comms.checkDeviceConnection(dev);
+  res.json({ id: dev.id, bundle_id: bundle.id, device: deviceFullView(dev) });
 });
 
 app.post("/api/ble/discovered/:address/ignore", (req: Request, res: Response) => {
@@ -2282,48 +2417,250 @@ app.post("/api/ble/discovered/:address/ignore", (req: Request, res: Response) =>
   res.json({ ok: true });
 });
 
+// --- Isolated Test-Bridge API (ONLY mounted when SMARTHOME_INSTANCE === "test") ---
+if (IS_TEST_INSTANCE) {
+  const requireTestKey = (req: Request, res: Response): boolean => {
+    const key = String(req.headers["x-test-api-key"] || "");
+    if (!TEST_API_KEY || key !== TEST_API_KEY) {
+      res.status(403).json({ detail: "Ungültiger Test-Bridge-Schlüssel." });
+      return false;
+    }
+    return true;
+  };
 
+  app.get("/api/test-bridge/health", (req: Request, res: Response) => {
+    if (!requireTestKey(req, res)) return;
+    res.json({
+      ok: true,
+      mode: INSTANCE_MODE,
+      port: PORT,
+      users: store.users.size,
+      groups: store.groups.size,
+      devices: store.devices.size,
+      virtualBle: testBridge.blePeripherals.size,
+      virtualMcu: testBridge.mcuDevices.size,
+    });
+  });
 
-// --- Linux Installer & Bundle Archive (SmartHome-only, no simulator/device-app) ---
-app.get("/install.sh", (req: Request, res: Response) => {
-  const scriptPath = path.resolve(process.cwd(), "install.sh");
-  if (!fs.existsSync(scriptPath)) {
-    res.status(404).send("Installer not found");
-    return;
-  }
-  const rawHost = String(req.headers["x-forwarded-host"] || req.headers.host || "").split(",")[0].trim();
-  const safeHost = /^[a-zA-Z0-9.-]+(:\d+)?$/.test(rawHost) ? rawHost : "";
-  const proto = isHttpsRequest(req) ? "https" : "http";
-  const defaultBundleUrl = safeHost ? `${proto}://${safeHost}/api/install/bundle.tar.gz` : "";
-  const script = fs
-    .readFileSync(scriptPath, "utf-8")
-    .replace("__SMARTHOME_DEFAULT_BUNDLE_URL__", defaultBundleUrl);
-  res.setHeader("Content-Type", "text/x-shellscript; charset=utf-8");
-  res.setHeader("Cache-Control", "no-store");
-  res.send(script);
-});
-
-app.get("/api/install/bundle.tar.gz", (_req: Request, res: Response) => {
-  const root = process.cwd();
-  const entries = ["boards", "public", "server", "package.json", "tsconfig.json", ".env.example", "metadata.json", "install.sh", "firmware"]
-    .filter((entry) => fs.existsSync(path.join(root, entry)));
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "sh-pkg-"));
-  const tarPath = path.join(tmpDir, "bundle.tar.gz");
-  try {
-    const proc = spawnSync("tar", ["-czf", tarPath, "-C", root, ...entries], { encoding: "utf-8" });
-    if (proc.status !== 0 || !fs.existsSync(tarPath)) {
-      res.status(500).json({ detail: proc.stderr || "Archiv konnte nicht erstellt werden." });
+  app.post("/api/test-bridge/ble/register", (req: Request, res: Response) => {
+    if (!requireTestKey(req, res)) return;
+    const address = String(req.body?.address || "").trim().toUpperCase();
+    if (!address) {
+      res.status(400).json({ detail: "BLE-Adresse erforderlich." });
       return;
     }
-    const archive = fs.readFileSync(tarPath);
-    res.setHeader("Content-Type", "application/gzip");
-    res.setHeader("Content-Disposition", 'attachment; filename="smarthome-bundle.tar.gz"');
-    res.setHeader("Cache-Control", "no-store");
-    res.send(archive);
-  } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-  }
-});
+    const periph = {
+      address,
+      name: String(req.body?.name || address),
+      rssi: Number(req.body?.rssi ?? -62),
+      service_uuids: Array.isArray(req.body?.service_uuids) ? req.body.service_uuids : [],
+      services: Array.isArray(req.body?.services) ? req.body.services : [],
+      device_type: req.body?.device_type,
+      manufacturer: req.body?.manufacturer,
+      connected: Boolean(req.body?.connected),
+      fault_mode: req.body?.fault_mode || "none",
+      drop_after_write: Boolean(req.body?.drop_after_write),
+    };
+    testBridge.blePeripherals.set(address, periph);
+
+    // Sync online/offline/error state onto any already paired device
+    for (const dev of store.devices.values()) {
+      if (dev.kind === "ble" && dev.address.toUpperCase() === address) {
+        if (periph.fault_mode === "disconnect" || periph.fault_mode === "timeout") {
+          dev.online = false;
+          dev.status = "error";
+          dev.connectivity_status = "offline";
+          dev.error_message = periph.fault_mode === "timeout" ? "BLE Timeout" : "Verbindung unterbrochen";
+          dev.last_error_details = {
+            cause: dev.error_message,
+            code: periph.fault_mode === "timeout" ? "TIMEOUT" : "DISCONNECTED",
+            timestamp: new Date().toISOString(),
+            protocol: "ble",
+            device_id: dev.id,
+            address: dev.address,
+          };
+          dev.offline_since = dev.offline_since || new Date().toISOString();
+        } else {
+          dev.online = true;
+          dev.status = "online";
+          dev.connectivity_status = "online";
+          dev.missed_heartbeats = 0;
+          dev.error_message = undefined;
+          dev.last_error_details = null;
+          dev.offline_since = undefined;
+          dev.last_seen = new Date().toISOString();
+        }
+        if (dev.ble) dev.ble.rssi = periph.rssi;
+        store.save();
+        for (const b of store.bundles.values()) {
+          if (b.device_id === dev.id) hub.publish(b.id);
+        }
+      }
+    }
+
+    res.json({ ok: true, peripheral: periph });
+  });
+
+  app.delete("/api/test-bridge/ble/:address", (req: Request, res: Response) => {
+    if (!requireTestKey(req, res)) return;
+    const address = decodeURIComponent(String(req.params.address)).toUpperCase();
+    testBridge.blePeripherals.delete(address);
+    for (const dev of store.devices.values()) {
+      if (dev.kind === "ble" && dev.address.toUpperCase() === address) {
+        dev.online = false;
+        dev.status = "offline";
+        dev.connectivity_status = "offline";
+        dev.offline_since = new Date().toISOString();
+        store.save();
+        for (const b of store.bundles.values()) {
+          if (b.device_id === dev.id) hub.publish(b.id);
+        }
+      }
+    }
+    res.json({ ok: true });
+  });
+
+  app.post("/api/test-bridge/ble/:address/notify", (req: Request, res: Response) => {
+    if (!requireTestKey(req, res)) return;
+    const address = decodeURIComponent(String(req.params.address)).toUpperCase();
+    const periph = testBridge.blePeripherals.get(address);
+    if (!periph) {
+      res.status(404).json({ detail: "Virtuelles BLE-Gerät nicht registriert." });
+      return;
+    }
+    if (periph.fault_mode === "disconnect") {
+      res.status(502).json({ detail: "BLE-Gerät im Zustand disconnect." });
+      return;
+    }
+
+    const serviceUuid = String(req.body?.service_uuid || "");
+    const charUuid = String(req.body?.characteristic_uuid || "");
+    const format = (req.body?.data_format || "utf8") as BleDataFormat;
+    const value = req.body?.value;
+    const hex = req.body?.hex ? String(req.body.hex) : encodeBleValue(value, format);
+
+    const svc = periph.services.find((s) => !serviceUuid || s.uuid.toLowerCase() === serviceUuid.toLowerCase());
+    const ch = svc?.characteristics.find((c) => !charUuid || c.uuid.toLowerCase() === charUuid.toLowerCase());
+    if (ch) {
+      ch.value_hex = hex;
+      ch.value_decoded = decodeBleValue(hex, ch.data_format || format);
+    }
+
+    // Update paired device & bundles
+    let updatedBundles = 0;
+    for (const dev of store.devices.values()) {
+      if (dev.kind === "ble" && dev.address.toUpperCase() === address) {
+        dev.online = true;
+        dev.status = "online";
+        dev.connectivity_status = "online";
+        dev.missed_heartbeats = 0;
+        dev.no_status_feedback = false;
+        dev.warning_fingerprint = null;
+        dev.last_seen = new Date().toISOString();
+        dev.ble_last_hex = hex;
+        if (dev.ble) dev.ble.last_packet_hex = hex;
+        for (const b of store.bundles.values()) {
+          if (b.device_id === dev.id) {
+            b.assumed = false;
+            if (b.type === "sensor") {
+              const plugin = BLE_PLUGINS[dev.ble_plugin || ""] || BLE_PLUGINS.generic_gatt;
+              const decoded = plugin.decode ? plugin.decode(hex, format) : { value };
+              b.state = { value: decoded.value ?? value };
+            } else if (b.type === "button") {
+              b.state = { pressed: Boolean(value) };
+            } else if (b.type === "switch") {
+              b.state = { on: Boolean(value) };
+            }
+            updatedBundles++;
+            hub.publish(b.id);
+          }
+        }
+      }
+    }
+    store.save();
+    res.json({ ok: true, hex, updatedBundles });
+  });
+
+  app.get("/api/test-bridge/ble/writes", (req: Request, res: Response) => {
+    if (!requireTestKey(req, res)) return;
+    res.json(testBridge.bleWriteLog);
+  });
+
+  app.post("/api/test-bridge/mcu/register", (req: Request, res: Response) => {
+    if (!requireTestKey(req, res)) return;
+    const id = String(req.body?.id || "").trim();
+    if (!id) {
+      res.status(400).json({ detail: "MCU-ID erforderlich." });
+      return;
+    }
+    const rec = {
+      id,
+      name: String(req.body?.name || id),
+      board_id: String(req.body?.board_id || "esp32-devkit-30"),
+      chip: String(req.body?.chip || "ESP32"),
+      manufacturer: String(req.body?.manufacturer || "Espressif"),
+      architecture: String(req.body?.architecture || "ESP32"),
+      connection_type: (req.body?.connection_type || "websocket") as ConnectionType,
+      address: String(req.body?.address || "127.0.0.1"),
+      mac: req.body?.mac ? String(req.body.mac) : undefined,
+      supported_protocols: Array.isArray(req.body?.supported_protocols) ? req.body.supported_protocols : ["usb", "serial"],
+      online: req.body?.online !== false,
+    };
+    testBridge.mcuDevices.set(id, rec);
+    res.json({ ok: true, mcu: rec });
+  });
+
+  app.delete("/api/test-bridge/mcu/:id", (req: Request, res: Response) => {
+    if (!requireTestKey(req, res)) return;
+    const id = decodeURIComponent(String(req.params.id));
+    testBridge.mcuDevices.delete(id);
+    res.json({ ok: true });
+  });
+
+  app.post("/api/test-bridge/mcu/:did/fault", (req: Request, res: Response) => {
+    if (!requireTestKey(req, res)) return;
+    const did = Number(req.params.did);
+    const dev = store.devices.get(did);
+    if (!dev) {
+      res.status(404).json({ detail: "Gerät nicht gefunden." });
+      return;
+    }
+    const online = Boolean(req.body?.online);
+    dev.online = online;
+    dev.status = online ? "online" : req.body?.error_message ? "error" : "offline";
+    dev.connectivity_status = online ? "online" : "offline";
+    dev.missed_heartbeats = online ? 0 : dev.missed_heartbeats || 1;
+    dev.error_message = req.body?.error_message ? String(req.body.error_message) : undefined;
+    dev.last_error_details = online
+      ? null
+      : {
+          cause: dev.error_message || "Simulierter Verbindungsabbruch",
+          code: "MCU_FAULT",
+          timestamp: new Date().toISOString(),
+          protocol: dev.connection_type,
+          device_id: dev.id,
+          address: dev.address,
+        };
+    dev.offline_since = online ? undefined : new Date().toISOString();
+    if (!online) {
+      comms.handleDeviceDisconnect(did, dev.error_message || "Verbindung unterbrochen");
+      const sock = deviceSockets.get(did);
+      if (sock) {
+        try {
+          sock.close(4000);
+        } catch {
+          // ignore
+        }
+        deviceSockets.delete(did);
+      }
+    }
+    store.save();
+    for (const b of store.bundles.values()) {
+      if (b.device_id === did) hub.publish(b.id);
+    }
+    res.json({ ok: true });
+  });
+}
 
 // --- Static Web UI ---
 const publicDir = path.resolve(process.cwd(), "public");
@@ -2341,7 +2678,7 @@ wssUi.on("connection", (ws: WebSocket, uid: number) => {
   const client = hub.add(ws, uid);
   hub.snapshot(client);
 
-  ws.on("message", (data) => {
+  ws.on("message", async (data) => {
     const raw = data.toString();
     if (raw.length >= 2000) {
       hub.send(client, { type: "error", message: "Ungültige Nachricht." });
@@ -2360,18 +2697,41 @@ wssUi.on("connection", (ws: WebSocket, uid: number) => {
     const reqId = typeof msg.req_id === "string" || typeof msg.req_id === "number" ? msg.req_id : null;
     const curUser = store.users.get(client.uid);
     const b = store.bundles.get(Number(msg.bundle_id));
-    if (!b || store.getLevelForBundle(curUser, b) < 2) {
+    if (!curUser || !b || store.getLevelForBundle(curUser, b) < 2) {
       hub.send(client, { type: "error", bundle_id: Number(msg.bundle_id) || null, req_id: reqId, message: "Keine Berechtigung für dieses Gerät." });
       return;
     }
-    try {
-      setBundleState(b, msg.value);
-    } catch (err) {
-      hub.send(client, { type: "error", bundle_id: b.id, req_id: reqId, message: err instanceof Error ? err.message : "Fehler" });
+    const idempKey = typeof msg.idempotency_key === "string" ? msg.idempotency_key : undefined;
+    const result = await comms.executeBundleCommand({
+      bundle: b,
+      value: msg.value,
+      userId: curUser.id,
+      reqId,
+      idempotencyKey: idempKey,
+    });
+    if (!result.ok) {
+      hub.send(client, {
+        type: "error",
+        bundle_id: b.id,
+        req_id: reqId,
+        command_id: result.command_id,
+        stage: result.stage,
+        message: result.message,
+        error_details: result.error_details || null,
+      });
       return;
     }
-    hub.send(client, { type: "ack", bundle_id: b.id, req_id: reqId });
-    hub.publish(b.id);
+    hub.send(client, {
+      type: "ack",
+      bundle_id: b.id,
+      req_id: reqId,
+      command_id: result.command_id,
+      stage: result.stage,
+      assumed: result.assumed,
+      feedback_confirmed: result.feedback_confirmed,
+      attempts: result.attempts,
+      message: result.message,
+    });
   });
 
   ws.on("close", () => {
@@ -2397,6 +2757,10 @@ wssDev.on("connection", (ws: WebSocket, deviceId: number) => {
     if (!welcomed) ws.close(4002);
   }, 10000);
 
+  ws.on("pong", () => {
+    if (welcomed) comms.recordDeviceHeartbeat(deviceId);
+  });
+
   ws.on("message", (data) => {
     try {
       const msg = JSON.parse(data.toString());
@@ -2411,31 +2775,43 @@ wssDev.on("connection", (ws: WebSocket, deviceId: number) => {
         }
         welcomed = true;
         clearTimeout(helloTimeout);
-        dev.online = true;
-        dev.status = "online";
-        dev.error_message = undefined;
-        dev.offline_since = undefined;
         dev.chip = msg.chip || dev.chip;
         dev.fw_version = msg.fw || dev.fw_version;
-        dev.last_seen = new Date().toISOString();
-        store.save();
+        comms.recordDeviceHeartbeat(deviceId);
         pushConfigToDevice(dev);
-        bus.publish("device.online", { id: deviceId });
         for (const b of store.bundles.values()) {
           if (b.device_id === deviceId) {
-            if (CONTROL.has(b.type)) applyBundleToDevice(b);
+            if (CONTROL.has(b.type)) {
+              const pins = toPins(b.type, b.pins, b.options, b.state);
+              const syncCmdId = `sync_${Date.now()}_${b.id}`;
+              sendToDevice(deviceId, {
+                t: "set",
+                cmd_id: syncCmdId,
+                bundle: Object.entries(pins).map(([pin, v]) => ({ pin: Number(pin), v })),
+                fade_ms: b.options.fade_ms ?? 0,
+              });
+            }
             hub.publish(b.id);
           }
         }
         return;
       }
 
-      if (msg?.t === "ping") ws.send(JSON.stringify({ t: "pong" }));
-      if (msg?.t === "event" && dev) {
-        dev.last_seen = new Date().toISOString();
+      if (msg?.t === "ping") {
+        comms.recordDeviceHeartbeat(deviceId);
+        ws.send(JSON.stringify({ t: "pong", ts: msg.ts }));
+      } else if (msg?.t === "pong") {
+        comms.recordDeviceHeartbeat(deviceId);
+      } else if (msg?.t === "ack") {
+        comms.handleDeviceAck(deviceId, msg);
+      } else if (msg?.t === "event" && dev) {
+        comms.recordDeviceHeartbeat(deviceId);
+        dev.no_status_feedback = false;
+        dev.warning_fingerprint = null;
         for (const b of store.bundles.values()) {
           if (b.device_id === deviceId && b.pins[0] === msg.pin && (b.type === "sensor" || b.type === "button")) {
             b.state = b.type === "sensor" ? { value: msg.v } : { pressed: Boolean(msg.v) };
+            b.assumed = false;
             store.save();
             hub.publish(b.id);
           }
@@ -2451,10 +2827,20 @@ wssDev.on("connection", (ws: WebSocket, deviceId: number) => {
     if (deviceSockets.get(deviceId) === ws) {
       deviceSockets.delete(deviceId);
     }
+    comms.handleDeviceDisconnect(deviceId, "WebSocket-Verbindung getrennt.");
     if (dev) {
       dev.online = false;
       dev.status = "offline";
+      dev.connectivity_status = "offline";
       dev.offline_since = dev.offline_since || new Date().toISOString();
+      dev.last_error_details = {
+        cause: "WebSocket-Verbindung getrennt.",
+        code: "WS_CLOSED",
+        timestamp: new Date().toISOString(),
+        protocol: dev.connection_type,
+        device_id: dev.id,
+        address: dev.address,
+      };
       store.save();
       bus.publish("device.offline", { id: deviceId });
       for (const b of store.bundles.values()) {
@@ -2464,132 +2850,58 @@ wssDev.on("connection", (ws: WebSocket, deviceId: number) => {
   });
 });
 
-function attachUpgradeHandlers(targetServer: http.Server | https.Server) {
-  targetServer.on("upgrade", (req, socket, head) => {
-    const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
-    if (url.pathname === "/ws/ui") {
-      if (!isAllowedOrigin(req)) {
-        socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
-        socket.destroy();
-        return;
-      }
-      const cookies = parseCookieHeader(req.headers.cookie);
-      const token = cookies.sid || url.searchParams.get("token") || undefined;
-      const found = store.userForSession(token);
-      if (!found) {
-        socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
-        socket.destroy();
-        return;
-      }
-      wssUi.handleUpgrade(req, socket, head, (ws) => {
-        wssUi.emit("connection", ws, found.user.id);
-      });
+server.on("upgrade", (req, socket, head) => {
+  const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+  if (url.pathname === "/ws/ui") {
+    if (!isAllowedOrigin(req)) {
+      socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+      socket.destroy();
       return;
     }
-
-    if (url.pathname === "/ws/device") {
-      const auth = req.headers.authorization || "";
-      const [scheme, token] = auth.split(" ");
-      const [devIdStr, secret] = (token || "").split(".");
-      const dev = devIdStr ? store.devices.get(Number(devIdStr)) : undefined;
-      if (
-        scheme?.toLowerCase() !== "bearer" ||
-        !dev ||
-        !secret ||
-        dev.token_revoked ||
-        !dev.token_hash ||
-        dev.token_hash !== sha256(secret)
-      ) {
-        socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
-        socket.destroy();
-        return;
-      }
-      wssDev.handleUpgrade(req, socket, head, (ws) => {
-        wssDev.emit("connection", ws, dev.id);
-      });
+    const cookies = parseCookieHeader(req.headers.cookie);
+    const token = cookies.sid || url.searchParams.get("token") || undefined;
+    const found = store.userForSession(token);
+    if (!found) {
+      socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
+      socket.destroy();
       return;
     }
-
-    socket.destroy();
-  });
-}
-
-attachUpgradeHandlers(server);
-
-function ensureTlsCredentials(): { key: Buffer; cert: Buffer } | null {
-  const isTempDir = !store.dbPath;
-  const baseDir = store.dbPath ? path.join(path.dirname(store.dbPath), "tls") : fs.mkdtempSync(path.join(os.tmpdir(), "sh-tls-"));
-  const keyPath = path.join(baseDir, "key.pem");
-  const certPath = path.join(baseDir, "cert.pem");
-  try {
-    if (!fs.existsSync(keyPath) || !fs.existsSync(certPath)) {
-      fs.mkdirSync(baseDir, { recursive: true });
-      const sanEntries = ["DNS:localhost", "IP:127.0.0.1"];
-      const ifaces = os.networkInterfaces();
-      for (const list of Object.values(ifaces)) {
-        for (const iface of list || []) {
-          if (iface.family === "IPv4" && !iface.internal) {
-            sanEntries.push(`IP:${iface.address}`);
-          }
-        }
-      }
-      const san = Array.from(new Set(sanEntries)).join(",");
-      const gen = spawnSync(
-        "openssl",
-        [
-          "req",
-          "-x509",
-          "-newkey",
-          "rsa:2048",
-          "-sha256",
-          "-days",
-          "3650",
-          "-nodes",
-          "-keyout",
-          keyPath,
-          "-out",
-          certPath,
-          "-subj",
-          "/CN=SmartHome Local",
-          "-addext",
-          `subjectAltName=${san}`,
-        ],
-        { encoding: "utf8", timeout: 10000 },
-      );
-      if (gen.status !== 0) return null;
-    }
-    return {
-      key: fs.readFileSync(keyPath),
-      cert: fs.readFileSync(certPath),
-    };
-  } catch {
-    return null;
-  } finally {
-    if (isTempDir) {
-      try {
-        fs.rmSync(baseDir, { recursive: true, force: true });
-      } catch {
-        // ignore
-      }
-    }
+    wssUi.handleUpgrade(req, socket, head, (ws) => {
+      wssUi.emit("connection", ws, found.user.id);
+    });
+    return;
   }
-}
 
-server.listen(PORT, HOST, () => {
-  console.log(`Smarthome running on http://${HOST}:${PORT}`);
+  if (url.pathname === "/ws/device") {
+    const auth = req.headers.authorization || "";
+    const [scheme, token] = auth.split(" ");
+    const [devIdStr, secret] = (token || "").split(".");
+    const dev = devIdStr ? store.devices.get(Number(devIdStr)) : undefined;
+    if (
+      scheme?.toLowerCase() !== "bearer" ||
+      !dev ||
+      !secret ||
+      dev.token_revoked ||
+      !dev.token_hash ||
+      dev.token_hash !== sha256(secret)
+    ) {
+      socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+    wssDev.handleUpgrade(req, socket, head, (ws) => {
+      wssDev.emit("connection", ws, dev.id);
+    });
+    return;
+  }
+
+  socket.destroy();
 });
 
-if (HTTPS_PORT > 0 && Number.isInteger(HTTPS_PORT)) {
-  const creds = ensureTlsCredentials();
-  if (creds) {
-    const httpsServer = https.createServer(creds, app);
-    attachUpgradeHandlers(httpsServer);
-    httpsServer.on("error", () => {
-      activeHttpsPort = null;
-    });
-    httpsServer.listen(HTTPS_PORT, HOST, () => {
-      activeHttpsPort = HTTPS_PORT;
-      console.log(`Smarthome HTTPS running on https://${HOST}:${HTTPS_PORT}`);
-    });
-  }
-}
+server.on("close", () => {
+  comms.stopHealthMonitor();
+});
+
+server.listen(PORT, HOST, () => {
+  console.log(`Smarthome (${INSTANCE_MODE}) running on http://${HOST}:${PORT}`);
+});

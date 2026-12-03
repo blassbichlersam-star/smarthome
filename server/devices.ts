@@ -12,19 +12,45 @@ export type DeviceType =
   | "ble_switch"
   | "ble_button"
   | "ble_light"
-  | "ble_rgbw_light"
-  | "ble_dimmer"
   | "ble_thermometer"
   | "ble_beacon"
-  | "ble_relay"
-  | "ble_lock"
-  | "ble_cover";
+  | "ble_relay";
 
 export type ConnectionType = "usb" | "serial" | "wifi" | "websocket" | "mqtt" | "http" | "ble";
 
 export type AddressType = "ble_mac" | "ip" | "serial" | "mqtt_topic" | "mac" | "device_id";
 
-export type DeviceStatus = "online" | "offline" | "connecting" | "error";
+export type ConnectivityStatus = "online" | "offline" | "checking" | "unstable" | "unknown";
+
+export type DeviceStatus = ConnectivityStatus | "error";
+
+export type CommandStage = "pending" | "sent" | "received" | "executed" | "failed" | "no_response";
+
+export interface TechnicalErrorDetails {
+  cause: string;
+  code?: string;
+  timestamp: string;
+  protocol: string;
+  timeout_ms?: number;
+  device_id?: number | string;
+  address?: string;
+  attempts?: number;
+}
+
+export interface WarningInfo {
+  code: string;
+  title: string;
+  message: string;
+  technical_reason: string;
+  fingerprint: string;
+}
+
+export interface WarningAck {
+  acknowledged: boolean;
+  fingerprint: string;
+  acknowledged_at: string;
+  acknowledged_by: number;
+}
 
 export type BleDataFormat = "utf8" | "hex" | "uint8" | "int16le" | "uint16le" | "float32le" | "json";
 
@@ -55,7 +81,7 @@ export interface BleDeviceConfig {
 export interface McuSensorConfig {
   id: string;
   name: string;
-  kind: "temperature" | "humidity" | "analog" | "digital" | "motion" | "contact" | "button" | "co2" | "lux" | "pressure" | "power" | "moisture";
+  kind: "temperature" | "humidity" | "analog" | "digital" | "motion" | "contact" | "button";
   pin: number;
   unit?: string;
 }
@@ -63,9 +89,8 @@ export interface McuSensorConfig {
 export interface McuOutputConfig {
   id: string;
   name: string;
-  kind: "relay" | "switch" | "led" | "pwm" | "led_strip" | "ws2812" | "rgbw_strip";
+  kind: "relay" | "switch" | "led" | "pwm";
   pin: number;
-  pins?: number[];
 }
 
 export interface ConnectionConfig {
@@ -117,6 +142,60 @@ export function inferAddressType(conn: ConnectionType): AddressType {
     case "websocket":
       return "ip";
   }
+}
+
+export function normalizeMac(raw?: string | null): string {
+  const s = String(raw || "").trim().toUpperCase();
+  if (!s) return "";
+  const hexOnly = s.replace(/[:-]/g, "").replace(/\./g, "");
+  if (/^[0-9A-F]{12}$/.test(hexOnly)) {
+    return hexOnly.match(/.{2}/g)!.join(":");
+  }
+  return s;
+}
+
+export function defaultPortForProtocol(conn: ConnectionType): number | undefined {
+  switch (conn) {
+    case "mqtt":
+      return 1883;
+    case "http":
+      return 80;
+    case "websocket":
+    case "wifi":
+      return 81;
+    default:
+      return undefined;
+  }
+}
+
+export function computeCanonicalDeviceKey(params: {
+  kind: "microcontroller" | "ble";
+  connection_type: ConnectionType;
+  address?: string;
+  mac?: string;
+  connection?: ConnectionConfig;
+}): string {
+  const mac = normalizeMac(params.mac);
+  const addr = String(params.address || "").trim();
+  const normAddr = normalizeMac(addr);
+  if (params.kind === "ble") {
+    return `ble:${normAddr || mac}`;
+  }
+  if (mac) {
+    return `mcu:mac:${mac}`;
+  }
+  if (params.connection_type === "usb" || params.connection_type === "serial") {
+    const port = (params.connection?.serial_port || addr).trim();
+    return `mcu:serial:${port}`;
+  }
+  if (params.connection_type === "mqtt") {
+    const broker = (params.connection?.mqtt_broker || "default").trim().toLowerCase();
+    const topic = (params.connection?.mqtt_topic || addr).trim().toLowerCase();
+    return `mcu:mqtt:${broker}:${topic}`;
+  }
+  const host = (params.connection?.host || addr).trim().toLowerCase();
+  const port = params.connection?.port || defaultPortForProtocol(params.connection_type) || 0;
+  return `mcu:net:${params.connection_type}:${host}:${port}`;
 }
 
 export function formatAddressBadge(addressType: AddressType | undefined, address: string | undefined): string {

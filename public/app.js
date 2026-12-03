@@ -54,179 +54,6 @@ function setTok(t) {
   }
 }
 
-const WEB_BLE_OPTIONAL_SERVICES = [
-  0x1800,
-  0x1801,
-  0x1809,
-  0x180a,
-  0x180f,
-  0x1815,
-  0x181a,
-  "00001910-0000-1000-8000-00805f9b34fb",
-  "0000fd50-0000-1000-8000-00805f9b34fb",
-  "0000fcd2-0000-1000-8000-00805f9b34fb",
-  "0000ffe0-0000-1000-8000-00805f9b34fb",
-  "0000ffe5-0000-1000-8000-00805f9b34fb",
-  "0000fff0-0000-1000-8000-00805f9b34fb",
-  "0000fe87-0000-1000-8000-00805f9b34fb",
-  "0000feaa-0000-1000-8000-00805f9b34fb",
-  "00010203-0405-0607-0809-0a0b0c0d1910",
-  "00010203-0405-0607-0809-0a0b0c0d1912",
-  "8e2f0cbd-1a66-4b53-ace6-b494e25f87bd",
-  "ebe0ccb0-7a0a-4b0c-8a1a-6ff2997da3a6",
-  "cba20d00-224d-11e6-9fb8-0002a5d5c51b",
-  "6e400001-b5a3-f393-e0a9-e50e24dcca9e",
-  "19b10000-e8f2-537e-4f6c-d104768a1214",
-  "f000aa00-0451-4000-b000-000000000000",
-];
-const webBleSessions = new Map(); // deviceIdOrAddr -> { device, server, services, charMap }
-
-function dataViewToHex(dv) {
-  if (!dv || typeof dv.byteLength !== "number") return "";
-  const out = [];
-  for (let i = 0; i < dv.byteLength; i++) {
-    out.push(dv.getUint8(i).toString(16).padStart(2, "0"));
-  }
-  return out.join("");
-}
-
-function hexToBytes(hex) {
-  const clean = String(hex || "").replace(/[^0-9a-f]/gi, "");
-  const len = Math.floor(clean.length / 2);
-  const out = new Uint8Array(len);
-  for (let i = 0; i < len; i++) {
-    out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
-  }
-  return out;
-}
-
-function encodeWebBleBundlePayload(stateObj, bundleType) {
-  const on = Boolean(stateObj?.on);
-  if (bundleType === "rgb" || bundleType === "rgbw") {
-    const hexColor = String(stateObj?.color || "#ffffff").replace("#", "");
-    const r = parseInt(hexColor.slice(0, 2) || "ff", 16) || 0;
-    const g = parseInt(hexColor.slice(2, 4) || "ff", 16) || 0;
-    const b = parseInt(hexColor.slice(4, 6) || "ff", 16) || 0;
-    const br = Math.max(0, Math.min(100, Number(stateObj?.brightness ?? 100))) / 100;
-    return new Uint8Array([0x56, Math.round(r * br), Math.round(g * br), Math.round(b * br), 0x00, on ? 0xf0 : 0x00, 0xaa]);
-  }
-  return new Uint8Array([on ? 0x01 : 0x00]);
-}
-
-async function connectWebBluetoothDevice(customUuid = "") {
-  if (!navigator.bluetooth) {
-    throw new Error("Web Bluetooth wird von diesem Browser nicht unterstützt (HTTPS + Chrome/Edge erforderlich).");
-  }
-  const optionalServices = [...WEB_BLE_OPTIONAL_SERVICES];
-  const custom = String(customUuid || "").trim().toLowerCase();
-  if (custom) optionalServices.push(custom);
-
-  const btDev = await navigator.bluetooth.requestDevice({
-    acceptAllDevices: true,
-    optionalServices,
-  });
-
-  const server = await btDev.gatt.connect();
-  let discoveredServices = [];
-  const charMap = new Map();
-
-  try {
-    const primaryServices = await server.getPrimaryServices();
-    for (const svc of primaryServices) {
-      const chars = await svc.getCharacteristics().catch(() => []);
-      const charList = [];
-      for (const ch of chars) {
-        const props = [];
-        if (ch.properties.read) props.push("read");
-        if (ch.properties.write) props.push("write");
-        if (ch.properties.writeWithoutResponse) props.push("writeWithoutResponse");
-        if (ch.properties.notify) props.push("notify");
-        if (ch.properties.indicate) props.push("indicate");
-
-        let initialHex = "";
-        if (ch.properties.read) {
-          try {
-            const val = await ch.readValue();
-            initialHex = dataViewToHex(val);
-          } catch {
-            // some characteristics disallow immediate read
-          }
-        }
-        charMap.set(`${svc.uuid.toLowerCase()}::${ch.uuid.toLowerCase()}`, ch);
-        charList.push({
-          uuid: ch.uuid,
-          label: `Characteristic ${ch.uuid.slice(0, 8)}`,
-          properties: props.length ? props : ["read", "write"],
-          data_format: "hex",
-          value_hex: initialHex || undefined,
-        });
-      }
-      discoveredServices.push({
-        uuid: svc.uuid,
-        label: `GATT Service ${svc.uuid.slice(0, 8)}`,
-        characteristics: charList,
-      });
-    }
-  } catch {
-    // Fallback if peripheral denies primary discovery without custom UUID
-  }
-
-  const addr = btDev.id || `WEB-BLE-${Date.now()}`;
-  const session = { device: btDev, server, services: discoveredServices, charMap };
-  webBleSessions.set(addr.toLowerCase(), session);
-
-  return {
-    address: addr,
-    name: btDev.name || `BLE-Gerät (${addr.slice(0, 8)})`,
-    rssi: -58,
-    plugin: "generic_gatt",
-    plugin_label: "Web Bluetooth (Browser GATT)",
-    device_type: discoveredServices.some((s) => s.uuid.toLowerCase().includes("181a")) ? "ble_sensor" : "ble_generic",
-    manufacturer: "Web Bluetooth",
-    service_uuids: discoveredServices.map((s) => s.uuid),
-    services: discoveredServices,
-    browser_connected: true,
-    session,
-  };
-}
-
-function writeHexToWebBleSession(deviceId, hexPayload) {
-  const bleSess = webBleSessions.get(`dev:${deviceId}`);
-  if (!bleSess || !bleSess.server?.connected || !hexPayload) return;
-  const firstPacket = String(hexPayload).split("|")[0].trim();
-  const payload = hexToBytes(firstPacket);
-  if (!payload.length) return;
-  for (const ch of bleSess.charMap.values()) {
-    if (ch.properties?.writeWithoutResponse) {
-      ch.writeValueWithoutResponse(payload).catch(() => {});
-      return;
-    }
-    if (ch.properties?.write) {
-      ch.writeValue(payload).catch(() => {});
-      return;
-    }
-  }
-}
-
-function bindWebBleSessionToDevice(deviceId, address, session) {
-  if (!session) return;
-  webBleSessions.set(`dev:${deviceId}`, session);
-  if (address) webBleSessions.set(address.toLowerCase(), session);
-  for (const ch of session.charMap.values()) {
-    if (ch.properties?.notify || ch.properties?.indicate) {
-      ch.startNotifications().then(() => {
-        ch.addEventListener("characteristicvaluechanged", (ev) => {
-          const hex = dataViewToHex(ev.target.value);
-          api(`/api/admin/devices/${deviceId}/ble/browser-sync`, "POST", {
-            online: true,
-            last_hex: hex,
-          }).catch(() => {});
-        });
-      }).catch(() => {});
-    }
-  }
-}
-
 async function api(path, method = "GET", body) {
   const headers = {};
   if (body) headers["Content-Type"] = "application/json";
@@ -237,17 +64,7 @@ async function api(path, method = "GET", body) {
     headers,
     body: body ? JSON.stringify(body) : undefined,
   });
-  const text = await r.text();
-  let d = {};
-  if (text) {
-    try {
-      d = JSON.parse(text);
-    } catch {
-      if (r.ok) {
-        throw new Error("Unerwartete Server-Antwort.");
-      }
-    }
-  }
+  const d = await r.json().catch(() => ({}));
   if (r.status === 401 && path !== "/api/login") {
     setTok("");
     showLogin();
@@ -257,9 +74,31 @@ async function api(path, method = "GET", body) {
     const err = new Error(typeof d.detail === "string" ? d.detail : d.detail?.message || "Fehler " + r.status);
     err.status = r.status;
     err.detail = d.detail;
+    err.code = d.code || d.error_details?.code || null;
+    err.error_details = d.error_details || d.detail?.error_details || (typeof d.detail === "object" && d.detail ? d.detail : null);
+    err.existing_device = d.existing_device || null;
     throw err;
   }
   return d;
+}
+
+let activeModalErrorSink = null;
+
+function routeErrorToActiveSurface(err) {
+  const dlg = $("#dlg");
+  if (dlg && dlg.open) {
+    if (typeof activeModalErrorSink === "function") {
+      activeModalErrorSink(err);
+      return;
+    }
+    const inlineErr = dlg.querySelector(".err");
+    if (inlineErr) {
+      inlineErr.textContent = err.message;
+      inlineErr.scrollIntoView?.({ block: "nearest" });
+      return;
+    }
+  }
+  toast(err.message);
 }
 
 const act =
@@ -268,7 +107,7 @@ const act =
     try {
       await fn(...a);
     } catch (e) {
-      toast(e.message);
+      routeErrorToActiveSurface(e);
     }
   };
 
@@ -309,10 +148,104 @@ function toggleTheme() {
   announce(next === "dark" ? "Dunkelmodus aktiviert." : "Hellmodus aktiviert.");
 }
 
-// --- Modal-Helfer ---
+// --- Modal-Helfer & Modal-Meldungszentrum ---
+function createModalMessageCenter() {
+  const listEl = h("div", { class: "modal-msg-center", role: "region", "aria-live": "polite", "aria-label": "Meldungen" });
+  const entries = [];
+
+  function formatTechDetails(details) {
+    if (!details || typeof details !== "object") return "";
+    const lines = [];
+    if (details.cause) lines.push(`Ursache: ${details.cause}`);
+    if (details.code) lines.push(`Fehlercode: ${details.code}`);
+    if (details.protocol) lines.push(`Protokoll: ${String(details.protocol).toUpperCase()}`);
+    if (details.address) lines.push(`Ziel/Adresse: ${details.address}`);
+    if (details.device_id != null) lines.push(`Geräte-ID: #${details.device_id}`);
+    if (details.timeout_ms != null) lines.push(`Timeout: ${details.timeout_ms} ms`);
+    if (details.attempts != null) lines.push(`Versuche: ${details.attempts}`);
+    if (details.timestamp) lines.push(`Zeitpunkt: ${details.timestamp}`);
+    if (!lines.length) {
+      try {
+        return JSON.stringify(details, null, 2);
+      } catch {
+        return String(details);
+      }
+    }
+    return lines.join("\n");
+  }
+
+  function render() {
+    setChildren(
+      listEl,
+      entries.map((entry, idx) => {
+        const titleMap = {
+          error: "Fehler",
+          warning: "Warnung",
+          info: "Hinweis",
+          success: "Erfolg",
+        };
+        const techText = formatTechDetails(entry.details);
+        return h(
+          "div",
+          { class: `modal-msg-item ${entry.kind}`, role: entry.kind === "error" ? "alert" : "status" },
+          h(
+            "div",
+            { class: "modal-msg-head" },
+            h("span", {}, titleMap[entry.kind] || "Meldung"),
+            h(
+              "button",
+              {
+                type: "button",
+                class: "ghost sm",
+                style: "min-height:22px;padding:0 6px",
+                "aria-label": "Meldung schließen",
+                onclick: () => {
+                  entries.splice(idx, 1);
+                  render();
+                },
+              },
+              svgIcon("close", 13),
+            ),
+          ),
+          h("div", { class: "modal-msg-text" }, entry.message),
+          techText
+            ? h(
+                "details",
+                { class: "modal-tech-details" },
+                h("summary", {}, "Technische Details"),
+                h("pre", { class: "modal-tech-pre" }, techText),
+              )
+            : null,
+        );
+      }),
+    );
+    if (entries.length) listEl.scrollTop = 0;
+  }
+
+  return {
+    el: listEl,
+    clear() {
+      entries.length = 0;
+      render();
+    },
+    add(kind, message, details = null) {
+      entries.unshift({ kind, message: String(message || "Unbekannter Fehler"), details });
+      if (entries.length > 15) entries.pop();
+      render();
+      listEl.scrollIntoView?.({ block: "nearest" });
+    },
+    bindAsActiveSink() {
+      activeModalErrorSink = (err) => {
+        this.add("error", err?.message || "Unbekannter Fehler", err?.error_details || null);
+      };
+    },
+  };
+}
+
 function openDialog(title, fields, submitLabel, onSubmit) {
   const dlg = $("#dlg");
   dlg.className = "";
+  activeModalErrorSink = null;
   const err = h("p", { class: "err", role: "alert" });
   const form = h(
     "form",
@@ -379,6 +312,7 @@ let me,
   optionsOpen = false,
   retry = 1000;
 let adminTab = "users";
+let addDeviceMode = "usb";
 const store = new Map();
 const view = { type: "group", gid: null, deviceId: null, layout: [], items: [], editing: false };
 const ctlState = new Map(); // bundle_id -> { status: '', timer: 0, timeout: 0, mode: '' }
@@ -405,61 +339,13 @@ function initStaticBrandAndTheme() {
   syncThemeButtons();
 }
 
-let serverConfig = { setupRequired: false, httpsEnabled: false, httpsPort: null };
-
 async function loadAuthConfig() {
   try {
     const cfg = await fetch("/api/auth/config").then((r) => (r.ok ? r.json() : {}));
-    if (cfg && typeof cfg === "object") {
-      serverConfig = {
-        setupRequired: Boolean(cfg.setupRequired),
-        httpsEnabled: Boolean(cfg.httpsEnabled),
-        httpsPort: cfg.httpsPort || null,
-      };
-    }
-    return serverConfig;
+    return cfg || {};
   } catch {
-    return serverConfig;
+    return {};
   }
-}
-
-function buildSecureContextNotice(featureLabel) {
-  if (window.isSecureContext) return null;
-  const httpsUrl =
-    serverConfig.httpsEnabled && serverConfig.httpsPort
-      ? `https://${location.hostname}:${serverConfig.httpsPort}${location.pathname}${location.hash}`
-      : null;
-  return h(
-    "div",
-    { class: "notice-box warn", style: "display:grid;gap:8px" },
-    h(
-      "div",
-      {},
-      `Chrome sperrt „${featureLabel}“ auf unverschlüsselten IP-Adressen (${location.origin}), bevor eine Berechtigungsabfrage erscheinen kann.`,
-    ),
-    httpsUrl
-      ? h(
-          "div",
-          { class: "btns" },
-          h(
-            "button",
-            {
-              type: "button",
-              class: "primary sm",
-              onclick: () => {
-                location.href = httpsUrl;
-              },
-            },
-            `Über HTTPS öffnen (${serverConfig.httpsPort})`,
-          ),
-          h("span", { class: "small muted" }, "Beim ersten Öffnen das lokale Zertifikat im Browser akzeptieren, dann fragt Chrome nach der USB/BLE-Berechtigung."),
-        )
-      : h(
-          "div",
-          { class: "small muted" },
-          `Alternativ in Chrome „chrome://flags/#unsafely-treat-insecure-origin-as-secure“ öffnen und ${location.origin} eintragen, oder oben den Server-Scan / WLAN nutzen.`,
-        ),
-  );
 }
 
 async function showLogin() {
@@ -513,26 +399,24 @@ $("#loginForm").addEventListener("submit", async (e) => {
 });
 
 function initialRouteForUser() {
-  const groups = Array.isArray(me?.groups) ? me.groups : [];
   const boardMatch = location.hash.match(/^#\/boards(?:\/(\d+))?$/);
   const wantsBoards = location.pathname.startsWith("/boards") || Boolean(boardMatch);
-  if (wantsBoards && me?.role === "admin") {
+  if (wantsBoards && me.role === "admin") {
     return { type: "boards", deviceId: boardMatch?.[1] ? Number(boardMatch[1]) : null };
   }
-  if (location.hash === "#/devices" && me?.role === "admin") return { type: "devices" };
-  if (location.hash === "#/admin" && me?.role === "admin") return { type: "admin" };
-  return groups[0]
-    ? { type: "group", gid: groups[0].id }
-    : me?.role === "admin"
+  if (location.hash === "#/devices" && me.role === "admin") return { type: "devices" };
+  if (location.hash === "#/admin" && me.role === "admin") return { type: "admin" };
+  return me.groups[0]
+    ? { type: "group", gid: me.groups[0].id }
+    : me.role === "admin"
       ? { type: "devices" }
       : { type: "none" };
 }
 
 function goHomeDashboard() {
   if (!me) return;
-  const groups = Array.isArray(me.groups) ? me.groups : [];
-  const target = groups[0]
-    ? { type: "group", gid: groups[0].id }
+  const target = me.groups[0]
+    ? { type: "group", gid: me.groups[0].id }
     : me.role === "admin"
       ? { type: "admin" }
       : { type: "none" };
@@ -542,9 +426,6 @@ function goHomeDashboard() {
 async function boot() {
   try {
     me = await api("/api/me");
-    if (!me || typeof me.id !== "number" || !Array.isArray(me.groups)) {
-      throw new Error("Ungültige Sitzungsantwort.");
-    }
   } catch {
     await showLogin();
     return;
@@ -553,11 +434,7 @@ async function boot() {
   $("#login").hidden = true;
   $("#app").hidden = false;
   syncThemeButtons();
-  try {
-    connect();
-  } catch {
-    // WebSocket-Verbindung darf die UI nicht blockieren
-  }
+  connect();
   go(initialRouteForUser());
 }
 
@@ -601,7 +478,7 @@ function setControlStatus(bundleId, text, mode = "") {
         node.className = "ctl-status";
         node.textContent = "";
       }
-    }, 1800);
+    }, 2200);
   }
 }
 
@@ -618,29 +495,50 @@ async function onMsg(m) {
       view.items = items();
       draw();
     }
+  } else if (m.type === "command_status") {
+    const st = ctlState.get(m.bundle_id);
+    if (st) clearTimeout(st.ackTimer);
+    if (m.stage === "sent") setControlStatus(m.bundle_id, "Gesendet…");
+    else if (m.stage === "received") setControlStatus(m.bundle_id, "Empfangen…");
+    else if (m.stage === "executed") setControlStatus(m.bundle_id, "Ausgeführt", "ok");
+    else if (m.stage === "no_response") setControlStatus(m.bundle_id, "Keine Rückmeldung", "err");
+    else if (m.stage === "failed") setControlStatus(m.bundle_id, m.message || "Fehlgeschlagen", "err");
   } else if (m.type === "ack") {
     const st = ctlState.get(m.bundle_id);
     if (st) clearTimeout(st.ackTimer);
-    setControlStatus(m.bundle_id, "Gesendet", "ok");
+    pendLastState.delete(m.bundle_id);
+    if (m.assumed || m.stage === "sent") {
+      setControlStatus(m.bundle_id, "Gesendet (ohne Rückmeldung)", "warn");
+    } else {
+      setControlStatus(m.bundle_id, "Ausgeführt", "ok");
+    }
   } else if (m.type === "state") {
     const prev = store.get(m.bundle.id);
     store.set(m.bundle.id, m.bundle);
-    if (m.bundle.last_hex && m.bundle.last_hex !== prev?.last_hex) {
-      writeHexToWebBleSession(m.bundle.device_id, m.bundle.last_hex);
-    }
-    const st = ctlState.get(m.bundle.id);
-    if (st && st.text === "Sendet…") {
-      clearTimeout(st.ackTimer);
-      setControlStatus(m.bundle.id, "Gesendet", "ok");
-    }
-    paint(m.bundle.id, prev?.online !== m.bundle.online);
+    const changedHeader =
+      prev?.online !== m.bundle.online ||
+      prev?.connectivity_status !== m.bundle.connectivity_status ||
+      prev?.warning_active !== m.bundle.warning_active ||
+      prev?.warning_acknowledged !== m.bundle.warning_acknowledged;
+    paint(m.bundle.id, changedHeader);
   } else if (m.type === "error") {
     if (m.bundle_id) {
       const st = ctlState.get(m.bundle_id);
       if (st) clearTimeout(st.ackTimer);
-      setControlStatus(m.bundle_id, m.message || "Fehler", "err");
+      const prevState = pendLastState.get(m.bundle_id);
+      const b = store.get(m.bundle_id);
+      if (prevState && b && m.stage !== "no_response") {
+        b.state = prevState;
+        paint(m.bundle_id, true);
+      }
+      pendLastState.delete(m.bundle_id);
+      setControlStatus(
+        m.bundle_id,
+        m.stage === "no_response" ? "Keine Rückmeldung" : m.message || "Fehlgeschlagen",
+        "err",
+      );
     }
-    toast(m.message);
+    toast(m.message || "Befehl fehlgeschlagen.");
   }
 }
 
@@ -658,14 +556,10 @@ function syncLocationHash(v) {
           : v.type === "group" && v.gid
             ? `#/group/${v.gid}`
             : "#/";
-  try {
-    if (location.pathname.startsWith("/boards") && v.type !== "boards") {
-      history.replaceState(null, "", "/" + nextHash);
-    } else if (location.hash !== nextHash) {
-      history.replaceState(null, "", nextHash);
-    }
-  } catch {
-    // ignore history restrictions
+  if (location.pathname.startsWith("/boards") && v.type !== "boards") {
+    history.replaceState(null, "", "/" + nextHash);
+  } else if (location.hash !== nextHash) {
+    history.replaceState(null, "", nextHash);
   }
 }
 
@@ -730,11 +624,10 @@ function passwordDialog() {
 }
 
 function renderNav() {
-  const groups = Array.isArray(me?.groups) ? me.groups : [];
   setChildren(
     $("#nav"),
-    groups.length ? h("div", { class: "nav-sec" }, "Gruppen") : null,
-    groups.map((g) =>
+    me.groups.length ? h("div", { class: "nav-sec" }, "Gruppen") : null,
+    me.groups.map((g) =>
       h(
         "button",
         {
@@ -844,11 +737,6 @@ function renderOptionsDock() {
       pageActions.push(
         h("button", { type: "button", onclick: () => boardApi.fit() }, svgIcon("fit", 16), "Einpassen"),
       );
-      if (boardApi.isDirty?.()) {
-        pageActions.push(
-          h("button", { type: "button", class: "primary", onclick: () => boardApi.saveDraft() }, "Auf Gerät speichern"),
-        );
-      }
     }
   }
 
@@ -908,168 +796,16 @@ document.addEventListener("keydown", (e) => {
   }
 });
 
-// --- Dashboard & Widget-Logik: Kanten-Resize, FLIP-Animationen & Verdrängung ---
+// --- Dashboard & Widget-Logik (M4 + Priorität 1) ---
 const hit = (a, c) => a.x < c.x + c.w && c.x < a.x + a.w && a.y < c.y + c.h && c.y < a.y + a.h;
-function fit(it, others, startY = 0) {
-  for (let y = Math.max(0, startY); ; y++) {
+function fit(it, others) {
+  for (let y = 0; ; y++) {
     for (let x = 0; x + it.w <= 12; x++) {
       const t = { ...it, x, y };
       if (!others.some((o) => hit(t, o))) return t;
     }
   }
 }
-
-function resolveGridPush(activeItem, targetRect, allItems) {
-  const w = Math.max(1, Math.min(12, Math.round(targetRect.w)));
-  const h = Math.max(1, Math.min(6, Math.round(targetRect.h)));
-  const x = Math.max(0, Math.min(12 - w, Math.round(targetRect.x)));
-  const y = Math.max(0, Math.round(targetRect.y));
-
-  const rects = new Map();
-  const activeCopy = { x, y, w, h };
-  rects.set(activeItem, activeCopy);
-  const placed = [activeCopy];
-
-  const siblings = allItems.filter((o) => o !== activeItem);
-  // First keep all non-colliding siblings in place, then resolve collisions cleanly
-  const toResolve = [];
-  for (const o of siblings) {
-    const base = { x: o.x, y: o.y, w: o.w, h: o.h };
-    if (!placed.some((p) => hit(base, p))) {
-      placed.push(base);
-      rects.set(o, base);
-    } else {
-      toResolve.push(o);
-    }
-  }
-
-  for (const o of toResolve) {
-    const orig = { x: o.x, y: o.y, w: o.w, h: o.h };
-    const candidates = [];
-    for (const p of placed) {
-      if (!hit(orig, p)) continue;
-      // Push right, left, down, or up around colliding block
-      candidates.push(
-        { x: p.x + p.w, y: orig.y, w: orig.w, h: orig.h },
-        { x: p.x - orig.w, y: orig.y, w: orig.w, h: orig.h },
-        { x: orig.x, y: p.y + p.h, w: orig.w, h: orig.h },
-        { x: orig.x, y: p.y - orig.h, w: orig.w, h: orig.h },
-      );
-    }
-    const valid = candidates.filter(
-      (c) => c.x >= 0 && c.x + c.w <= 12 && c.y >= 0 && !placed.some((p) => hit(c, p)),
-    );
-    valid.sort((a, b) => {
-      const da = Math.abs(a.x - orig.x) + Math.abs(a.y - orig.y) * 1.1;
-      const db = Math.abs(b.x - orig.x) + Math.abs(b.y - orig.y) * 1.1;
-      return da - db;
-    });
-    const chosen = valid[0] || fit(orig, placed, orig.y);
-    placed.push(chosen);
-    rects.set(o, chosen);
-  }
-
-  // Cascade check: make sure zero siblings overlap one another
-  let changed = true;
-  let guard = 0;
-  while (changed && guard++ < 24) {
-    changed = false;
-    for (let i = 0; i < siblings.length; i++) {
-      const a = rects.get(siblings[i]);
-      const othersPlaced = [activeCopy];
-      for (let j = 0; j < siblings.length; j++) {
-        if (i !== j) othersPlaced.push(rects.get(siblings[j]));
-      }
-      if (othersPlaced.some((p) => hit(a, p))) {
-        const nextSlot = fit(a, othersPlaced, a.y);
-        rects.set(siblings[i], nextSlot);
-        changed = true;
-      }
-    }
-  }
-
-  return rects;
-}
-
-function captureGridRects(gridEl) {
-  const m = new Map();
-  if (!gridEl) return m;
-  for (const el of gridEl.querySelectorAll(".w[data-b]")) {
-    m.set(Number(el.dataset.b), el.getBoundingClientRect());
-  }
-  return m;
-}
-
-function animateGridLayout(gridEl, prevRects, skipBundleId = null) {
-  if (!gridEl || !prevRects.size) return;
-  if (matchMedia("(prefers-reduced-motion: reduce)").matches) return;
-  const moves = [];
-  for (const el of gridEl.querySelectorAll(".w[data-b]")) {
-    const bid = Number(el.dataset.b);
-    if (bid === skipBundleId) continue;
-    const prev = prevRects.get(bid);
-    if (!prev) continue;
-    const next = el.getBoundingClientRect();
-    const dx = prev.left - next.left;
-    const dy = prev.top - next.top;
-    const sx = next.width > 0 ? prev.width / next.width : 1;
-    const sy = next.height > 0 ? prev.height / next.height : 1;
-    if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5 && Math.abs(sx - 1) < 0.01 && Math.abs(sy - 1) < 0.01) continue;
-    el.style.transition = "none";
-    el.style.transformOrigin = "top left";
-    el.style.transform = `translate3d(${dx}px, ${dy}px, 0) scale(${sx}, ${sy})`;
-    moves.push(el);
-  }
-  if (!moves.length) return;
-  gridEl.offsetHeight;
-  requestAnimationFrame(() => {
-    for (const el of moves) {
-      el.style.transition = "transform 240ms cubic-bezier(0.22, 1, 0.36, 1)";
-      el.style.transform = "";
-      el.addEventListener(
-        "transitionend",
-        () => {
-          el.style.transition = "";
-          el.style.transformOrigin = "";
-        },
-        { once: true },
-      );
-    }
-  });
-}
-
-function syncWidgetElement(el, it) {
-  place(el, it);
-  const wIn = el.querySelector('input[data-dim="w"]');
-  const hIn = el.querySelector('input[data-dim="h"]');
-  if (wIn) wIn.value = String(it.w);
-  if (hIn) hIn.value = String(it.h);
-  const curP = presetFor(it);
-  el.querySelectorAll(".size-presets button").forEach((btn) => {
-    btn.setAttribute("aria-pressed", String(btn.textContent === curP));
-  });
-  const title = it.label || store.get(it.bundle_id)?.name || "Widget";
-  el.querySelector(".grip")?.setAttribute(
-    "aria-label",
-    `Widget „${title}“ verschieben, aktuell Spalte ${it.x + 1}, Zeile ${it.y + 1}. Pfeiltasten verwenden.`,
-  );
-}
-
-function applyResolvedRectsToGrid(gridEl, resolvedMap, skipBundleId = null) {
-  const prevRects = captureGridRects(gridEl);
-  for (const [item, rect] of resolvedMap.entries()) {
-    item.x = rect.x;
-    item.y = rect.y;
-    item.w = rect.w;
-    item.h = rect.h;
-    if (gridEl && item.bundle_id !== skipBundleId) {
-      const node = gridEl.querySelector(`.w[data-b="${item.bundle_id}"]`);
-      if (node) syncWidgetElement(node, item);
-    }
-  }
-  animateGridLayout(gridEl, prevRects, skipBundleId);
-}
-
 function bundleInGroup(b, gid) {
   return Boolean(b && (b.group_id === gid || b.secondary_group_id === gid));
 }
@@ -1089,27 +825,14 @@ const place = (el, it) => {
 };
 
 const loadGroup = act(async () => {
-  try {
-    const d = await api(`/api/groups/${view.gid}/dashboard`);
-    d.bundles.forEach((b) => store.set(b.id, b));
-    view.layout = d.layout;
-    view.level = d.group.level;
-    view.name = d.group.name;
-    view.items = items();
-    renderTopbarContext();
-    draw();
-  } catch (err) {
-    setChildren(
-      $("#view"),
-      h(
-        "div",
-        { class: "empty" },
-        h("p", {}, err.message || "Dashboard konnte nicht geladen werden."),
-        h("button", { type: "button", class: "primary", onclick: () => loadGroup() }, "Erneut laden"),
-      ),
-    );
-    throw err;
-  }
+  const d = await api(`/api/groups/${view.gid}/dashboard`);
+  d.bundles.forEach((b) => store.set(b.id, b));
+  view.layout = d.layout;
+  view.level = d.group.level;
+  view.name = d.group.name;
+  view.items = items();
+  renderTopbarContext();
+  draw();
 });
 
 function draw() {
@@ -1125,7 +848,7 @@ function draw() {
         "div",
         { class: "bar-title" },
         h("h1", {}, view.name || ""),
-        h("span", { class: "bar-meta" }, `${count} Bündel · ${view.level === 2 || view.level === "steuern" ? "Steuern" : "Ansehen"}`),
+        h("span", { class: "bar-meta" }, `${count} Bündel · ${view.level === "steuern" ? "Steuern" : "Ansehen"}`),
       ),
       canEdit
         ? h(
@@ -1184,9 +907,12 @@ function presetFor(it) {
 
 function applySizePreset(it, preset) {
   const dims = preset === "L" ? { w: 12, h: 3 } : preset === "M" ? { w: 6, h: 2 } : { w: 3, h: 2 };
-  const gridEl = $(".grid");
-  const resolved = resolveGridPush(it, { ...it, w: dims.w, h: dims.h, x: Math.min(it.x, 12 - dims.w) }, view.items);
-  applyResolvedRectsToGrid(gridEl, resolved);
+  const n = { ...it, w: dims.w, h: dims.h, x: Math.min(it.x, 12 - dims.w) };
+  Object.assign(
+    it,
+    view.items.some((o) => o !== it && hit(n, o)) ? fit(n, view.items.filter((o) => o !== it)) : n,
+  );
+  draw();
   announce(`Größe auf ${preset} geändert.`);
 }
 
@@ -1194,43 +920,172 @@ function moveWidgetOrder(it, delta) {
   const idx = view.items.indexOf(it);
   const nextIdx = idx + delta;
   if (nextIdx < 0 || nextIdx >= view.items.length) return;
-  const gridEl = $(".grid");
-  const prevRects = captureGridRects(gridEl);
   const swap = view.items[nextIdx];
   view.items[idx] = swap;
   view.items[nextIdx] = it;
 
+  // Neu anordnen im Raster ohne Überlappung
   const placed = [];
   for (const item of view.items) {
     const pos = fit({ ...item, x: 0, y: 0 }, placed);
     item.x = pos.x;
     item.y = pos.y;
     placed.push(item);
-    const node = gridEl?.querySelector(`.w[data-b="${item.bundle_id}"]`);
-    if (node) syncWidgetElement(node, item);
   }
-  animateGridLayout(gridEl, prevRects);
+  draw();
   const title = it.label || store.get(it.bundle_id)?.name || "Widget";
   announce(`${title} an Position ${nextIdx + 1} verschoben.`);
 }
 
 function moveWidgetStep(it, dx, dy, gripEl) {
-  const gridEl = gripEl?.closest(".grid");
-  const nx = Math.max(0, Math.min(12 - it.w, it.x + dx));
-  const ny = Math.max(0, it.y + dy);
-  if (nx === it.x && ny === it.y) return;
+  const others = view.items.filter((o) => o !== it);
+  let nx = Math.max(0, Math.min(12 - it.w, it.x + dx));
+  let ny = Math.max(0, it.y + dy);
+  let candidate = { ...it, x: nx, y: ny };
 
-  const resolved = resolveGridPush(it, { x: nx, y: ny, w: it.w, h: it.h }, view.items);
-  applyResolvedRectsToGrid(gridEl, resolved);
+  if (others.some((o) => hit(candidate, o))) {
+    // Freie Nachbarposition in Bewegungsrichtung suchen
+    let found = null;
+    for (let step = 1; step <= 8 && !found; step++) {
+      const tx = Math.max(0, Math.min(12 - it.w, it.x + dx * step));
+      const ty = Math.max(0, it.y + dy * step);
+      const test = { ...it, x: tx, y: ty };
+      if (!others.some((o) => hit(test, o))) found = test;
+    }
+    if (!found) {
+      announce("Verschieben in diese Richtung durch anderes Widget blockiert.");
+      return;
+    }
+    candidate = found;
+  }
+
+  it.x = candidate.x;
+  it.y = candidate.y;
+  const el = gripEl.closest(".w");
+  if (el) place(el, it);
   const title = it.label || store.get(it.bundle_id)?.name || "Widget";
+  gripEl.setAttribute(
+    "aria-label",
+    `Widget „${title}“ verschieben, aktuell Spalte ${it.x + 1}, Zeile ${it.y + 1}. Pfeiltasten verwenden.`,
+  );
   announce(`„${title}“ verschoben auf Spalte ${it.x + 1}, Zeile ${it.y + 1}.`);
+}
+
+function statusMeta(item) {
+  const cs = item.connectivity_status || (item.online ? "online" : item.status === "error" ? "offline" : item.status || "unknown");
+  if (item.online || cs === "online") return { cls: "online", label: "Online" };
+  if (cs === "checking") return { cls: "checking", label: "Prüft…" };
+  if (cs === "unstable") return { cls: "unstable", label: "Instabil" };
+  if (cs === "unknown") return { cls: "unknown", label: "Unbekannt" };
+  if (item.status === "error") return { cls: "error", label: "Fehler" };
+  return { cls: "offline", label: "Offline" };
+}
+
+function renderWidgetHeaderStatus(b) {
+  const sm = statusMeta(b);
+  if (sm.cls === "online") {
+    return h("span", { class: "w-online-dot", title: "Online", "aria-label": "Online" }, svgIcon("check", 13));
+  }
+  if (sm.cls === "unstable") {
+    return h("span", { class: "meta-amber" }, svgIcon("warn", 14), sm.label);
+  }
+  if (sm.cls === "checking" || sm.cls === "unknown") {
+    return h("span", { class: "meta-inline" }, sm.label);
+  }
+  return h("span", { class: "meta-warn" }, svgIcon("warn", 15), sm.label);
+}
+
+function openWarningPopover(info, deviceId, deviceName, onChanged) {
+  const dlg = $("#dlg");
+  dlg.className = "";
+  activeModalErrorSink = null;
+  const errEl = h("p", { class: "err", role: "alert" });
+  const title = info?.title || "Gerät liefert keine Statusrückmeldung";
+  const explanation =
+    info?.message ||
+    "Das Gerät hat den Befehl möglicherweise empfangen, konnte seinen aktuellen Zustand jedoch nicht an den Server zurückmelden.";
+  const techReason = info?.technical_reason || "Keine Statusrückmeldung vom Gerät empfangen.";
+  const fingerprint = info?.fingerprint || "";
+
+  const box = h(
+    "div",
+    { style: "display:grid;gap:14px" },
+    h(
+      "div",
+      { class: "dlg-head" },
+      h("h2", {}, deviceName ? `Statushinweis: ${deviceName}` : "Statushinweis"),
+      h("button", { type: "button", class: "ghost sm", onclick: () => dlg.close() }, svgIcon("close", 18)),
+    ),
+    h(
+      "div",
+      { class: "warn-popover-box" },
+      h("strong", {}, title),
+      h("span", {}, explanation),
+      h("div", { class: "warn-popover-reason" }, `Technische Ursache: ${techReason}`),
+    ),
+    errEl,
+    h(
+      "div",
+      { class: "btns", style: "justify-content:flex-end" },
+      h(
+        "button",
+        {
+          type: "button",
+          onclick: () => {
+            dlg.close();
+          },
+        },
+        "Nicht akzeptieren",
+      ),
+      h(
+        "button",
+        {
+          type: "button",
+          class: "primary",
+          onclick: async () => {
+            errEl.textContent = "";
+            try {
+              await api(`/api/devices/${deviceId}/warning/ack`, "POST", { fingerprint });
+              dlg.close();
+              toast("Hinweis bestätigt. Überwachung bleibt aktiv.");
+              if (typeof onChanged === "function") await onChanged();
+            } catch (err) {
+              errEl.textContent = err.message;
+            }
+          },
+        },
+        "Akzeptieren",
+      ),
+    ),
+  );
+  setChildren(dlg, box);
+  dlg.showModal();
+}
+
+function makeWarnBangBtn(item, onChanged) {
+  if (!item?.warning_active || item?.warning_acknowledged) return null;
+  return h(
+    "button",
+    {
+      type: "button",
+      class: "warn-bang-btn",
+      title: "Statushinweis anzeigen",
+      "aria-label": `Warnung für ${item.device_name || item.name}: Keine Statusrückmeldung`,
+      onclick: (e) => {
+        e.stopPropagation();
+        openWarningPopover(item.warning_info, item.device_id ?? item.id, item.device_name || item.name, onChanged);
+      },
+    },
+    "!",
+  );
 }
 
 function widget(it) {
   const b = store.get(it.bundle_id);
   const ed = view.editing;
   const title = it.label || b.name;
-  const el = h("article", { class: "w" + (b.online ? "" : " off"), "data-b": b.id });
+  const showWarn = !ed && Boolean(b.warning_active && !b.warning_acknowledged);
+  const el = h("article", { class: "w" + (b.online ? "" : " off") + (showWarn ? " has-warn" : ""), "data-b": b.id });
   place(el, it);
 
   const sizeInput = (k, max) =>
@@ -1242,7 +1097,6 @@ function widget(it) {
         type: "number",
         min: 1,
         max,
-        "data-dim": k,
         value: it[k],
         onchange: (e) => resize(it, k, +e.target.value, max),
       }),
@@ -1277,9 +1131,7 @@ function widget(it) {
     );
   }
 
-  const headerStatus = b.online
-    ? h("span", { class: "w-online-dot", title: "Online", "aria-label": "Online" }, svgIcon("check", 13))
-    : h("span", { class: "meta-warn" }, svgIcon("warn", 15), "Offline");
+  const headerStatus = renderWidgetHeaderStatus(b);
 
   const idx = view.items.indexOf(it);
   const curPreset = presetFor(it);
@@ -1336,18 +1188,10 @@ function widget(it) {
       )
     : null;
 
-  const resizeHandles = ed
-    ? ["e", "w", "s", "n", "se"].map((dir) =>
-        h("div", {
-          class: `resize-h rh-${dir}`,
-          "data-resize": dir,
-          title: dir === "se" ? "Größe an Ecke ziehen" : "Größe an Kante ziehen",
-          onpointerdown: (e) => startResize(e, it, dir, el),
-        }),
-      )
-    : [];
+  const warnBtn = showWarn ? makeWarnBangBtn(b, () => loadGroup()) : null;
 
   el.append(
+    warnBtn,
     h(
       "header",
       {},
@@ -1365,79 +1209,40 @@ function widget(it) {
       headerStatus,
     ),
     ed ? editBody : widgetBody(b),
-    ...resizeHandles,
   );
   return el;
 }
 
 function resize(it, k, v, max) {
-  const gridEl = $(".grid");
-  const nextVal = Math.max(1, Math.min(max, v || 1));
-  const nextRect = { ...it, [k]: nextVal };
-  nextRect.x = Math.min(nextRect.x, 12 - nextRect.w);
-  const resolved = resolveGridPush(it, nextRect, view.items);
-  applyResolvedRectsToGrid(gridEl, resolved);
+  const n = { ...it, [k]: Math.max(1, Math.min(max, v || 1)) };
+  n.x = Math.min(n.x, 12 - n.w);
+  Object.assign(
+    it,
+    view.items.some((o) => o !== it && hit(n, o)) ? fit(n, view.items.filter((o) => o !== it)) : n,
+  );
+  draw();
 }
 
 function drag(ev, it, el, gripBtn) {
-  if (ev.button > 0) return;
-  ev.preventDefault();
-  const gridEl = el.parentElement;
-  const r = gridEl.getBoundingClientRect();
+  const r = el.parentElement.getBoundingClientRect();
   const cw = r.width / 12;
-  const rowStep = 96; // 84px row + 12px gap
   const s = { x: it.x, y: it.y, px: ev.clientX, py: ev.clientY };
-
-  const snapshot = view.items.map((item) => ({ ref: item, x: item.x, y: item.y, w: item.w, h: item.h }));
-  const snapshotItems = snapshot.map((x) => x.ref);
-  let lastCellKey = `${it.x}:${it.y}`;
-
-  const preview = h("div", { class: "grid-preview", "aria-hidden": "true" });
-  place(preview, it);
-  gridEl.append(preview);
-  el.classList.add("dragging");
   el.setPointerCapture(ev.pointerId);
-
   const mv = (e) => {
-    const dxPx = e.clientX - s.px;
-    const dyPx = e.clientY - s.py;
-    const nx = Math.max(0, Math.min(12 - it.w, s.x + Math.round(dxPx / cw)));
-    const ny = Math.max(0, s.y + Math.round(dyPx / rowStep));
-    const snapDx = (nx - s.x) * cw;
-    const snapDy = (ny - s.y) * rowStep;
-    el.style.transform = `translate3d(${dxPx - snapDx}px, ${dyPx - snapDy}px, 0) scale(1.015)`;
-
-    const cellKey = `${nx}:${ny}`;
-    if (cellKey !== lastCellKey) {
-      lastCellKey = cellKey;
-      // Restore snapshot coords before computing deterministic push
-      for (const snap of snapshot) {
-        snap.ref.x = snap.x;
-        snap.ref.y = snap.y;
-        snap.ref.w = snap.w;
-        snap.ref.h = snap.h;
-      }
-      const resolved = resolveGridPush(it, { x: nx, y: ny, w: it.w, h: it.h }, snapshotItems);
-      applyResolvedRectsToGrid(gridEl, resolved, it.bundle_id);
-      it.x = nx;
-      it.y = ny;
+    const n = {
+      ...it,
+      x: Math.max(0, Math.min(12 - it.w, s.x + Math.round((e.clientX - s.px) / cw))),
+      y: Math.max(0, s.y + Math.round((e.clientY - s.py) / 96)),
+    };
+    if (!view.items.some((o) => o !== it && hit(n, o))) {
+      it.x = n.x;
+      it.y = n.y;
       place(el, it);
-      place(preview, it);
     }
   };
-
-  const cleanup = () => {
+  const up = () => {
     el.removeEventListener("pointermove", mv);
-    el.removeEventListener("pointerup", cleanup);
-    el.removeEventListener("pointercancel", cleanup);
-    el.classList.remove("dragging");
-    preview.remove();
-    el.style.transition = "transform 180ms cubic-bezier(0.22, 1, 0.36, 1)";
-    el.style.transform = "";
-    el.addEventListener("transitionend", () => {
-      el.style.transition = "";
-    }, { once: true });
-    syncWidgetElement(el, it);
+    el.removeEventListener("pointerup", up);
     const title = it.label || store.get(it.bundle_id)?.name || "Widget";
     gripBtn?.setAttribute(
       "aria-label",
@@ -1446,105 +1251,32 @@ function drag(ev, it, el, gripBtn) {
     announce(`„${title}“ abgelegt auf Spalte ${it.x + 1}, Zeile ${it.y + 1}.`);
   };
   el.addEventListener("pointermove", mv);
-  el.addEventListener("pointerup", cleanup);
-  el.addEventListener("pointercancel", cleanup);
-}
-
-function startResize(ev, it, dir, el) {
-  if (ev.button > 0) return;
-  ev.preventDefault();
-  ev.stopPropagation();
-  const gridEl = el.parentElement;
-  const r = gridEl.getBoundingClientRect();
-  const cw = r.width / 12;
-  const rowStep = 96;
-  const start = { x: it.x, y: it.y, w: it.w, h: it.h, px: ev.clientX, py: ev.clientY };
-
-  const snapshot = view.items.map((item) => ({ ref: item, x: item.x, y: item.y, w: item.w, h: item.h }));
-  const snapshotItems = snapshot.map((x) => x.ref);
-  let lastKey = `${it.x}:${it.y}:${it.w}:${it.h}`;
-
-  const preview = h("div", { class: "grid-preview", "aria-hidden": "true" });
-  place(preview, it);
-  gridEl.append(preview);
-  el.classList.add("resizing");
-  el.setPointerCapture(ev.pointerId);
-
-  const mv = (e) => {
-    const dwCols = Math.round((e.clientX - start.px) / cw);
-    const dhRows = Math.round((e.clientY - start.py) / rowStep);
-    let nx = start.x;
-    let ny = start.y;
-    let nw = start.w;
-    let nh = start.h;
-
-    if (dir.includes("e")) {
-      nw = Math.max(1, Math.min(12 - start.x, start.w + dwCols));
-    }
-    if (dir.includes("w")) {
-      const shiftedX = Math.max(0, Math.min(start.x + start.w - 1, start.x + dwCols));
-      nw = start.w + (start.x - shiftedX);
-      nx = shiftedX;
-    }
-    if (dir.includes("s")) {
-      nh = Math.max(1, Math.min(6, start.h + dhRows));
-    }
-    if (dir.includes("n")) {
-      const shiftedY = Math.max(0, Math.min(start.y + start.h - 1, start.y + dhRows));
-      nh = Math.min(6, start.h + (start.y - shiftedY));
-      ny = shiftedY;
-    }
-
-    const key = `${nx}:${ny}:${nw}:${nh}`;
-    if (key === lastKey) return;
-    lastKey = key;
-
-    for (const snap of snapshot) {
-      snap.ref.x = snap.x;
-      snap.ref.y = snap.y;
-      snap.ref.w = snap.w;
-      snap.ref.h = snap.h;
-    }
-    const resolved = resolveGridPush(it, { x: nx, y: ny, w: nw, h: nh }, snapshotItems);
-    applyResolvedRectsToGrid(gridEl, resolved);
-    place(preview, it);
-  };
-
-  const cleanup = () => {
-    el.removeEventListener("pointermove", mv);
-    el.removeEventListener("pointerup", cleanup);
-    el.removeEventListener("pointercancel", cleanup);
-    el.classList.remove("resizing");
-    preview.remove();
-    const title = it.label || store.get(it.bundle_id)?.name || "Widget";
-    announce(`Größe von „${title}“ auf ${it.w} × ${it.h} angepasst.`);
-  };
-  el.addEventListener("pointermove", mv);
-  el.addEventListener("pointerup", cleanup);
-  el.addEventListener("pointercancel", cleanup);
+  el.addEventListener("pointerup", up);
 }
 
 function widgetBody(b) {
+  const sm = statusMeta(b);
   const since = formatOfflineSince(b.offline_since);
-  const offlineBanner = !b.online
-    ? h(
-        "div",
-        { class: "offline-banner", role: "status" },
-        svgIcon("warn", 16),
-        h("span", {}, since ? `Offline seit ${since} – Steuerung deaktiviert` : "Offline – Gerät nicht erreichbar"),
-      )
-    : null;
+  let statusBanner = null;
+  if (!b.online) {
+    let bannerText = since ? `Offline seit ${since} – Steuerung deaktiviert` : "Offline – Gerät nicht erreichbar";
+    if (sm.cls === "unknown") bannerText = "Status unbekannt – warte auf Verbindung";
+    else if (sm.cls === "checking") bannerText = "Verbindung wird geprüft…";
+    statusBanner = h(
+      "div",
+      { class: "offline-banner", role: "status" },
+      svgIcon(sm.cls === "unknown" || sm.cls === "checking" ? "question" : "warn", 16),
+      h("span", {}, bannerText),
+    );
+  } else if (sm.cls === "unstable") {
+    statusBanner = h(
+      "div",
+      { class: "notice-box warn", role: "status" },
+      "Verbindung instabil – letzte Rückmeldung verzögert.",
+    );
+  }
 
-  const assumedNotice = b.assumed
-    ? h(
-        "div",
-        { class: "assumed-box" },
-        svgIcon("question", 16),
-        h("span", {}, h("strong", {}, "Angenommener Zustand: "), "Gerät liefert keine Rückmeldung zum tatsächlichen Status."),
-      )
-    : null;
-
-  return h("div", { class: "ctl-wrap", style: "display:grid;gap:8px" }, offlineBanner, controls(b), assumedNotice);
+  return h("div", { class: "ctl-wrap", style: "display:grid;gap:8px" }, statusBanner, controls(b));
 }
 
 function controls(b) {
@@ -1632,11 +1364,19 @@ function paint(id, force = false) {
   if (!el || !b || view.editing) return;
   if (!force && el.contains(document.activeElement) && document.activeElement.tagName === "INPUT") return;
 
+  const showWarn = Boolean(b.warning_active && !b.warning_acknowledged);
   el.classList.toggle("off", !b.online);
+  el.classList.toggle("has-warn", showWarn);
+
+  const existingBang = el.querySelector(":scope > .warn-bang-btn");
+  if (showWarn && !existingBang) {
+    el.prepend(makeWarnBangBtn(b, () => loadGroup()));
+  } else if (!showWarn && existingBang) {
+    existingBang.remove();
+  }
+
   const header = el.querySelector("header");
-  const nextStatus = b.online
-    ? h("span", { class: "w-online-dot", title: "Online", "aria-label": "Online" }, svgIcon("check", 13))
-    : h("span", { class: "meta-warn" }, svgIcon("warn", 15), "Offline");
+  const nextStatus = renderWidgetHeaderStatus(b);
   if (header && header.lastElementChild) {
     header.replaceChild(nextStatus, header.lastElementChild);
   }
@@ -1644,6 +1384,7 @@ function paint(id, force = false) {
 }
 
 const pend = new Map();
+const pendLastState = new Map();
 let reqSeq = 1;
 
 function push(id, value, immediate = false) {
@@ -1652,10 +1393,13 @@ function push(id, value, immediate = false) {
     setControlStatus(id, "Gerät ist offline", "err");
     return;
   }
+  if (!pendLastState.has(id)) {
+    pendLastState.set(id, { ...b.state });
+  }
   b.state = { ...b.state, ...value };
 
   let p = pend.get(id);
-  if (!p) pend.set(id, (p = { value: null, timer: 0, lastSentJson: "" }));
+  if (!p) pend.set(id, (p = { value: null, timer: 0 }));
   p.value = { ...p.value, ...value };
   setControlStatus(id, "Sendet…");
 
@@ -1677,40 +1421,18 @@ function flush(id) {
   const v = p.value;
   p.value = null;
 
-  const b = store.get(id);
-  const bleSess = b ? webBleSessions.get(`dev:${b.device_id}`) : null;
-  if (bleSess && bleSess.server?.connected && ws?.readyState !== 1) {
-    const payload = encodeWebBleBundlePayload(b.state, b.type);
-    for (const ch of bleSess.charMap.values()) {
-      if (ch.properties?.writeWithoutResponse) {
-        ch.writeValueWithoutResponse(payload).catch(() => {});
-        break;
-      }
-      if (ch.properties?.write) {
-        ch.writeValue(payload).catch(() => {});
-        break;
-      }
-    }
-  }
-
-  const json = JSON.stringify(v);
-  if (json === p.lastSentJson) {
-    setControlStatus(id, "Gesendet", "ok");
-    return;
-  }
-
   if (ws?.readyState === 1) {
     const rid = reqSeq++;
-    p.lastSentJson = json;
-    ws.send(JSON.stringify({ type: "set", bundle_id: id, value: v, req_id: rid }));
+    const idempotencyKey = `ui_${rid}_${Date.now()}`;
+    ws.send(JSON.stringify({ type: "set", bundle_id: id, value: v, req_id: rid, idempotency_key: idempotencyKey }));
     const st = ctlState.get(id);
     if (st) {
       clearTimeout(st.ackTimer);
       st.ackTimer = setTimeout(() => {
-        if (st.text === "Sendet…") {
-          setControlStatus(id, "Verzögerung bei Übertragung", "err");
+        if (st.text === "Sendet…" || st.text === "Gesendet…" || st.text === "Empfangen…") {
+          setControlStatus(id, "Keine Rückmeldung (Timeout)", "err");
         }
-      }, 4500);
+      }, 6500);
     }
   } else {
     setControlStatus(id, "Keine Verbindung", "err");
@@ -2207,7 +1929,7 @@ async function renderAdminBundles(body) {
     h(
       "section",
       { class: "panel" },
-      h("h2", {}, "Offline-Puffer"),
+      h("h2", {}, "Kommunikation & Gesundheitsüberwachung"),
       h(
         "label",
         { class: "check" },
@@ -2218,6 +1940,41 @@ async function renderAdminBundles(body) {
         }),
         "Befehle für Offline-Geräte vormerken und beim Wiederverbinden anwenden",
       ),
+      (() => {
+        const ivIn = h("input", { type: "number", min: 1000, max: 300000, value: d.settings.health_check_interval_ms ?? 15000 });
+        const hbIn = h("input", { type: "number", min: 500, max: 120000, value: d.settings.heartbeat_timeout_ms ?? 10000 });
+        const unIn = h("input", { type: "number", min: 1, max: 10, value: d.settings.unstable_threshold ?? 1 });
+        const offIn = h("input", { type: "number", min: 1, max: 20, value: d.settings.offline_threshold ?? 3 });
+        const cmdToIn = h("input", { type: "number", min: 200, max: 30000, value: d.settings.command_timeout_ms ?? 4000 });
+        const retryIn = h("input", { type: "number", min: 0, max: 5, value: d.settings.command_max_retries ?? 2 });
+        return h(
+          "form",
+          {
+            class: "inline",
+            onsubmit: (e) => {
+              e.preventDefault();
+              reload(async () => {
+                await api("/api/admin/settings", "PUT", {
+                  health_check_interval_ms: +ivIn.value,
+                  heartbeat_timeout_ms: +hbIn.value,
+                  unstable_threshold: +unIn.value,
+                  offline_threshold: +offIn.value,
+                  command_timeout_ms: +cmdToIn.value,
+                  command_max_retries: +retryIn.value,
+                });
+                toast("Überwachungs- & Timeout-Einstellungen gespeichert.");
+              });
+            },
+          },
+          field("Prüfintervall (ms)", ivIn),
+          field("Heartbeat-Timeout (ms)", hbIn),
+          field("Schwelle Instabil", unIn),
+          field("Schwelle Offline", offIn),
+          field("Befehls-Timeout (ms)", cmdToIn),
+          field("Max. Wiederholungen", retryIn),
+          h("button", { class: "primary", type: "submit" }, "Parameter speichern"),
+        );
+      })(),
     ),
   );
 }
@@ -2330,24 +2087,32 @@ const loadDevicesView = act(async () => {
 
   function renderDevicesBox() {
     const tiles = devices.map((d) => {
-      const stCls = d.status === "error" ? "error" : d.online ? "online" : "offline";
-      const stText = d.status === "error" ? "Fehler" : d.online ? "Online" : "Offline";
+      const sm = statusMeta(d);
       const grpText = d.secondary_group_name
         ? `${d.group_name} · Sekundär: ${d.secondary_group_name}`
         : d.group_name || "Unzugeordnet";
+      const showWarn = Boolean(d.warning_active && !d.warning_acknowledged);
 
       return h(
-        "button",
+        "div",
         {
-          type: "button",
-          class: "device-tile",
+          role: "button",
+          tabindex: "0",
+          class: "device-tile" + (showWarn ? " has-warn" : ""),
           "data-device-id": d.id,
           onclick: () => openDeviceConfigModal(d.id),
+          onkeydown: (e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              openDeviceConfigModal(d.id);
+            }
+          },
         },
+        showWarn ? makeWarnBangBtn(d, () => refreshDevices()) : null,
         h(
           "div",
           { class: "dt-row1" },
-          h("span", { class: `dt-status-pill ${stCls}` }, stText),
+          h("span", { class: `dt-status-pill ${sm.cls}` }, sm.label),
           h("span", { class: "dt-name" }, d.name),
         ),
         h("div", { class: "dt-row2" }, `Gruppe: ${grpText}`),
@@ -2513,7 +2278,7 @@ const loadDevicesView = act(async () => {
     repaint();
   }
 
-  // --- Popup 1: BLE-Gerät hinzufügen (Browser Web Bluetooth GATT + Host-Adapter) ---
+  // --- Popup 1: BLE-Gerät hinzufügen ---
   function openAddBlePopup() {
     const dlg = $("#dlg");
     dlg.className = "dlg-wide";
@@ -2522,27 +2287,10 @@ const loadDevicesView = act(async () => {
     let selectedAdv = null;
     let probeResult = null;
     let scanMsg = "";
-    let customUuidVal = "";
-    let contextNotice = null;
 
     const body = h("div", { style: "display:grid;gap:14px" });
-    const errEl = h("p", { class: "err", role: "alert" });
-
-    async function selectAndProbe(item) {
-      errEl.textContent = "";
-      selectedAdv = item;
-      const probed = await api("/api/ble/probe", "POST", {
-        address: item.address,
-        name: item.name,
-        plugin_id: item.plugin === "generic_gatt" ? undefined : item.plugin,
-        service_uuids: item.service_uuids || item.services?.map((s) => s.uuid) || [],
-      });
-      probeResult = {
-        ...probed,
-        services: item.services && item.services.length ? item.services : probed.services,
-      };
-      renderPopup();
-    }
+    const msgCenter = createModalMessageCenter();
+    msgCenter.bindAsActiveSink();
 
     async function renderPopup() {
       const defaultGid = groups.find((g) => g.id !== UNASSIGNED_ID)?.id ?? UNASSIGNED_ID;
@@ -2579,15 +2327,6 @@ const loadDevicesView = act(async () => {
       );
 
       if (tab === "scan") {
-        const customUuidIn = h("input", {
-          class: "mono",
-          value: customUuidVal,
-          placeholder: "Optional (nur Browser-Scan): Service-UUID z. B. 0000ffe0-...",
-          oninput: (e) => {
-            customUuidVal = e.target.value;
-          },
-        });
-
         const listBox = h("div", { class: "scan-list" });
         if (foundList.length) {
           setChildren(
@@ -2600,18 +2339,23 @@ const loadDevicesView = act(async () => {
                   "div",
                   {},
                   h("strong", {}, item.name || item.address),
-                  h(
-                    "div",
-                    { class: "mono small muted" },
-                    `${item.address} · ${item.rssi ?? -60} dBm · ${item.services?.length ? `${item.services.length} GATT-Dienste · ` : ""}${item.plugin_label}`,
-                  ),
+                  h("div", { class: "mono small muted" }, `${item.address} · ${item.rssi} dBm · ${item.plugin_label}`),
                 ),
                 h(
                   "button",
                   {
                     type: "button",
                     class: "primary sm",
-                    onclick: act(() => selectAndProbe(item)),
+                    onclick: act(async () => {
+                      msgCenter.clear();
+                      selectedAdv = item;
+                      probeResult = await api("/api/ble/probe", "POST", {
+                        address: item.address,
+                        name: item.name,
+                        plugin_id: item.plugin,
+                      });
+                      renderPopup();
+                    }),
                   },
                   selectedAdv?.address === item.address ? "Ausgewählt" : "Verbinden & Prüfen",
                 ),
@@ -2630,9 +2374,7 @@ const loadDevicesView = act(async () => {
               const p = profiles.ble_plugins.find((x) => x.id === pid);
               if (p) {
                 probeResult.plugin_id = p.id;
-                if (!selectedAdv.services?.length) {
-                  probeResult.services = JSON.parse(JSON.stringify(p.default_services));
-                }
+                probeResult.services = JSON.parse(JSON.stringify(p.default_services));
                 probeResult.device_type = p.device_type;
                 probeResult.manufacturer = p.manufacturer;
                 renderPopup();
@@ -2657,9 +2399,9 @@ const loadDevicesView = act(async () => {
               class: "cfg-section",
               onsubmit: async (e) => {
                 e.preventDefault();
-                errEl.textContent = "";
+                msgCenter.clear();
                 try {
-                  const res = await api("/api/devices/ble", "POST", {
+                  await api("/api/devices/ble", "POST", {
                     name: nameIn.value.trim(),
                     address: selectedAdv.address,
                     plugin_id: probeResult.plugin_id,
@@ -2669,17 +2411,13 @@ const loadDevicesView = act(async () => {
                     secondary_group_id: secSel.value ? +secSel.value : null,
                     data_format: fmtSel.value,
                     notifications_enabled: notifyChk.checked,
-                    browser_connected: Boolean(selectedAdv.browser_connected),
                     services,
                   });
-                  if (selectedAdv.session && res.device?.id) {
-                    bindWebBleSessionToDevice(res.device.id, selectedAdv.address, selectedAdv.session);
-                  }
                   dlg.close();
                   toast(`BLE-Gerät „${nameIn.value.trim()}“ hinzugefügt.`);
                   await refreshDevices();
                 } catch (err) {
-                  errEl.textContent = err.message;
+                  msgCenter.add("error", err.message, err.error_details);
                 }
               },
             },
@@ -2697,11 +2435,7 @@ const loadDevicesView = act(async () => {
           body,
           h("div", { class: "dlg-head" }, h("h2", {}, "BLE-Gerät hinzufügen"), h("button", { type: "button", class: "ghost sm", onclick: () => dlg.close() }, svgIcon("close", 18))),
           tabBar,
-          h(
-            "div",
-            { class: "notice-box" },
-            "Der Server-BLE-Scan sucht direkt über den Bluetooth-Adapter des SmartHome-Servers (läuft unabhängig vom Browser weiter).",
-          ),
+          msgCenter.el,
           h(
             "div",
             { class: "btns" },
@@ -2711,61 +2445,44 @@ const loadDevicesView = act(async () => {
                 type: "button",
                 class: "primary",
                 onclick: act(async () => {
-                  errEl.textContent = "";
-                  contextNotice = null;
-                  scanMsg = "Server sucht ca. 4 Sekunden nach BLE-Geräten in Reichweite…";
-                  renderPopup();
+                  msgCenter.clear();
                   const r = await api("/api/ble/scan", "POST", {});
                   foundList = r.discovered || [];
                   scanMsg = r.message || "";
                   renderPopup();
                 }),
               },
-              svgIcon("bluetooth", 16),
-              "BLE-Geräte über Server scannen",
-            ),
-            h(
-              "button",
-              {
-                type: "button",
-                onclick: async () => {
-                  errEl.textContent = "";
-                  contextNotice = null;
-                  if (!window.isSecureContext) {
-                    contextNotice = buildSecureContextNotice("Web Bluetooth im Browser");
-                    renderPopup();
-                    return;
-                  }
-                  if (!navigator.bluetooth) {
-                    errEl.textContent = "Web Bluetooth wird von diesem Browser nicht unterstützt (bitte Chrome oder Edge verwenden).";
-                    return;
-                  }
-                  try {
-                    scanMsg = "Warte auf Auswahl im Browser-Bluetooth-Dialog…";
-                    renderPopup();
-                    const btItem = await connectWebBluetoothDevice(customUuidVal);
-                    foundList = [btItem, ...foundList.filter((x) => x.address !== btItem.address)];
-                    scanMsg = `Verbunden über Browser Web Bluetooth: ${btItem.name} (${btItem.services.length} GATT-Dienste erkannt).`;
-                    await selectAndProbe(btItem);
-                  } catch (e) {
-                    if (e?.name === "NotFoundError") {
-                      errEl.textContent = "Bluetooth-Auswahl abgebrochen.";
-                      return;
-                    }
-                    errEl.textContent = e.message || "Browser Web Bluetooth fehlgeschlagen.";
-                  }
-                },
-              },
               svgIcon("refresh", 16),
-              "Über Browser scannen (Web Bluetooth)",
+              "BLE-Geräte scannen",
             ),
+            navigator.bluetooth
+              ? h(
+                  "button",
+                  {
+                    type: "button",
+                    onclick: async () => {
+                      try {
+                        const dev = await navigator.bluetooth.requestDevice({ acceptAllDevices: true });
+                        foundList = foundList.concat({
+                          address: dev.id || "WEB-BLE",
+                          name: dev.name || "Web-Bluetooth-Gerät",
+                          rssi: -60,
+                          plugin: "generic_gatt",
+                          plugin_label: "Generisches GATT-Profil",
+                        });
+                        renderPopup();
+                      } catch (e) {
+                        msgCenter.add("warning", e.message || "Web Bluetooth abgebrochen.");
+                      }
+                    },
+                  },
+                  "Browser Web Bluetooth",
+                )
+              : null,
           ),
-          contextNotice,
-          field("Optionale Service-UUID (für Browser Web Bluetooth)", customUuidIn),
           scanMsg ? h("div", { class: "notice-box" + (foundList.length ? "" : " warn") }, scanMsg) : null,
           listBox,
           configForm,
-          errEl,
         );
       } else {
         const nameIn = h("input", { placeholder: "z. B. Wohnzimmer BLE Sensor", maxlength: 60, required: true });
@@ -2810,13 +2527,14 @@ const loadDevicesView = act(async () => {
           body,
           h("div", { class: "dlg-head" }, h("h2", {}, "BLE-Gerät manuell hinzufügen"), h("button", { type: "button", class: "ghost sm", onclick: () => dlg.close() }, svgIcon("close", 18))),
           tabBar,
+          msgCenter.el,
           h(
             "form",
             {
               style: "display:grid;gap:12px",
               onsubmit: async (e) => {
                 e.preventDefault();
-                errEl.textContent = "";
+                msgCenter.clear();
                 try {
                   await api("/api/devices/ble", "POST", {
                     name: nameIn.value.trim(),
@@ -2834,7 +2552,7 @@ const loadDevicesView = act(async () => {
                   toast(`BLE-Gerät „${nameIn.value.trim()}“ angelegt.`);
                   await refreshDevices();
                 } catch (err) {
-                  errEl.textContent = err.message;
+                  msgCenter.add("error", err.message, err.error_details);
                 }
               },
             },
@@ -2844,7 +2562,6 @@ const loadDevicesView = act(async () => {
             h("label", { class: "check" }, notifyChk, "Notifications / Indications aktiv"),
             h("strong", { class: "small" }, "GATT-Services & Characteristics"),
             gattBox,
-            errEl,
             h(
               "div",
               { class: "btns", style: "justify-content:flex-end" },
@@ -2861,223 +2578,6 @@ const loadDevicesView = act(async () => {
     dlg.showModal();
   }
 
-  // --- Helfer: USB-Firmware-Flashen & Provisioning Dialog ---
-  async function openMcuFlashModal(dev, preselectedSessionId = null) {
-    const dlg = $("#dlg");
-    dlg.className = "dlg-wide";
-    const errEl = h("p", { class: "err", role: "alert" });
-    const [wifiCfg, binsRes] = await Promise.all([
-      api("/api/admin/settings/wifi").catch(() => ({ ssid: "" })),
-      api("/api/admin/firmware/bins").catch(() => ({ bins: [] })),
-    ]);
-
-    let fwBundle = await api(`/api/admin/devices/${dev.id}/firmware`, "POST", {
-      issue_token: false,
-      save_wifi: false,
-    });
-
-    const ssidIn = h("input", { value: wifiCfg?.ssid || "", placeholder: "MeinWLAN" });
-    const passIn = h("input", { type: "password", placeholder: "WLAN-Passwort" });
-    const serverBins = binsRes.bins || [];
-    const binSel = sel(
-      serverBins.length
-        ? serverBins.map((b) => [b.name, `${b.name} (${b.chip}, ${Math.round(b.size / 1024)} KB)`])
-        : [["", "Kein Server-.bin hinterlegt – eigene .bin-Datei wählen"]],
-      serverBins[0]?.name || "",
-      () => {},
-    );
-    const fileIn = h("input", { type: "file", accept: ".bin" });
-    const offsetIn = h("input", { class: "mono", value: "0x0", title: "Flash-Offset (z. B. 0x0 für Merged-Bin oder 0x10000 für App-Bin)" });
-    const progEl = h("progress", { max: "100", value: "0", hidden: true });
-    const logEl = h("pre", { class: "fw-log" }, `Bereit für ${dev.name} (${dev.chip || dev.board_id}).\nWebSocket-Endpunkt: ${fwBundle.ws_url}`);
-    const appendLog = (line) => {
-      logEl.textContent += (logEl.textContent ? "\n" : "") + line;
-      logEl.scrollTop = logEl.scrollHeight;
-    };
-
-    const refreshFirmwareDraft = async () => {
-      fwBundle = await api(`/api/admin/devices/${dev.id}/firmware`, "POST", {
-        wifi_ssid: ssidIn.value.trim(),
-        wifi_pass: passIn.value,
-        issue_token: true,
-        save_wifi: true,
-      });
-      return fwBundle;
-    };
-
-    const flashContextHost = h("div");
-    const showUsbSecureNotice = () => {
-      const notice = buildSecureContextNotice("USB-Flash & serielle Konfiguration (Web Serial)");
-      setChildren(flashContextHost, notice);
-    };
-
-    setChildren(
-      dlg,
-      h(
-        "div",
-        { style: "display:grid;gap:14px" },
-        h(
-          "div",
-          { class: "dlg-head" },
-          h("h2", {}, `Firmware & USB-Flash: ${dev.name}`),
-          h("button", { type: "button", class: "ghost sm", onclick: () => dlg.close() }, svgIcon("close", 18)),
-        ),
-        h(
-          "div",
-          { class: "notice-box" },
-          "Erkennt den direkt an deinem Computer angeschlossenen Mikrocontroller per USB (Web Serial) und flasht passende ESP-Firmware (.bin) oder überträgt die SmartHome-Konfiguration sowie den generierten .ino-Sketch.",
-        ),
-        flashContextHost,
-        h(
-          "div",
-          { class: "cfg-section" },
-          h("h3", {}, "1. WLAN- & Server-Konfiguration"),
-          h("div", { class: "cfg-grid" }, field("WLAN-SSID", ssidIn), field("WLAN-Passwort", passIn)),
-          h(
-            "div",
-            { class: "btns" },
-            h(
-              "button",
-              {
-                type: "button",
-                class: "sm",
-                onclick: act(async () => {
-                  const bundle = await refreshFirmwareDraft();
-                  const blob = new Blob([bundle.code], { type: "text/x-c++src" });
-                  const url = URL.createObjectURL(blob);
-                  const a = document.createElement("a");
-                  a.href = url;
-                  a.download = bundle.filename;
-                  a.click();
-                  URL.revokeObjectURL(url);
-                  appendLog(`Sketch „${bundle.filename}“ mit Token & WLAN-Daten heruntergeladen.`);
-                  toast("Firmware-Sketch (.ino) heruntergeladen.");
-                }),
-              },
-              "Vorkonfigurierten .ino Sketch herunterladen",
-            ),
-            h(
-              "button",
-              {
-                type: "button",
-                class: "sm",
-                onclick: act(async () => {
-                  errEl.textContent = "";
-                  if (!window.isSecureContext) {
-                    showUsbSecureNotice();
-                    return;
-                  }
-                  if (!window.SHWebSerial?.isSupported()) {
-                    throw new Error("Web Serial wird in diesem Browser nicht unterstützt (bitte Chrome oder Edge nutzen).");
-                  }
-                  const bundle = await refreshFirmwareDraft();
-                  const session = preselectedSessionId || null;
-                  const res = await window.SHWebSerial.provisionSerialConfig(session, bundle.serial_provisioning, appendLog);
-                  await api(`/api/admin/devices/${dev.id}/usb-sync`, "POST", {
-                    online: true,
-                    chip: dev.chip,
-                    fw_version: "1.2.0",
-                  });
-                  toast(res.acknowledged ? "Konfiguration vom Mikrocontroller bestätigt." : "Konfiguration per USB gesendet.");
-                  await refreshDevices();
-                }),
-              },
-              "WLAN & Token per USB senden",
-            ),
-          ),
-        ),
-        h(
-          "div",
-          { class: "cfg-section" },
-          h("h3", {}, "2. Passende Firmware (.bin) direkt über USB flashen (Web Serial)"),
-          h("div", { class: "cfg-grid" }, field("Server-Firmware-Image", binSel), field("Eigene .bin-Datei (Arduino/PlatformIO Export)", fileIn), field("Flash-Offset", offsetIn)),
-          progEl,
-          h(
-            "div",
-            { class: "btns" },
-            h(
-              "button",
-              {
-                type: "button",
-                class: "primary",
-                onclick: act(async () => {
-                  errEl.textContent = "";
-                  if (!window.isSecureContext) {
-                    showUsbSecureNotice();
-                    return;
-                  }
-                  if (!window.SHWebSerial?.isSupported()) {
-                    throw new Error("Web Serial wird von diesem Browser nicht unterstützt (bitte Chrome oder Edge verwenden).");
-                  }
-                  let buf = null;
-                  if (fileIn.files?.[0]) {
-                    buf = await fileIn.files[0].arrayBuffer();
-                  } else if (binSel.value) {
-                    const tok = getTok();
-                    const r = await fetch(`/api/admin/firmware/bins/${encodeURIComponent(binSel.value)}`, {
-                      headers: tok ? { Authorization: `Bearer ${tok}` } : {},
-                    });
-                    if (!r.ok) throw new Error("Firmware-Image konnte nicht geladen werden.");
-                    buf = await r.arrayBuffer();
-                  } else {
-                    throw new Error("Bitte zuerst eine kompilierte .bin-Firmware-Datei auswählen (z. B. aus Arduino IDE / PlatformIO Build) oder oben den vorkonfigurierten .ino Sketch herunterladen.");
-                  }
-
-                  progEl.hidden = false;
-                  progEl.value = 0;
-                  const parsedOffset = parseInt(offsetIn.value.trim(), 16) || 0;
-                  const session = preselectedSessionId || null;
-                  const flashRes = await window.SHWebSerial.flashFirmwareBin(session, buf, {
-                    offset: parsedOffset,
-                    onProgress: (pct) => {
-                      progEl.value = pct;
-                    },
-                    onLog: appendLog,
-                  });
-
-                  const bundle = await refreshFirmwareDraft();
-                  if (ssidIn.value.trim()) {
-                    try {
-                      await new Promise((r) => setTimeout(r, 900));
-                      await window.SHWebSerial.provisionSerialConfig(session, bundle.serial_provisioning, appendLog);
-                    } catch {
-                      appendLog("Hinweis: Falls Board noch startet, Konfiguration danach kurz per „WLAN & Token per USB senden“ übertragen.");
-                    }
-                  }
-
-                  await api(`/api/admin/devices/${dev.id}/usb-sync`, "POST", {
-                    online: true,
-                    chip: flashRes.chip,
-                    mac: flashRes.mac,
-                    fw_version: "1.2.0",
-                  });
-                  toast(`Firmware erfolgreich auf ${dev.name} geflasht.`);
-                  await refreshDevices();
-                }),
-              },
-              svgIcon("cpu", 16),
-              "Firmware per USB flashen",
-            ),
-            h(
-              "button",
-              {
-                type: "button",
-                onclick: () => {
-                  dlg.close();
-                  go({ type: "boards", deviceId: dev.id });
-                },
-              },
-              "Zum Platinen-Editor",
-            ),
-          ),
-        ),
-        logEl,
-        errEl,
-      ),
-    );
-    dlg.showModal();
-  }
-
   // --- Popup 2: Angeschlossenen Microcontroller hinzufügen ---
   function openAddMcuPopup() {
     const dlg = $("#dlg");
@@ -3086,11 +2586,46 @@ const loadDevicesView = act(async () => {
     let foundMcus = [];
     let searchMsg = "";
     let selectedMcu = null;
-    let mcuContextNotice = null;
 
     const body = h("div", { style: "display:grid;gap:14px" });
-    const errEl = h("p", { class: "err", role: "alert" });
+    const msgCenter = createModalMessageCenter();
+    msgCenter.bindAsActiveSink();
     const defaultGid = groups.find((g) => g.id !== UNASSIGNED_ID)?.id ?? UNASSIGNED_ID;
+
+    function showTokenResultInModal(res, openEditorOnContinue) {
+      setChildren(
+        body,
+        h(
+          "div",
+          { class: "dlg-head" },
+          h("h2", {}, `Mikrocontroller „${res.device.name}“ gespeichert`),
+          h("button", { type: "button", class: "ghost sm", onclick: () => dlg.close() }, svgIcon("close", 18)),
+        ),
+        h(
+          "div",
+          { class: "modal-msg-item success", role: "status" },
+          h("div", { class: "modal-msg-head" }, "Erfolg"),
+          h("div", { class: "modal-msg-text" }, "Gerät wurde registriert. Diesen Token einmalig in die Mikrocontroller-Firmware (/ws/device) übernehmen:"),
+        ),
+        h("pre", { class: "modal-tech-pre", style: "font-size:13px" }, res.token),
+        h(
+          "div",
+          { class: "btns", style: "justify-content:flex-end" },
+          h(
+            "button",
+            {
+              type: "button",
+              class: "primary",
+              onclick: () => {
+                dlg.close();
+                if (openEditorOnContinue) go({ type: "boards", deviceId: res.device.id });
+              },
+            },
+            openEditorOnContinue ? "Zum Platinen-Editor" : "OK",
+          ),
+        ),
+      );
+    }
 
     function buildMcuForm(preset) {
       const initialBoardId = preset?.board_id && profiles.boards.some((b) => b.id === preset.board_id)
@@ -3105,22 +2640,14 @@ const loadDevicesView = act(async () => {
       const varSel = h("select", {});
       const connSel = h("select", {});
       const protoInfo = h("div", { class: "notice-box" });
-      const addrIn = h("input", { class: "mono", value: preset?.address || "USB-WebSerial", required: true });
-      const hostIn = h("input", { class: "mono", value: preset?.address && !preset.address.startsWith("/dev") && !preset.address.startsWith("USB") ? preset.address : "", placeholder: "192.168.1.50" });
+      const addrIn = h("input", { class: "mono", value: preset?.address || "/dev/ttyUSB0", required: true });
+      const hostIn = h("input", { class: "mono", value: preset?.address && !preset.address.startsWith("/dev") ? preset.address : "", placeholder: "192.168.1.50" });
       const portIn = h("input", { type: "number", value: "81", placeholder: "81 / 1883" });
       const baudIn = h("input", { type: "number", value: "115200" });
       const mqttTopicIn = h("input", { class: "mono", placeholder: "smarthome/mcu1" });
       const grpSel = sel(groupOptions(false), defaultGid, () => {});
       const secSel = sel(groupOptions(true), "", () => {});
-      const nextStepSel = sel(
-        [
-          ["flash", "Nach dem Speichern Firmware flashen & WLAN einrichten"],
-          ["boards", "Nach dem Speichern Platinen-Editor öffnen (Pins festlegen)"],
-          ["stay", "Nur speichern"],
-        ],
-        preset?.sessionId ? "flash" : "boards",
-        () => {},
-      );
+      const openEdChk = h("input", { type: "checkbox", checked: true });
       const probeBtn = h("button", { type: "button", class: "sm" }, "Verbindung prüfen");
       const probeStatus = h("span", { class: "small muted" });
 
@@ -3129,11 +2656,7 @@ const loadDevicesView = act(async () => {
         if (!b) return;
         setChildren(varSel, b.variants.map((v) => h("option", { value: v.id }, `${v.id}: ${v.name}`)));
         const connTypes = b.connection_types || ["usb", "serial"];
-        const curConn = preset?.connection_type && connTypes.includes(preset.connection_type)
-          ? preset.connection_type
-          : connTypes.includes("websocket") && preset?.sessionId
-            ? "websocket"
-            : connTypes[0];
+        const curConn = preset?.connection_type && connTypes.includes(preset.connection_type) ? preset.connection_type : connTypes[0];
         setChildren(connSel, connTypes.map((c) => h("option", { value: c, selected: c === curConn }, c.toUpperCase())));
         const missingNote =
           !b.supported_protocols.includes("wifi") && !b.supported_protocols.includes("ble")
@@ -3148,6 +2671,7 @@ const loadDevicesView = act(async () => {
 
       probeBtn.onclick = async () => {
         probeStatus.textContent = "Prüfe…";
+        probeStatus.className = "small muted";
         try {
           const r = await api("/api/discovery/microcontrollers/probe", "POST", {
             connection_type: connSel.value,
@@ -3157,9 +2681,21 @@ const loadDevicesView = act(async () => {
           });
           probeStatus.textContent = r.reachable ? "Erreichbar" : r.error || "Nicht erreichbar";
           probeStatus.className = r.reachable ? "small meta-ok" : "small meta-warn";
+          if (r.reachable) {
+            msgCenter.add("success", `Verbindungsprüfung über ${connSel.value.toUpperCase()} erfolgreich.`);
+          } else {
+            msgCenter.add("error", r.error || "Verbindung zum Mikrocontroller fehlgeschlagen.", r.error_details || {
+              cause: r.error || "Gerät nicht erreichbar",
+              code: "PROBE_FAILED",
+              protocol: connSel.value,
+              address: hostIn.value || addrIn.value,
+              timestamp: new Date().toISOString(),
+            });
+          }
         } catch (e) {
           probeStatus.textContent = e.message;
           probeStatus.className = "small meta-warn";
+          msgCenter.add("error", e.message, e.error_details);
         }
       };
 
@@ -3169,7 +2705,7 @@ const loadDevicesView = act(async () => {
           class: "cfg-section",
           onsubmit: async (e) => {
             e.preventDefault();
-            errEl.textContent = "";
+            msgCenter.clear();
             try {
               const res = await api("/api/devices/microcontroller", "POST", {
                 name: nameIn.value.trim(),
@@ -3180,7 +2716,7 @@ const loadDevicesView = act(async () => {
                 connection_type: connSel.value,
                 address: addrIn.value.trim(),
                 mac: preset?.mac,
-                usb_verified: Boolean(preset?.sessionId),
+                discovery_id: preset?.id,
                 connection: {
                   host: hostIn.value.trim() || undefined,
                   port: portIn.value ? +portIn.value : undefined,
@@ -3189,26 +2725,32 @@ const loadDevicesView = act(async () => {
                   mqtt_topic: mqttTopicIn.value.trim() || undefined,
                 },
               });
-              dlg.close();
-              toast(`Mikrocontroller „${res.device.name}“ gespeichert.`);
               await refreshDevices();
-              if (nextStepSel.value === "flash") {
-                openMcuFlashModal(res.device, preset?.sessionId || null);
-              } else if (nextStepSel.value === "boards") {
-                go({ type: "boards", deviceId: res.device.id });
+              if (res.token) {
+                showTokenResultInModal(res, openEdChk.checked);
+              } else {
+                dlg.close();
+                toast(`Mikrocontroller „${res.device.name}“ gespeichert.`);
+                if (openEdChk.checked) go({ type: "boards", deviceId: res.device.id });
               }
             } catch (err) {
-              errEl.textContent = err.message;
+              msgCenter.add("error", err.message, err.error_details || {
+                cause: err.message,
+                code: err.code || `HTTP_${err.status || "ERR"}`,
+                protocol: connSel.value,
+                address: addrIn.value.trim(),
+                timestamp: new Date().toISOString(),
+              });
             }
           },
         },
         h("div", { class: "cfg-grid" }, field("Gerätename", nameIn), field("Platine / Modell", boardSel), field("Variante", varSel)),
         protoInfo,
-        h("div", { class: "cfg-grid" }, field("Verbindungsart", connSel), field("Adresse (USB / Host / ID)", addrIn)),
+        h("div", { class: "cfg-grid" }, field("Verbindungsart", connSel), field("Adresse (Port / Host / ID)", addrIn)),
         h("div", { class: "cfg-grid" }, field("Host / IP (optional)", hostIn), field("Port", portIn), field("Baudrate", baudIn), field("MQTT-Topic (optional)", mqttTopicIn)),
         h("div", { class: "btns" }, probeBtn, probeStatus),
         h("div", { class: "cfg-grid" }, field("Primäre Gruppe (Pflicht)", grpSel), field("Sekundäre Gruppe (optional)", secSel)),
-        field("Nächster Schritt", nextStepSel),
+        h("label", { class: "check" }, openEdChk, "Nach dem Speichern direkt im Platinen-Editor öffnen"),
         h("div", { class: "btns", style: "justify-content:flex-end" }, h("button", { type: "submit", class: "primary" }, "Speichern")),
       );
     }
@@ -3228,7 +2770,7 @@ const loadDevicesView = act(async () => {
               renderMcuPopup();
             },
           },
-          "WLAN & USB suchen",
+          "Geräte suchen & verbinden",
         ),
         h(
           "button",
@@ -3257,11 +2799,7 @@ const loadDevicesView = act(async () => {
                 "div",
                 {},
                 h("strong", {}, m.name),
-                h(
-                  "div",
-                  { class: "mono small muted" },
-                  `${m.chip} · ${m.mac ? `MAC ${m.mac} · ` : ""}${m.vid ? `${m.vid}:${m.pid} · ` : ""}${m.address}`,
-                ),
+                h("div", { class: "mono small muted" }, `${m.chip} · ${m.connection_type.toUpperCase()} · ${m.address}`),
               ),
               h(
                 "button",
@@ -3281,13 +2819,9 @@ const loadDevicesView = act(async () => {
 
         setChildren(
           body,
-          h("div", { class: "dlg-head" }, h("h2", {}, "Microcontroller hinzufügen (WLAN & USB)"), h("button", { type: "button", class: "ghost sm", onclick: () => dlg.close() }, svgIcon("close", 18))),
+          h("div", { class: "dlg-head" }, h("h2", {}, "Angeschlossenen Microcontroller hinzufügen"), h("button", { type: "button", class: "ghost sm", onclick: () => dlg.close() }, svgIcon("close", 18))),
           tabBar,
-          h(
-            "div",
-            { class: "notice-box" },
-            "Mikrocontroller im selben WLAN (mDNS/IP) sowie am Server-USB lassen sich direkt suchen. Für direkt am Browser-PC eingestecktes USB kannst du Web Serial starten.",
-          ),
+          msgCenter.el,
           h(
             "div",
             { class: "btns" },
@@ -3297,81 +2831,56 @@ const loadDevicesView = act(async () => {
                 type: "button",
                 class: "primary",
                 onclick: act(async () => {
-                  errEl.textContent = "";
-                  mcuContextNotice = null;
-                  searchMsg = "Suche Mikrocontroller im WLAN & an Server-USB-Ports…";
-                  renderMcuPopup();
+                  msgCenter.clear();
                   const r = await api("/api/discovery/microcontrollers");
                   foundMcus = r.items || [];
-                  searchMsg =
-                    r.reason ||
-                    (foundMcus.length
-                      ? `${foundMcus.length} Mikrocontroller im WLAN/am Server gefunden.`
-                      : "Keine Mikrocontroller gefunden.");
-                  if (foundMcus.length === 1) selectedMcu = foundMcus[0];
+                  searchMsg = r.reason || `${foundMcus.length} Gerät(e) gefunden.`;
+                  if (!foundMcus.length && r.reason) {
+                    msgCenter.add("info", r.reason);
+                  }
                   renderMcuPopup();
                 }),
               },
               svgIcon("refresh", 16),
-              "Im WLAN & am Server suchen",
+              "Angeschlossene Geräte suchen",
             ),
-            h(
-              "button",
-              {
-                type: "button",
-                onclick: async () => {
-                  errEl.textContent = "";
-                  mcuContextNotice = null;
-                  if (window.SHWebSerial?.isSupported()) {
-                    try {
-                      searchMsg = "Erkenne USB-Mikrocontroller & Chip-Typ an diesem Computer…";
-                      renderMcuPopup();
-                      const detected = await window.SHWebSerial.detectUsbMcu({
-                        probeEspBootloader: true,
-                        onLog: (line) => {
-                          searchMsg = line;
-                          const box = body.querySelectorAll(".notice-box")[1];
-                          if (box) box.textContent = line;
-                        },
-                      });
-                      foundMcus = [detected, ...foundMcus.filter((x) => x.id !== detected.id)];
-                      selectedMcu = detected;
-                      searchMsg = `Erkannt am USB-Port: ${detected.chip}${detected.mac ? ` (MAC ${detected.mac})` : ""} → Passende Platine: ${detected.board_id}`;
-                      renderMcuPopup();
-                    } catch (e) {
-                      if (e?.name === "NotFoundError") {
-                        errEl.textContent = "USB-Auswahl abgebrochen.";
-                        return;
+            navigator.serial
+              ? h(
+                  "button",
+                  {
+                    type: "button",
+                    onclick: async () => {
+                      try {
+                        await navigator.serial.requestPort();
+                        foundMcus = foundMcus.concat({
+                          id: `webserial:${Date.now()}`,
+                          name: "Web-Serial Mikrocontroller",
+                          board_id: "esp32-devkit-30",
+                          chip: "ESP32 / Seriell",
+                          connection_type: "usb",
+                          address: "WebSerial",
+                        });
+                        renderMcuPopup();
+                      } catch (e) {
+                        msgCenter.add("warning", e.message || "Web-Serial-Auswahl abgebrochen.");
                       }
-                      errEl.textContent = e.message || "USB-Erkennung fehlgeschlagen.";
-                    }
-                    return;
-                  }
-                  if (!window.isSecureContext) {
-                    mcuContextNotice = buildSecureContextNotice("USB-Erkennung am Browser-PC (Web Serial)");
-                    renderMcuPopup();
-                    return;
-                  }
-                  errEl.textContent = "Web Serial wird in diesem Browser nicht unterstützt (bitte Chrome oder Edge nutzen).";
-                },
-              },
-              svgIcon("cpu", 16),
-              "USB am PC erkennen (Web Serial)",
-            ),
+                    },
+                  },
+                  "Browser Web Serial",
+                )
+              : null,
           ),
-          mcuContextNotice,
           searchMsg ? h("div", { class: "notice-box" + (foundMcus.length ? "" : " warn") }, searchMsg) : null,
           listBox,
           selectedMcu ? buildMcuForm(selectedMcu) : null,
-          errEl,
         );
       } else {
         setChildren(
           body,
           h("div", { class: "dlg-head" }, h("h2", {}, "Microcontroller manuell konfigurieren"), h("button", { type: "button", class: "ghost sm", onclick: () => dlg.close() }, svgIcon("close", 18))),
           tabBar,
+          msgCenter.el,
           buildMcuForm(null),
-          errEl,
         );
       }
     }
@@ -3385,11 +2894,21 @@ const loadDevicesView = act(async () => {
   async function openDeviceConfigModal(did) {
     const dlg = $("#dlg");
     dlg.className = "dlg-wide";
-    const errEl = h("p", { class: "err", role: "alert" });
-    const [detail, ovNow] = await Promise.all([api(`/api/admin/devices/${did}`), api("/api/admin/overview")]);
+    const msgCenter = createModalMessageCenter();
+    msgCenter.bindAsActiveSink();
+    const [detail, ovNow, logRes] = await Promise.all([
+      api(`/api/admin/devices/${did}`),
+      api("/api/admin/overview"),
+      api(`/api/admin/devices/${did}/logs`).catch(() => ({ logs: [] })),
+    ]);
     groups = ovNow.groups || groups;
     const dev = detail.device;
     const devBundles = detail.bundles || [];
+    const devLogs = logRes.logs || [];
+
+    if (dev.last_error_details) {
+      msgCenter.add(dev.online ? "warning" : "error", dev.last_error_details.cause || dev.error_message, dev.last_error_details);
+    }
 
     const nameIn = h("input", { value: dev.name, maxlength: 60, required: true });
     const grpSel = sel(groupOptions(false), dev.group_id, () => {});
@@ -3402,6 +2921,7 @@ const loadDevicesView = act(async () => {
     const baudIn = h("input", { type: "number", value: dev.connection?.baud_rate ?? 115200 });
     const mqttTopicIn = h("input", { class: "mono", value: dev.connection?.mqtt_topic || "" });
 
+    // BLE specific state
     const bleFmtSel = sel(
       profiles.ble_data_formats.map((f) => [f, f]),
       dev.ble?.data_format || "hex",
@@ -3412,20 +2932,24 @@ const loadDevicesView = act(async () => {
     const gattBox = h("div", { style: "display:grid;gap:8px" });
     if (dev.kind === "ble") renderGattEditor(bleServices, gattBox);
 
+    // MCU specific sensors/outputs
     const mcuSensors = JSON.parse(JSON.stringify(dev.mcu?.sensors || []));
     const mcuOutputs = JSON.parse(JSON.stringify(dev.mcu?.outputs || []));
     const mcuIoBox = h("div", { style: "display:grid;gap:8px" });
-    if (dev.kind === "microcontroller") {
+    function paintMcuIo() {
+      if (dev.kind !== "microcontroller") return;
       setChildren(
         mcuIoBox,
         h("div", { class: "small muted" }, `Sensoren: ${mcuSensors.map((s) => `${s.name} (Pin ${s.pin})`).join(", ") || "keine"} · Ausgänge: ${mcuOutputs.map((o) => `${o.name} (Pin ${o.pin})`).join(", ") || "keine"}`),
       );
     }
+    paintMcuIo();
 
+    const sm = statusMeta(dev);
     const statusBadge = h(
       "span",
-      { class: `dt-status-pill ${dev.status === "error" ? "error" : dev.online ? "online" : "offline"}` },
-      dev.status === "error" ? `Fehler: ${dev.error_message || "Unbekannt"}` : dev.online ? "Online" : "Offline",
+      { class: `dt-status-pill ${sm.cls}` },
+      dev.status === "error" && dev.error_message ? `Fehler: ${dev.error_message}` : sm.label,
     );
 
     const gattTestOut = h("p", { class: "mono small muted" });
@@ -3438,7 +2962,7 @@ const loadDevicesView = act(async () => {
           style: "display:grid;gap:14px",
           onsubmit: async (e) => {
             e.preventDefault();
-            errEl.textContent = "";
+            msgCenter.clear();
             try {
               const payload = {
                 name: nameIn.value.trim(),
@@ -3468,7 +2992,7 @@ const loadDevicesView = act(async () => {
               toast("Gerätekonfiguration gespeichert.");
               await refreshDevices();
             } catch (err) {
-              errEl.textContent = err.message;
+              msgCenter.add("error", err.message, err.error_details);
             }
           },
         },
@@ -3478,50 +3002,29 @@ const loadDevicesView = act(async () => {
           h("div", { style: "display:flex;align-items:center;gap:10px;flex-wrap:wrap" }, h("h2", {}, dev.name), statusBadge),
           h("button", { type: "button", class: "ghost sm", onclick: () => dlg.close() }, svgIcon("close", 18)),
         ),
+        msgCenter.el,
         h(
           "div",
           { class: "cfg-section" },
           h("h3", {}, "Allgemein & Gruppen"),
-          h("div", { class: "small muted" }, `${dev.manufacturer} · ${dev.model} · Typ: ${dev.device_type} · UID: ${dev.device_uid}`),
+          h("div", { class: "small muted" }, `${dev.manufacturer} · ${dev.model} · Typ: ${dev.device_type} · UID: ${dev.device_uid} · Verpasste Heartbeats: ${dev.missed_heartbeats || 0}`),
           h("div", { class: "cfg-grid" }, field("Gerätename", nameIn), field("Primäre Gruppe (Pflicht)", grpSel), field("Sekundäre Gruppe (optional)", secSel)),
           h(
             "div",
             { class: "btns" },
-            dev.kind === "ble" && navigator.bluetooth
-              ? h(
-                  "button",
-                  {
-                    type: "button",
-                    class: "sm primary",
-                    onclick: act(async () => {
-                      const customSvc = bleServices[0]?.uuid || "";
-                      const btItem = await connectWebBluetoothDevice(customSvc);
-                      bindWebBleSessionToDevice(dev.id, dev.address, btItem.session);
-                      await api(`/api/admin/devices/${did}/ble/browser-sync`, "POST", {
-                        online: true,
-                        services: btItem.services.length ? btItem.services : bleServices,
-                      });
-                      toast("Über Browser Web Bluetooth verbunden.");
-                      await refreshDevices();
-                      openDeviceConfigModal(did);
-                    }),
-                  },
-                  "Im Browser per Web Bluetooth verbinden",
-                )
-              : null,
             h(
               "button",
               {
                 type: "button",
                 class: "sm",
                 onclick: act(async () => {
-                  await api(`/api/admin/devices/${did}/connect`, "POST");
-                  toast("Verbindung erfolgreich.");
+                  const r = await api(`/api/admin/devices/${did}/connect`, "POST");
+                  msgCenter.add("success", `Verbindung bestätigt (${r.result?.rtt_ms ?? 0} ms).`);
                   await refreshDevices();
                   openDeviceConfigModal(did);
                 }),
               },
-              "Server-Verbindung prüfen",
+              "Verbindung prüfen / verbinden",
             ),
             dev.online
               ? h(
@@ -3530,10 +3033,7 @@ const loadDevicesView = act(async () => {
                     type: "button",
                     class: "sm",
                     onclick: act(async () => {
-                      const sess = webBleSessions.get(`dev:${did}`);
-                      if (sess?.server?.connected) sess.server.disconnect();
                       await api(`/api/admin/devices/${did}/disconnect`, "POST");
-                      toast("Verbindung getrennt.");
                       await refreshDevices();
                       openDeviceConfigModal(did);
                     }),
@@ -3560,6 +3060,7 @@ const loadDevicesView = act(async () => {
                     onclick: act(async () => {
                       const r = await api(`/api/admin/devices/${did}/token`, "POST");
                       gattTestOut.textContent = `Neuer Geräte-Token (/ws/device): ${r.token}`;
+                      msgCenter.add("info", `Neuer Geräte-Token erzeugt: ${r.token}`);
                     }),
                   },
                   "Neuen Geräte-Token erzeugen",
@@ -3572,7 +3073,6 @@ const loadDevicesView = act(async () => {
                         class: "sm danger",
                         onclick: act(async () => {
                           await api(`/api/admin/devices/${did}/revoke`, "POST");
-                          toast("Geräte-Token widerrufen.");
                           await refreshDevices();
                           openDeviceConfigModal(did);
                         }),
@@ -3607,20 +3107,9 @@ const loadDevicesView = act(async () => {
                         type: "button",
                         class: "sm",
                         onclick: act(async () => {
-                          const svcUuid = bleServices[0].uuid;
-                          const chUuid = bleServices[0].characteristics[0].uuid;
-                          const sess = webBleSessions.get(`dev:${did}`) || webBleSessions.get((dev.address || "").toLowerCase());
-                          const liveCh = sess?.charMap?.get(`${svcUuid.toLowerCase()}::${chUuid.toLowerCase()}`);
-                          if (liveCh && liveCh.properties?.read) {
-                            const val = await liveCh.readValue();
-                            const hex = dataViewToHex(val);
-                            await api(`/api/admin/devices/${did}/ble/browser-sync`, "POST", { online: true, last_hex: hex });
-                            gattTestOut.textContent = `Web BLE Live Read: ${hex}`;
-                            return;
-                          }
                           const r = await api(`/api/admin/devices/${did}/ble/read`, "POST", {
-                            service_uuid: svcUuid,
-                            characteristic_uuid: chUuid,
+                            service_uuid: bleServices[0].uuid,
+                            characteristic_uuid: bleServices[0].characteristics[0].uuid,
                             data_format: bleFmtSel.value,
                           });
                           gattTestOut.textContent = `GATT Read: ${r.hex} (${r.decoded})`;
@@ -3635,7 +3124,7 @@ const loadDevicesView = act(async () => {
           : h(
               "div",
               { class: "cfg-section" },
-              h("h3", {}, "Mikrocontroller, Firmware & Pin-Konfiguration"),
+              h("h3", {}, "Mikrocontroller & Pin-Konfiguration"),
               h("div", { class: "small muted" }, `Architektur: ${dev.mcu?.architecture || dev.chip} · Belegte Pins: ${dev.pins?.length || 0}`),
               mcuIoBox,
               gattTestOut,
@@ -3655,19 +3144,22 @@ const loadDevicesView = act(async () => {
                   svgIcon("cpu", 16),
                   "Platinen-Editor öffnen",
                 ),
-                h(
-                  "button",
-                  {
-                    type: "button",
-                    onclick: () => {
-                      openMcuFlashModal(dev, null);
-                    },
-                  },
-                  "Firmware flashen / USB einrichten",
-                ),
               ),
             ),
-        errEl,
+        devLogs.length
+          ? h(
+              "details",
+              { class: "cfg-section" },
+              h("summary", { style: "cursor:pointer;font-weight:600;font-size:13.5px" }, `Kommunikationsprotokoll (${devLogs.length} Einträge)`),
+              h(
+                "div",
+                { class: "modal-msg-center" },
+                devLogs.slice(0, 10).map((l) =>
+                  h("div", { class: `modal-msg-item ${l.level === "ok" ? "success" : l.level === "warn" ? "warning" : l.level === "error" ? "error" : "info"}` }, `${l.at.slice(11, 19)} · ${l.protocol.toUpperCase()} · ${l.message}`),
+                ),
+              ),
+            )
+          : null,
         h(
           "div",
           { class: "btns", style: "justify-content:space-between" },
