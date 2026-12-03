@@ -742,6 +742,54 @@ test("Linux curl installer endpoint and bundle archive serve valid installable p
     assert.ok(files.includes("device-app/public/index.html"));
     assert.ok(files.includes("install.sh"));
     assert.equal(files.some((f) => f === ".env" || f.startsWith("node_modules/") || f.startsWith("data/")), false);
+
+    // Execute install.sh against ephemeral bundle URL with a stubbed npm binary to verify end-to-end file extraction & copy
+    const fakeBinDir = path.join(tmpDir, "bin");
+    const installDir = path.join(tmpDir, "opt-smarthome");
+    const dataDir = path.join(tmpDir, "var-smarthome");
+    const envFile = path.join(tmpDir, "etc-smarthome", "smarthome.env");
+    fs.mkdirSync(fakeBinDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(fakeBinDir, "npm"),
+      "#!/usr/bin/env bash\nset -e\necho \"stub-npm $*\" >> \"$STUB_NPM_LOG\"\nexit 0\n",
+      { mode: 0o755 },
+    );
+    const npmLog = path.join(tmpDir, "npm.log");
+    const runInstall = spawnSync(
+      "bash",
+      [
+        path.resolve(process.cwd(), "install.sh"),
+        "--bundle-url",
+        `${srv.baseUrl}/api/install/bundle.tar.gz`,
+        "--dir",
+        installDir,
+        "--data-dir",
+        dataDir,
+        "--port",
+        "3099",
+        "--no-service",
+      ],
+      {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          PATH: `${fakeBinDir}:${process.env.PATH || ""}`,
+          SMARTHOME_ENV_FILE: envFile,
+          STUB_NPM_LOG: npmLog,
+        },
+      },
+    );
+    assert.equal(runInstall.status, 0, `install.sh failed:\n${runInstall.stdout}\n${runInstall.stderr}`);
+    assert.equal(fs.existsSync(path.join(installDir, "package.json")), true);
+    assert.equal(fs.existsSync(path.join(installDir, "server", "index.ts")), true);
+    assert.equal(fs.existsSync(path.join(installDir, "device-app", "public", "index.html")), true);
+    assert.equal(fs.existsSync(envFile), true);
+    const envTxt = fs.readFileSync(envFile, "utf8");
+    assert.match(envTxt, /PORT=3099/);
+    assert.match(envTxt, /SMARTHOME_INSTANCE=production/);
+    const npmCalls = fs.readFileSync(npmLog, "utf8");
+    assert.match(npmCalls, /install --omit=dev/);
+    assert.match(npmCalls, /run build/);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
     await srv.stop();

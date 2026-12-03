@@ -197,30 +197,38 @@ cleanup() {
 }
 trap cleanup EXIT
 
+SRC_DIR="$TMP_DIR/src"
+
 fetch_sources() {
-  local src_dir="$TMP_DIR/src"
-  mkdir -p "$src_dir"
+  rm -rf "$SRC_DIR"
+  mkdir -p "$SRC_DIR"
 
   if [ -n "$BUNDLE_URL" ]; then
     log "Lade Smarthome-Paket von $BUNDLE_URL ..."
     if curl -fsSL "$BUNDLE_URL" -o "$TMP_DIR/bundle.tar.gz"; then
-      tar -xzf "$TMP_DIR/bundle.tar.gz" -C "$src_dir"
-      if [ -f "$src_dir/package.json" ] && [ -f "$src_dir/server/index.ts" ]; then
+      tar -xzf "$TMP_DIR/bundle.tar.gz" -C "$SRC_DIR"
+      if [ -f "$SRC_DIR/package.json" ] && [ -f "$SRC_DIR/server/index.ts" ]; then
         ok "App-Paket erfolgreich geladen."
-        echo "$src_dir"
-        return
+        return 0
       fi
     fi
     warn "Direkter Paket-Download von $BUNDLE_URL fehlgeschlagen, versuche GitHub-Repository..."
+    rm -rf "$SRC_DIR"
+    mkdir -p "$SRC_DIR"
   fi
 
   if command -v git >/dev/null 2>&1; then
     log "Klone Repository $REPO_URL (Branch: $BRANCH)..."
-    if git clone --depth 1 --branch "$BRANCH" "$REPO_URL" "$src_dir" >/dev/null 2>&1; then
-      ok "Repository geklont."
-      echo "$src_dir"
-      return
+    rm -rf "$SRC_DIR"
+    if git clone --depth 1 --branch "$BRANCH" "$REPO_URL" "$SRC_DIR" >/dev/null 2>&1; then
+      if [ -f "$SRC_DIR/package.json" ] && [ -f "$SRC_DIR/server/index.ts" ]; then
+        ok "Repository geklont."
+        return 0
+      fi
     fi
+    warn "git clone fehlgeschlagen, versuche GitHub-Archiv per curl..."
+    rm -rf "$SRC_DIR"
+    mkdir -p "$SRC_DIR"
   fi
 
   # Fallback: GitHub Archiv via curl + tar (ohne git)
@@ -228,12 +236,11 @@ fetch_sources() {
   archive_url="${REPO_URL%.git}/archive/refs/heads/${BRANCH}.tar.gz"
   log "Lade Repository-Archiv von $archive_url ..."
   curl -fsSL "$archive_url" -o "$TMP_DIR/repo.tar.gz" || fail "Quellcode konnte weder über Bundle-URL noch über GitHub geladen werden."
-  tar -xzf "$TMP_DIR/repo.tar.gz" -C "$src_dir" --strip-components=1
-  if [ ! -f "$src_dir/package.json" ] || [ ! -f "$src_dir/server/index.ts" ]; then
+  tar -xzf "$TMP_DIR/repo.tar.gz" -C "$SRC_DIR" --strip-components=1
+  if [ ! -f "$SRC_DIR/package.json" ] || [ ! -f "$SRC_DIR/server/index.ts" ]; then
     fail "Heruntergeladenes Archiv ist unvollständig (package.json/server/index.ts fehlt)."
   fi
   ok "Repository-Archiv geladen."
-  echo "$src_dir"
 }
 
 ensure_service_user() {
@@ -261,7 +268,7 @@ log "Starte Smarthome-Installation..."
 ensure_base_tools
 ensure_nodejs
 
-SRC_DIR="$(fetch_sources)"
+fetch_sources
 
 HAS_SYSTEMD=0
 if [ "$NO_SERVICE" -eq 0 ] && command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
@@ -283,6 +290,10 @@ for item in boards device-app public server package.json tsconfig.json .env.exam
   fi
 done
 run_root chmod +x "$INSTALL_DIR/install.sh" 2>/dev/null || true
+
+if ! run_root test -f "$INSTALL_DIR/package.json"; then
+  fail "Kopieren fehlgeschlagen: $INSTALL_DIR/package.json nicht gefunden."
+fi
 
 if ! run_root test -f "$ENV_FILE"; then
   log "Erstelle Konfigurationsdatei $ENV_FILE ..."
