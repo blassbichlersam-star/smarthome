@@ -2,15 +2,21 @@ import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
+import https from "node:https";
 import os from "node:os";
 import path from "node:path";
 import cookieParser from "cookie-parser";
 import express, { Request, Response, NextFunction } from "express";
 import { WebSocketServer, WebSocket } from "ws";
 import {
+  connectServerBleDevice,
   probeTcpEndpoint,
+  readServerBleGatt,
+  scanLocalNetworkMcus,
   scanRealBluetooth,
+  scanRealBluetoothActive,
   scanRealSerialPorts,
+  writeServerBleGatt,
 } from "./adapters.js";
 import {
   BLE_PLUGINS,
@@ -47,7 +53,17 @@ import {
 } from "./store.js";
 
 const PORT = Number(process.env.PORT || process.env.SMARTHOME_PORT || 3000);
+const RAW_HTTPS_PORT = process.env.SMARTHOME_HTTPS_PORT;
+const HTTPS_PORT =
+  RAW_HTTPS_PORT === "0" || RAW_HTTPS_PORT === "false"
+    ? 0
+    : RAW_HTTPS_PORT !== undefined && RAW_HTTPS_PORT !== ""
+      ? Number(RAW_HTTPS_PORT)
+      : PORT === 3000
+        ? 3443
+        : 0;
 const HOST = process.env.SMARTHOME_HOST || "0.0.0.0";
+let activeHttpsPort: number | null = null;
 
 const boards = loadBoards();
 
@@ -414,14 +430,19 @@ function applyBundleToDevice(b: Bundle) {
     dev.ble_last_hex = hexStr;
     if (dev.ble) {
       dev.ble.last_packet_hex = hexStr;
+      let targetCharUuid = "";
       for (const svc of dev.ble.services || []) {
         const writable = svc.characteristics.find(
           (c) => c.properties.includes("write") || c.properties.includes("writeWithoutResponse"),
         );
         if (writable && encoded.packetsHex[0]) {
           writable.value_hex = encoded.packetsHex[0];
+          targetCharUuid = writable.uuid;
           break;
         }
+      }
+      if (targetCharUuid && encoded.packetsHex[0] && /^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$/.test(dev.address)) {
+        writeServerBleGatt(dev.address, targetCharUuid, encoded.packetsHex[0]).catch(() => {});
       }
     }
     store.save();
@@ -458,6 +479,8 @@ function setBundleState(b: Bundle, value: unknown) {
 app.get("/api/auth/config", (_req: Request, res: Response) => {
   res.json({
     setupRequired: store.users.size === 0,
+    httpsEnabled: activeHttpsPort !== null,
+    httpsPort: activeHttpsPort,
   });
 });
 
@@ -1169,13 +1192,15 @@ function createMicrocontrollerRecord(params: {
 app.get("/api/discovery/microcontrollers", async (req: Request, res: Response) => {
   if (!requireAdmin(req, res)) return;
   const serialRes = scanRealSerialPorts();
-  const items = [...serialRes.items];
+  const includeLan = req.query?.network !== "0";
+  const lanItems = includeLan ? await scanLocalNetworkMcus() : [];
+  const items = [...serialRes.items, ...lanItems];
 
   res.json({
     available: items.length > 0,
     reason:
       items.length === 0
-        ? serialRes.reason || "Keine am Server angeschlossenen seriellen Ports gefunden. Nutze „USB am Computer erkennen (Web Serial)“ im Browser."
+        ? "Kein Mikrocontroller per Server-USB oder lokalem WLAN-Scan gefunden. Du kannst ein WLAN-Gerät auch manuell über seine IP hinzufügen oder über HTTPS den USB-Port am PC nutzen."
         : undefined,
     items,
   });
@@ -1514,14 +1539,20 @@ app.post("/api/admin/devices/:did/connect", async (req: Request, res: Response) 
   }
 
   if (dev.kind === "ble") {
-    const bt = scanRealBluetooth(store.bleConfig.adapter);
-    if (!bt.available) {
-      res.status(503).json({ detail: bt.reason || "Kein Host-Bluetooth-Adapter verfügbar. Nutze „Im Browser per Web Bluetooth verbinden“." });
-      return;
-    }
-    const found = bt.items.find((i) => i.address.toLowerCase() === dev.address.toLowerCase());
-    if (!found) {
-      res.status(404).json({ detail: `BLE-Gerät ${dev.address} aktuell nicht in Host-Reichweite.` });
+    if (/^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$/.test(dev.address)) {
+      const conn = await connectServerBleDevice(dev.address);
+      if (!conn.ok) {
+        const bt = scanRealBluetooth(store.bleConfig.adapter);
+        const found = bt.items.find((i) => i.address.toLowerCase() === dev.address.toLowerCase());
+        if (!found) {
+          res.status(bt.available ? 502 : 503).json({
+            detail: conn.error || bt.reason || `BLE-Gerät ${dev.address} aktuell nicht per Server-Bluetooth erreichbar.`,
+          });
+          return;
+        }
+      }
+    } else {
+      res.status(400).json({ detail: "Dieses BLE-Gerät nutzt eine Browser-ID; bitte im Browser per Web Bluetooth verbinden oder eine echte BLE-MAC hinterlegen." });
       return;
     }
     dev.online = true;
@@ -1607,7 +1638,7 @@ app.post("/api/admin/devices/:did/disconnect", (req: Request, res: Response) => 
   res.json({ ok: true, device: deviceFullView(dev) });
 });
 
-app.post("/api/admin/devices/:did/ble/read", (req: Request, res: Response) => {
+app.post("/api/admin/devices/:did/ble/read", async (req: Request, res: Response) => {
   if (!requireAdmin(req, res)) return;
   const did = Number(req.params.did);
   const dev = store.devices.get(did);
@@ -1620,14 +1651,27 @@ app.post("/api/admin/devices/:did/ble/read", (req: Request, res: Response) => {
   const fmt = (req.body?.data_format || dev.ble?.data_format || "hex") as BleDataFormat;
   const svc = dev.ble?.services?.find((s) => s.uuid.toLowerCase() === serviceUuid.toLowerCase());
   const ch = svc?.characteristics.find((c) => c.uuid.toLowerCase() === charUuid.toLowerCase());
+  if (/^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$/.test(dev.address) && charUuid) {
+    const live = await readServerBleGatt(dev.address, charUuid);
+    if (live.ok && live.hex) {
+      if (ch) {
+        ch.value_hex = live.hex;
+        ch.value_decoded = decodeBleValue(live.hex, fmt);
+      }
+      dev.ble_last_hex = live.hex;
+      store.save();
+      res.json({ ok: true, hex: live.hex, decoded: decodeBleValue(live.hex, fmt), format: fmt });
+      return;
+    }
+  }
   if (ch?.value_hex) {
     res.json({ ok: true, hex: ch.value_hex, decoded: decodeBleValue(ch.value_hex, fmt), format: fmt });
     return;
   }
-  res.status(400).json({ detail: "Bitte „Im Browser per Web Bluetooth lesen“ verwenden, wenn das Gerät direkt mit diesem Browser gekoppelt ist." });
+  res.status(400).json({ detail: "Keine GATT-Daten vom Server-Adapter empfangen." });
 });
 
-app.post("/api/admin/devices/:did/ble/write", (req: Request, res: Response) => {
+app.post("/api/admin/devices/:did/ble/write", async (req: Request, res: Response) => {
   if (!requireAdmin(req, res)) return;
   const did = Number(req.params.did);
   const dev = store.devices.get(did);
@@ -1647,6 +1691,9 @@ app.post("/api/admin/devices/:did/ble/write", (req: Request, res: Response) => {
   }
   dev.ble_last_hex = hex;
   if (dev.ble) dev.ble.last_packet_hex = hex;
+  if (/^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$/.test(dev.address) && charUuid) {
+    await writeServerBleGatt(dev.address, charUuid, hex).catch(() => {});
+  }
   store.save();
   res.json({ ok: true, hex });
 });
@@ -1992,8 +2039,9 @@ app.get("/api/ble/status", (req: Request, res: Response) => {
   });
 });
 
-function runBleDiscoveryScan() {
-  const hw = scanRealBluetooth(store.bleConfig.adapter);
+async function runBleDiscoveryScan() {
+  store.bleStatus = "scanning";
+  const hw = await scanRealBluetoothActive(store.bleConfig.adapter, Math.max(2, Math.min(8, store.bleConfig.duration_s || 4)));
   const adverts = [...hw.items];
 
   const alreadyAdded = new Set(
@@ -2027,19 +2075,19 @@ function runBleDiscoveryScan() {
   };
 }
 
-app.get("/api/discovery/ble", (req: Request, res: Response) => {
+app.get("/api/discovery/ble", async (req: Request, res: Response) => {
   if (!requireAdmin(req, res)) return;
-  res.json(runBleDiscoveryScan());
+  res.json(await runBleDiscoveryScan());
 });
 
-app.post("/api/ble/scan", (req: Request, res: Response) => {
+app.post("/api/ble/scan", async (req: Request, res: Response) => {
   if (!requireAdmin(req, res)) return;
-  const result = runBleDiscoveryScan();
+  const result = await runBleDiscoveryScan();
   res.json({
     ...result,
     message:
       result.reason ||
-      (result.discovered.length ? `${result.discovered.length} BLE-Gerät(e) gefunden.` : "Keine neuen BLE-Geräte gefunden."),
+      (result.discovered.length ? `${result.discovered.length} BLE-Gerät(e) vom Server gefunden.` : "Keine neuen BLE-Geräte in Server-Reichweite gefunden."),
   });
 });
 
@@ -2416,54 +2464,132 @@ wssDev.on("connection", (ws: WebSocket, deviceId: number) => {
   });
 });
 
-server.on("upgrade", (req, socket, head) => {
-  const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
-  if (url.pathname === "/ws/ui") {
-    if (!isAllowedOrigin(req)) {
-      socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
-      socket.destroy();
+function attachUpgradeHandlers(targetServer: http.Server | https.Server) {
+  targetServer.on("upgrade", (req, socket, head) => {
+    const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+    if (url.pathname === "/ws/ui") {
+      if (!isAllowedOrigin(req)) {
+        socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+      const cookies = parseCookieHeader(req.headers.cookie);
+      const token = cookies.sid || url.searchParams.get("token") || undefined;
+      const found = store.userForSession(token);
+      if (!found) {
+        socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+      wssUi.handleUpgrade(req, socket, head, (ws) => {
+        wssUi.emit("connection", ws, found.user.id);
+      });
       return;
     }
-    const cookies = parseCookieHeader(req.headers.cookie);
-    const token = cookies.sid || url.searchParams.get("token") || undefined;
-    const found = store.userForSession(token);
-    if (!found) {
-      socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
-      socket.destroy();
-      return;
-    }
-    wssUi.handleUpgrade(req, socket, head, (ws) => {
-      wssUi.emit("connection", ws, found.user.id);
-    });
-    return;
-  }
 
-  if (url.pathname === "/ws/device") {
-    const auth = req.headers.authorization || "";
-    const [scheme, token] = auth.split(" ");
-    const [devIdStr, secret] = (token || "").split(".");
-    const dev = devIdStr ? store.devices.get(Number(devIdStr)) : undefined;
-    if (
-      scheme?.toLowerCase() !== "bearer" ||
-      !dev ||
-      !secret ||
-      dev.token_revoked ||
-      !dev.token_hash ||
-      dev.token_hash !== sha256(secret)
-    ) {
-      socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
-      socket.destroy();
+    if (url.pathname === "/ws/device") {
+      const auth = req.headers.authorization || "";
+      const [scheme, token] = auth.split(" ");
+      const [devIdStr, secret] = (token || "").split(".");
+      const dev = devIdStr ? store.devices.get(Number(devIdStr)) : undefined;
+      if (
+        scheme?.toLowerCase() !== "bearer" ||
+        !dev ||
+        !secret ||
+        dev.token_revoked ||
+        !dev.token_hash ||
+        dev.token_hash !== sha256(secret)
+      ) {
+        socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+      wssDev.handleUpgrade(req, socket, head, (ws) => {
+        wssDev.emit("connection", ws, dev.id);
+      });
       return;
     }
-    wssDev.handleUpgrade(req, socket, head, (ws) => {
-      wssDev.emit("connection", ws, dev.id);
-    });
-    return;
-  }
 
-  socket.destroy();
-});
+    socket.destroy();
+  });
+}
+
+attachUpgradeHandlers(server);
+
+function ensureTlsCredentials(): { key: Buffer; cert: Buffer } | null {
+  const isTempDir = !store.dbPath;
+  const baseDir = store.dbPath ? path.join(path.dirname(store.dbPath), "tls") : fs.mkdtempSync(path.join(os.tmpdir(), "sh-tls-"));
+  const keyPath = path.join(baseDir, "key.pem");
+  const certPath = path.join(baseDir, "cert.pem");
+  try {
+    if (!fs.existsSync(keyPath) || !fs.existsSync(certPath)) {
+      fs.mkdirSync(baseDir, { recursive: true });
+      const sanEntries = ["DNS:localhost", "IP:127.0.0.1"];
+      const ifaces = os.networkInterfaces();
+      for (const list of Object.values(ifaces)) {
+        for (const iface of list || []) {
+          if (iface.family === "IPv4" && !iface.internal) {
+            sanEntries.push(`IP:${iface.address}`);
+          }
+        }
+      }
+      const san = Array.from(new Set(sanEntries)).join(",");
+      const gen = spawnSync(
+        "openssl",
+        [
+          "req",
+          "-x509",
+          "-newkey",
+          "rsa:2048",
+          "-sha256",
+          "-days",
+          "3650",
+          "-nodes",
+          "-keyout",
+          keyPath,
+          "-out",
+          certPath,
+          "-subj",
+          "/CN=SmartHome Local",
+          "-addext",
+          `subjectAltName=${san}`,
+        ],
+        { encoding: "utf8", timeout: 10000 },
+      );
+      if (gen.status !== 0) return null;
+    }
+    return {
+      key: fs.readFileSync(keyPath),
+      cert: fs.readFileSync(certPath),
+    };
+  } catch {
+    return null;
+  } finally {
+    if (isTempDir) {
+      try {
+        fs.rmSync(baseDir, { recursive: true, force: true });
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
 
 server.listen(PORT, HOST, () => {
   console.log(`Smarthome running on http://${HOST}:${PORT}`);
 });
+
+if (HTTPS_PORT > 0 && Number.isInteger(HTTPS_PORT)) {
+  const creds = ensureTlsCredentials();
+  if (creds) {
+    const httpsServer = https.createServer(creds, app);
+    attachUpgradeHandlers(httpsServer);
+    httpsServer.on("error", () => {
+      activeHttpsPort = null;
+    });
+    httpsServer.listen(HTTPS_PORT, HOST, () => {
+      activeHttpsPort = HTTPS_PORT;
+      console.log(`Smarthome HTTPS running on https://${HOST}:${HTTPS_PORT}`);
+    });
+  }
+}

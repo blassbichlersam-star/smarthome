@@ -302,6 +302,7 @@ if ! run_root test -f "$ENV_FILE"; then
     printf 'SMARTHOME_HOST=%s\n' "$HOST"
     printf 'PORT=%s\n' "$PORT"
     printf 'SMARTHOME_PORT=%s\n' "$PORT"
+    printf 'SMARTHOME_HTTPS_PORT=%s\n' "${SMARTHOME_HTTPS_PORT:-3443}"
     printf 'SMARTHOME_DATA_DIR=%s\n' "$DATA_DIR"
     if [ -n "$ADMIN_PASSWORD" ]; then
       printf 'SMARTHOME_ADMIN_PASSWORD=%s\n' "$ADMIN_PASSWORD"
@@ -367,6 +368,7 @@ SERVER_IP="${SERVER_IP:-<SERVER-IP>}"
 printf '\n'
 ok "Installation abgeschlossen!"
 printf '  Web-Oberfläche:   http://%s:%s/\n' "$SERVER_IP" "$PORT"
+printf '  HTTPS (USB/BLE):  https://%s:%s/\n' "$SERVER_IP" "${SMARTHOME_HTTPS_PORT:-3443}"
 printf '  Konfiguration:    %s\n' "$ENV_FILE"
 printf '  Datenverzeichnis: %s\n' "$DATA_DIR"
 if [ "$HAS_SYSTEMD" -eq 1 ]; then

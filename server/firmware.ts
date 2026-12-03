@@ -85,7 +85,7 @@ ${initialPinsComment || "// (noch keine Pins festgelegt — werden live vom Smar
  */
 
 #include <Arduino.h>
-${isEsp8266 ? "#include <ESP8266WiFi.h>" : "#include <WiFi.h>"}
+${isEsp8266 ? "#include <ESP8266WiFi.h>\n#include <ESP8266mDNS.h>" : "#include <WiFi.h>\n#include <ESPmDNS.h>"}
 #include <WebSocketsClient.h>
 #include <ArduinoJson.h>
 
@@ -211,6 +211,9 @@ void connectWifiAndWs() {
   if (WiFi.status() == WL_CONNECTED) {
     Serial.print("[SmartHome] WLAN IP: ");
     Serial.println(WiFi.localIP());
+    if (MDNS.begin("smarthome-mcu")) {
+      MDNS.addService("smarthome", "tcp", 80);
+    }
     String authHeader = "Authorization: Bearer " + devToken;
     webSocket.setExtraHeaders(authHeader.c_str());
     if (wsSsl) {
@@ -266,6 +269,7 @@ void loop() {
     }
   }
   webSocket.loop();
+  ${isEsp8266 ? "MDNS.update();" : ""}
   if (millis() - lastTelemetryMs > 1500) {
     lastTelemetryMs = millis();
     for (int i = 0; i < slotCount; i++) {

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { ChildProcess, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import https from "node:https";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -260,6 +261,9 @@ test("UI exposes Geräte tab, edge resize + push + FLIP animations, Web BLE, Web
   assert.equal(appJs.includes("openMcuFlashModal"), true);
   assert.equal(appJs.includes("connectWebBluetoothDevice"), true);
   assert.equal(appJs.includes("WEB_BLE_OPTIONAL_SERVICES"), true);
+  assert.equal(appJs.includes("buildSecureContextNotice"), true);
+  assert.equal(appJs.includes("BLE-Geräte über Server scannen"), true);
+  assert.equal(appJs.includes("Im WLAN & am Server suchen"), true);
   assert.equal(appJs.includes("resolveGridPush"), true);
   assert.equal(appJs.includes("animateGridLayout"), true);
   assert.equal(appJs.includes("startResize"), true);
@@ -684,4 +688,63 @@ test("Linux curl installer endpoint and bundle archive serve valid SmartHome-onl
     await srv.stop();
   }
 });
+
+test("HTTPS listener serves UI/API alongside HTTP and microcontroller WLAN/server discovery responds cleanly", async () => {
+  const httpsPort = 43000 + Math.floor(Math.random() * 10000);
+  const srv = await startEphemeralServer({
+    SMARTHOME_ADMIN_PASSWORD: "",
+    SMARTHOME_HTTPS_PORT: String(httpsPort),
+  });
+
+  try {
+    // Wait briefly in case openssl cert generation finishes right after HTTP listen
+    let cfg: { setupRequired: boolean; httpsEnabled?: boolean; httpsPort?: number | null } = { setupRequired: false };
+    for (let i = 0; i < 15; i++) {
+      cfg = (await (await fetch(`${srv.baseUrl}/api/auth/config`)).json()) as typeof cfg;
+      if (cfg.httpsEnabled) break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.equal(cfg.httpsEnabled, true);
+    assert.equal(cfg.httpsPort, httpsPort);
+
+    const httpsBody = await new Promise<{ status: number; body: string }>((resolve, reject) => {
+      const req = https.get(
+        `https://127.0.0.1:${httpsPort}/api/auth/config`,
+        { rejectUnauthorized: false },
+        (res) => {
+          let data = "";
+          res.setEncoding("utf8");
+          res.on("data", (chunk) => {
+            data += chunk;
+          });
+          res.on("end", () => resolve({ status: res.statusCode || 0, body: data }));
+        },
+      );
+      req.on("error", reject);
+    });
+    assert.equal(httpsBody.status, 200);
+    const httpsCfg = JSON.parse(httpsBody.body) as { httpsEnabled?: boolean; httpsPort?: number | null };
+    assert.equal(httpsCfg.httpsEnabled, true);
+    assert.equal(httpsCfg.httpsPort, httpsPort);
+
+    const setupRes = await fetch(`${srv.baseUrl}/api/setup`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: "admin", password: "SicheresHausPasswort!2026" }),
+    });
+    assert.equal(setupRes.status, 201);
+    const admin = await loginAs(srv.baseUrl, "admin", "SicheresHausPasswort!2026");
+
+    const mcuDisc = await fetch(`${srv.baseUrl}/api/discovery/microcontrollers`, {
+      headers: { Cookie: admin.cookie },
+    });
+    assert.equal(mcuDisc.status, 200);
+    const mcuJson = (await mcuDisc.json()) as { available: boolean; items: unknown[] };
+    assert.equal(typeof mcuJson.available, "boolean");
+    assert.equal(Array.isArray(mcuJson.items), true);
+  } finally {
+    await srv.stop();
+  }
+});
+
 

@@ -405,13 +405,61 @@ function initStaticBrandAndTheme() {
   syncThemeButtons();
 }
 
+let serverConfig = { setupRequired: false, httpsEnabled: false, httpsPort: null };
+
 async function loadAuthConfig() {
   try {
     const cfg = await fetch("/api/auth/config").then((r) => (r.ok ? r.json() : {}));
-    return cfg || {};
+    if (cfg && typeof cfg === "object") {
+      serverConfig = {
+        setupRequired: Boolean(cfg.setupRequired),
+        httpsEnabled: Boolean(cfg.httpsEnabled),
+        httpsPort: cfg.httpsPort || null,
+      };
+    }
+    return serverConfig;
   } catch {
-    return {};
+    return serverConfig;
   }
+}
+
+function buildSecureContextNotice(featureLabel) {
+  if (window.isSecureContext) return null;
+  const httpsUrl =
+    serverConfig.httpsEnabled && serverConfig.httpsPort
+      ? `https://${location.hostname}:${serverConfig.httpsPort}${location.pathname}${location.hash}`
+      : null;
+  return h(
+    "div",
+    { class: "notice-box warn", style: "display:grid;gap:8px" },
+    h(
+      "div",
+      {},
+      `Chrome sperrt „${featureLabel}“ auf unverschlüsselten IP-Adressen (${location.origin}), bevor eine Berechtigungsabfrage erscheinen kann.`,
+    ),
+    httpsUrl
+      ? h(
+          "div",
+          { class: "btns" },
+          h(
+            "button",
+            {
+              type: "button",
+              class: "primary sm",
+              onclick: () => {
+                location.href = httpsUrl;
+              },
+            },
+            `Über HTTPS öffnen (${serverConfig.httpsPort})`,
+          ),
+          h("span", { class: "small muted" }, "Beim ersten Öffnen das lokale Zertifikat im Browser akzeptieren, dann fragt Chrome nach der USB/BLE-Berechtigung."),
+        )
+      : h(
+          "div",
+          { class: "small muted" },
+          `Alternativ in Chrome „chrome://flags/#unsafely-treat-insecure-origin-as-secure“ öffnen und ${location.origin} eintragen, oder oben den Server-Scan / WLAN nutzen.`,
+        ),
+  );
 }
 
 async function showLogin() {
@@ -2475,6 +2523,7 @@ const loadDevicesView = act(async () => {
     let probeResult = null;
     let scanMsg = "";
     let customUuidVal = "";
+    let contextNotice = null;
 
     const body = h("div", { style: "display:grid;gap:14px" });
     const errEl = h("p", { class: "err", role: "alert" });
@@ -2533,7 +2582,7 @@ const loadDevicesView = act(async () => {
         const customUuidIn = h("input", {
           class: "mono",
           value: customUuidVal,
-          placeholder: "Optional: benutzerdefinierte Service-UUID (z. B. 0000ffe0-...)",
+          placeholder: "Optional (nur Browser-Scan): Service-UUID z. B. 0000ffe0-...",
           oninput: (e) => {
             customUuidVal = e.target.value;
           },
@@ -2648,7 +2697,11 @@ const loadDevicesView = act(async () => {
           body,
           h("div", { class: "dlg-head" }, h("h2", {}, "BLE-Gerät hinzufügen"), h("button", { type: "button", class: "ghost sm", onclick: () => dlg.close() }, svgIcon("close", 18))),
           tabBar,
-          field("Optionale Service-UUID (für Web Bluetooth)", customUuidIn),
+          h(
+            "div",
+            { class: "notice-box" },
+            "Der Server-BLE-Scan sucht direkt über den Bluetooth-Adapter des SmartHome-Servers (läuft unabhängig vom Browser weiter).",
+          ),
           h(
             "div",
             { class: "btns" },
@@ -2657,57 +2710,58 @@ const loadDevicesView = act(async () => {
               {
                 type: "button",
                 class: "primary",
-                onclick: async () => {
-                  errEl.textContent = "";
-                  if (navigator.bluetooth) {
-                    try {
-                      scanMsg = "Warte auf Auswahl im Browser-Bluetooth-Dialog…";
-                      renderPopup();
-                      const btItem = await connectWebBluetoothDevice(customUuidVal);
-                      foundList = [btItem, ...foundList.filter((x) => x.address !== btItem.address)];
-                      scanMsg = `Verbunden über Browser Web Bluetooth: ${btItem.name} (${btItem.services.length} GATT-Dienste erkannt).`;
-                      await selectAndProbe(btItem);
-                      return;
-                    } catch (e) {
-                      if (e?.name === "NotFoundError") {
-                        errEl.textContent = "Bluetooth-Auswahl abgebrochen.";
-                        return;
-                      }
-                      errEl.textContent = e.message || "Browser Web Bluetooth fehlgeschlagen.";
-                    }
-                  }
-                  try {
-                    const r = await api("/api/ble/scan", "POST", {});
-                    foundList = r.discovered || [];
-                    scanMsg = r.message || "";
-                    renderPopup();
-                  } catch (e) {
-                    errEl.textContent = e.message;
-                  }
-                },
-              },
-              svgIcon("bluetooth", 16),
-              "BLE-Geräte scannen",
-            ),
-            h(
-              "button",
-              {
-                type: "button",
                 onclick: act(async () => {
                   errEl.textContent = "";
+                  contextNotice = null;
+                  scanMsg = "Server sucht ca. 4 Sekunden nach BLE-Geräten in Reichweite…";
+                  renderPopup();
                   const r = await api("/api/ble/scan", "POST", {});
                   foundList = r.discovered || [];
                   scanMsg = r.message || "";
                   renderPopup();
                 }),
               },
+              svgIcon("bluetooth", 16),
+              "BLE-Geräte über Server scannen",
+            ),
+            h(
+              "button",
+              {
+                type: "button",
+                onclick: async () => {
+                  errEl.textContent = "";
+                  contextNotice = null;
+                  if (!window.isSecureContext) {
+                    contextNotice = buildSecureContextNotice("Web Bluetooth im Browser");
+                    renderPopup();
+                    return;
+                  }
+                  if (!navigator.bluetooth) {
+                    errEl.textContent = "Web Bluetooth wird von diesem Browser nicht unterstützt (bitte Chrome oder Edge verwenden).";
+                    return;
+                  }
+                  try {
+                    scanMsg = "Warte auf Auswahl im Browser-Bluetooth-Dialog…";
+                    renderPopup();
+                    const btItem = await connectWebBluetoothDevice(customUuidVal);
+                    foundList = [btItem, ...foundList.filter((x) => x.address !== btItem.address)];
+                    scanMsg = `Verbunden über Browser Web Bluetooth: ${btItem.name} (${btItem.services.length} GATT-Dienste erkannt).`;
+                    await selectAndProbe(btItem);
+                  } catch (e) {
+                    if (e?.name === "NotFoundError") {
+                      errEl.textContent = "Bluetooth-Auswahl abgebrochen.";
+                      return;
+                    }
+                    errEl.textContent = e.message || "Browser Web Bluetooth fehlgeschlagen.";
+                  }
+                },
+              },
               svgIcon("refresh", 16),
-              "Server-Adapter scannen",
+              "Über Browser scannen (Web Bluetooth)",
             ),
           ),
-          !navigator.bluetooth
-            ? h("div", { class: "notice-box warn" }, "Web Bluetooth ist in diesem Browser/Kontext nicht verfügbar (HTTPS oder Chrome/Edge erforderlich).")
-            : null,
+          contextNotice,
+          field("Optionale Service-UUID (für Browser Web Bluetooth)", customUuidIn),
           scanMsg ? h("div", { class: "notice-box" + (foundList.length ? "" : " warn") }, scanMsg) : null,
           listBox,
           configForm,
@@ -2851,6 +2905,12 @@ const loadDevicesView = act(async () => {
       return fwBundle;
     };
 
+    const flashContextHost = h("div");
+    const showUsbSecureNotice = () => {
+      const notice = buildSecureContextNotice("USB-Flash & serielle Konfiguration (Web Serial)");
+      setChildren(flashContextHost, notice);
+    };
+
     setChildren(
       dlg,
       h(
@@ -2867,6 +2927,7 @@ const loadDevicesView = act(async () => {
           { class: "notice-box" },
           "Erkennt den direkt an deinem Computer angeschlossenen Mikrocontroller per USB (Web Serial) und flasht passende ESP-Firmware (.bin) oder überträgt die SmartHome-Konfiguration sowie den generierten .ino-Sketch.",
         ),
+        flashContextHost,
         h(
           "div",
           { class: "cfg-section" },
@@ -2901,8 +2962,13 @@ const loadDevicesView = act(async () => {
                 type: "button",
                 class: "sm",
                 onclick: act(async () => {
+                  errEl.textContent = "";
+                  if (!window.isSecureContext) {
+                    showUsbSecureNotice();
+                    return;
+                  }
                   if (!window.SHWebSerial?.isSupported()) {
-                    throw new Error("Web Serial wird in diesem Browser nicht unterstützt.");
+                    throw new Error("Web Serial wird in diesem Browser nicht unterstützt (bitte Chrome oder Edge nutzen).");
                   }
                   const bundle = await refreshFirmwareDraft();
                   const session = preselectedSessionId || null;
@@ -2936,8 +3002,12 @@ const loadDevicesView = act(async () => {
                 class: "primary",
                 onclick: act(async () => {
                   errEl.textContent = "";
+                  if (!window.isSecureContext) {
+                    showUsbSecureNotice();
+                    return;
+                  }
                   if (!window.SHWebSerial?.isSupported()) {
-                    throw new Error("Web Serial wird von diesem Browser nicht unterstützt (bitte Chrome/Edge verwenden).");
+                    throw new Error("Web Serial wird von diesem Browser nicht unterstützt (bitte Chrome oder Edge verwenden).");
                   }
                   let buf = null;
                   if (fileIn.files?.[0]) {
@@ -3016,6 +3086,7 @@ const loadDevicesView = act(async () => {
     let foundMcus = [];
     let searchMsg = "";
     let selectedMcu = null;
+    let mcuContextNotice = null;
 
     const body = h("div", { style: "display:grid;gap:14px" });
     const errEl = h("p", { class: "err", role: "alert" });
@@ -3157,7 +3228,7 @@ const loadDevicesView = act(async () => {
               renderMcuPopup();
             },
           },
-          "USB am Computer erkennen",
+          "WLAN & USB suchen",
         ),
         h(
           "button",
@@ -3210,8 +3281,13 @@ const loadDevicesView = act(async () => {
 
         setChildren(
           body,
-          h("div", { class: "dlg-head" }, h("h2", {}, "Angeschlossenen Microcontroller hinzufügen"), h("button", { type: "button", class: "ghost sm", onclick: () => dlg.close() }, svgIcon("close", 18))),
+          h("div", { class: "dlg-head" }, h("h2", {}, "Microcontroller hinzufügen (WLAN & USB)"), h("button", { type: "button", class: "ghost sm", onclick: () => dlg.close() }, svgIcon("close", 18))),
           tabBar,
+          h(
+            "div",
+            { class: "notice-box" },
+            "Mikrocontroller im selben WLAN (mDNS/IP) sowie am Server-USB lassen sich direkt suchen. Für direkt am Browser-PC eingestecktes USB kannst du Web Serial starten.",
+          ),
           h(
             "div",
             { class: "btns" },
@@ -3220,56 +3296,70 @@ const loadDevicesView = act(async () => {
               {
                 type: "button",
                 class: "primary",
-                onclick: async () => {
-                  errEl.textContent = "";
-                  if (!window.SHWebSerial?.isSupported()) {
-                    errEl.textContent = "Web Serial ist in diesem Browser nicht verfügbar (bitte Chrome oder Edge nutzen).";
-                    return;
-                  }
-                  try {
-                    searchMsg = "Erkenne USB-Mikrocontroller & Chip-Typ an diesem Computer…";
-                    renderMcuPopup();
-                    const detected = await window.SHWebSerial.detectUsbMcu({
-                      probeEspBootloader: true,
-                      onLog: (line) => {
-                        searchMsg = line;
-                        const box = body.querySelector(".notice-box");
-                        if (box) box.textContent = line;
-                      },
-                    });
-                    foundMcus = [detected, ...foundMcus.filter((x) => x.id !== detected.id)];
-                    selectedMcu = detected;
-                    searchMsg = `Erkannt am USB-Port: ${detected.chip}${detected.mac ? ` (MAC ${detected.mac})` : ""} → Passende Platine: ${detected.board_id}`;
-                    renderMcuPopup();
-                  } catch (e) {
-                    if (e?.name === "NotFoundError") {
-                      errEl.textContent = "USB-Auswahl abgebrochen.";
-                      return;
-                    }
-                    errEl.textContent = e.message || "USB-Erkennung fehlgeschlagen.";
-                  }
-                },
-              },
-              svgIcon("cpu", 16),
-              "USB am Computer erkennen (Web Serial)",
-            ),
-            h(
-              "button",
-              {
-                type: "button",
                 onclick: act(async () => {
                   errEl.textContent = "";
+                  mcuContextNotice = null;
+                  searchMsg = "Suche Mikrocontroller im WLAN & an Server-USB-Ports…";
+                  renderMcuPopup();
                   const r = await api("/api/discovery/microcontrollers");
                   foundMcus = r.items || [];
-                  searchMsg = r.reason || `${foundMcus.length} Server-Port(s) gefunden.`;
+                  searchMsg =
+                    r.reason ||
+                    (foundMcus.length
+                      ? `${foundMcus.length} Mikrocontroller im WLAN/am Server gefunden.`
+                      : "Keine Mikrocontroller gefunden.");
                   if (foundMcus.length === 1) selectedMcu = foundMcus[0];
                   renderMcuPopup();
                 }),
               },
               svgIcon("refresh", 16),
-              "Server-Ports scannen",
+              "Im WLAN & am Server suchen",
+            ),
+            h(
+              "button",
+              {
+                type: "button",
+                onclick: async () => {
+                  errEl.textContent = "";
+                  mcuContextNotice = null;
+                  if (window.SHWebSerial?.isSupported()) {
+                    try {
+                      searchMsg = "Erkenne USB-Mikrocontroller & Chip-Typ an diesem Computer…";
+                      renderMcuPopup();
+                      const detected = await window.SHWebSerial.detectUsbMcu({
+                        probeEspBootloader: true,
+                        onLog: (line) => {
+                          searchMsg = line;
+                          const box = body.querySelectorAll(".notice-box")[1];
+                          if (box) box.textContent = line;
+                        },
+                      });
+                      foundMcus = [detected, ...foundMcus.filter((x) => x.id !== detected.id)];
+                      selectedMcu = detected;
+                      searchMsg = `Erkannt am USB-Port: ${detected.chip}${detected.mac ? ` (MAC ${detected.mac})` : ""} → Passende Platine: ${detected.board_id}`;
+                      renderMcuPopup();
+                    } catch (e) {
+                      if (e?.name === "NotFoundError") {
+                        errEl.textContent = "USB-Auswahl abgebrochen.";
+                        return;
+                      }
+                      errEl.textContent = e.message || "USB-Erkennung fehlgeschlagen.";
+                    }
+                    return;
+                  }
+                  if (!window.isSecureContext) {
+                    mcuContextNotice = buildSecureContextNotice("USB-Erkennung am Browser-PC (Web Serial)");
+                    renderMcuPopup();
+                    return;
+                  }
+                  errEl.textContent = "Web Serial wird in diesem Browser nicht unterstützt (bitte Chrome oder Edge nutzen).";
+                },
+              },
+              svgIcon("cpu", 16),
+              "USB am PC erkennen (Web Serial)",
             ),
           ),
+          mcuContextNotice,
           searchMsg ? h("div", { class: "notice-box" + (foundMcus.length ? "" : " warn") }, searchMsg) : null,
           listBox,
           selectedMcu ? buildMcuForm(selectedMcu) : null,
