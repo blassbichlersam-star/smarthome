@@ -283,7 +283,7 @@ fi
 log "Installiere Programmdateien nach $INSTALL_DIR ..."
 run_root mkdir -p "$INSTALL_DIR" "$DATA_DIR" "$(dirname "$ENV_FILE")"
 
-for item in boards device-app public server package.json tsconfig.json .env.example metadata.json install.sh; do
+for item in boards public server package.json tsconfig.json .env.example metadata.json install.sh; do
   if [ -e "$SRC_DIR/$item" ]; then
     run_root rm -rf "${INSTALL_DIR:?}/$item"
     run_root cp -R "$SRC_DIR/$item" "$INSTALL_DIR/$item"
@@ -298,7 +298,6 @@ fi
 if ! run_root test -f "$ENV_FILE"; then
   log "Erstelle Konfigurationsdatei $ENV_FILE ..."
   {
-    printf 'SMARTHOME_INSTANCE=production\n'
     printf 'HOST=%s\n' "$HOST"
     printf 'SMARTHOME_HOST=%s\n' "$HOST"
     printf 'PORT=%s\n' "$PORT"
@@ -325,7 +324,7 @@ if [ "$HAS_SYSTEMD" -eq 1 ]; then
   log "Richte systemd-Dienst unter $UNIT_PATH ein..."
   cat <<EOF | run_root tee "$UNIT_PATH" >/dev/null
 [Unit]
-Description=Smarthome Server & Companion Device-App
+Description=Smarthome Server
 After=network-online.target bluetooth.target
 Wants=network-online.target
 
@@ -368,7 +367,6 @@ SERVER_IP="${SERVER_IP:-<SERVER-IP>}"
 printf '\n'
 ok "Installation abgeschlossen!"
 printf '  Web-Oberfläche:   http://%s:%s/\n' "$SERVER_IP" "$PORT"
-printf '  Geräte-App:       http://%s:%s/device-app/\n' "$SERVER_IP" "$PORT"
 printf '  Konfiguration:    %s\n' "$ENV_FILE"
 printf '  Datenverzeichnis: %s\n' "$DATA_DIR"
 if [ "$HAS_SYSTEMD" -eq 1 ]; then

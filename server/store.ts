@@ -16,7 +16,7 @@ import {
 export type Role = "admin" | "user";
 export type PermLevelNum = 0 | 1 | 2;
 export type PermLevelName = "keine" | "ansehen" | "steuern";
-export type InstanceMode = "production" | "test";
+export type InstanceMode = "production";
 
 export const LEVELS: Record<PermLevelName, PermLevelNum> = {
   keine: 0,
@@ -138,13 +138,13 @@ export function isProductionEnv(env: NodeJS.ProcessEnv = process.env): boolean {
   return env.NODE_ENV === "production";
 }
 
-export function getInstanceMode(env: NodeJS.ProcessEnv = process.env): InstanceMode {
-  return env.SMARTHOME_INSTANCE === "test" ? "test" : "production";
+export function getInstanceMode(): InstanceMode {
+  return "production";
 }
 
 export function resolveStartupAdminPassword(env: NodeJS.ProcessEnv = process.env): string | null {
   const raw = env.SMARTHOME_ADMIN_PASSWORD?.trim() || "";
-  if (isProductionEnv(env) && getInstanceMode(env) === "production") {
+  if (isProductionEnv(env)) {
     if (!raw) {
       throw new Error(
         "SICHERHEITSFEHLER: Im Produktionsbetrieb muss SMARTHOME_ADMIN_PASSWORD gesetzt sein. Serverstart abgebrochen.",
@@ -232,14 +232,14 @@ export class Store {
   bleIgnored = new Set<string>();
 
   constructor(env: NodeJS.ProcessEnv = process.env) {
-    this.mode = getInstanceMode(env);
+    this.mode = "production";
     if (env.SMARTHOME_MEMORY_ONLY === "1") {
       this.dbPath = null;
     } else {
       const baseDir = env.SMARTHOME_DATA_DIR
         ? path.resolve(env.SMARTHOME_DATA_DIR)
-        : path.resolve(process.cwd(), "data", this.mode === "test" ? "test" : "prod");
-      this.dbPath = path.join(baseDir, `smarthome-${this.mode}.json`);
+        : path.resolve(process.cwd(), "data", "prod");
+      this.dbPath = path.join(baseDir, "smarthome-production.json");
     }
 
     const loaded = this.loadFromDisk();

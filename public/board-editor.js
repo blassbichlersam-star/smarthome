@@ -61,6 +61,8 @@
       dev: null,
       board: null,
       pins: {},
+      savedPins: [],
+      dirty: false,
       sel: null,
       armed: null,
     };
@@ -71,9 +73,11 @@
       <div class="bar">
         <div class="bar-title">
           <h1>Platinen-Editor</h1>
-          <span id="beSubMeta" class="bar-meta">Anschlüsse per Ziehen oder Tastatur konfigurieren und zu Bündeln verknüpfen</span>
+          <span id="beSubMeta" class="bar-meta">Anschlüsse per Ziehen oder Tastatur konfigurieren und gesammelt auf dem Mikrocontroller speichern</span>
         </div>
         <div class="bar-actions">
+          <button id="beDiscardBtn" type="button" hidden>Verwerfen</button>
+          <button id="beSaveDeviceBtn" type="button" class="primary" disabled>Änderungen auf Gerät speichern</button>
           <button id="beBackDevices" type="button"></button>
         </div>
       </div>
@@ -96,9 +100,16 @@
               <button id="beZIn" class="ghost" type="button" aria-label="Ansicht vergrößern"></button>
             </div>
           </div>
+          <div id="beDraftBar" class="be-draft-bar" hidden>
+            <span class="be-dirty-badge">Ungespeicherte Pin-Änderungen (noch nicht an ESP32/Mikrocontroller gesendet)</span>
+            <div class="btns">
+              <button id="beDraftDiscard" type="button" class="sm">Verwerfen</button>
+              <button id="beDraftSave" type="button" class="primary sm">Änderungen auf Gerät speichern</button>
+            </div>
+          </div>
           <p id="beBoardNote" class="be-note" hidden></p>
           <div id="bePalette" class="be-palette" aria-label="Pin-Funktionen"></div>
-          <p class="muted small" id="beHint">Funktion auf einen Pin ziehen oder zuerst Funktion auswählen und anschließend Pin aktivieren.</p>
+          <p class="muted small" id="beHint">Funktion auf einen Pin ziehen oder zuerst Funktion auswählen und anschließend Pin aktivieren. Änderungen werden erst beim Klick auf „Änderungen auf Gerät speichern“ an das Gerät gesendet.</p>
           <div id="beCanvas" class="be-canvas">
             <svg id="beBoard" class="be-svg" role="group" aria-label="Platine in der Draufsicht"></svg>
             <div id="beTip" class="be-tip" hidden></div>
@@ -191,13 +202,29 @@
       );
     }
 
-    async function savePins(list) {
+    function syncDraftUi() {
+      const saveBtn = q("beSaveDeviceBtn");
+      const discBtn = q("beDiscardBtn");
+      const draftBar = q("beDraftBar");
+      if (saveBtn) saveBtn.disabled = !state.dev || !state.dirty;
+      if (discBtn) discBtn.hidden = !state.dev || !state.dirty;
+      if (draftBar) draftBar.hidden = !state.dev || !state.dirty;
+      onStateChange?.(state.dev);
+    }
+
+    async function commitDraftPins() {
+      if (!state.dev) return false;
       try {
-        const d = await api(`/api/devices/${state.dev.id}/pins`, "PUT", { pins: list });
-        state.dev.pins = d.pins;
+        const d = await api(`/api/devices/${state.dev.id}/pins`, "PUT", { pins: state.dev.pins });
+        state.dev.pins = JSON.parse(JSON.stringify(d.pins));
+        state.savedPins = JSON.parse(JSON.stringify(d.pins));
+        state.dirty = false;
         drawBoard();
         renderPanel();
         renderAssigned();
+        syncDraftUi();
+        say("Pin-Konfiguration gespeichert und an Gerät gesendet.");
+        toast("Änderungen auf Gerät gespeichert.");
         return true;
       } catch (e) {
         const errs = e.detail?.errors || [e.message];
@@ -205,6 +232,22 @@
         return false;
       }
     }
+
+    function discardDraftPins() {
+      if (!state.dev) return;
+      state.dev.pins = JSON.parse(JSON.stringify(state.savedPins || []));
+      state.dirty = false;
+      drawBoard();
+      renderPanel();
+      renderAssigned();
+      syncDraftUi();
+      say("Ungespeicherte Pin-Änderungen verworfen.");
+    }
+
+    q("beSaveDeviceBtn").onclick = commitDraftPins;
+    q("beDraftSave").onclick = commitDraftPins;
+    q("beDiscardBtn").onclick = discardDraftPins;
+    q("beDraftDiscard").onclick = discardDraftPins;
 
     async function assign(gpio, fn, extra = {}) {
       const p = state.pins[gpio];
@@ -230,20 +273,27 @@
         }
       }
       const label = extra.label !== undefined ? extra.label : cur ? cur.label : null;
-      const ok = await savePins([
+      state.dev.pins = [
         ...state.dev.pins.filter((x) => x.gpio !== gpio),
         { gpio, function: fn, role, label: label || null, risky_ack: ack },
-      ]);
-      if (ok) {
-        say(`GPIO ${gpio}: ${f.label}${role ? " (" + role.toUpperCase() + ")" : ""} zugewiesen.`);
-      }
-      return ok;
+      ];
+      state.dirty = true;
+      drawBoard();
+      renderPanel();
+      renderAssigned();
+      syncDraftUi();
+      say(`GPIO ${gpio}: ${f.label}${role ? " (" + role.toUpperCase() + ")" : ""} vorgemerkt. Zum Anwenden „Änderungen auf Gerät speichern“ klicken.`);
+      return true;
     }
 
     async function removePin(gpio) {
-      if (await savePins(state.dev.pins.filter((x) => x.gpio !== gpio))) {
-        say(`GPIO ${gpio} ist wieder frei.`);
-      }
+      state.dev.pins = state.dev.pins.filter((x) => x.gpio !== gpio);
+      state.dirty = true;
+      drawBoard();
+      renderPanel();
+      renderAssigned();
+      syncDraftUi();
+      say(`GPIO ${gpio} im Entwurf entfernt (noch nicht auf Gerät gespeichert).`);
     }
 
     function markArmed() {
@@ -645,6 +695,8 @@
       if (!d) return false;
       if (!state.boardCache[d.board_id]) state.boardCache[d.board_id] = await api(`/api/boards/${d.board_id}`);
       state.dev = d;
+      state.savedPins = JSON.parse(JSON.stringify(d.pins || []));
+      state.dirty = false;
       state.board = state.boardCache[d.board_id];
       state.sel = null;
       state.armed = null;
@@ -665,13 +717,17 @@
       fit();
       renderPanel();
       renderAssigned();
-      onStateChange?.(d);
+      syncDraftUi();
       return true;
     }
 
     q("beBundleForm").onsubmit = async (ev) => {
       ev.preventDefault();
       if (!state.dev) return say("Bitte zuerst ein Gerät auswählen.", true);
+      if (state.dirty) {
+        const savedOk = await commitDraftPins();
+        if (!savedOk) return;
+      }
       const pins = [...rootEl.querySelectorAll(".bpick:checked")].map((c) => Number(c.value));
       if (!pins.length) return say("Bitte mindestens einen belegten Pin anhaken.", true);
       const f = ev.target;
@@ -713,6 +769,7 @@
     } else {
       q("beEmpty").hidden = false;
       q("beGrid").hidden = true;
+      syncDraftUi();
     }
 
     return {
@@ -721,6 +778,8 @@
       zoomOut: () => state.dev && zoomAt(1.25, view.x + view.w / 2, view.y + view.h / 2),
       hasDevice: () => Boolean(state.dev),
       deviceName: () => state.dev?.name || "",
+      isDirty: () => Boolean(state.dirty),
+      saveDraft: commitDraftPins,
     };
   };
 })();

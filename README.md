@@ -1,6 +1,6 @@
 # Smarthome
 
-Smart-Home-Zentrale mit Gruppen-Dashboards, Bündeln, Rechteverwaltung, ESP32/Arduino/Pico/STM32-Platineneditor und integrierter virtueller Geräte-App (`/device-app/`).
+Smart-Home-Zentrale mit Gruppen-Dashboards, Bündeln, Rechteverwaltung, ESP32/Arduino/Pico/STM32-Platineneditor, Web-Serial-Flasher und Web-Bluetooth-Steuerung.
 
 ## Installation auf Linux-Servern per `curl`
 
