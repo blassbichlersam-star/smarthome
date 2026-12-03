@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Geräte-App · Hardware &amp; LED-Labor</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Outfit:wght@500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/device-app/style.css" />
+</head>
+<body>
+  <header class="app-top">
+    <div class="brand-wrap">
+      <span class="app-badge">GERÄTE-APP</span>
+      <div class="brand-text">
+        <h1>Virtuelle Hardware &amp; LED-Streifen</h1>
+        <p class="sub">Geräte hier anlegen, in Smarthome einbinden und Schaltzustand live verfolgen</p>
+      </div>
+    </div>
+
+    <div class="top-actions">
+      <div class="stats-strip" id="statsStrip" aria-live="polite"></div>
+      <span id="wsStatus" class="conn-pill warn">Verbinde…</span>
+      <button id="themeBtn" type="button" class="btn ghost sm" aria-pressed="false">Dunkel</button>
+      <a href="/" target="_blank" rel="noopener noreferrer" class="btn primary sm">Smarthome öffnen ↗</a>
+    </div>
+  </header>
+
+  <main class="shell">
+    <section class="guide-strip" aria-label="Ablauf">
+      <div class="guide-step">
+        <span class="step-num">1</span>
+        <div>
+          <strong>Gerät anlegen</strong>
+          <p>LED-Streifen (BLE oder Mikrocontroller) unten erstellen.</p>
+        </div>
+      </div>
+      <div class="guide-step">
+        <span class="step-num">2</span>
+        <div>
+          <strong>In Smarthome koppeln</strong>
+          <p>In Smarthome unter <em>Geräte → +</em> scannen, Gruppe wählen &amp; verbinden.</p>
+        </div>
+      </div>
+      <div class="guide-step">
+        <span class="step-num">3</span>
+        <div>
+          <strong>Live-Status prüfen</strong>
+          <p>In Smarthome ein-/ausschalten oder Farbe ändern – hier siehst du sofort <strong>EIN / AUS</strong>.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel create-panel">
+      <div class="panel-head">
+        <div>
+          <h2>1. Neues virtuelles Gerät hinzufügen</h2>
+          <p class="muted">Wähle eine Schnell-Vorlage oder konfiguriere ein individuelles BLE-Gerät bzw. einen Mikrocontroller.</p>
+        </div>
+      </div>
+
+      <div class="quick-bar" aria-label="Schnell-Vorlagen">
+        <button type="button" class="quick-btn" data-quick="ble:govee_h617a">
+          <span class="q-dot rgb"></span>
+          + BLE RGB LED-Streifen (Govee H617A)
+        </button>
+        <button type="button" class="quick-btn" data-quick="ble:govee_rgbw">
+          <span class="q-dot rgbw"></span>
+          + BLE RGBW LED-Streifen (Govee H619A)
+        </button>
+        <button type="button" class="quick-btn" data-quick="ble:duoco_strip">
+          <span class="q-dot rgb"></span>
+          + BLE LED-Streifen (ELK-BLEDOM)
+        </button>
+        <button type="button" class="quick-btn" data-quick="ble:magichome_zengge">
+          <span class="q-dot rgbw"></span>
+          + BLE LED-Streifen (Magic Home RGBW)
+        </button>
+        <button type="button" class="quick-btn" data-quick="mcu:esp32-devkit-30:websocket:led_strip_rgb">
+          <span class="q-dot mcu"></span>
+          + ESP32 + RGB LED-Streifen
+        </button>
+        <button type="button" class="quick-btn" data-quick="mcu:esp8266-d1-mini:websocket:led_strip_rgb">
+          <span class="q-dot mcu"></span>
+          + D1 Mini (ESP8266) + LED-Streifen
+        </button>
+      </div>
+
+      <div class="tab-bar" role="tablist" aria-label="Gerätetyp">
+        <button id="tabBleBtn" type="button" role="tab" aria-selected="true" class="tab-btn active" data-tab="ble">
+          BLE-Gerät erstellen
+        </button>
+        <button id="tabMcuBtn" type="button" role="tab" aria-selected="false" class="tab-btn" data-tab="mcu">
+          Mikrocontroller erstellen
+        </button>
+      </div>
+
+      <form id="bleForm" class="create-form" data-pane="ble">
+        <div class="form-grid">
+          <label>
+            <span>BLE-Protokoll / Profil</span>
+            <select id="blePlugin" required></select>
+          </label>
+          <label>
+            <span>Gerätename (optional)</span>
+            <input id="bleName" type="text" maxlength="60" placeholder="z. B. Wohnzimmer LED-Streifen" />
+          </label>
+          <label>
+            <span>MAC-Adresse (optional)</span>
+            <input id="bleAddr" type="text" maxlength="24" placeholder="leer = automatisch" />
+          </label>
+          <label>
+            <span>Signalstärke RSSI (dBm)</span>
+            <input id="bleRssi" type="number" min="-100" max="-20" value="-54" />
+          </label>
+        </div>
+        <div class="form-foot">
+          <span id="blePluginHint" class="muted mono-hint"></span>
+          <button type="submit" class="btn primary">BLE-Gerät anlegen</button>
+        </div>
+      </form>
+
+      <form id="mcuForm" class="create-form hidden" data-pane="mcu">
+        <div class="form-grid">
+          <label>
+            <span>Board / Mikrocontroller</span>
+            <select id="mcuBoard" required></select>
+          </label>
+          <label>
+            <span>Verbindungsprotokoll</span>
+            <select id="mcuProto" required></select>
+          </label>
+          <label>
+            <span>Angeschlossene Hardware</span>
+            <select id="mcuAttachment">
+              <option value="led_strip_rgb">RGB LED-Streifen (3× PWM Pins)</option>
+              <option value="led_strip_rgbw">RGBW LED-Streifen (4× PWM Pins)</option>
+              <option value="led_single">Einzelne LED / Dimmer (1× PWM Pin)</option>
+              <option value="relay">Schalt-Relais / Steckdose</option>
+              <option value="sensor">Temperatur- / Analog-Sensor</option>
+              <option value="button">Taster / Digital-Eingang</option>
+              <option value="none">Nur Board (Pins später frei belegen)</option>
+            </select>
+          </label>
+          <label>
+            <span>Gerätename (optional)</span>
+            <input id="mcuName" type="text" maxlength="60" placeholder="z. B. Regal ESP32" />
+          </label>
+          <label>
+            <span>Adresse / Port / Topic (optional)</span>
+            <input id="mcuAddr" type="text" maxlength="120" placeholder="leer = automatisch" />
+          </label>
+        </div>
+        <div class="form-foot">
+          <span id="mcuBoardHint" class="muted mono-hint"></span>
+          <button type="submit" class="btn primary">Mikrocontroller anlegen</button>
+        </div>
+      </form>
+      <div id="createFeedback" class="feedback" role="status" aria-live="polite"></div>
+    </section>
+
+    <section class="panel devices-panel">
+      <div class="panel-head">
+        <div>
+          <h2>2. Aktive virtuelle Geräte (Live-Status)</h2>
+          <p class="muted">Zeigt den aktuellen Schaltzustand, Helligkeit, Farbe und Pin-Signale aller virtuellen Geräte.</p>
+        </div>
+        <div class="filter-bar" role="group" aria-label="Gerätefilter">
+          <button type="button" class="filter-btn active" data-filter="all">Alle</button>
+          <button type="button" class="filter-btn" data-filter="on">Eingeschaltet (EIN)</button>
+          <button type="button" class="filter-btn" data-filter="ble">BLE</button>
+          <button type="button" class="filter-btn" data-filter="mcu">Mikrocontroller</button>
+        </div>
+      </div>
+
+      <div id="deviceList" class="device-grid"></div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <script src="/device-app/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,369 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Smarthome Linux-Server-Installer
+# Verwendung:
+#   curl -fsSL <SERVER-URL>/install.sh | sudo bash
+#   curl -fsSL https://raw.githubusercontent.com/blassbichlersam-star/smarthome/main/install.sh | sudo bash
+
+DEFAULT_BUNDLE_URL="__SMARTHOME_DEFAULT_BUNDLE_URL__"
+case "$DEFAULT_BUNDLE_URL" in
+  __SMARTHOME_*) DEFAULT_BUNDLE_URL="" ;;
+esac
+
+REPO_URL="${SMARTHOME_REPO:-https://github.com/blassbichlersam-star/smarthome.git}"
+BRANCH="${SMARTHOME_BRANCH:-main}"
+BUNDLE_URL="${SMARTHOME_BUNDLE_URL:-$DEFAULT_BUNDLE_URL}"
+INSTALL_DIR="${SMARTHOME_INSTALL_DIR:-/opt/smarthome}"
+DATA_DIR="${SMARTHOME_DATA_DIR:-/var/lib/smarthome}"
+ENV_FILE="${SMARTHOME_ENV_FILE:-/etc/smarthome/smarthome.env}"
+SERVICE_NAME="smarthome"
+SERVICE_USER="${SMARTHOME_SERVICE_USER:-smarthome}"
+PORT="${SMARTHOME_PORT:-3000}"
+HOST="${SMARTHOME_HOST:-0.0.0.0}"
+ADMIN_PASSWORD="${SMARTHOME_ADMIN_PASSWORD:-}"
+NO_SERVICE="${SMARTHOME_NO_SERVICE:-0}"
+DO_UNINSTALL=0
+DO_PURGE=0
+
+log()  { printf '\033[1;34m[Smarthome]\033[0m %s\n' "$*"; }
+ok()   { printf '\033[1;32m[OK]\033[0m %s\n' "$*"; }
+warn() { printf '\033[1;33m[WARNUNG]\033[0m %s\n' "$*" >&2; }
+fail() { printf '\033[1;31m[FEHLER]\033[0m %s\n' "$*" >&2; exit 1; }
+
+usage() {
+  cat <<'EOF'
+Smarthome Linux Installer
+
+Optionen:
+  --port <port>              HTTP/WebSocket-Port (Standard: 3000)
+  --dir <pfad>               Installationsverzeichnis (Standard: /opt/smarthome)
+  --data-dir <pfad>          Datenverzeichnis (Standard: /var/lib/smarthome)
+  --user <benutzer>          Systembenutzer für den Dienst (Standard: smarthome)
+  --admin-password <pw>      Optional: Admin-Passwort (>= 10 Zeichen) vorab setzen
+  --bundle-url <url>         Tarball-URL für direkte Installation
+  --repo <git-url>           Git-Repository (Standard: blassbichlersam-star/smarthome)
+  --branch <branch>          Git-Branch (Standard: main)
+  --no-service               Keinen systemd-Dienst einrichten
+  --uninstall                Smarthome-Dienst und Programmdateien entfernen
+  --purge                    Bei --uninstall auch Daten und Konfiguration löschen
+  -h, --help                 Diese Hilfe anzeigen
+EOF
+}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --port) PORT="${2:?Wert für --port fehlt}"; shift 2 ;;
+    --dir) INSTALL_DIR="${2:?Wert für --dir fehlt}"; shift 2 ;;
+    --data-dir) DATA_DIR="${2:?Wert für --data-dir fehlt}"; shift 2 ;;
+    --user) SERVICE_USER="${2:?Wert für --user fehlt}"; shift 2 ;;
+    --admin-password) ADMIN_PASSWORD="${2:?Wert für --admin-password fehlt}"; shift 2 ;;
+    --bundle-url) BUNDLE_URL="${2:?Wert für --bundle-url fehlt}"; shift 2 ;;
+    --repo) REPO_URL="${2:?Wert für --repo fehlt}"; BUNDLE_URL=""; shift 2 ;;
+    --branch) BRANCH="${2:?Wert für --branch fehlt}"; shift 2 ;;
+    --no-service) NO_SERVICE=1; shift ;;
+    --uninstall) DO_UNINSTALL=1; shift ;;
+    --purge) DO_PURGE=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) fail "Unbekannte Option: $1 (siehe --help)" ;;
+  esac
+done
+
+if [ "$(uname -s)" != "Linux" ]; then
+  fail "Dieses Installationsskript unterstützt nur Linux."
+fi
+
+if ! [[ "$PORT" =~ ^[0-9]+$ ]] || [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then
+  fail "Ungültiger Port: $PORT"
+fi
+
+if [ -n "$ADMIN_PASSWORD" ] && [ "${#ADMIN_PASSWORD}" -lt 10 ]; then
+  fail "SMARTHOME_ADMIN_PASSWORD muss mindestens 10 Zeichen lang sein."
+fi
+
+run_root() {
+  if [ "$(id -u)" -eq 0 ]; then
+    "$@"
+  elif command -v sudo >/dev/null 2>&1; then
+    sudo "$@"
+  else
+    fail "Root-Rechte erforderlich. Bitte mit 'sudo bash' ausführen."
+  fi
+}
+
+if [ "$DO_UNINSTALL" -eq 1 ]; then
+  log "Deinstalliere Smarthome..."
+  if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+    run_root systemctl stop "$SERVICE_NAME" >/dev/null 2>&1 || true
+    run_root systemctl disable "$SERVICE_NAME" >/dev/null 2>&1 || true
+    run_root rm -f "/etc/systemd/system/${SERVICE_NAME}.service"
+    run_root systemctl daemon-reload >/dev/null 2>&1 || true
+  fi
+  run_root rm -rf "$INSTALL_DIR"
+  if [ "$DO_PURGE" -eq 1 ]; then
+    run_root rm -rf "$DATA_DIR" "$(dirname "$ENV_FILE")"
+    ok "Smarthome inkl. Daten und Konfiguration vollständig entfernt."
+  else
+    ok "Smarthome-Programmdateien entfernt. Daten bleiben unter $DATA_DIR erhalten."
+  fi
+  exit 0
+fi
+
+detect_pkg_mgr() {
+  if command -v apt-get >/dev/null 2>&1; then echo "apt"
+  elif command -v dnf >/dev/null 2>&1; then echo "dnf"
+  elif command -v yum >/dev/null 2>&1; then echo "yum"
+  elif command -v pacman >/dev/null 2>&1; then echo "pacman"
+  elif command -v apk >/dev/null 2>&1; then echo "apk"
+  else echo "unknown"
+  fi
+}
+
+PKG_MGR="$(detect_pkg_mgr)"
+
+install_packages() {
+  case "$PKG_MGR" in
+    apt)
+      run_root env DEBIAN_FRONTEND=noninteractive apt-get update -qq
+      run_root env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$@"
+      ;;
+    dnf) run_root dnf install -y -q "$@" ;;
+    yum) run_root yum install -y -q "$@" ;;
+    pacman) run_root pacman -Sy --noconfirm --needed "$@" ;;
+    apk) run_root apk add --no-cache "$@" ;;
+    *) fail "Kein unterstützter Paketmanager (apt, dnf, yum, pacman, apk) gefunden." ;;
+  esac
+}
+
+ensure_base_tools() {
+  local missing=()
+  command -v curl >/dev/null 2>&1 || missing+=(curl)
+  command -v tar >/dev/null 2>&1 || missing+=(tar)
+  if [ "${#missing[@]}" -gt 0 ]; then
+    log "Installiere Basis-Pakete: ${missing[*]}"
+    install_packages "${missing[@]}"
+  fi
+}
+
+node_major_version() {
+  if ! command -v node >/dev/null 2>&1; then
+    echo "0"
+    return
+  fi
+  node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo "0"
+}
+
+ensure_nodejs() {
+  local major
+  major="$(node_major_version)"
+  if [ "$major" -ge 20 ] && command -v npm >/dev/null 2>&1; then
+    ok "Node.js $(node -v) gefunden."
+    return
+  fi
+
+  log "Installiere Node.js 22 LTS..."
+  case "$PKG_MGR" in
+    apt)
+      install_packages ca-certificates curl gnupg
+      curl -fsSL https://deb.nodesource.com/setup_22.x | run_root bash -
+      run_root env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nodejs
+      ;;
+    dnf|yum)
+      install_packages ca-certificates curl
+      curl -fsSL https://rpm.nodesource.com/setup_22.x | run_root bash -
+      install_packages nodejs
+      ;;
+    pacman)
+      install_packages nodejs npm
+      ;;
+    apk)
+      install_packages nodejs npm
+      ;;
+    *)
+      fail "Bitte Node.js >= 20 manuell installieren und Skript erneut starten."
+      ;;
+  esac
+
+  major="$(node_major_version)"
+  if [ "$major" -lt 20 ] || ! command -v npm >/dev/null 2>&1; then
+    fail "Node.js >= 20 konnte nicht installiert werden (gefunden: $(node -v 2>/dev/null || echo keine))."
+  fi
+  ok "Node.js $(node -v) bereit."
+}
+
+TMP_DIR="$(mktemp -d)"
+cleanup() {
+  rm -rf "$TMP_DIR"
+}
+trap cleanup EXIT
+
+fetch_sources() {
+  local src_dir="$TMP_DIR/src"
+  mkdir -p "$src_dir"
+
+  if [ -n "$BUNDLE_URL" ]; then
+    log "Lade Smarthome-Paket von $BUNDLE_URL ..."
+    if curl -fsSL "$BUNDLE_URL" -o "$TMP_DIR/bundle.tar.gz"; then
+      tar -xzf "$TMP_DIR/bundle.tar.gz" -C "$src_dir"
+      if [ -f "$src_dir/package.json" ] && [ -f "$src_dir/server/index.ts" ]; then
+        ok "App-Paket erfolgreich geladen."
+        echo "$src_dir"
+        return
+      fi
+    fi
+    warn "Direkter Paket-Download von $BUNDLE_URL fehlgeschlagen, versuche GitHub-Repository..."
+  fi
+
+  if command -v git >/dev/null 2>&1; then
+    log "Klone Repository $REPO_URL (Branch: $BRANCH)..."
+    if git clone --depth 1 --branch "$BRANCH" "$REPO_URL" "$src_dir" >/dev/null 2>&1; then
+      ok "Repository geklont."
+      echo "$src_dir"
+      return
+    fi
+  fi
+
+  # Fallback: GitHub Archiv via curl + tar (ohne git)
+  local archive_url
+  archive_url="${REPO_URL%.git}/archive/refs/heads/${BRANCH}.tar.gz"
+  log "Lade Repository-Archiv von $archive_url ..."
+  curl -fsSL "$archive_url" -o "$TMP_DIR/repo.tar.gz" || fail "Quellcode konnte weder über Bundle-URL noch über GitHub geladen werden."
+  tar -xzf "$TMP_DIR/repo.tar.gz" -C "$src_dir" --strip-components=1
+  if [ ! -f "$src_dir/package.json" ] || [ ! -f "$src_dir/server/index.ts" ]; then
+    fail "Heruntergeladenes Archiv ist unvollständig (package.json/server/index.ts fehlt)."
+  fi
+  ok "Repository-Archiv geladen."
+  echo "$src_dir"
+}
+
+ensure_service_user() {
+  if id -u "$SERVICE_USER" >/dev/null 2>&1; then
+    return
+  fi
+  log "Lege Systembenutzer '$SERVICE_USER' an..."
+  if command -v useradd >/dev/null 2>&1; then
+    run_root useradd --system --home-dir "$DATA_DIR" --shell /usr/sbin/nologin "$SERVICE_USER" || \
+      run_root useradd --system --home-dir "$DATA_DIR" --shell /bin/false "$SERVICE_USER"
+  elif command -v adduser >/dev/null 2>&1; then
+    run_root adduser -S -D -H -h "$DATA_DIR" "$SERVICE_USER"
+  else
+    fail "Weder useradd noch adduser gefunden."
+  fi
+  if getent group dialout >/dev/null 2>&1; then
+    run_root usermod -aG dialout "$SERVICE_USER" >/dev/null 2>&1 || true
+  fi
+  if getent group bluetooth >/dev/null 2>&1; then
+    run_root usermod -aG bluetooth "$SERVICE_USER" >/dev/null 2>&1 || true
+  fi
+}
+
+log "Starte Smarthome-Installation..."
+ensure_base_tools
+ensure_nodejs
+
+SRC_DIR="$(fetch_sources)"
+
+HAS_SYSTEMD=0
+if [ "$NO_SERVICE" -eq 0 ] && command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+  HAS_SYSTEMD=1
+  ensure_service_user
+  if run_root systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; then
+    log "Stoppe laufenden Dienst für Update..."
+    run_root systemctl stop "$SERVICE_NAME"
+  fi
+fi
+
+log "Installiere Programmdateien nach $INSTALL_DIR ..."
+run_root mkdir -p "$INSTALL_DIR" "$DATA_DIR" "$(dirname "$ENV_FILE")"
+
+for item in boards device-app public server package.json tsconfig.json .env.example metadata.json install.sh; do
+  if [ -e "$SRC_DIR/$item" ]; then
+    run_root rm -rf "${INSTALL_DIR:?}/$item"
+    run_root cp -R "$SRC_DIR/$item" "$INSTALL_DIR/$item"
+  fi
+done
+run_root chmod +x "$INSTALL_DIR/install.sh" 2>/dev/null || true
+
+if ! run_root test -f "$ENV_FILE"; then
+  log "Erstelle Konfigurationsdatei $ENV_FILE ..."
+  {
+    printf 'SMARTHOME_INSTANCE=production\n'
+    printf 'HOST=%s\n' "$HOST"
+    printf 'SMARTHOME_HOST=%s\n' "$HOST"
+    printf 'PORT=%s\n' "$PORT"
+    printf 'SMARTHOME_PORT=%s\n' "$PORT"
+    printf 'SMARTHOME_DATA_DIR=%s\n' "$DATA_DIR"
+    if [ -n "$ADMIN_PASSWORD" ]; then
+      printf 'SMARTHOME_ADMIN_PASSWORD=%s\n' "$ADMIN_PASSWORD"
+    fi
+  } | run_root tee "$ENV_FILE" >/dev/null
+  run_root chmod 600 "$ENV_FILE"
+else
+  ok "Bestehende Konfiguration $ENV_FILE wird beibehalten."
+fi
+
+log "Installiere Node-Abhängigkeiten & prüfe TypeScript-Build..."
+run_root npm --prefix "$INSTALL_DIR" install --omit=dev --no-audit --no-fund
+run_root npm --prefix "$INSTALL_DIR" run build
+
+if [ "$HAS_SYSTEMD" -eq 1 ]; then
+  run_root chown -R "${SERVICE_USER}:${SERVICE_USER}" "$INSTALL_DIR" "$DATA_DIR"
+  run_root chown "${SERVICE_USER}:${SERVICE_USER}" "$ENV_FILE"
+  NODE_BIN="$(command -v node)"
+  UNIT_PATH="/etc/systemd/system/${SERVICE_NAME}.service"
+  log "Richte systemd-Dienst unter $UNIT_PATH ein..."
+  cat <<EOF | run_root tee "$UNIT_PATH" >/dev/null
+[Unit]
+Description=Smarthome Server & Companion Device-App
+After=network-online.target bluetooth.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=${SERVICE_USER}
+Group=${SERVICE_USER}
+WorkingDirectory=${INSTALL_DIR}
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+EnvironmentFile=-${ENV_FILE}
+ExecStart=${NODE_BIN} ${INSTALL_DIR}/node_modules/.bin/tsx ${INSTALL_DIR}/server/index.ts
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+  run_root systemctl daemon-reload
+  run_root systemctl enable --now "$SERVICE_NAME"
+
+  READY=0
+  for _ in $(seq 1 20); do
+    if curl -fsS "http://127.0.0.1:${PORT}/api/auth/config" >/dev/null 2>&1; then
+      READY=1
+      break
+    fi
+    sleep 0.5
+  done
+  if [ "$READY" -eq 1 ]; then
+    ok "Smarthome-Dienst läuft und antwortet auf Port $PORT."
+  else
+    warn "Dienst wurde gestartet, antwortet noch nicht auf Port $PORT. Prüfe: journalctl -u $SERVICE_NAME -n 50"
+  fi
+fi
+
+SERVER_IP="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
+SERVER_IP="${SERVER_IP:-<SERVER-IP>}"
+
+printf '\n'
+ok "Installation abgeschlossen!"
+printf '  Web-Oberfläche:   http://%s:%s/\n' "$SERVER_IP" "$PORT"
+printf '  Geräte-App:       http://%s:%s/device-app/\n' "$SERVER_IP" "$PORT"
+printf '  Konfiguration:    %s\n' "$ENV_FILE"
+printf '  Datenverzeichnis: %s\n' "$DATA_DIR"
+if [ "$HAS_SYSTEMD" -eq 1 ]; then
+  printf '  Dienst-Status:    systemctl status %s\n' "$SERVICE_NAME"
+  printf '  Live-Logs:        journalctl -u %s -f\n' "$SERVICE_NAME"
+else
+  printf '  Manueller Start:  cd %s && set -a && . %s && set +a && npm start\n' "$INSTALL_DIR" "$ENV_FILE"
+fi
+printf '\n'

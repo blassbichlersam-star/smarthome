@@ -1,0 +1,34 @@
+{
+  "id": "esp8266-d1-mini",
+  "name": "Wemos / LOLIN D1 Mini (ESP8266)",
+  "chip": "esp8266",
+  "manufacturer": "Wemos / Espressif",
+  "architecture": "ESP8266 (Xtensa L106)",
+  "supported_protocols": ["wifi", "mqtt", "http", "websocket", "serial", "usb", "gpio", "pwm", "adc", "i2c", "spi", "uart", "onewire"],
+  "variants": [
+    { "id": "a", "name": "D1 Mini v3 / v4 (CH340 / USB-C)", "diff": "Kompaktes D1-Mini-Pinout mit 11 nutzbaren GPIOs" }
+  ],
+  "size": { "w": 210, "h": 310 },
+  "usb_edge": "bottom",
+  "pins": [
+    { "gpio": null, "label": "RST", "x": 26, "y": 64, "side": "left", "capabilities": [], "flags": [], "notes": "Hardware Reset.", "verified": false },
+    { "gpio": 17, "label": "A0", "x": 26, "y": 88, "side": "left", "capabilities": ["adc"], "flags": ["input_only"], "notes": "10-Bit ADC (0–3,3 V über Spannungsteiler).", "verified": false },
+    { "gpio": 16, "label": "D0", "x": 26, "y": 112, "side": "left", "capabilities": ["digital_in", "digital_out"], "flags": ["strapping"], "notes": "Deep-Sleep Wake; kein PWM.", "verified": false },
+    { "gpio": 14, "label": "D5", "x": 26, "y": 136, "side": "left", "capabilities": ["digital_in", "digital_out", "pwm", "spi", "i2c"], "flags": [], "notes": "SPI SCLK.", "verified": false },
+    { "gpio": 12, "label": "D6", "x": 26, "y": 160, "side": "left", "capabilities": ["digital_in", "digital_out", "pwm", "spi", "i2c"], "flags": [], "notes": "SPI MISO.", "verified": false },
+    { "gpio": 13, "label": "D7", "x": 26, "y": 184, "side": "left", "capabilities": ["digital_in", "digital_out", "pwm", "spi", "uart"], "flags": [], "notes": "SPI MOSI.", "verified": false },
+    { "gpio": 15, "label": "D8", "x": 26, "y": 208, "side": "left", "capabilities": ["digital_in", "digital_out", "pwm", "spi"], "flags": ["strapping"], "notes": "Strapping: LOW beim Start (Pull-Down).", "verified": false },
+    { "gpio": null, "label": "3V3", "x": 26, "y": 232, "side": "left", "capabilities": [], "flags": [], "notes": "", "verified": false },
+    { "gpio": 1, "label": "TX", "x": 184, "y": 64, "side": "right", "capabilities": ["digital_in", "digital_out", "uart"], "flags": ["usb"], "notes": "UART0 TX.", "verified": false },
+    { "gpio": 3, "label": "RX", "x": 184, "y": 88, "side": "right", "capabilities": ["digital_in", "digital_out", "uart"], "flags": ["usb"], "notes": "UART0 RX.", "verified": false },
+    { "gpio": 5, "label": "D1", "x": 184, "y": 112, "side": "right", "capabilities": ["digital_in", "digital_out", "pwm", "i2c"], "flags": [], "notes": "I²C SCL.", "verified": false },
+    { "gpio": 4, "label": "D2", "x": 184, "y": 136, "side": "right", "capabilities": ["digital_in", "digital_out", "pwm", "i2c"], "flags": [], "notes": "I²C SDA.", "verified": false },
+    { "gpio": 0, "label": "D3", "x": 184, "y": 160, "side": "right", "capabilities": ["digital_in", "digital_out", "pwm"], "flags": ["strapping"], "notes": "Strapping (FLASH).", "verified": false },
+    { "gpio": 2, "label": "D4", "x": 184, "y": 184, "side": "right", "capabilities": ["digital_in", "digital_out", "pwm", "uart"], "flags": ["strapping", "onboard_led"], "notes": "Onboard-LED (invertiert).", "verified": false },
+    { "gpio": null, "label": "GND", "x": 184, "y": 208, "side": "right", "capabilities": [], "flags": [], "notes": "", "verified": false },
+    { "gpio": null, "label": "5V", "x": 184, "y": 232, "side": "right", "capabilities": [], "flags": [], "notes": "", "verified": false }
+  ],
+  "notes": "Wemos D1 Mini (ESP8266): WLAN, MQTT, HTTP, WebSocket & Seriell. Ideal für LED-Streifen (PWM/WS2812), Relais & Sensoren.",
+  "sources": [],
+  "verified": false
+}

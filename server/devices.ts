@@ -12,9 +12,13 @@ export type DeviceType =
   | "ble_switch"
   | "ble_button"
   | "ble_light"
+  | "ble_rgbw_light"
+  | "ble_dimmer"
   | "ble_thermometer"
   | "ble_beacon"
-  | "ble_relay";
+  | "ble_relay"
+  | "ble_lock"
+  | "ble_cover";
 
 export type ConnectionType = "usb" | "serial" | "wifi" | "websocket" | "mqtt" | "http" | "ble";
 
@@ -51,7 +55,7 @@ export interface BleDeviceConfig {
 export interface McuSensorConfig {
   id: string;
   name: string;
-  kind: "temperature" | "humidity" | "analog" | "digital" | "motion" | "contact" | "button";
+  kind: "temperature" | "humidity" | "analog" | "digital" | "motion" | "contact" | "button" | "co2" | "lux" | "pressure" | "power" | "moisture";
   pin: number;
   unit?: string;
 }
@@ -59,8 +63,9 @@ export interface McuSensorConfig {
 export interface McuOutputConfig {
   id: string;
   name: string;
-  kind: "relay" | "switch" | "led" | "pwm";
+  kind: "relay" | "switch" | "led" | "pwm" | "led_strip" | "ws2812" | "rgbw_strip";
   pin: number;
+  pins?: number[];
 }
 
 export interface ConnectionConfig {

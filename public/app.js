@@ -64,7 +64,17 @@ async function api(path, method = "GET", body) {
     headers,
     body: body ? JSON.stringify(body) : undefined,
   });
-  const d = await r.json().catch(() => ({}));
+  const text = await r.text();
+  let d = {};
+  if (text) {
+    try {
+      d = JSON.parse(text);
+    } catch {
+      if (r.ok) {
+        throw new Error("Unerwartete Server-Antwort.");
+      }
+    }
+  }
   if (r.status === 401 && path !== "/api/login") {
     setTok("");
     showLogin();
@@ -283,24 +293,26 @@ $("#loginForm").addEventListener("submit", async (e) => {
 });
 
 function initialRouteForUser() {
+  const groups = Array.isArray(me?.groups) ? me.groups : [];
   const boardMatch = location.hash.match(/^#\/boards(?:\/(\d+))?$/);
   const wantsBoards = location.pathname.startsWith("/boards") || Boolean(boardMatch);
-  if (wantsBoards && me.role === "admin") {
+  if (wantsBoards && me?.role === "admin") {
     return { type: "boards", deviceId: boardMatch?.[1] ? Number(boardMatch[1]) : null };
   }
-  if (location.hash === "#/devices" && me.role === "admin") return { type: "devices" };
-  if (location.hash === "#/admin" && me.role === "admin") return { type: "admin" };
-  return me.groups[0]
-    ? { type: "group", gid: me.groups[0].id }
-    : me.role === "admin"
+  if (location.hash === "#/devices" && me?.role === "admin") return { type: "devices" };
+  if (location.hash === "#/admin" && me?.role === "admin") return { type: "admin" };
+  return groups[0]
+    ? { type: "group", gid: groups[0].id }
+    : me?.role === "admin"
       ? { type: "devices" }
       : { type: "none" };
 }
 
 function goHomeDashboard() {
   if (!me) return;
-  const target = me.groups[0]
-    ? { type: "group", gid: me.groups[0].id }
+  const groups = Array.isArray(me.groups) ? me.groups : [];
+  const target = groups[0]
+    ? { type: "group", gid: groups[0].id }
     : me.role === "admin"
       ? { type: "admin" }
       : { type: "none" };
@@ -310,6 +322,9 @@ function goHomeDashboard() {
 async function boot() {
   try {
     me = await api("/api/me");
+    if (!me || typeof me.id !== "number" || !Array.isArray(me.groups)) {
+      throw new Error("Ungültige Sitzungsantwort.");
+    }
   } catch {
     await showLogin();
     return;
@@ -318,7 +333,11 @@ async function boot() {
   $("#login").hidden = true;
   $("#app").hidden = false;
   syncThemeButtons();
-  connect();
+  try {
+    connect();
+  } catch {
+    // WebSocket-Verbindung darf die UI nicht blockieren
+  }
   go(initialRouteForUser());
 }
 
@@ -416,10 +435,14 @@ function syncLocationHash(v) {
           : v.type === "group" && v.gid
             ? `#/group/${v.gid}`
             : "#/";
-  if (location.pathname.startsWith("/boards") && v.type !== "boards") {
-    history.replaceState(null, "", "/" + nextHash);
-  } else if (location.hash !== nextHash) {
-    history.replaceState(null, "", nextHash);
+  try {
+    if (location.pathname.startsWith("/boards") && v.type !== "boards") {
+      history.replaceState(null, "", "/" + nextHash);
+    } else if (location.hash !== nextHash) {
+      history.replaceState(null, "", nextHash);
+    }
+  } catch {
+    // ignore history restrictions
   }
 }
 
@@ -484,10 +507,11 @@ function passwordDialog() {
 }
 
 function renderNav() {
+  const groups = Array.isArray(me?.groups) ? me.groups : [];
   setChildren(
     $("#nav"),
-    me.groups.length ? h("div", { class: "nav-sec" }, "Gruppen") : null,
-    me.groups.map((g) =>
+    groups.length ? h("div", { class: "nav-sec" }, "Gruppen") : null,
+    groups.map((g) =>
       h(
         "button",
         {
@@ -685,14 +709,27 @@ const place = (el, it) => {
 };
 
 const loadGroup = act(async () => {
-  const d = await api(`/api/groups/${view.gid}/dashboard`);
-  d.bundles.forEach((b) => store.set(b.id, b));
-  view.layout = d.layout;
-  view.level = d.group.level;
-  view.name = d.group.name;
-  view.items = items();
-  renderTopbarContext();
-  draw();
+  try {
+    const d = await api(`/api/groups/${view.gid}/dashboard`);
+    d.bundles.forEach((b) => store.set(b.id, b));
+    view.layout = d.layout;
+    view.level = d.group.level;
+    view.name = d.group.name;
+    view.items = items();
+    renderTopbarContext();
+    draw();
+  } catch (err) {
+    setChildren(
+      $("#view"),
+      h(
+        "div",
+        { class: "empty" },
+        h("p", {}, err.message || "Dashboard konnte nicht geladen werden."),
+        h("button", { type: "button", class: "primary", onclick: () => loadGroup() }, "Erneut laden"),
+      ),
+    );
+    throw err;
+  }
 });
 
 function draw() {
@@ -708,7 +745,7 @@ function draw() {
         "div",
         { class: "bar-title" },
         h("h1", {}, view.name || ""),
-        h("span", { class: "bar-meta" }, `${count} Bündel · ${view.level === "steuern" ? "Steuern" : "Ansehen"}`),
+        h("span", { class: "bar-meta" }, `${count} Bündel · ${view.level === 2 || view.level === "steuern" ? "Steuern" : "Ansehen"}`),
       ),
       canEdit
         ? h(

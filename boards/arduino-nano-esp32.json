@@ -1,0 +1,40 @@
+{
+  "id": "arduino-nano-esp32",
+  "name": "Arduino Nano ESP32",
+  "chip": "esp32s3",
+  "manufacturer": "Arduino",
+  "architecture": "ESP32-S3 (Xtensa LX7)",
+  "supported_protocols": ["wifi", "ble", "mqtt", "http", "websocket", "usb", "serial", "gpio", "pwm", "adc", "i2c", "spi", "uart", "onewire"],
+  "variants": [
+    { "id": "a", "name": "Nano ESP32 (ABX00083)", "diff": "Nano-Formfaktor mit ESP32-S3, USB-C, WLAN & BLE 5" }
+  ],
+  "size": { "w": 200, "h": 370 },
+  "usb_edge": "top",
+  "pins": [
+    { "gpio": 43, "label": "D1/TX", "x": 26, "y": 64, "side": "left", "capabilities": ["digital_in", "digital_out", "pwm", "uart"], "flags": [], "notes": "TX0.", "verified": false },
+    { "gpio": 44, "label": "D0/RX", "x": 26, "y": 88, "side": "left", "capabilities": ["digital_in", "digital_out", "pwm", "uart"], "flags": [], "notes": "RX0.", "verified": false },
+    { "gpio": 5, "label": "D2", "x": 26, "y": 112, "side": "left", "capabilities": ["digital_in", "digital_out", "pwm"], "flags": [], "notes": "GPIO5.", "verified": false },
+    { "gpio": 6, "label": "D3", "x": 26, "y": 136, "side": "left", "capabilities": ["digital_in", "digital_out", "pwm"], "flags": [], "notes": "GPIO6.", "verified": false },
+    { "gpio": 7, "label": "D4", "x": 26, "y": 160, "side": "left", "capabilities": ["digital_in", "digital_out", "pwm"], "flags": [], "notes": "GPIO7.", "verified": false },
+    { "gpio": 8, "label": "D5", "x": 26, "y": 184, "side": "left", "capabilities": ["digital_in", "digital_out", "pwm"], "flags": [], "notes": "GPIO8.", "verified": false },
+    { "gpio": 9, "label": "D6", "x": 26, "y": 208, "side": "left", "capabilities": ["digital_in", "digital_out", "pwm"], "flags": [], "notes": "GPIO9.", "verified": false },
+    { "gpio": 10, "label": "D7", "x": 26, "y": 232, "side": "left", "capabilities": ["digital_in", "digital_out", "pwm"], "flags": [], "notes": "GPIO10.", "verified": false },
+    { "gpio": 17, "label": "D8", "x": 26, "y": 256, "side": "left", "capabilities": ["digital_in", "digital_out", "pwm"], "flags": [], "notes": "GPIO17.", "verified": false },
+    { "gpio": 18, "label": "D9", "x": 26, "y": 280, "side": "left", "capabilities": ["digital_in", "digital_out", "pwm"], "flags": [], "notes": "GPIO18.", "verified": false },
+    { "gpio": 21, "label": "D10", "x": 26, "y": 304, "side": "left", "capabilities": ["digital_in", "digital_out", "pwm", "spi"], "flags": [], "notes": "GPIO21 / CS.", "verified": false },
+    { "gpio": 38, "label": "D11", "x": 26, "y": 328, "side": "left", "capabilities": ["digital_in", "digital_out", "pwm", "spi"], "flags": [], "notes": "GPIO38 / MOSI.", "verified": false },
+    { "gpio": 1, "label": "A0", "x": 174, "y": 136, "side": "right", "capabilities": ["digital_in", "digital_out", "pwm", "adc"], "flags": [], "notes": "GPIO1 / A0.", "verified": false },
+    { "gpio": 2, "label": "A1", "x": 174, "y": 160, "side": "right", "capabilities": ["digital_in", "digital_out", "pwm", "adc"], "flags": [], "notes": "GPIO2 / A1.", "verified": false },
+    { "gpio": 3, "label": "A2", "x": 174, "y": 184, "side": "right", "capabilities": ["digital_in", "digital_out", "pwm", "adc"], "flags": [], "notes": "GPIO3 / A2.", "verified": false },
+    { "gpio": 4, "label": "A3", "x": 174, "y": 208, "side": "right", "capabilities": ["digital_in", "digital_out", "pwm", "adc"], "flags": [], "notes": "GPIO4 / A3.", "verified": false },
+    { "gpio": 11, "label": "A4/SDA", "x": 174, "y": 232, "side": "right", "capabilities": ["digital_in", "digital_out", "pwm", "adc", "i2c"], "flags": [], "notes": "GPIO11 / I²C SDA.", "verified": false },
+    { "gpio": 12, "label": "A5/SCL", "x": 174, "y": 256, "side": "right", "capabilities": ["digital_in", "digital_out", "pwm", "adc", "i2c"], "flags": [], "notes": "GPIO12 / I²C SCL.", "verified": false },
+    { "gpio": 13, "label": "A6", "x": 174, "y": 280, "side": "right", "capabilities": ["digital_in", "digital_out", "pwm", "adc"], "flags": [], "notes": "GPIO13.", "verified": false },
+    { "gpio": 14, "label": "A7", "x": 174, "y": 304, "side": "right", "capabilities": ["digital_in", "digital_out", "pwm", "adc"], "flags": [], "notes": "GPIO14.", "verified": false },
+    { "gpio": 47, "label": "D12/MISO", "x": 174, "y": 328, "side": "right", "capabilities": ["digital_in", "digital_out", "pwm", "spi"], "flags": [], "notes": "GPIO47 / MISO.", "verified": false },
+    { "gpio": 48, "label": "D13/SCK", "x": 174, "y": 352, "side": "right", "capabilities": ["digital_in", "digital_out", "pwm", "spi"], "flags": ["onboard_led"], "notes": "GPIO48 / SCK / LED.", "verified": false }
+  ],
+  "notes": "Arduino Nano ESP32 vereint das klassische Nano-Format mit dem ESP32-S3 (WLAN + BLE 5).",
+  "sources": [],
+  "verified": false
+}

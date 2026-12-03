@@ -1,0 +1,32 @@
+{
+  "id": "esp32c3-xiao",
+  "name": "Seeed Studio XIAO ESP32C3",
+  "chip": "esp32c3",
+  "manufacturer": "Seeed Studio / Espressif",
+  "architecture": "ESP32-C3 (RISC-V)",
+  "supported_protocols": ["wifi", "ble", "mqtt", "http", "websocket", "serial", "usb", "gpio", "pwm", "adc", "i2c", "spi", "uart", "onewire"],
+  "variants": [
+    { "id": "a", "name": "XIAO ESP32C3 (USB-C)", "diff": "Ultra-kompakt, 11 nutzbare GPIOs, externe Antenne" }
+  ],
+  "size": { "w": 180, "h": 260 },
+  "usb_edge": "top",
+  "pins": [
+    { "gpio": 2, "label": "D0/A0", "x": 26, "y": 64, "side": "left", "capabilities": ["digital_in", "digital_out", "pwm", "adc"], "flags": ["strapping"], "notes": "GPIO2 / ADC1_CH2.", "verified": false },
+    { "gpio": 3, "label": "D1/A1", "x": 26, "y": 88, "side": "left", "capabilities": ["digital_in", "digital_out", "pwm", "adc"], "flags": [], "notes": "GPIO3 / ADC1_CH3.", "verified": false },
+    { "gpio": 4, "label": "D2/A2", "x": 26, "y": 112, "side": "left", "capabilities": ["digital_in", "digital_out", "pwm", "adc"], "flags": [], "notes": "GPIO4 / ADC1_CH4.", "verified": false },
+    { "gpio": 5, "label": "D3/A3", "x": 26, "y": 136, "side": "left", "capabilities": ["digital_in", "digital_out", "pwm", "adc"], "flags": [], "notes": "GPIO5 / ADC2.", "verified": false },
+    { "gpio": 6, "label": "D4/SDA", "x": 26, "y": 160, "side": "left", "capabilities": ["digital_in", "digital_out", "pwm", "i2c"], "flags": [], "notes": "GPIO6 / I²C SDA.", "verified": false },
+    { "gpio": 7, "label": "D5/SCL", "x": 26, "y": 184, "side": "left", "capabilities": ["digital_in", "digital_out", "pwm", "i2c"], "flags": [], "notes": "GPIO7 / I²C SCL.", "verified": false },
+    { "gpio": 21, "label": "D6/TX", "x": 26, "y": 208, "side": "left", "capabilities": ["digital_in", "digital_out", "pwm", "uart"], "flags": [], "notes": "GPIO21 / UART0 TX.", "verified": false },
+    { "gpio": 20, "label": "D7/RX", "x": 154, "y": 208, "side": "right", "capabilities": ["digital_in", "digital_out", "pwm", "uart"], "flags": [], "notes": "GPIO20 / UART0 RX.", "verified": false },
+    { "gpio": 8, "label": "D8/SCK", "x": 154, "y": 184, "side": "right", "capabilities": ["digital_in", "digital_out", "pwm", "spi"], "flags": ["strapping"], "notes": "GPIO8 / SPI SCK.", "verified": false },
+    { "gpio": 9, "label": "D9/MISO", "x": 154, "y": 160, "side": "right", "capabilities": ["digital_in", "digital_out", "pwm", "spi"], "flags": ["strapping", "onboard_button"], "notes": "GPIO9 / BOOT / SPI MISO.", "verified": false },
+    { "gpio": 10, "label": "D10/MOSI", "x": 154, "y": 136, "side": "right", "capabilities": ["digital_in", "digital_out", "pwm", "spi"], "flags": [], "notes": "GPIO10 / SPI MOSI.", "verified": false },
+    { "gpio": null, "label": "3V3", "x": 154, "y": 112, "side": "right", "capabilities": [], "flags": [], "notes": "", "verified": false },
+    { "gpio": null, "label": "GND", "x": 154, "y": 88, "side": "right", "capabilities": [], "flags": [], "notes": "", "verified": false },
+    { "gpio": null, "label": "5V", "x": 154, "y": 64, "side": "right", "capabilities": [], "flags": [], "notes": "", "verified": false }
+  ],
+  "notes": "Seeed Studio XIAO ESP32C3 mit nativem USB-C, WLAN & BLE 5.",
+  "sources": [],
+  "verified": false
+}

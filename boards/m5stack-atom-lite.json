@@ -1,0 +1,30 @@
+{
+  "id": "m5stack-atom-lite",
+  "name": "M5Stack ATOM Lite / Matrix",
+  "chip": "esp32",
+  "manufacturer": "M5Stack / Espressif",
+  "architecture": "ESP32-PICO-D4 (Xtensa LX6)",
+  "supported_protocols": ["wifi", "ble", "mqtt", "http", "websocket", "serial", "usb", "gpio", "pwm", "adc", "i2c", "spi", "uart", "onewire"],
+  "variants": [
+    { "id": "a", "name": "ATOM Lite (SK6812 an GPIO27)", "diff": "Ultrakompakt 24x24 mm mit Grove-Port, IR & RGB-LED" },
+    { "id": "b", "name": "ATOM Matrix (5x5 LED-Matrix)", "diff": "25x RGB-LED Matrix + MPU6886 IMU" }
+  ],
+  "size": { "w": 190, "h": 270 },
+  "usb_edge": "bottom",
+  "pins": [
+    { "gpio": 22, "label": "GPIO22", "x": 26, "y": 64, "side": "left", "capabilities": ["digital_in", "digital_out", "pwm", "i2c"], "flags": [], "notes": "Header GPIO22.", "verified": false },
+    { "gpio": 19, "label": "GPIO19", "x": 26, "y": 88, "side": "left", "capabilities": ["digital_in", "digital_out", "pwm", "spi"], "flags": [], "notes": "Header GPIO19.", "verified": false },
+    { "gpio": 23, "label": "GPIO23", "x": 26, "y": 112, "side": "left", "capabilities": ["digital_in", "digital_out", "pwm", "spi"], "flags": [], "notes": "Header GPIO23.", "verified": false },
+    { "gpio": 33, "label": "GPIO33", "x": 26, "y": 136, "side": "left", "capabilities": ["digital_in", "digital_out", "pwm", "adc"], "flags": [], "notes": "Header GPIO33 / ADC.", "verified": false },
+    { "gpio": 26, "label": "GROVE G26", "x": 26, "y": 184, "side": "left", "capabilities": ["digital_in", "digital_out", "pwm", "i2c"], "flags": [], "notes": "HY2.0 Grove Port Pin 1.", "verified": false },
+    { "gpio": 32, "label": "GROVE G32", "x": 26, "y": 208, "side": "left", "capabilities": ["digital_in", "digital_out", "pwm", "adc", "i2c"], "flags": [], "notes": "HY2.0 Grove Port Pin 2.", "verified": false },
+    { "gpio": 21, "label": "GPIO21", "x": 164, "y": 64, "side": "right", "capabilities": ["digital_in", "digital_out", "pwm", "i2c"], "flags": [], "notes": "Header GPIO21.", "verified": false },
+    { "gpio": 25, "label": "GPIO25", "x": 164, "y": 88, "side": "right", "capabilities": ["digital_in", "digital_out", "pwm"], "flags": [], "notes": "Header GPIO25.", "verified": false },
+    { "gpio": 27, "label": "LED G27", "x": 164, "y": 136, "side": "right", "capabilities": ["digital_in", "digital_out", "pwm"], "flags": ["onboard_led"], "notes": "Interne SK6812 RGB-LED.", "verified": false },
+    { "gpio": 39, "label": "BTN G39", "x": 164, "y": 160, "side": "right", "capabilities": ["digital_in", "adc"], "flags": ["input_only", "onboard_button"], "notes": "Front-Taster.", "verified": false },
+    { "gpio": 12, "label": "IR G12", "x": 164, "y": 184, "side": "right", "capabilities": ["digital_in", "digital_out", "pwm"], "flags": ["strapping"], "notes": "IR-LED Ausgang.", "verified": false }
+  ],
+  "notes": "M5Stack ATOM Lite/Matrix auf Basis des ESP32-PICO-D4 mit WLAN & BLE.",
+  "sources": [],
+  "verified": false
+}

@@ -161,6 +161,98 @@ export const BLE_TEMPLATES: BleTemplateDef[] = [
     ],
   },
   {
+    id: "govee_rgbw",
+    label: "Govee RGBW LED-Streifen (RGB + Warmweiß)",
+    default_name: "Govee_H619A_RGBW",
+    default_address: "A4:C1:38:44:99:10",
+    device_type: "ble_rgbw_light",
+    manufacturer: "Govee",
+    services: [
+      {
+        uuid: "00010203-0405-0607-0809-0a0b0c0d1910",
+        label: "Govee RGBW Light Control",
+        characteristics: [
+          {
+            uuid: "00010203-0405-0607-0809-0a0b0c0d2b11",
+            label: "RGBW-Befehl",
+            properties: ["write", "writeWithoutResponse", "read"],
+            data_format: "hex",
+            value_hex: "33 05 15 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 23",
+          },
+        ],
+      },
+    ],
+  },
+  {
+    id: "magichome_zengge",
+    label: "Magic Home / Zengge LED-Streifen",
+    default_name: "LEDBLE_Zengge_01",
+    default_address: "84:C2:E4:12:34:56",
+    device_type: "ble_rgbw_light",
+    manufacturer: "Zengge / Magic Home",
+    services: [
+      {
+        uuid: "0000ffe5-0000-1000-8000-00805f9b34fb",
+        label: "Zengge LED Service",
+        characteristics: [
+          {
+            uuid: "0000ffe9-0000-1000-8000-00805f9b34fb",
+            label: "RGBW-Befehl",
+            properties: ["writeWithoutResponse", "write", "read"],
+            data_format: "hex",
+            value_hex: "31 00 00 00 00 00 0f",
+          },
+        ],
+      },
+    ],
+  },
+  {
+    id: "tuya_ble_strip",
+    label: "Tuya / SmartLife BLE LED-Streifen",
+    default_name: "Tuya_LED_Strip",
+    default_address: "DC:23:4D:88:11:22",
+    device_type: "ble_light",
+    manufacturer: "Tuya / SmartLife",
+    services: [
+      {
+        uuid: "00001910-0000-1000-8000-00805f9b34fb",
+        label: "Tuya BLE Light",
+        characteristics: [
+          {
+            uuid: "00002b11-0000-1000-8000-00805f9b34fb",
+            label: "JSON DP-Steuerung",
+            properties: ["read", "write", "writeWithoutResponse", "notify"],
+            data_format: "json",
+            value_hex: "7b 22 6f 6e 22 3a 66 61 6c 73 65 7d",
+          },
+        ],
+      },
+    ],
+  },
+  {
+    id: "ble_dimmer",
+    label: "BLE Dimmer / Monochrom LED-Streifen",
+    default_name: "BLE_Dimmer_Warm",
+    default_address: "C4:DD:57:30:11:08",
+    device_type: "ble_dimmer",
+    manufacturer: "Generisch (PWM BLE)",
+    services: [
+      {
+        uuid: "00001815-0000-1000-8000-00805f9b34fb",
+        label: "Automation IO Dimmer",
+        characteristics: [
+          {
+            uuid: "00002a58-0000-1000-8000-00805f9b34fb",
+            label: "Helligkeit (%)",
+            properties: ["read", "write", "notify"],
+            data_format: "uint8",
+            value_hex: "00",
+          },
+        ],
+      },
+    ],
+  },
+  {
     id: "generic_gatt",
     label: "Generisches GATT-Gerät (Benutzerdefiniert)",
     default_name: "Generic-BLE-Sensor",

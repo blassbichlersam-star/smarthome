@@ -1,0 +1,36 @@
+{
+  "id": "stm32-blackpill-f411",
+  "name": "STM32F411 BlackPill",
+  "chip": "stm32f411",
+  "manufacturer": "STMicroelectronics / WeAct",
+  "architecture": "ARM Cortex-M4 (STM32F411CEU6)",
+  "supported_protocols": ["usb", "serial", "gpio", "pwm", "adc", "i2c", "spi", "uart", "onewire"],
+  "variants": [
+    { "id": "a", "name": "WeAct BlackPill v3.0 (USB-C)", "diff": "100 MHz ARM Cortex-M4, Hardware-PWM auf 12+ Pins" }
+  ],
+  "size": { "w": 210, "h": 410 },
+  "usb_edge": "top",
+  "pins": [
+    { "gpio": 0, "label": "PA0", "x": 26, "y": 64, "side": "left", "capabilities": ["digital_in", "digital_out", "pwm", "adc"], "flags": ["onboard_button"], "notes": "PA0 / ADC0 / USER Key.", "verified": false },
+    { "gpio": 1, "label": "PA1", "x": 26, "y": 88, "side": "left", "capabilities": ["digital_in", "digital_out", "pwm", "adc"], "flags": [], "notes": "PA1 / ADC1 / TIM2_CH2.", "verified": false },
+    { "gpio": 2, "label": "PA2", "x": 26, "y": 112, "side": "left", "capabilities": ["digital_in", "digital_out", "pwm", "adc", "uart"], "flags": [], "notes": "PA2 / USART2_TX.", "verified": false },
+    { "gpio": 3, "label": "PA3", "x": 26, "y": 136, "side": "left", "capabilities": ["digital_in", "digital_out", "pwm", "adc", "uart"], "flags": [], "notes": "PA3 / USART2_RX.", "verified": false },
+    { "gpio": 4, "label": "PA4", "x": 26, "y": 160, "side": "left", "capabilities": ["digital_in", "digital_out", "adc", "spi"], "flags": [], "notes": "PA4 / SPI1_NSS.", "verified": false },
+    { "gpio": 5, "label": "PA5", "x": 26, "y": 184, "side": "left", "capabilities": ["digital_in", "digital_out", "pwm", "adc", "spi"], "flags": [], "notes": "PA5 / SPI1_SCK.", "verified": false },
+    { "gpio": 6, "label": "PA6", "x": 26, "y": 208, "side": "left", "capabilities": ["digital_in", "digital_out", "pwm", "adc", "spi"], "flags": [], "notes": "PA6 / SPI1_MISO.", "verified": false },
+    { "gpio": 7, "label": "PA7", "x": 26, "y": 232, "side": "left", "capabilities": ["digital_in", "digital_out", "pwm", "adc", "spi"], "flags": [], "notes": "PA7 / SPI1_MOSI.", "verified": false },
+    { "gpio": 16, "label": "PB0", "x": 26, "y": 256, "side": "left", "capabilities": ["digital_in", "digital_out", "pwm", "adc"], "flags": [], "notes": "PB0 / TIM3_CH3.", "verified": false },
+    { "gpio": 17, "label": "PB1", "x": 26, "y": 280, "side": "left", "capabilities": ["digital_in", "digital_out", "pwm", "adc"], "flags": [], "notes": "PB1 / TIM3_CH4.", "verified": false },
+    { "gpio": 8, "label": "PA8", "x": 184, "y": 64, "side": "right", "capabilities": ["digital_in", "digital_out", "pwm"], "flags": [], "notes": "PA8 / TIM1_CH1.", "verified": false },
+    { "gpio": 9, "label": "PA9", "x": 184, "y": 88, "side": "right", "capabilities": ["digital_in", "digital_out", "pwm", "uart"], "flags": [], "notes": "PA9 / USART1_TX.", "verified": false },
+    { "gpio": 10, "label": "PA10", "x": 184, "y": 112, "side": "right", "capabilities": ["digital_in", "digital_out", "pwm", "uart"], "flags": [], "notes": "PA10 / USART1_RX.", "verified": false },
+    { "gpio": 22, "label": "PB6", "x": 184, "y": 160, "side": "right", "capabilities": ["digital_in", "digital_out", "pwm", "i2c"], "flags": [], "notes": "PB6 / I2C1_SCL.", "verified": false },
+    { "gpio": 23, "label": "PB7", "x": 184, "y": 184, "side": "right", "capabilities": ["digital_in", "digital_out", "pwm", "i2c"], "flags": [], "notes": "PB7 / I2C1_SDA.", "verified": false },
+    { "gpio": 24, "label": "PB8", "x": 184, "y": 208, "side": "right", "capabilities": ["digital_in", "digital_out", "pwm", "i2c"], "flags": [], "notes": "PB8 / TIM4_CH3.", "verified": false },
+    { "gpio": 25, "label": "PB9", "x": 184, "y": 232, "side": "right", "capabilities": ["digital_in", "digital_out", "pwm", "i2c"], "flags": [], "notes": "PB9 / TIM4_CH4.", "verified": false },
+    { "gpio": 45, "label": "PC13", "x": 184, "y": 280, "side": "right", "capabilities": ["digital_in", "digital_out"], "flags": ["onboard_led"], "notes": "PC13 Onboard-LED (Active LOW).", "verified": false }
+  ],
+  "notes": "STM32F411 BlackPill (ARM Cortex-M4): Kommunikation über USB-CDC/Seriell (kein integriertes WLAN/BLE).",
+  "sources": [],
+  "verified": false
+}

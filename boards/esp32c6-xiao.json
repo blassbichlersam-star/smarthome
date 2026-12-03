@@ -1,0 +1,32 @@
+{
+  "id": "esp32c6-xiao",
+  "name": "Seeed Studio XIAO ESP32C6",
+  "chip": "esp32c6",
+  "manufacturer": "Seeed Studio / Espressif",
+  "architecture": "ESP32-C6 (RISC-V Wi-Fi 6 / BLE 5 / Zigbee)",
+  "supported_protocols": ["wifi", "ble", "mqtt", "http", "websocket", "serial", "usb", "gpio", "pwm", "adc", "i2c", "spi", "uart", "zigbee", "thread", "onewire"],
+  "variants": [
+    { "id": "a", "name": "XIAO ESP32C6", "diff": "Wi-Fi 6, BLE 5.3, Zigbee 3.0 & Thread (802.15.4)" }
+  ],
+  "size": { "w": 180, "h": 260 },
+  "usb_edge": "top",
+  "pins": [
+    { "gpio": 0, "label": "D0/A0", "x": 26, "y": 64, "side": "left", "capabilities": ["digital_in", "digital_out", "pwm", "adc"], "flags": [], "notes": "GPIO0.", "verified": false },
+    { "gpio": 1, "label": "D1/A1", "x": 26, "y": 88, "side": "left", "capabilities": ["digital_in", "digital_out", "pwm", "adc"], "flags": [], "notes": "GPIO1.", "verified": false },
+    { "gpio": 2, "label": "D2/A2", "x": 26, "y": 112, "side": "left", "capabilities": ["digital_in", "digital_out", "pwm", "adc"], "flags": [], "notes": "GPIO2.", "verified": false },
+    { "gpio": 21, "label": "D3", "x": 26, "y": 136, "side": "left", "capabilities": ["digital_in", "digital_out", "pwm"], "flags": [], "notes": "GPIO21.", "verified": false },
+    { "gpio": 22, "label": "D4/SDA", "x": 26, "y": 160, "side": "left", "capabilities": ["digital_in", "digital_out", "pwm", "i2c"], "flags": [], "notes": "GPIO22 / I²C SDA.", "verified": false },
+    { "gpio": 23, "label": "D5/SCL", "x": 26, "y": 184, "side": "left", "capabilities": ["digital_in", "digital_out", "pwm", "i2c"], "flags": [], "notes": "GPIO23 / I²C SCL.", "verified": false },
+    { "gpio": 16, "label": "D6/TX", "x": 26, "y": 208, "side": "left", "capabilities": ["digital_in", "digital_out", "pwm", "uart"], "flags": [], "notes": "GPIO16 / UART TX.", "verified": false },
+    { "gpio": 17, "label": "D7/RX", "x": 154, "y": 208, "side": "right", "capabilities": ["digital_in", "digital_out", "pwm", "uart"], "flags": [], "notes": "GPIO17 / UART RX.", "verified": false },
+    { "gpio": 19, "label": "D8/SCK", "x": 154, "y": 184, "side": "right", "capabilities": ["digital_in", "digital_out", "pwm", "spi"], "flags": [], "notes": "GPIO19 / SPI SCK.", "verified": false },
+    { "gpio": 20, "label": "D9/MISO", "x": 154, "y": 160, "side": "right", "capabilities": ["digital_in", "digital_out", "pwm", "spi"], "flags": [], "notes": "GPIO20 / SPI MISO.", "verified": false },
+    { "gpio": 18, "label": "D10/MOSI", "x": 154, "y": 136, "side": "right", "capabilities": ["digital_in", "digital_out", "pwm", "spi"], "flags": [], "notes": "GPIO18 / SPI MOSI.", "verified": false },
+    { "gpio": null, "label": "3V3", "x": 154, "y": 112, "side": "right", "capabilities": [], "flags": [], "notes": "", "verified": false },
+    { "gpio": null, "label": "GND", "x": 154, "y": 88, "side": "right", "capabilities": [], "flags": [], "notes": "", "verified": false },
+    { "gpio": null, "label": "5V", "x": 154, "y": 64, "side": "right", "capabilities": [], "flags": [], "notes": "", "verified": false }
+  ],
+  "notes": "Seeed Studio XIAO ESP32C6 unterstützt Wi-Fi 6, BLE 5.3, Zigbee und Thread.",
+  "sources": [],
+  "verified": false
+}

@@ -1,0 +1,37 @@
+{
+  "id": "esp32-wroom-d1-mini",
+  "name": "D1 Mini ESP32 (ESP-WROOM-32)",
+  "chip": "esp32",
+  "manufacturer": "Wemos / Espressif",
+  "architecture": "ESP32 (Xtensa LX6)",
+  "supported_protocols": ["wifi", "ble", "mqtt", "http", "websocket", "serial", "usb", "gpio", "pwm", "adc", "i2c", "spi", "uart", "onewire"],
+  "variants": [
+    { "id": "a", "name": "D1 Mini ESP32 (CP2104 / CH9102)", "diff": "D1-Mini-Formfaktor mit zweireihigen Stiftleisten" }
+  ],
+  "size": { "w": 220, "h": 340 },
+  "usb_edge": "bottom",
+  "pins": [
+    { "gpio": null, "label": "GND", "x": 26, "y": 64, "side": "left", "capabilities": [], "flags": [], "notes": "", "verified": false },
+    { "gpio": 36, "label": "SVP", "x": 26, "y": 88, "side": "left", "capabilities": ["digital_in", "adc"], "flags": ["input_only"], "notes": "Nur Eingang.", "verified": false },
+    { "gpio": 26, "label": "GPIO26", "x": 26, "y": 112, "side": "left", "capabilities": ["digital_in", "digital_out", "pwm", "i2c", "spi"], "flags": [], "notes": "", "verified": false },
+    { "gpio": 18, "label": "GPIO18", "x": 26, "y": 136, "side": "left", "capabilities": ["digital_in", "digital_out", "pwm", "spi", "i2c"], "flags": [], "notes": "VSPI SCK.", "verified": false },
+    { "gpio": 19, "label": "GPIO19", "x": 26, "y": 160, "side": "left", "capabilities": ["digital_in", "digital_out", "pwm", "spi", "i2c"], "flags": [], "notes": "VSPI MISO.", "verified": false },
+    { "gpio": 23, "label": "GPIO23", "x": 26, "y": 184, "side": "left", "capabilities": ["digital_in", "digital_out", "pwm", "spi", "i2c"], "flags": [], "notes": "VSPI MOSI.", "verified": false },
+    { "gpio": 5, "label": "GPIO5", "x": 26, "y": 208, "side": "left", "capabilities": ["digital_in", "digital_out", "pwm", "spi"], "flags": ["strapping"], "notes": "Strapping / VSPI CS.", "verified": false },
+    { "gpio": 32, "label": "GPIO32", "x": 26, "y": 232, "side": "left", "capabilities": ["digital_in", "digital_out", "pwm", "adc", "touch", "i2c"], "flags": [], "notes": "", "verified": false },
+    { "gpio": 33, "label": "GPIO33", "x": 26, "y": 256, "side": "left", "capabilities": ["digital_in", "digital_out", "pwm", "adc", "touch", "i2c"], "flags": [], "notes": "", "verified": false },
+    { "gpio": 1, "label": "TXD", "x": 194, "y": 64, "side": "right", "capabilities": ["digital_in", "digital_out", "uart"], "flags": ["usb"], "notes": "UART0 TX.", "verified": false },
+    { "gpio": 3, "label": "RXD", "x": 194, "y": 88, "side": "right", "capabilities": ["digital_in", "digital_out", "uart"], "flags": ["usb"], "notes": "UART0 RX.", "verified": false },
+    { "gpio": 22, "label": "GPIO22", "x": 194, "y": 112, "side": "right", "capabilities": ["digital_in", "digital_out", "pwm", "i2c"], "flags": [], "notes": "I²C SCL.", "verified": false },
+    { "gpio": 21, "label": "GPIO21", "x": 194, "y": 136, "side": "right", "capabilities": ["digital_in", "digital_out", "pwm", "i2c"], "flags": [], "notes": "I²C SDA.", "verified": false },
+    { "gpio": 17, "label": "GPIO17", "x": 194, "y": 160, "side": "right", "capabilities": ["digital_in", "digital_out", "pwm", "uart"], "flags": [], "notes": "", "verified": false },
+    { "gpio": 16, "label": "GPIO16", "x": 194, "y": 184, "side": "right", "capabilities": ["digital_in", "digital_out", "pwm", "uart"], "flags": [], "notes": "", "verified": false },
+    { "gpio": 27, "label": "GPIO27", "x": 194, "y": 208, "side": "right", "capabilities": ["digital_in", "digital_out", "pwm", "touch", "i2c"], "flags": [], "notes": "", "verified": false },
+    { "gpio": 25, "label": "GPIO25", "x": 194, "y": 232, "side": "right", "capabilities": ["digital_in", "digital_out", "pwm", "i2c"], "flags": [], "notes": "", "verified": false },
+    { "gpio": 4, "label": "GPIO4", "x": 194, "y": 256, "side": "right", "capabilities": ["digital_in", "digital_out", "pwm", "touch", "i2c"], "flags": [], "notes": "", "verified": false },
+    { "gpio": 2, "label": "GPIO2", "x": 194, "y": 280, "side": "right", "capabilities": ["digital_in", "digital_out", "pwm", "touch"], "flags": ["strapping", "onboard_led"], "notes": "Onboard-LED.", "verified": false }
+  ],
+  "notes": "Kompaktes ESP32-WROOM-32 Board im D1-Mini-Raster mit WLAN & BLE.",
+  "sources": [],
+  "verified": false
+}

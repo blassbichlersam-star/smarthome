@@ -1,6 +1,8 @@
+import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
+import net from "node:net";
 import path from "node:path";
 import cookieParser from "cookie-parser";
 import express, { Request, Response, NextFunction } from "express";
@@ -46,9 +48,15 @@ import {
   User,
   verifyPassword,
 } from "./store.js";
+import { virtualHub, VirtualMcuBundleMirror } from "./virtual-hub.js";
 
-const PORT = Number(process.env.PORT || process.env.SMARTHOME_PORT || 3000);
-const HOST = process.env.SMARTHOME_HOST || "0.0.0.0";
+const rawPort = Number(process.env.PORT ?? process.env.SMARTHOME_PORT ?? 3000);
+const PORT = Number.isInteger(rawPort) && rawPort >= 0 && rawPort <= 65535 ? rawPort : 3000;
+const rawHost = (process.env.SMARTHOME_HOST || "").trim();
+const HOST =
+  rawHost && (net.isIP(rawHost) !== 0 || rawHost === "localhost")
+    ? rawHost
+    : (rawHost && console.warn(`WARNUNG: Ungültiger SMARTHOME_HOST '${rawHost}' wird auf '0.0.0.0' zurückgesetzt.`), "0.0.0.0");
 const INSTANCE_MODE = getInstanceMode();
 const IS_TEST_INSTANCE = INSTANCE_MODE === "test";
 const TEST_API_KEY = process.env.SMARTHOME_TEST_API_KEY || (IS_TEST_INSTANCE ? "smarthome-local-test-key" : "");
@@ -330,8 +338,12 @@ function pushConfigToDevice(dev: Device) {
             : p.function === "button"
               ? "in_pullup"
               : "in",
+    label: p.label || undefined,
   }));
   sendToDevice(dev.id, { t: "config", rev: Math.floor(Date.now() / 1000), pins });
+  if (dev.kind === "microcontroller") {
+    virtualHub.pushMcuConfig(dev.address || dev.mac || "", dev.id, pins);
+  }
 }
 
 interface UiClient {
@@ -404,6 +416,42 @@ class Hub {
 
 const hub = new Hub();
 
+function syncDeviceToVirtualHub(dev: Device, removed = false) {
+  const grpName = store.groups.get(dev.group_id)?.name || "Unzugeordnet";
+  if (dev.kind === "ble") {
+    virtualHub.syncPairingMeta("ble", dev.address || dev.ble_address || "", {
+      device_id: removed ? null : dev.id,
+      paired: !removed,
+      name: removed ? null : dev.name,
+      group_name: removed ? null : grpName,
+    });
+    return;
+  }
+  const bundles: VirtualMcuBundleMirror[] = removed
+    ? []
+    : Array.from(store.bundles.values())
+        .filter((b) => b.device_id === dev.id)
+        .map((b) => ({
+          bundle_id: b.id,
+          name: b.name,
+          type: b.type,
+          pins: b.pins,
+          is_on: Boolean(b.state?.on),
+          brightness: Number(b.state?.brightness ?? 100),
+          color: String(b.state?.color || "#ffffff").toLowerCase(),
+          white: Number(b.state?.white ?? 0),
+          value: b.state?.value ?? null,
+          pressed: Boolean(b.state?.pressed),
+        }));
+  virtualHub.syncPairingMeta("mcu", dev.address || dev.mac || "", {
+    device_id: removed ? null : dev.id,
+    paired: !removed,
+    name: removed ? null : dev.name,
+    group_name: removed ? null : grpName,
+    bundles,
+  });
+}
+
 function applyBundleToDevice(b: Bundle) {
   const dev = store.devices.get(b.device_id);
   if (!dev) return;
@@ -414,28 +462,51 @@ function applyBundleToDevice(b: Bundle) {
     const fmt = dev.ble?.data_format || "hex";
     const encoded = plugin.encode(b.state, fmt);
     const hexStr = encoded.packetsHex.join(" | ");
+    const vBle = virtualHub.getBle(dev.address || dev.ble_address || "");
     b.assumed = !(dev.ble?.notifications_enabled);
     b.last_hex = hexStr;
     dev.ble_last_hex = hexStr;
     if (dev.ble) {
       dev.ble.last_packet_hex = hexStr;
-      // Find first writable characteristic and dispatch write
+      let dispatched = false;
       for (const svc of dev.ble.services || []) {
         const writable = svc.characteristics.find(
           (c) => c.properties.includes("write") || c.properties.includes("writeWithoutResponse"),
         );
         if (writable && encoded.packetsHex[0]) {
           writable.value_hex = encoded.packetsHex[0];
-          writeBleCharacteristic(
-            IS_TEST_INSTANCE,
-            dev.address || dev.ble_address || "",
-            svc.uuid,
-            writable.uuid,
-            encoded.packetsHex[0],
-            writable.data_format,
-          );
+          if (vBle) {
+            virtualHub.writeBleCharacteristic(
+              vBle.address,
+              svc.uuid,
+              writable.uuid,
+              encoded.packetsHex[0],
+              b.state,
+              b.name,
+            );
+          } else {
+            writeBleCharacteristic(
+              IS_TEST_INSTANCE,
+              dev.address || dev.ble_address || "",
+              svc.uuid,
+              writable.uuid,
+              encoded.packetsHex[0],
+              writable.data_format,
+            );
+          }
+          dispatched = true;
           break;
         }
+      }
+      if (!dispatched && vBle) {
+        virtualHub.writeBleCharacteristic(
+          vBle.address,
+          dev.ble.services?.[0]?.uuid || "",
+          dev.ble.services?.[0]?.characteristics?.[0]?.uuid || "",
+          encoded.packetsHex[0] || "00",
+          b.state,
+          b.name,
+        );
       }
     }
     store.save();
@@ -449,6 +520,13 @@ function applyBundleToDevice(b: Bundle) {
     t: "set",
     bundle: Object.entries(pins).map(([pin, v]) => ({ pin: Number(pin), v })),
     fade_ms: b.options.fade_ms ?? 0,
+  });
+  virtualHub.applyMcuBundleState(dev.address || dev.mac || "", dev.id, pins, {
+    bundle_id: b.id,
+    name: b.name,
+    type: b.type,
+    pinList: b.pins,
+    state: b.state,
   });
   store.save();
 }
@@ -954,6 +1032,7 @@ app.put("/api/admin/devices/:did/group", (req: Request, res: Response) => {
     if (b.device_id === did) b.group_id = parsed.groupId;
   }
   store.pruneLayouts();
+  syncDeviceToVirtualHub(dev);
   hub.refresh();
   res.json({ ok: true });
 });
@@ -995,7 +1074,7 @@ app.post("/api/admin/bundles", (req: Request, res: Response) => {
     !Array.isArray(pins) ||
     pins.length !== NEED[t] ||
     new Set(pins).size !== pins.length ||
-    !pins.every((p: unknown) => typeof p === "number" && Number.isInteger(p) && p >= 0 && p <= 48)
+    !pins.every((p: unknown) => typeof p === "number" && Number.isInteger(p) && p >= 0 && p <= 69)
   ) {
     res.status(400).json({ detail: `${t} braucht ${NEED[t]} verschiedene Pins.` });
     return;
@@ -1026,6 +1105,7 @@ app.post("/api/admin/bundles", (req: Request, res: Response) => {
     pins,
     options: opts,
   });
+  syncDeviceToVirtualHub(dev);
   hub.refresh();
   res.json({ id: bundle.id });
 });
@@ -1033,12 +1113,15 @@ app.post("/api/admin/bundles", (req: Request, res: Response) => {
 app.delete("/api/admin/bundles/:bid", (req: Request, res: Response) => {
   if (!requireAdmin(req, res)) return;
   const bid = Number(req.params.bid);
-  if (!store.bundles.has(bid)) {
+  const existing = store.bundles.get(bid);
+  if (!existing) {
     res.status(404).json({ detail: "Bundle nicht gefunden." });
     return;
   }
+  const dev = store.devices.get(existing.device_id);
   store.bundles.delete(bid);
   store.pruneLayouts();
+  if (dev) syncDeviceToVirtualHub(dev);
   hub.refresh();
   res.json({ ok: true });
 });
@@ -1088,6 +1171,26 @@ app.get("/api/devices", (req: Request, res: Response) => {
   res.json(out);
 });
 
+function pickSafeBoardPins(
+  boardId: string,
+  variant: string,
+  requiredCap: string,
+  count: number,
+): number[] {
+  const board = boards[boardId];
+  if (!board) return [];
+  const allVars = board.variants.map((v) => v.id);
+  const candidates = board.pins.filter((p) => {
+    if (p.gpio === null) return false;
+    if (p.variants && !p.variants.includes(variant)) return false;
+    if (!p.variants && !allVars.includes(variant)) return false;
+    return p.capabilities.includes(requiredCap);
+  });
+  const safe = candidates.filter((p) => !(p.flags || []).some((f) => ["strapping", "flash", "usb"].includes(f)));
+  const ordered = [...safe, ...candidates.filter((p) => !safe.includes(p) && !(p.flags || []).includes("flash"))];
+  return ordered.slice(0, count).map((p) => p.gpio as number);
+}
+
 function createMicrocontrollerRecord(params: {
   name: string;
   board_id: string;
@@ -1101,7 +1204,8 @@ function createMicrocontrollerRecord(params: {
   capabilities?: string[];
   online?: boolean;
   sensors?: Array<{ id: string; name: string; kind: string; pin: number; unit?: string }>;
-  outputs?: Array<{ id: string; name: string; kind: string; pin: number }>;
+  outputs?: Array<{ id: string; name: string; kind: string; pin: number; pins?: number[] }>;
+  virtual_attachment?: string;
 }): { device: Device; token?: string } {
   const board = boards[params.board_id];
   const protos = (board.supported_protocols || ["usb", "serial"]) as HardwareProtocol[];
@@ -1162,6 +1266,24 @@ function createMicrocontrollerRecord(params: {
     });
   }
   for (const o of params.outputs || []) {
+    if (o.kind === "led_strip" || o.kind === "ws2812" || o.kind === "rgbw_strip") {
+      const bType: BundleType = o.kind === "rgbw_strip" ? "rgbw" : "rgb";
+      const need = NEED[bType];
+      const pinList = Array.isArray(o.pins) && o.pins.length === need
+        ? o.pins
+        : pickSafeBoardPins(params.board_id, params.variant, "pwm", need);
+      if (pinList.length === need) {
+        store.createBundle({
+          device_id: dev.id,
+          group_id: dev.group_id,
+          name: o.name || `${params.name} LED-Streifen`,
+          type: bType,
+          pins: pinList,
+          options: validOptions(bType, { order: bType === "rgbw" ? "RGBW" : "RGB" }),
+        });
+      }
+      continue;
+    }
     const bType: BundleType = o.kind === "pwm" ? "dimmer" : "switch";
     store.createBundle({
       device_id: dev.id,
@@ -1173,10 +1295,90 @@ function createMicrocontrollerRecord(params: {
     });
   }
 
+  // If paired with an interactive virtual companion MCU that defines an attachment and no explicit IO was passed,
+  // auto-wire safe pins & bundle so the user can control it immediately from the dashboard.
+  const hasExplicitIo = (params.sensors?.length || 0) > 0 || (params.outputs?.length || 0) > 0;
+  if (!hasExplicitIo && params.virtual_attachment && params.virtual_attachment !== "none") {
+    const att = params.virtual_attachment;
+    if (att === "led_strip_rgb" || att === "led_strip_rgbw") {
+      const bType: BundleType = att === "led_strip_rgbw" ? "rgbw" : "rgb";
+      const need = NEED[bType];
+      const chosen = pickSafeBoardPins(params.board_id, params.variant, "pwm", need);
+      if (chosen.length === need) {
+        const labels = ["Rot", "Grün", "Blau", "Weiß"];
+        dev.pins = chosen.map((gpio, idx) => ({ gpio, function: "pwm_out", label: labels[idx] }));
+        store.createBundle({
+          device_id: dev.id,
+          group_id: dev.group_id,
+          name: `${params.name} LED-Streifen`,
+          type: bType,
+          pins: chosen,
+          options: validOptions(bType, { order: bType === "rgbw" ? "RGBW" : "RGB" }),
+        });
+      }
+    } else if (att === "led_single") {
+      const chosen = pickSafeBoardPins(params.board_id, params.variant, "pwm", 1);
+      if (chosen.length === 1) {
+        dev.pins = [{ gpio: chosen[0], function: "pwm_out", label: "Dimmer-LED" }];
+        store.createBundle({
+          device_id: dev.id,
+          group_id: dev.group_id,
+          name: `${params.name} Dimmer`,
+          type: "dimmer",
+          pins: chosen,
+          options: validOptions("dimmer", {}),
+        });
+      }
+    } else if (att === "relay") {
+      const chosen = pickSafeBoardPins(params.board_id, params.variant, "digital_out", 1);
+      if (chosen.length === 1) {
+        dev.pins = [{ gpio: chosen[0], function: "digital_out", label: "Relais" }];
+        store.createBundle({
+          device_id: dev.id,
+          group_id: dev.group_id,
+          name: `${params.name} Schalter`,
+          type: "switch",
+          pins: chosen,
+          options: validOptions("switch", {}),
+        });
+      }
+    } else if (att === "sensor") {
+      const chosen = pickSafeBoardPins(params.board_id, params.variant, "adc", 1);
+      const pin = chosen[0] ?? pickSafeBoardPins(params.board_id, params.variant, "digital_in", 1)[0];
+      if (pin !== undefined) {
+        dev.pins = [{ gpio: pin, function: chosen.length ? "adc" : "digital_in", label: "Sensor" }];
+        store.createBundle({
+          device_id: dev.id,
+          group_id: dev.group_id,
+          name: `${params.name} Sensor`,
+          type: "sensor",
+          pins: [pin],
+          options: validOptions("sensor", {}),
+        });
+      }
+    } else if (att === "button") {
+      const chosen = pickSafeBoardPins(params.board_id, params.variant, "digital_in", 1);
+      if (chosen.length === 1) {
+        dev.pins = [{ gpio: chosen[0], function: "button", label: "Taster" }];
+        store.createBundle({
+          device_id: dev.id,
+          group_id: dev.group_id,
+          name: `${params.name} Taster`,
+          type: "button",
+          pins: chosen,
+          options: validOptions("button", {}),
+        });
+      }
+    }
+    store.save();
+  }
+
   let token: string | undefined;
   if (needsToken) {
     token = store.issueDeviceToken(dev.id);
   }
+  syncDeviceToVirtualHub(dev);
+  if (dev.pins.length > 0) pushConfigToDevice(dev);
   hub.refresh();
   return { device: dev, token };
 }
@@ -1185,6 +1387,29 @@ app.get("/api/discovery/microcontrollers", async (req: Request, res: Response) =
   if (!requireAdmin(req, res)) return;
   const serialRes = scanRealSerialPorts();
   const items = [...serialRes.items];
+
+  const pairedAddrs = new Set(
+    Array.from(store.devices.values())
+      .map((d) => (d.address || "").toLowerCase())
+      .filter(Boolean),
+  );
+
+  for (const m of virtualHub.listMcu()) {
+    if (!m.online || pairedAddrs.has(m.address.toLowerCase())) continue;
+    items.push({
+      id: m.id,
+      name: m.name,
+      board_id: m.board_id,
+      chip: m.chip,
+      manufacturer: m.manufacturer,
+      architecture: m.architecture,
+      connection_type: m.connection_type,
+      address: m.address,
+      mac: m.mac,
+      source: "virtual_app",
+      supported_protocols: m.supported_protocols,
+    });
+  }
 
   if (IS_TEST_INSTANCE) {
     for (const m of testBridge.mcuDevices.values()) {
@@ -1208,7 +1433,7 @@ app.get("/api/discovery/microcontrollers", async (req: Request, res: Response) =
     available: items.length > 0,
     reason:
       items.length === 0
-        ? serialRes.reason || "Keine lokal angeschlossenen Mikrocontroller gefunden. Manuelle Einrichtung oder Netzwerksuche nutzen."
+        ? serialRes.reason || "Keine lokal angeschlossenen Mikrocontroller gefunden. Manuelle Einrichtung oder die Geräte-App (/device-app/) nutzen."
         : undefined,
     items,
   });
@@ -1220,6 +1445,22 @@ app.post("/api/discovery/microcontrollers/probe", async (req: Request, res: Resp
   const host = String(req.body?.host || "").trim();
   const port = Number(req.body?.port || (connType === "mqtt" ? 1883 : connType === "http" ? 80 : 81));
   const serialPort = String(req.body?.serial_port || req.body?.address || "").trim();
+
+  const vMatch = virtualHub.listMcu().find(
+    (m) =>
+      m.address === serialPort ||
+      m.address === host ||
+      m.address === `${host}:${port}` ||
+      m.mac === host,
+  );
+  if (vMatch) {
+    res.json({
+      reachable: vMatch.online,
+      detected: vMatch,
+      error: vMatch.online ? undefined : "Virtueller Mikrocontroller ist aktuell offline.",
+    });
+    return;
+  }
 
   if (connType === "usb" || connType === "serial") {
     const exists = Boolean(serialPort) && fs.existsSync(serialPort);
@@ -1286,9 +1527,15 @@ app.post("/api/devices/microcontroller", (req: Request, res: Response) => {
     return;
   }
 
-  // Check if a test bridge MCU is backing this address in test mode
+  const virtualMcu = virtualHub.listMcu().find(
+    (m) => m.address === address || m.id === req.body?.discovery_id || (req.body?.mac && m.mac.toLowerCase() === String(req.body.mac).toLowerCase()),
+  );
+
+  // Check if a virtual/test bridge MCU or real serial port is backing this address
   let online = false;
-  if (IS_TEST_INSTANCE) {
+  if (virtualMcu) {
+    online = virtualMcu.online;
+  } else if (IS_TEST_INSTANCE) {
     const bridgeMcu = Array.from(testBridge.mcuDevices.values()).find(
       (m) => m.address === address || m.id === req.body?.discovery_id,
     );
@@ -1307,12 +1554,13 @@ app.post("/api/devices/microcontroller", (req: Request, res: Response) => {
     secondary_group_id: grpCheck.secondaryGroupId,
     connection_type: connectionType,
     address,
-    mac: req.body?.mac ? String(req.body.mac).trim() : undefined,
+    mac: req.body?.mac ? String(req.body.mac).trim() : virtualMcu?.mac,
     connection: req.body?.connection || {},
     capabilities: Array.isArray(req.body?.capabilities) ? req.body.capabilities : undefined,
     online,
     sensors: Array.isArray(req.body?.sensors) ? req.body.sensors : [],
     outputs: Array.isArray(req.body?.outputs) ? req.body.outputs : [],
+    virtual_attachment: virtualMcu?.attachment_kind,
   });
 
   res.status(201).json({
@@ -1374,7 +1622,8 @@ app.get("/api/devices/:did", (req: Request, res: Response) => {
 app.delete("/api/devices/:did", (req: Request, res: Response) => {
   if (!requireAdmin(req, res)) return;
   const did = Number(req.params.did);
-  if (!store.devices.has(did)) {
+  const existingDev = store.devices.get(did);
+  if (!existingDev) {
     res.status(404).json({ detail: "Gerät nicht gefunden." });
     return;
   }
@@ -1391,6 +1640,7 @@ app.delete("/api/devices/:did", (req: Request, res: Response) => {
   for (const [bid, b] of store.bundles.entries()) {
     if (b.device_id === did) store.bundles.delete(bid);
   }
+  syncDeviceToVirtualHub(existingDev, true);
   store.pruneLayouts();
   hub.refresh();
   res.status(204).end();
@@ -1552,6 +1802,7 @@ app.patch("/api/admin/devices/:did", (req: Request, res: Response) => {
 
   store.pruneLayouts();
   store.save();
+  syncDeviceToVirtualHub(dev);
   if (dev.kind === "microcontroller") pushConfigToDevice(dev);
   hub.refresh();
   res.json({ ok: true, device: deviceFullView(dev) });
@@ -1567,6 +1818,32 @@ app.post("/api/admin/devices/:did/connect", async (req: Request, res: Response) 
   }
 
   if (dev.kind === "ble") {
+    const vBle = virtualHub.getBle(dev.address || dev.ble_address || "");
+    if (vBle) {
+      if (!vBle.online || vBle.fault_mode === "disconnect" || vBle.fault_mode === "timeout") {
+        dev.online = false;
+        dev.status = "error";
+        dev.error_message =
+          vBle.fault_mode === "timeout" ? "BLE-Verbindungs-Timeout." : "Virtuelles BLE-Gerät ist offline.";
+        store.save();
+        hub.refresh();
+        res.status(502).json({ detail: dev.error_message });
+        return;
+      }
+      dev.online = true;
+      dev.status = "online";
+      dev.error_message = undefined;
+      dev.offline_since = undefined;
+      dev.last_seen = new Date().toISOString();
+      if (vBle.services?.length && dev.ble) dev.ble.services = vBle.services;
+      store.save();
+      syncDeviceToVirtualHub(dev);
+      bus.publish("device.online", { id: dev.id });
+      hub.refresh();
+      res.json({ ok: true, device: deviceFullView(dev) });
+      return;
+    }
+
     if (IS_TEST_INSTANCE) {
       const periph =
         testBridge.blePeripherals.get(dev.address.toUpperCase()) || testBridge.blePeripherals.get(dev.address);
@@ -1618,6 +1895,32 @@ app.post("/api/admin/devices/:did/connect", async (req: Request, res: Response) 
     dev.offline_since = undefined;
     dev.last_seen = new Date().toISOString();
     store.save();
+    hub.refresh();
+    res.json({ ok: true, device: deviceFullView(dev) });
+    return;
+  }
+
+  // Virtual companion MCU check (works across USB, Serial, WiFi, WS, MQTT, HTTP)
+  const vMcu = virtualHub.findMcuByDevice(dev.id, dev.address || dev.mac);
+  if (vMcu) {
+    if (!vMcu.online) {
+      dev.online = false;
+      dev.status = "offline";
+      dev.error_message = "Virtueller Mikrocontroller ist offline.";
+      store.save();
+      hub.refresh();
+      res.status(502).json({ detail: dev.error_message });
+      return;
+    }
+    dev.online = true;
+    dev.status = "online";
+    dev.error_message = undefined;
+    dev.offline_since = undefined;
+    dev.last_seen = new Date().toISOString();
+    store.save();
+    syncDeviceToVirtualHub(dev);
+    pushConfigToDevice(dev);
+    bus.publish("device.online", { id: dev.id });
     hub.refresh();
     res.json({ ok: true, device: deviceFullView(dev) });
     return;
@@ -1785,7 +2088,8 @@ app.post("/api/admin/devices/:did/revoke", (req: Request, res: Response) => {
 app.delete("/api/admin/devices/:did", (req: Request, res: Response) => {
   if (!requireAdmin(req, res)) return;
   const did = Number(req.params.did);
-  if (!store.devices.has(did)) {
+  const existingDev = store.devices.get(did);
+  if (!existingDev) {
     res.status(404).json({ detail: "Gerät nicht gefunden." });
     return;
   }
@@ -1802,6 +2106,7 @@ app.delete("/api/admin/devices/:did", (req: Request, res: Response) => {
   for (const [bid, b] of store.bundles.entries()) {
     if (b.device_id === did) store.bundles.delete(bid);
   }
+  syncDeviceToVirtualHub(existingDev, true);
   store.pruneLayouts();
   hub.refresh();
   res.json({ ok: true });
@@ -1975,11 +2280,12 @@ app.put("/api/ble/config", (req: Request, res: Response) => {
 app.get("/api/ble/status", (req: Request, res: Response) => {
   if (!requireAdmin(req, res)) return;
   const hw = scanRealBluetooth(store.bleConfig.adapter);
-  store.bleStatus = hw.available || IS_TEST_INSTANCE ? "idle" : "no_bluetooth";
+  const hasVirtualBle = virtualHub.listBle().some((d) => d.online);
+  store.bleStatus = hw.available || IS_TEST_INSTANCE || hasVirtualBle ? "idle" : "no_bluetooth";
   res.json({
     status: store.bleStatus,
-    adapter_available: hw.available,
-    reason: hw.reason || null,
+    adapter_available: hw.available || hasVirtualBle,
+    reason: hw.available || hasVirtualBle ? null : hw.reason || null,
     plugins: Object.values(BLE_PLUGINS).map((p) => ({
       id: p.id,
       label: p.label,
@@ -1994,7 +2300,7 @@ app.get("/api/ble/status", (req: Request, res: Response) => {
 
 function runBleDiscoveryScan() {
   const hw = scanRealBluetooth(store.bleConfig.adapter);
-  const adverts = [...hw.items];
+  const adverts = [...hw.items, ...virtualHub.getBleAdverts()];
 
   if (IS_TEST_INSTANCE) {
     for (const p of testBridge.blePeripherals.values()) {
@@ -2012,26 +2318,28 @@ function runBleDiscoveryScan() {
 
   for (const adv of adverts) {
     if (alreadyAdded.has(adv.address.toLowerCase()) || store.bleIgnored.has(adv.address)) continue;
-    const plugin = matchPlugin(adv);
+    const vBle = virtualHub.getBle(adv.address);
     const bridgeItem = IS_TEST_INSTANCE ? testBridge.blePeripherals.get(adv.address.toUpperCase()) || testBridge.blePeripherals.get(adv.address) : undefined;
+    const plugin = vBle ? (BLE_PLUGINS[vBle.plugin_id] || matchPlugin(adv)) : matchPlugin(adv);
     store.bleDiscovered.set(adv.address, {
       address: adv.address,
       name: adv.name || adv.address,
       rssi: adv.rssi,
       plugin: plugin.id,
       plugin_label: plugin.label,
-      device_type: bridgeItem?.device_type || plugin.device_type,
-      manufacturer: bridgeItem?.manufacturer || plugin.manufacturer,
+      device_type: vBle?.device_type || bridgeItem?.device_type || plugin.device_type,
+      manufacturer: vBle?.manufacturer || bridgeItem?.manufacturer || plugin.manufacturer,
       service_uuids: adv.service_uuids || [],
-      services: bridgeItem?.services?.length ? bridgeItem.services : plugin.default_services,
+      services: vBle?.services?.length ? vBle.services : bridgeItem?.services?.length ? bridgeItem.services : plugin.default_services,
     });
   }
 
-  store.bleStatus = hw.available || IS_TEST_INSTANCE ? "idle" : "no_bluetooth";
+  const hasVirtualBle = virtualHub.listBle().some((d) => d.online);
+  store.bleStatus = hw.available || IS_TEST_INSTANCE || hasVirtualBle ? "idle" : "no_bluetooth";
   return {
-    available: hw.available || (IS_TEST_INSTANCE && testBridge.blePeripherals.size > 0),
+    available: hw.available || hasVirtualBle || (IS_TEST_INSTANCE && testBridge.blePeripherals.size > 0),
     status: store.bleStatus,
-    reason: !hw.available && !IS_TEST_INSTANCE ? hw.reason : undefined,
+    reason: !hw.available && !IS_TEST_INSTANCE && !hasVirtualBle ? hw.reason : undefined,
     discovered: Array.from(store.bleDiscovered.values()),
   };
 }
@@ -2062,32 +2370,41 @@ app.post("/api/ble/probe", (req: Request, res: Response) => {
   const address = String(req.body?.address || "").trim();
   const pluginId = String(req.body?.plugin_id || "");
   const disc = store.bleDiscovered.get(address);
+  const vBle = virtualHub.getBle(address);
   const bridgeItem = IS_TEST_INSTANCE
     ? testBridge.blePeripherals.get(address.toUpperCase()) || testBridge.blePeripherals.get(address)
     : undefined;
   const plugin =
     (pluginId && BLE_PLUGINS[pluginId]) ||
+    (vBle && BLE_PLUGINS[vBle.plugin_id]) ||
     (disc && BLE_PLUGINS[disc.plugin]) ||
     matchPlugin({ address, name: disc?.name || req.body?.name || null, rssi: disc?.rssi ?? -65, service_uuids: disc?.service_uuids });
 
-  if (bridgeItem?.fault_mode === "disconnect" || bridgeItem?.fault_mode === "timeout") {
+  if (
+    (vBle && (!vBle.online || vBle.fault_mode === "disconnect" || vBle.fault_mode === "timeout")) ||
+    bridgeItem?.fault_mode === "disconnect" ||
+    bridgeItem?.fault_mode === "timeout"
+  ) {
     res.status(502).json({ detail: "BLE-Verbindung beim Abfragen der GATT-Dienste fehlgeschlagen." });
     return;
   }
 
   const services: BleServiceConfig[] =
-    bridgeItem?.services?.length
-      ? bridgeItem.services
-      : disc?.services?.length
-        ? disc.services
-        : plugin.default_services;
+    vBle?.services?.length
+      ? vBle.services
+      : bridgeItem?.services?.length
+        ? bridgeItem.services
+        : disc?.services?.length
+          ? disc.services
+          : plugin.default_services;
 
   res.json({
     address,
     plugin_id: plugin.id,
     plugin_label: plugin.label,
-    device_type: bridgeItem?.device_type || disc?.device_type || plugin.device_type,
-    manufacturer: bridgeItem?.manufacturer || disc?.manufacturer || plugin.manufacturer,
+    device_type: vBle?.device_type || bridgeItem?.device_type || disc?.device_type || plugin.device_type,
+    bundle_type: plugin.bundle,
+    manufacturer: vBle?.manufacturer || bridgeItem?.manufacturer || disc?.manufacturer || plugin.manufacturer,
     capabilities: plugin.capabilities(),
     services,
   });
@@ -2115,13 +2432,19 @@ function createBleDeviceRecord(input: {
   const deviceType = input.device_type || plugin.device_type;
   const bundleType: BundleType =
     input.bundle_type ||
-    (deviceType === "ble_light"
-      ? "rgb"
-      : deviceType === "ble_temp_humidity" || deviceType === "ble_thermometer" || deviceType === "ble_sensor"
-        ? "sensor"
-        : deviceType === "ble_motion" || deviceType === "ble_contact" || deviceType === "ble_button"
-          ? "button"
-          : plugin.bundle);
+    (deviceType === "ble_rgbw_light"
+      ? "rgbw"
+      : deviceType === "ble_light"
+        ? "rgb"
+        : deviceType === "ble_dimmer" || deviceType === "ble_cover"
+          ? "dimmer"
+          : deviceType === "ble_temp_humidity" || deviceType === "ble_thermometer" || deviceType === "ble_sensor"
+            ? "sensor"
+            : deviceType === "ble_motion" || deviceType === "ble_contact" || deviceType === "ble_button"
+              ? "button"
+              : deviceType === "ble_lock" || deviceType === "ble_relay" || deviceType === "ble_switch"
+                ? "switch"
+                : plugin.bundle);
 
   const dev = store.createDevice({
     name: input.name,
@@ -2163,12 +2486,13 @@ function createBleDeviceRecord(input: {
     name: input.name,
     type: bundleType,
     pins: bundleType === "rgb" ? [1, 2, 3] : bundleType === "rgbw" ? [1, 2, 3, 4] : [1],
-    options: bundleType === "rgb" || bundleType === "rgbw" ? { order: "RGB" } : {},
+    options: bundleType === "rgb" ? { order: "RGB" } : bundleType === "rgbw" ? { order: "RGBW" } : {},
     assumed: !(input.notifications_enabled ?? true),
   });
   if (dev.online && CONTROL.has(bundle.type)) {
     applyBundleToDevice(bundle);
   }
+  syncDeviceToVirtualHub(dev);
   store.bleDiscovered.delete(input.address);
   hub.refresh();
   return { dev, bundle };
@@ -2190,12 +2514,14 @@ app.post("/api/devices/ble", (req: Request, res: Response) => {
 
   const pluginId = String(req.body?.plugin_id || "generic_gatt");
   const disc = store.bleDiscovered.get(address);
+  const vBle = virtualHub.getBle(address);
   const bridgeItem = IS_TEST_INSTANCE
     ? testBridge.blePeripherals.get(address.toUpperCase()) || testBridge.blePeripherals.get(address)
     : undefined;
   const hw = scanRealBluetooth(store.bleConfig.adapter);
   const hwOnline = hw.items.some((x) => x.address.toLowerCase() === address.toLowerCase());
   const bridgeOnline = Boolean(bridgeItem && bridgeItem.fault_mode !== "disconnect");
+  const virtualOnline = Boolean(vBle && vBle.online && vBle.fault_mode !== "disconnect");
 
   const { dev, bundle } = createBleDeviceRecord({
     name,
@@ -2203,16 +2529,16 @@ app.post("/api/devices/ble", (req: Request, res: Response) => {
     plugin_id: pluginId,
     group_id: grpCheck.groupId,
     secondary_group_id: grpCheck.secondaryGroupId,
-    device_type: req.body?.device_type,
-    manufacturer: req.body?.manufacturer || disc?.manufacturer,
+    device_type: req.body?.device_type || vBle?.device_type,
+    manufacturer: req.body?.manufacturer || vBle?.manufacturer || disc?.manufacturer,
     model: req.body?.model,
-    rssi: disc?.rssi ?? bridgeItem?.rssi,
-    services: Array.isArray(req.body?.services) ? req.body.services : disc?.services,
+    rssi: disc?.rssi ?? vBle?.rssi ?? bridgeItem?.rssi,
+    services: Array.isArray(req.body?.services) ? req.body.services : vBle?.services || disc?.services,
     data_format: req.body?.data_format,
     notifications_enabled: req.body?.notifications_enabled,
-    bundle_type: req.body?.bundle_type,
+    bundle_type: req.body?.bundle_type || vBle?.bundle_type,
     capabilities: Array.isArray(req.body?.capabilities) ? req.body.capabilities : undefined,
-    online: hwOnline || bridgeOnline,
+    online: hwOnline || bridgeOnline || virtualOnline,
   });
 
   res.status(201).json({ device: deviceFullView(dev), bundle_id: bundle.id });
@@ -2231,6 +2557,7 @@ app.post("/api/ble/discovered/:address/add", (req: Request, res: Response) => {
     res.status(400).json({ detail: grpCheck.detail });
     return;
   }
+  const vBle = virtualHub.getBle(address);
   const name = String(req.body?.name ?? found.name).trim().slice(0, 60) || found.name;
   const { dev, bundle } = createBleDeviceRecord({
     name,
@@ -2242,7 +2569,8 @@ app.post("/api/ble/discovered/:address/add", (req: Request, res: Response) => {
     manufacturer: found.manufacturer,
     rssi: found.rssi,
     services: found.services,
-    online: true,
+    bundle_type: vBle?.bundle_type,
+    online: vBle ? vBle.online && vBle.fault_mode !== "disconnect" : true,
   });
   res.json({ id: dev.id, bundle_id: bundle.id });
 });
@@ -2469,7 +2797,297 @@ if (IS_TEST_INSTANCE) {
   });
 }
 
-// --- Static Web UI ---
+// --- Separate Device Companion App (/device-app/ + /api/device-app/*) ---
+app.get("/api/device-app/catalog", (_req: Request, res: Response) => {
+  res.json({
+    boards: Object.values(boards).map((b) => ({
+      id: b.id,
+      name: b.name,
+      chip: b.chip,
+      manufacturer: b.manufacturer || "Generisch",
+      architecture: b.architecture || b.chip,
+      supported_protocols: b.supported_protocols || [],
+      connection_types: connectionTypesForBoard(b),
+      pin_count: b.pins.filter((p) => p.gpio !== null).length,
+      verified: b.verified,
+    })),
+    ble_plugins: Object.values(BLE_PLUGINS).map((p) => ({
+      id: p.id,
+      label: p.label,
+      manufacturer: p.manufacturer,
+      device_type: p.device_type,
+      bundle: p.bundle,
+      capabilities: p.capabilities(),
+    })),
+  });
+});
+
+app.get("/api/device-app/state", (_req: Request, res: Response) => {
+  res.json(virtualHub.snapshot());
+});
+
+app.post("/api/device-app/ble", (req: Request, res: Response) => {
+  try {
+    const dev = virtualHub.createBle({
+      plugin_id: req.body?.plugin_id ? String(req.body.plugin_id) : undefined,
+      name: req.body?.name ? String(req.body.name) : undefined,
+      address: req.body?.address ? String(req.body.address) : undefined,
+      rssi: req.body?.rssi !== undefined ? Number(req.body.rssi) : undefined,
+      online: req.body?.online !== undefined ? Boolean(req.body.online) : true,
+    });
+    res.status(201).json({ ok: true, device: dev });
+  } catch (err) {
+    res.status(400).json({ detail: err instanceof Error ? err.message : "Konnte BLE-Gerät nicht anlegen." });
+  }
+});
+
+app.patch("/api/device-app/ble/:id", (req: Request, res: Response) => {
+  const id = decodeURIComponent(String(req.params.id));
+  const cur = virtualHub.getBle(id);
+  if (!cur) {
+    res.status(404).json({ detail: "Virtuelles BLE-Gerät nicht gefunden." });
+    return;
+  }
+
+  if (typeof req.body?.online === "boolean") {
+    virtualHub.setBleOnline(cur.address, req.body.online);
+    for (const dev of store.devices.values()) {
+      if (dev.kind === "ble" && dev.address.toUpperCase() === cur.address.toUpperCase()) {
+        dev.online = cur.online;
+        dev.status = cur.online ? "online" : "offline";
+        dev.error_message = cur.online ? undefined : "Gerät in der Geräte-App ausgeschaltet.";
+        dev.offline_since = cur.online ? undefined : new Date().toISOString();
+        dev.last_seen = cur.online ? new Date().toISOString() : dev.last_seen;
+        store.save();
+        bus.publish(cur.online ? "device.online" : "device.offline", { id: dev.id });
+        for (const b of store.bundles.values()) {
+          if (b.device_id === dev.id) hub.publish(b.id);
+        }
+      }
+    }
+  }
+
+  if (req.body?.value !== undefined || req.body?.pressed !== undefined) {
+    const val = req.body.value !== undefined ? req.body.value : Boolean(req.body.pressed);
+    virtualHub.updateBleSensor(cur.address, val, typeof req.body?.pressed === "boolean" ? req.body.pressed : undefined);
+    for (const dev of store.devices.values()) {
+      if (dev.kind === "ble" && dev.address.toUpperCase() === cur.address.toUpperCase()) {
+        dev.online = true;
+        dev.status = "online";
+        dev.last_seen = new Date().toISOString();
+        for (const b of store.bundles.values()) {
+          if (b.device_id === dev.id) {
+            if (b.type === "sensor") b.state = { value: val };
+            else if (b.type === "button") b.state = { pressed: Boolean(req.body?.pressed ?? val) };
+            else if (b.type === "switch") b.state = { on: Boolean(val) };
+            hub.publish(b.id);
+          }
+        }
+        store.save();
+      }
+    }
+  }
+
+  res.json({ ok: true, device: virtualHub.getBle(cur.address) });
+});
+
+app.delete("/api/device-app/ble/:id", (req: Request, res: Response) => {
+  const id = decodeURIComponent(String(req.params.id));
+  const removed = virtualHub.removeBle(id);
+  if (!removed) {
+    res.status(404).json({ detail: "Virtuelles BLE-Gerät nicht gefunden." });
+    return;
+  }
+  for (const dev of store.devices.values()) {
+    if (dev.kind === "ble" && dev.address.toUpperCase() === removed.address.toUpperCase()) {
+      dev.online = false;
+      dev.status = "offline";
+      dev.offline_since = dev.offline_since || new Date().toISOString();
+      store.save();
+      bus.publish("device.offline", { id: dev.id });
+      for (const b of store.bundles.values()) {
+        if (b.device_id === dev.id) hub.publish(b.id);
+      }
+    }
+  }
+  res.json({ ok: true });
+});
+
+app.post("/api/device-app/mcu", (req: Request, res: Response) => {
+  const boardId = String(req.body?.board_id || "esp32-devkit-30");
+  const board = boards[boardId];
+  if (!board) {
+    res.status(400).json({ detail: `Board '${boardId}' ist unbekannt.` });
+    return;
+  }
+  try {
+    const dev = virtualHub.createMcu(board, {
+      name: req.body?.name ? String(req.body.name) : undefined,
+      board_id: boardId,
+      connection_type: req.body?.connection_type ? (String(req.body.connection_type) as ConnectionType) : undefined,
+      address: req.body?.address ? String(req.body.address) : undefined,
+      attachment_kind: req.body?.attachment_kind || "led_strip_rgb",
+      online: req.body?.online !== undefined ? Boolean(req.body.online) : true,
+    });
+    res.status(201).json({ ok: true, device: dev });
+  } catch (err) {
+    res.status(422).json({ detail: err instanceof Error ? err.message : "Konnte Mikrocontroller nicht anlegen." });
+  }
+});
+
+app.patch("/api/device-app/mcu/:id", (req: Request, res: Response) => {
+  const id = decodeURIComponent(String(req.params.id));
+  const cur = virtualHub.getMcu(id);
+  if (!cur) {
+    res.status(404).json({ detail: "Virtueller Mikrocontroller nicht gefunden." });
+    return;
+  }
+
+  if (typeof req.body?.online === "boolean") {
+    virtualHub.setMcuOnline(cur.id, req.body.online);
+    for (const dev of store.devices.values()) {
+      if (dev.kind === "microcontroller" && (dev.id === cur.smarthome_device_id || dev.address === cur.address)) {
+        dev.online = cur.online;
+        dev.status = cur.online ? "online" : "offline";
+        dev.error_message = cur.online ? undefined : "Mikrocontroller in der Geräte-App ausgeschaltet.";
+        dev.offline_since = cur.online ? undefined : new Date().toISOString();
+        dev.last_seen = cur.online ? new Date().toISOString() : dev.last_seen;
+        store.save();
+        bus.publish(cur.online ? "device.online" : "device.offline", { id: dev.id });
+        for (const b of store.bundles.values()) {
+          if (b.device_id === dev.id) hub.publish(b.id);
+        }
+      }
+    }
+  }
+
+  if (req.body?.event_value !== undefined) {
+    const val = req.body.event_value;
+    cur.sensor_value = val;
+    if (cur.attachment_kind === "button") cur.pressed = Boolean(val);
+    if (cur.smarthome_device_id) {
+      for (const b of store.bundles.values()) {
+        if (b.device_id === cur.smarthome_device_id && (b.type === "sensor" || b.type === "button")) {
+          b.state = b.type === "sensor" ? { value: val } : { pressed: Boolean(val) };
+          store.save();
+          hub.publish(b.id);
+        }
+      }
+      syncDeviceToVirtualHub(store.devices.get(cur.smarthome_device_id)!);
+    }
+  }
+
+  res.json({ ok: true, device: virtualHub.getMcu(cur.id) });
+});
+
+app.delete("/api/device-app/mcu/:id", (req: Request, res: Response) => {
+  const id = decodeURIComponent(String(req.params.id));
+  const removed = virtualHub.removeMcu(id);
+  if (!removed) {
+    res.status(404).json({ detail: "Virtueller Mikrocontroller nicht gefunden." });
+    return;
+  }
+  for (const dev of store.devices.values()) {
+    if (dev.kind === "microcontroller" && (dev.id === removed.smarthome_device_id || dev.address === removed.address)) {
+      dev.online = false;
+      dev.status = "offline";
+      dev.offline_since = dev.offline_since || new Date().toISOString();
+      store.save();
+      bus.publish("device.offline", { id: dev.id });
+      for (const b of store.bundles.values()) {
+        if (b.device_id === dev.id) hub.publish(b.id);
+      }
+    }
+  }
+  res.json({ ok: true });
+});
+
+// --- Linux Server curl Installer & App Bundle ---
+const INSTALL_BUNDLE_ENTRIES = [
+  "boards",
+  "device-app",
+  "public",
+  "server",
+  "package.json",
+  "tsconfig.json",
+  ".env.example",
+  "metadata.json",
+  "install.sh",
+];
+
+app.get("/install.sh", (req: Request, res: Response) => {
+  const scriptPath = path.resolve(process.cwd(), "install.sh");
+  if (!fs.existsSync(scriptPath)) {
+    res.status(404).type("text/plain").send("install.sh nicht gefunden.\n");
+    return;
+  }
+  const xfHost = req.headers["x-forwarded-host"];
+  const rawHost = typeof xfHost === "string" ? xfHost.split(",")[0].trim() : String(req.headers.host || "").trim();
+  const safeHost = /^[A-Za-z0-9.\-:\[\]]+$/.test(rawHost) ? rawHost : "";
+  const proto = isHttpsRequest(req) ? "https" : "http";
+  const bundleUrl = safeHost ? `${proto}://${safeHost}/api/install/bundle.tar.gz` : "";
+
+  const script = fs
+    .readFileSync(scriptPath, "utf8")
+    .replace("__SMARTHOME_DEFAULT_BUNDLE_URL__", bundleUrl);
+
+  res.setHeader("Content-Type", "text/x-shellscript; charset=utf-8");
+  res.setHeader("Cache-Control", "no-store");
+  res.send(script);
+});
+
+app.get("/api/install/bundle.tar.gz", (_req: Request, res: Response) => {
+  const cwd = process.cwd();
+  const entries = INSTALL_BUNDLE_ENTRIES.filter((entry) => fs.existsSync(path.join(cwd, entry)));
+  if (entries.length === 0) {
+    res.status(404).json({ detail: "Keine Installationsdateien gefunden." });
+    return;
+  }
+
+  const tarProc = spawn("tar", ["-czf", "-", "-C", cwd, ...entries], {
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const chunks: Buffer[] = [];
+  let errMsg = "";
+  tarProc.stdout.on("data", (d: Buffer) => chunks.push(d));
+  tarProc.stderr.on("data", (d: Buffer) => {
+    errMsg += d.toString();
+  });
+  tarProc.on("error", (err) => {
+    if (!res.headersSent) {
+      res.status(500).json({ detail: `Paketierung fehlgeschlagen: ${err.message}` });
+    }
+  });
+  tarProc.on("close", (code) => {
+    if (res.headersSent) return;
+    if (code !== 0) {
+      res.status(500).json({ detail: errMsg.trim() || "tar-Fehler beim Erstellen des Installationspakets." });
+      return;
+    }
+    const archive = Buffer.concat(chunks);
+    res.setHeader("Content-Type", "application/gzip");
+    res.setHeader("Content-Disposition", 'attachment; filename="smarthome-bundle.tar.gz"');
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("Content-Length", String(archive.length));
+    res.send(archive);
+  });
+});
+
+// --- Static Web UIs ---
+const deviceAppDir = path.resolve(process.cwd(), "device-app", "public");
+app.use(
+  "/device-app",
+  (req: Request, res: Response, next) => {
+    const pathname = req.originalUrl.split("?")[0];
+    if (pathname === "/device-app") {
+      res.redirect(301, "/device-app/");
+      return;
+    }
+    next();
+  },
+  express.static(deviceAppDir),
+);
+
 const publicDir = path.resolve(process.cwd(), "public");
 app.get(["/boards", "/boards/"], (_req: Request, res: Response) => {
   res.sendFile(path.join(publicDir, "index.html"));
@@ -2480,6 +3098,24 @@ app.use("/", express.static(publicDir));
 const server = http.createServer(app);
 const wssUi = new WebSocketServer({ noServer: true });
 const wssDev = new WebSocketServer({ noServer: true });
+const wssDeviceApp = new WebSocketServer({ noServer: true });
+
+wssDeviceApp.on("connection", (ws: WebSocket) => {
+  const sendSnapshot = (event?: unknown) => {
+    if (ws.readyState !== WebSocket.OPEN) return;
+    try {
+      ws.send(JSON.stringify({ type: "snapshot", ...virtualHub.snapshot(), event }));
+    } catch {
+      // ignore
+    }
+  };
+  sendSnapshot();
+  const onChange = (ev: unknown) => sendSnapshot(ev);
+  virtualHub.on("change", onChange);
+  ws.on("close", () => {
+    virtualHub.off("change", onChange);
+  });
+});
 
 wssUi.on("connection", (ws: WebSocket, uid: number) => {
   const client = hub.add(ws, uid);
@@ -2653,9 +3289,34 @@ server.on("upgrade", (req, socket, head) => {
     return;
   }
 
+  if (url.pathname === "/ws/device-app") {
+    if (!isAllowedOrigin(req)) {
+      socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+    wssDeviceApp.handleUpgrade(req, socket, head, (ws) => {
+      wssDeviceApp.emit("connection", ws);
+    });
+    return;
+  }
+
   socket.destroy();
 });
 
-server.listen(PORT, HOST, () => {
-  console.log(`Smarthome (${INSTANCE_MODE}) running on http://${HOST}:${PORT}`);
+let bindHost = HOST;
+server.on("error", (err: NodeJS.ErrnoException) => {
+  if (bindHost !== "0.0.0.0" && (err.code === "ENOTFOUND" || err.code === "EAI_AGAIN" || err.code === "EADDRNOTAVAIL")) {
+    console.warn(`WARNUNG: Konnte nicht auf ${bindHost}:${PORT} binden (${err.code}), nutze 0.0.0.0:${PORT}.`);
+    bindHost = "0.0.0.0";
+    server.listen(PORT, bindHost, () => {
+      console.log(`Smarthome (${INSTANCE_MODE}) running on http://${bindHost}:${PORT}`);
+    });
+    return;
+  }
+  throw err;
+});
+
+server.listen(PORT, bindHost, () => {
+  console.log(`Smarthome (${INSTANCE_MODE}) running on http://${bindHost}:${PORT}`);
 });

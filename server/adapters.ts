@@ -3,6 +3,7 @@ import fs from "node:fs";
 import net from "node:net";
 import { BleAdvert } from "./ble.js";
 import { BleDataFormat, BleServiceConfig, ConnectionType, DeviceType } from "./devices.js";
+import { virtualHub } from "./virtual-hub.js";
 
 export interface HardwareScanResult<T> {
   available: boolean;
@@ -20,7 +21,7 @@ export interface DiscoveredMcu {
   connection_type: ConnectionType;
   address: string;
   mac?: string;
-  source: "usb" | "serial" | "wifi" | "mqtt" | "test_bridge";
+  source: "usb" | "serial" | "wifi" | "mqtt" | "test_bridge" | "virtual_app";
   supported_protocols: string[];
 }
 
@@ -154,6 +155,9 @@ export function readBleCharacteristic(
   serviceUuid: string,
   charUuid: string,
 ): { ok: boolean; hex?: string; error?: string } {
+  if (virtualHub.getBle(address)) {
+    return virtualHub.readBleCharacteristic(address, serviceUuid, charUuid);
+  }
   if (!isTestInstance) {
     return { ok: false, error: "Direktes GATT-Lesen erfordert einen aktiven lokalen BLE-Adapter (BlueZ/Web Bluetooth)." };
   }
@@ -175,6 +179,9 @@ export function writeBleCharacteristic(
   hex: string,
   _format: BleDataFormat = "hex",
 ): { ok: boolean; error?: string } {
+  if (virtualHub.getBle(address)) {
+    return virtualHub.writeBleCharacteristic(address, serviceUuid, charUuid, hex);
+  }
   if (!isTestInstance) {
     return { ok: false, error: "Direktes GATT-Schreiben erfordert einen aktiven lokalen BLE-Adapter (BlueZ/Web Bluetooth)." };
   }
