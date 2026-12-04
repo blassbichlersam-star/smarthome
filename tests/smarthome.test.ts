@@ -13,7 +13,7 @@ import {
   pickMatchingBluezCharacteristic,
 } from "../server/adapters.js";
 import { loadBoards, validatePins } from "../server/boards.js";
-import { decodeBleValue, encodeBleValue, matchPlugin } from "../server/ble.js";
+import { decodeBleValue, encodeBleValue, GoveeH617APlugin, matchPlugin } from "../server/ble.js";
 import { clean, toPins, validOptions } from "../server/bundles.js";
 import { InMemoryStore, resolveStartupAdminPassword, verifyPassword } from "../server/store.js";
 import { TestBridgeClient } from "../test-suite/bridge-client.js";
@@ -717,6 +717,7 @@ test("duplicate prevention, Govee persistent control with drop_after_write, ack/
     const writeLog = (await (await fetch(`${srv.baseUrl}/api/test-bridge/ble/writes`, { headers: { "X-Test-Api-Key": testKey } })).json()) as Array<{ hex: string }>;
     assert.ok(writeLog.some((w) => w.hex.startsWith("33 01 01")), "Power-ON Govee packet must be recorded");
     assert.ok(writeLog.some((w) => w.hex.startsWith("33 01 00")), "Power-OFF Govee packet must be recorded");
+    assert.ok(writeLog.some((w) => w.hex.startsWith("33 05 15 01 22 44 ff 00 00 00 00 00 ff 7f")), "Govee H617 RGBIC color packet must be recorded");
 
     // 3) Health Check Status Transitions (online -> unstable -> offline -> recovered online)
     bleSim.update(govee.address, { fault_mode: "timeout" });
@@ -1105,4 +1106,40 @@ test("LED strip commands work reliably via both /ws/ui WebSocket and HTTP fallba
   }
 });
 
+test("Govee H617/H617A plugin generates RGBIC color frames, 0-100 brightness frames, and single-packet deltas", () => {
+  // Color-only change while ON produces 1 single 20-byte RGBIC packet with 0xFF 0x7F trailer and valid XOR checksum
+  const colorOnly = GoveeH617APlugin.encode(
+    { on: true, brightness: 80, color: "#12abef" },
+    "hex",
+    { color: true },
+  );
+  assert.equal(colorOnly.packetsHex.length, 1);
+  const bytes = colorOnly.packetsHex[0].split(" ").map((h) => Number.parseInt(h, 16));
+  assert.equal(bytes.length, 20);
+  assert.deepEqual(bytes.slice(0, 14), [0x33, 0x05, 0x15, 0x01, 0x12, 0xab, 0xef, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x7f]);
+  const xor = bytes.slice(0, 19).reduce((a, b) => a ^ b, 0);
+  assert.equal(bytes[19], xor);
+  assert.deepEqual(GoveeH617APlugin.decode?.(colorOnly.packetsHex[0]), { color: "#12abef" });
+
+  // Brightness-only change while ON produces 1 single 0x04 packet using 1..100 scale
+  const brOnly = GoveeH617APlugin.encode(
+    { on: true, brightness: 50, color: "#12abef" },
+    "hex",
+    { brightness: true },
+  );
+  assert.equal(brOnly.packetsHex.length, 1);
+  assert.ok(brOnly.packetsHex[0].startsWith("33 04 32 00"));
+  assert.deepEqual(GoveeH617APlugin.decode?.(brOnly.packetsHex[0]), { brightness: 50 });
+
+  // Turning ON produces 3 packets (PowerON + Brightness + Color)
+  const turnOn = GoveeH617APlugin.encode(
+    { on: true, brightness: 100, color: "#ff0044" },
+    "hex",
+    { on: true },
+  );
+  assert.equal(turnOn.packetsHex.length, 3);
+  assert.ok(turnOn.packetsHex[0].startsWith("33 01 01"));
+  assert.ok(turnOn.packetsHex[1].startsWith("33 04 64"));
+  assert.ok(turnOn.packetsHex[2].startsWith("33 05 15 01 ff 00 44"));
+});
 

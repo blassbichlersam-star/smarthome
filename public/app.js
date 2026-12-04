@@ -1412,7 +1412,7 @@ function push(id, value, immediate = false) {
     p.timer = setTimeout(() => {
       p.timer = 0;
       flush(id);
-    }, 120);
+    }, 60);
   }
 }
 

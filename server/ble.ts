@@ -10,6 +10,13 @@ export interface BleAdvert {
   services?: BleServiceConfig[];
 }
 
+export type BleChangedFields = {
+  on?: boolean;
+  brightness?: boolean;
+  color?: boolean;
+  white?: boolean;
+};
+
 export interface BlePlugin {
   id: string;
   label: string;
@@ -19,7 +26,11 @@ export interface BlePlugin {
   default_services: BleServiceConfig[];
   match(adv: BleAdvert): boolean;
   capabilities(): string[];
-  encode(state: { on?: boolean; brightness?: number; color?: string; white?: number }, format?: BleDataFormat): {
+  encode(
+    state: { on?: boolean; brightness?: number; color?: string; white?: number },
+    format?: BleDataFormat,
+    changedFields?: BleChangedFields,
+  ): {
     packetsHex: string[];
     note?: string;
   };
@@ -192,6 +203,8 @@ function buildGoveePacket(cmd: number, payload: number[]): string {
   return toHexBytes(pkt);
 }
 
+export const GOVEE_KEEPALIVE_HEX = "aa 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 ab";
+
 export const GoveeH617APlugin: BlePlugin = {
   id: "govee_h617a",
   label: "Govee H617A LED",
@@ -232,22 +245,35 @@ export const GoveeH617APlugin: BlePlugin = {
   capabilities(): string[] {
     return ["switch", "rgb", "brightness", "gatt_write", "gatt_notify"];
   },
-  encode(state) {
+  encode(state, _format, changedFields) {
     if (!state.on) {
       return {
         packetsHex: [buildGoveePacket(0x01, [0x00])],
-        note: "Govee H617A Power-OFF BLE-Paket",
+        note: "Govee H617/H617A Power-OFF BLE-Paket",
       };
     }
     const [r, g, b] = parseHexColor(state.color);
-    const brPct = Math.max(0, Math.min(100, Math.round(state.brightness ?? 100)));
-    const brByte = Math.max(1, Math.round((brPct / 100) * 255));
+    const brPct = Math.max(1, Math.min(100, Math.round(state.brightness ?? 100)));
     const powerOnPkt = buildGoveePacket(0x01, [0x01]);
-    const brightnessPkt = buildGoveePacket(0x04, [brByte]);
-    const colorPkt = buildGoveePacket(0x05, [0x02, r, g, b]);
+    const brightnessPkt = buildGoveePacket(0x04, [brPct]);
+    // H617 / H617A RGBIC strips require segmented solid-color format (0x15 0x01 R G B ... 0xFF 0x7F)
+    const colorPkt = buildGoveePacket(0x05, [0x15, 0x01, r, g, b, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x7f]);
+
+    if (changedFields && !changedFields.on) {
+      const packets: string[] = [];
+      if (changedFields.brightness) packets.push(brightnessPkt);
+      if (changedFields.color) packets.push(colorPkt);
+      if (packets.length > 0) {
+        return {
+          packetsHex: packets,
+          note: "Govee H617/H617A Delta-Paket",
+        };
+      }
+    }
+
     return {
       packetsHex: [powerOnPkt, brightnessPkt, colorPkt],
-      note: "Govee H617A Power-ON + Helligkeit + RGB BLE-Pakete",
+      note: "Govee H617/H617A Power-ON + Helligkeit + RGBIC-Farbe BLE-Pakete",
     };
   },
   decode(rawHex) {
@@ -258,11 +284,17 @@ export const GoveeH617APlugin: BlePlugin = {
       return { on: buf[2] === 0x01 };
     }
     if (buf[0] === 0x33 && buf[1] === 0x04) {
-      return { brightness: Math.round((buf[2] / 255) * 100) };
+      return { brightness: buf[2] <= 100 ? buf[2] : Math.round((buf[2] / 255) * 100) };
     }
-    if (buf[0] === 0x33 && buf[1] === 0x05 && buf[2] === 0x02 && buf.length >= 6) {
-      const hex = `#${buf[3].toString(16).padStart(2, "0")}${buf[4].toString(16).padStart(2, "0")}${buf[5].toString(16).padStart(2, "0")}`;
-      return { color: hex };
+    if (buf[0] === 0x33 && buf[1] === 0x05) {
+      if (buf[2] === 0x15 && buf[3] === 0x01 && buf.length >= 7) {
+        const hex = `#${buf[4].toString(16).padStart(2, "0")}${buf[5].toString(16).padStart(2, "0")}${buf[6].toString(16).padStart(2, "0")}`;
+        return { color: hex };
+      }
+      if (buf[2] === 0x02 && buf.length >= 6) {
+        const hex = `#${buf[3].toString(16).padStart(2, "0")}${buf[4].toString(16).padStart(2, "0")}${buf[5].toString(16).padStart(2, "0")}`;
+        return { color: hex };
+      }
     }
     return {};
   },
@@ -295,7 +327,7 @@ export const DuoCoStripPlugin: BlePlugin = {
   capabilities(): string[] {
     return ["switch", "rgb", "brightness", "gatt_write"];
   },
-  encode(state) {
+  encode(state, _format, changedFields) {
     if (!state.on) {
       return {
         packetsHex: [toHexBytes([0x7e, 0x04, 0x04, 0x00, 0x00, 0x00, 0xff, 0x00, 0xef])],
@@ -307,6 +339,12 @@ export const DuoCoStripPlugin: BlePlugin = {
     const scale = br / 100;
     const powerOn = [0x7e, 0x04, 0x04, 0x01, 0x00, 0x01, 0xff, 0x00, 0xef];
     const colorPkt = [0x7e, 0x00, 0x05, 0x03, Math.round(r * scale), Math.round(g * scale), Math.round(b * scale), 0x00, 0xef];
+    if (changedFields && !changedFields.on && (changedFields.color || changedFields.brightness)) {
+      return {
+        packetsHex: [toHexBytes(colorPkt)],
+        note: "duoCo RGB/Helligkeit Delta-Befehl",
+      };
+    }
     return {
       packetsHex: [toHexBytes(powerOn), toHexBytes(colorPkt)],
       note: "duoCo Power-ON + RGB-Befehl",

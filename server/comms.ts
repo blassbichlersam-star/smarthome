@@ -10,7 +10,7 @@ import {
   testBridge,
   writeBleCharacteristic,
 } from "./adapters.js";
-import { BLE_PLUGINS } from "./ble.js";
+import { BLE_PLUGINS, BleChangedFields, GOVEE_KEEPALIVE_HEX } from "./ble.js";
 import { clean, CONTROL, toPins } from "./bundles.js";
 import {
   CommandStage,
@@ -86,6 +86,11 @@ export class DeviceCommsManager {
   private processedClientKeys = new Map<string, { at: number; result: CommandExecutionResult }>();
   private lastPongAt = new Map<number, number>();
   private checkingDevices = new Set<number>();
+  private bleDeviceQueues = new Map<number, Promise<unknown>>();
+  private bleKeepAliveTimers = new Map<
+    number,
+    { timer: NodeJS.Timeout; expiresAt: number; svcUuid: string; charUuid: string }
+  >();
   private healthTimer: NodeJS.Timeout | null = null;
   public logs: CommsLogEntry[] = [];
 
@@ -95,6 +100,65 @@ export class DeviceCommsManager {
     private readonly isTestInstance: boolean,
     private readonly callbacks: CommsCallbacks,
   ) {}
+
+  private enqueueBleTask<T>(deviceId: number, fn: () => Promise<T>): Promise<T> {
+    const prev = this.bleDeviceQueues.get(deviceId) || Promise.resolve();
+    const run = prev.catch(() => undefined).then(fn);
+    const tracked = run.finally(() => {
+      if (this.bleDeviceQueues.get(deviceId) === tracked) {
+        this.bleDeviceQueues.delete(deviceId);
+      }
+    });
+    this.bleDeviceQueues.set(deviceId, tracked);
+    return run;
+  }
+
+  private stopGoveeKeepAlive(deviceId: number) {
+    const entry = this.bleKeepAliveTimers.get(deviceId);
+    if (entry) {
+      clearInterval(entry.timer);
+      this.bleKeepAliveTimers.delete(deviceId);
+    }
+  }
+
+  private touchGoveeKeepAlive(dev: Device, svcUuid: string, charUuid: string) {
+    if (this.isTestInstance) return;
+    const expiresAt = Date.now() + 90_000;
+    const existing = this.bleKeepAliveTimers.get(dev.id);
+    if (existing) {
+      existing.expiresAt = expiresAt;
+      existing.svcUuid = svcUuid;
+      existing.charUuid = charUuid;
+      return;
+    }
+    const timer = setInterval(() => {
+      const current = this.bleKeepAliveTimers.get(dev.id);
+      const liveDev = this.store.devices.get(dev.id);
+      if (!current || !liveDev || !liveDev.online || Date.now() > current.expiresAt) {
+        this.stopGoveeKeepAlive(dev.id);
+        return;
+      }
+      // Do not queue behind active user commands
+      if (this.bleDeviceQueues.has(dev.id)) return;
+      void this.enqueueBleTask(dev.id, async () => {
+        const res = await writeBleCharacteristic(
+          false,
+          liveDev.address || liveDev.ble_address || "",
+          current.svcUuid,
+          current.charUuid,
+          GOVEE_KEEPALIVE_HEX,
+          "hex",
+          this.store.bleConfig.adapter,
+          { skipConnect: true, preferWithoutResponse: true },
+        );
+        if (!res.ok && res.code === "DISCONNECTED") {
+          this.stopGoveeKeepAlive(dev.id);
+        }
+      });
+    }, 3500);
+    timer.unref?.();
+    this.bleKeepAliveTimers.set(dev.id, { timer, expiresAt, svcUuid, charUuid });
+  }
 
   private logEvent(entry: Omit<CommsLogEntry, "at">) {
     this.logs.unshift({ at: new Date().toISOString(), ...entry });
@@ -125,6 +189,9 @@ export class DeviceCommsManager {
       clearTimeout(waiter.timer);
     }
     this.pendingAcks.clear();
+    for (const id of Array.from(this.bleKeepAliveTimers.keys())) {
+      this.stopGoveeKeepAlive(id);
+    }
   }
 
   public recordDeviceHeartbeat(deviceId: number) {
@@ -695,7 +762,14 @@ export class DeviceCommsManager {
       const pluginId = dev.ble?.plugin_id || dev.ble_plugin || "generic_gatt";
       const plugin = BLE_PLUGINS[pluginId] || BLE_PLUGINS.generic_gatt;
       const fmt = dev.ble?.data_format || "hex";
-      const encoded = plugin.encode(nextState, fmt);
+      const valObj = (value && typeof value === "object" ? value : {}) as Record<string, unknown>;
+      const changedFields: BleChangedFields = {
+        on: "on" in valObj,
+        brightness: "brightness" in valObj,
+        color: "color" in valObj,
+        white: "white" in valObj,
+      };
+      const encoded = plugin.encode(nextState, fmt, changedFields);
 
       if (!encoded.packetsHex.length) {
         return finalize({
@@ -762,53 +836,72 @@ export class DeviceCommsManager {
       let succeeded = false;
       let attempts = 0;
 
-      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-        attempts = attempt;
-        // Always ensure/refresh BLE session before writing packets
-        const conn = await ensureBleConnection(
-          this.isTestInstance,
-          bleAddr,
-          this.store.bleConfig.adapter,
-        );
-        if (!conn.ok) {
-          lastErr = { error: conn.error, code: conn.code };
-          if (attempt < maxAttempts) {
-            await new Promise((r) => setTimeout(r, 150 * attempt));
-            continue;
-          }
-          break;
-        }
+      const writeRes = await this.enqueueBleTask(dev.id, async () => {
+        let localSucceeded = false;
+        let localAttempts = 0;
+        let localErr: { error?: string; code?: string } = {};
 
-        let allPacketsOk = true;
-        for (let pi = 0; pi < encoded.packetsHex.length; pi++) {
-          const pktHex = encoded.packetsHex[pi];
-          const w = await writeBleCharacteristic(
+        for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+          localAttempts = attempt;
+          // Always ensure/refresh BLE session before writing packets
+          const conn = await ensureBleConnection(
             this.isTestInstance,
             bleAddr,
-            targetSvc.uuid,
-            targetChar.uuid,
-            pktHex,
-            targetChar.data_format,
             this.store.bleConfig.adapter,
-            { skipConnect: true, preferWithoutResponse },
           );
-          if (!w.ok) {
-            allPacketsOk = false;
-            lastErr = { error: w.error, code: w.code };
+          if (!conn.ok) {
+            localErr = { error: conn.error, code: conn.code };
+            if (attempt < maxAttempts) {
+              await new Promise((r) => setTimeout(r, 120 * attempt));
+              continue;
+            }
             break;
           }
-          targetChar.value_hex = pktHex;
-          if (!this.isTestInstance && pi < encoded.packetsHex.length - 1) {
-            await new Promise((r) => setTimeout(r, 35));
+
+          let allPacketsOk = true;
+          for (let pi = 0; pi < encoded.packetsHex.length; pi++) {
+            const pktHex = encoded.packetsHex[pi];
+            const w = await writeBleCharacteristic(
+              this.isTestInstance,
+              bleAddr,
+              targetSvc!.uuid,
+              targetChar!.uuid,
+              pktHex,
+              targetChar!.data_format,
+              this.store.bleConfig.adapter,
+              { skipConnect: true, preferWithoutResponse },
+            );
+            if (!w.ok) {
+              allPacketsOk = false;
+              localErr = { error: w.error, code: w.code };
+              break;
+            }
+            targetChar!.value_hex = pktHex;
+            if (!this.isTestInstance && pi < encoded.packetsHex.length - 1) {
+              await new Promise((r) => setTimeout(r, 15));
+            }
+          }
+
+          if (allPacketsOk) {
+            localSucceeded = true;
+            break;
+          }
+          if (attempt < maxAttempts) {
+            await new Promise((r) => setTimeout(r, 120 * attempt));
           }
         }
+        return { succeeded: localSucceeded, attempts: localAttempts, lastErr: localErr };
+      });
 
-        if (allPacketsOk) {
-          succeeded = true;
-          break;
-        }
-        if (attempt < maxAttempts) {
-          await new Promise((r) => setTimeout(r, 150 * attempt));
+      succeeded = writeRes.succeeded;
+      attempts = writeRes.attempts;
+      lastErr = writeRes.lastErr;
+
+      if (succeeded && plugin.id === "govee_h617a") {
+        if (nextState.on) {
+          this.touchGoveeKeepAlive(dev, targetSvc.uuid, targetChar.uuid);
+        } else {
+          this.stopGoveeKeepAlive(dev.id);
         }
       }
 
