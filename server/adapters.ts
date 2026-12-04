@@ -66,7 +66,18 @@ interface BluezCachedDevice {
 }
 
 const bluezCache = new Map<string, BluezCachedDevice>();
-const BLUEZ_CACHE_TTL_MS = 10 * 60 * 1000;
+const BLUEZ_CACHE_TTL_MS = 60 * 60 * 1000;
+let bluezCacheMaxEntries = 5;
+
+export function setBluezCacheMaxEntries(max: number): void {
+  const clamped = Math.max(1, Math.min(50, Math.round(max || 5)));
+  bluezCacheMaxEntries = clamped;
+  while (bluezCache.size > bluezCacheMaxEntries) {
+    const oldestKey = bluezCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    bluezCache.delete(oldestKey);
+  }
+}
 
 export function invalidateBleCache(address?: string): void {
   if (!address) {
@@ -132,24 +143,143 @@ function checkBluetoothAdapter(adapterName = ""): { available: boolean; reason?:
   return { available: true };
 }
 
-function parseBluetoothctlDevices(out: string): BleAdvert[] {
-  const items: BleAdvert[] = [];
-  const seen = new Set<string>();
-  for (const line of stripAnsi(out).split("\n")) {
-    const m = line.trim().match(/^Device\s+([0-9A-Fa-f:]{17})\s*(.*)$/);
-    if (m) {
-      const address = normalizeMac(m[1]);
-      if (seen.has(address)) continue;
-      seen.add(address);
-      items.push({
+function isDashMacName(name: string, address: string): boolean {
+  const dash = address.replace(/:/g, "-").toUpperCase();
+  return !name || name.toUpperCase() === dash || name.toUpperCase() === address.toUpperCase();
+}
+
+export function parseBluetoothctlScanOutput(out: string): BleAdvert[] {
+  const map = new Map<string, BleAdvert>();
+  const ensure = (rawAddr: string): BleAdvert => {
+    const address = normalizeMac(rawAddr);
+    let item = map.get(address);
+    if (!item) {
+      item = {
         address,
-        name: (m[2] || "").trim() || address,
+        name: address,
         rssi: -65,
         service_uuids: [],
-      });
+      };
+      map.set(address, item);
+    }
+    return item;
+  };
+
+  for (const rawLine of stripAnsi(out).split("\n")) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("[DEL]")) continue;
+
+    // [CHG] Device AA:BB:CC:DD:EE:FF <Property>: <Value>
+    const chgMatch = line.match(/^\[CHG\]\s+Device\s+([0-9A-Fa-f:]{17})\s+(.*)$/);
+    if (chgMatch) {
+      const item = ensure(chgMatch[1]);
+      const rest = (chgMatch[2] || "").trim();
+      const rssiMatch = rest.match(/^RSSI:\s*(?:0x[0-9a-fA-F]+\s*\(\s*(-?\d+)\s*\)|(-?\d+))/i);
+      if (rssiMatch) {
+        const val = Number(rssiMatch[1] ?? rssiMatch[2]);
+        if (Number.isFinite(val) && val < 0 && val > -128) item.rssi = val;
+        continue;
+      }
+      const nameMatch = rest.match(/^(?:Name|Alias):\s*(.+)$/i);
+      if (nameMatch) {
+        const cand = nameMatch[1].trim();
+        if (!isDashMacName(cand, item.address)) {
+          item.name = cand;
+        }
+        continue;
+      }
+      const uuidMatch = rest.match(/^UUIDs?:\s*([0-9a-fA-F-]{4,36})/i);
+      if (uuidMatch) {
+        const exp = expandUuid128(uuidMatch[1]);
+        if (!item.service_uuids) item.service_uuids = [];
+        if (!item.service_uuids.includes(exp)) item.service_uuids.push(exp);
+        continue;
+      }
+      continue;
+    }
+
+    // [NEW] Device AA:BB:CC:DD:EE:FF Name  OR  Device AA:BB:CC:DD:EE:FF Name
+    const devMatch = line.match(/^(?:\[(?:NEW|OLD)\]\s+)?Device\s+([0-9A-Fa-f:]{17})\s*(.*)$/);
+    if (devMatch) {
+      const item = ensure(devMatch[1]);
+      const candName = (devMatch[2] || "").trim();
+      if (
+        candName &&
+        !/^(?:RSSI|TxPower|Class|Icon|Connected|Paired|Bonded|Trusted|Blocked|Modalias|ManufacturerData|ServiceData|UUIDs?):/i.test(
+          candName,
+        )
+      ) {
+        if (!isDashMacName(candName, item.address)) {
+          item.name = candName;
+        }
+      }
     }
   }
-  return items;
+  return Array.from(map.values());
+}
+
+export function parseBusctlDiscoveredDevices(rawJson: string, adapterName = ""): BleAdvert[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch {
+    return [];
+  }
+  const objRoot = (parsed as { data?: unknown })?.data;
+  const objectsMap: Record<string, Record<string, Record<string, { data?: unknown }>>> =
+    Array.isArray(objRoot) && objRoot[0] && typeof objRoot[0] === "object"
+      ? (objRoot[0] as Record<string, Record<string, Record<string, { data?: unknown }>>>)
+      : objRoot && typeof objRoot === "object" && !Array.isArray(objRoot)
+        ? (objRoot as Record<string, Record<string, Record<string, { data?: unknown }>>>)
+        : {};
+
+  const out: BleAdvert[] = [];
+  for (const [objPath, ifaces] of Object.entries(objectsMap)) {
+    const devPathMatch = objPath.match(/^\/org\/bluez\/([^/]+)\/dev_([0-9A-Fa-f_]{17})$/);
+    if (!devPathMatch) continue;
+    if (adapterName && devPathMatch[1] !== adapterName) continue;
+    const dev1 = ifaces?.["org.bluez.Device1"];
+    if (!dev1) continue;
+
+    const rawAddr = String(dev1.Address?.data || devPathMatch[2].replace(/_/g, ":"));
+    const address = normalizeMac(rawAddr);
+    if (!address) continue;
+
+    const rawName = String(dev1.Name?.data || dev1.Alias?.data || "").trim();
+    const rssiRaw = Number(dev1.RSSI?.data);
+    const rssi = Number.isFinite(rssiRaw) && rssiRaw < 0 && rssiRaw > -128 ? rssiRaw : -65;
+    const uuidsRaw = Array.isArray(dev1.UUIDs?.data) ? dev1.UUIDs.data.map((u) => expandUuid128(String(u))) : [];
+
+    let mfrData: Record<number, number[]> | undefined;
+    if (dev1.ManufacturerData?.data && typeof dev1.ManufacturerData.data === "object") {
+      const mObj = dev1.ManufacturerData.data as Record<string, { data?: unknown } | unknown>;
+      for (const [k, v] of Object.entries(mObj)) {
+        const cid = Number(k);
+        const arr = Array.isArray((v as { data?: unknown })?.data)
+          ? ((v as { data: unknown[] }).data as unknown[])
+          : Array.isArray(v)
+            ? (v as unknown[])
+            : null;
+        if (Number.isInteger(cid) && arr) {
+          if (!mfrData) mfrData = {};
+          mfrData[cid] = arr.map((b) => Number(b) & 0xff);
+        }
+      }
+    }
+
+    out.push({
+      address,
+      name: !isDashMacName(rawName, address) ? rawName : address,
+      rssi,
+      service_uuids: Array.from(new Set(uuidsRaw.filter(Boolean))),
+      manufacturer_data: mfrData,
+    });
+  }
+  return out;
+}
+
+function parseBluetoothctlDevices(out: string): BleAdvert[] {
+  return parseBluetoothctlScanOutput(out);
 }
 
 export function parseBluetoothctlAttributes(raw: string): BluezGattAttribute[] {
@@ -463,6 +593,13 @@ async function resolveBluezCharacteristic(
 
   const saveAndPick = (attrs: BluezGattAttribute[]) => {
     const devPath = deriveDevPathFromAttrs(attrs) || cached?.devPath;
+    if (!bluezCache.has(btAddr)) {
+      while (bluezCache.size >= bluezCacheMaxEntries) {
+        const oldestKey = bluezCache.keys().next().value;
+        if (oldestKey === undefined) break;
+        bluezCache.delete(oldestKey);
+      }
+    }
     bluezCache.set(btAddr, { devPath, attrs, resolvedAt: Date.now() });
     return {
       attr: pickMatchingBluezCharacteristic(attrs, serviceUuid, charUuid),
@@ -607,7 +744,11 @@ export function scanRealBluetooth(adapterName = ""): HardwareScanResult<BleAdver
     return { available: false, reason: adapter.reason, items: [] };
   }
   try {
-    const out = execFileSync("bluetoothctl", ["devices"], { timeout: 2000, encoding: "utf8" });
+    const out = execFileSync("bluetoothctl", ["devices"], {
+      timeout: 2500,
+      encoding: "utf8",
+      maxBuffer: 8 * 1024 * 1024,
+    });
     return { available: true, items: parseBluetoothctlDevices(out) };
   } catch {
     return {
@@ -618,23 +759,121 @@ export function scanRealBluetooth(adapterName = ""): HardwareScanResult<BleAdver
   }
 }
 
-export async function scanRealBluetoothAsync(adapterName = "", durationSec = 4): Promise<HardwareScanResult<BleAdvert>> {
+function mergeBleAdverts(...lists: BleAdvert[][]): BleAdvert[] {
+  const merged = new Map<string, BleAdvert>();
+  for (const list of lists) {
+    for (const item of list) {
+      const addr = normalizeMac(item.address);
+      if (!addr) continue;
+      const existing = merged.get(addr);
+      if (!existing) {
+        merged.set(addr, {
+          address: addr,
+          name: item.name || addr,
+          rssi: item.rssi ?? -65,
+          service_uuids: [...(item.service_uuids || [])],
+          manufacturer_data: item.manufacturer_data,
+          services: item.services,
+        });
+        continue;
+      }
+      if (item.name && isDashMacName(existing.name || "", addr) && !isDashMacName(item.name, addr)) {
+        existing.name = item.name;
+      }
+      if (typeof item.rssi === "number" && item.rssi !== -65) {
+        existing.rssi = item.rssi;
+      }
+      if (item.service_uuids?.length) {
+        const set = new Set([...(existing.service_uuids || []), ...item.service_uuids]);
+        existing.service_uuids = Array.from(set);
+      }
+      if (!existing.manufacturer_data && item.manufacturer_data) {
+        existing.manufacturer_data = item.manufacturer_data;
+      }
+    }
+  }
+  return Array.from(merged.values());
+}
+
+async function runActiveBleScanSession(durationSec: number): Promise<string> {
+  return new Promise((resolve) => {
+    let stdout = "";
+    let finished = false;
+    const child = spawn("bluetoothctl", [], { stdio: ["pipe", "pipe", "pipe"] });
+    const timers: NodeJS.Timeout[] = [];
+
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      for (const t of timers) clearTimeout(t);
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+      resolve(stripAnsi(stdout));
+    };
+
+    child.stdout.on("data", (d) => {
+      stdout += d.toString();
+    });
+    child.on("error", () => finish());
+    child.on("close", () => finish());
+
+    const sendCmd = (delayMs: number, cmd: string) => {
+      const t = setTimeout(() => {
+        if (!finished && child.stdin.writable) {
+          child.stdin.write(`${cmd}\n`);
+        }
+      }, delayMs);
+      timers.push(t);
+    };
+
+    // Clear restrictive scan filters, focus on LE transport, allow all adverts, then scan
+    sendCmd(40, "menu scan");
+    sendCmd(90, "clear");
+    sendCmd(140, "transport le");
+    sendCmd(190, "duplicate-data on");
+    sendCmd(240, "back");
+    sendCmd(300, "scan on");
+
+    const scanEndMs = 300 + durationSec * 1000;
+    sendCmd(scanEndMs, "scan off");
+    sendCmd(scanEndMs + 150, "devices");
+    sendCmd(scanEndMs + 450, "quit");
+    timers.push(setTimeout(() => finish(), scanEndMs + 1500));
+  });
+}
+
+export async function scanRealBluetoothAsync(adapterName = "", durationSec = 6): Promise<HardwareScanResult<BleAdvert>> {
   const adapter = checkBluetoothAdapter(adapterName);
   if (!adapter.available) {
     return { available: false, reason: adapter.reason, items: [] };
   }
-  const clampedSec = Math.max(2, Math.min(10, Math.round(durationSec || 4)));
+  const clampedSec = Math.max(2, Math.min(30, Math.round(durationSec || 6)));
   try {
-    // Trigger active BLE discovery scan (ignore InProgress / timeout exit codes cleanly)
-    await execFileAsync("bluetoothctl", ["--timeout", String(clampedSec), "scan", "on"], {
-      timeout: (clampedSec + 3) * 1000,
-      encoding: "utf8",
-    }).catch(() => {});
-    const { stdout } = await execFileAsync("bluetoothctl", ["devices"], {
-      timeout: 2500,
-      encoding: "utf8",
-    });
-    return { available: true, items: parseBluetoothctlDevices(stdout) };
+    const liveScanOut = await runActiveBleScanSession(clampedSec).catch(() => "");
+    const [{ stdout: devicesOut }, busctlOut] = await Promise.all([
+      execFileAsync("bluetoothctl", ["devices"], {
+        timeout: 3000,
+        encoding: "utf8",
+        maxBuffer: 8 * 1024 * 1024,
+      }).catch(() => ({ stdout: "" })),
+      execFileAsync(
+        "busctl",
+        ["--json=short", "call", "org.bluez", "/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects"],
+        { timeout: 3500, encoding: "utf8", maxBuffer: 8 * 1024 * 1024 },
+      )
+        .then((r) => r.stdout)
+        .catch(() => ""),
+    ]);
+
+    const busctlItems = busctlOut ? parseBusctlDiscoveredDevices(busctlOut, adapterName) : [];
+    const ctlItems = parseBluetoothctlScanOutput(`${liveScanOut}\n${devicesOut}`);
+    return {
+      available: true,
+      items: mergeBleAdverts(ctlItems, busctlItems),
+    };
   } catch {
     return {
       available: false,

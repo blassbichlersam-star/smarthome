@@ -8,7 +8,9 @@ import WebSocket from "ws";
 import {
   expandUuid128,
   parseBluetoothctlAttributes,
+  parseBluetoothctlScanOutput,
   parseBluezReadOutput,
+  parseBusctlDiscoveredDevices,
   parseBusctlManagedObjects,
   pickMatchingBluezCharacteristic,
 } from "../server/adapters.js";
@@ -1141,5 +1143,166 @@ test("Govee H617/H617A plugin generates RGBIC color frames, 0-100 brightness fra
   assert.ok(turnOn.packetsHex[0].startsWith("33 01 01"));
   assert.ok(turnOn.packetsHex[1].startsWith("33 04 64"));
   assert.ok(turnOn.packetsHex[2].startsWith("33 05 15 01 ff 00 44"));
+});
+
+test("BlueZ scan parsers extract live adverts, unnamed devices, RSSI, UUIDs, and D-Bus objects without truncation", () => {
+  const sampleCtlOut = `
+[NEW] Device AA:BB:CC:00:00:01 Govee_H617A_101
+[CHG] Device AA:BB:CC:00:00:01 RSSI: -54
+[CHG] Device AA:BB:CC:00:00:01 UUIDs: 00010203-0405-0607-0809-0a0b0c0d1910
+[NEW] Device AA:BB:CC:00:00:02 AA-BB-CC-00-00-02
+[CHG] Device AA:BB:CC:00:00:02 RSSI: 0xffffffba (-70)
+[DEL] Device AA:BB:CC:00:00:99 OldGoneDevice
+Device AA:BB:CC:00:00:03 ELK-BLEDOM
+`;
+  const parsedCtl = parseBluetoothctlScanOutput(sampleCtlOut);
+  assert.equal(parsedCtl.length, 3);
+  assert.equal(parsedCtl[0].name, "Govee_H617A_101");
+  assert.equal(parsedCtl[0].rssi, -54);
+  assert.deepEqual(parsedCtl[0].service_uuids, ["00010203-0405-0607-0809-0a0b0c0d1910"]);
+  // Unnamed device still included with fallback address
+  assert.equal(parsedCtl[1].address, "AA:BB:CC:00:00:02");
+  assert.equal(parsedCtl[1].name, "AA:BB:CC:00:00:02");
+  assert.equal(parsedCtl[1].rssi, -70);
+
+  // D-Bus ObjectManager with 25 devices must return all 25
+  const dataObj: Record<string, unknown> = {};
+  for (let i = 1; i <= 25; i++) {
+    const hex = i.toString(16).padStart(2, "0").toUpperCase();
+    dataObj[`/org/bluez/hci0/dev_11_22_33_44_55_${hex}`] = {
+      "org.bluez.Device1": {
+        Address: { type: "s", data: `11:22:33:44:55:${hex}` },
+        Name: { type: "s", data: i === 1 ? "ihomectrl_LED" : `BLE_Node_${i}` },
+        RSSI: { type: "n", data: -40 - i },
+        UUIDs: { type: "as", data: i === 1 ? ["00010203-0405-0607-0809-0a0b0c0d1910"] : [] },
+      },
+    };
+  }
+  const busctlItems = parseBusctlDiscoveredDevices(JSON.stringify({ type: "a{oa{sa{sv}}}", data: [dataObj] }));
+  assert.equal(busctlItems.length, 25);
+  assert.equal(busctlItems[0].rssi, -41);
+  assert.equal(busctlItems[0].name, "ihomectrl_LED");
+});
+
+test("BLE connection pool holds devices longer, evicts longest-held FIFO device above max, and BLE scan returns many devices", async () => {
+  const testKey = "test-ble-pool-and-scan-key";
+  const srv = await startEphemeralServer({
+    SMARTHOME_INSTANCE: "test",
+    SMARTHOME_TEST_API_KEY: testKey,
+    SMARTHOME_ADMIN_PASSWORD: "TestAdminPass!2026",
+  });
+  const bleSim = new BleSimulatorManager();
+
+  try {
+    const bridge = new TestBridgeClient(srv.baseUrl, testKey);
+    await bridge.verifyTestTarget();
+    const admin = await loginAs(srv.baseUrl, "admin", "TestAdminPass!2026");
+    const hdrs = { Cookie: admin.cookie, "X-CSRF-Token": admin.csrf, "Content-Type": "application/json" };
+
+    // Configure pool limit = 2 and longer hold time = 30 min
+    const cfgRes = await fetch(`${srv.baseUrl}/api/admin/settings`, {
+      method: "PUT",
+      headers: hdrs,
+      body: JSON.stringify({
+        ble_max_connections: 2,
+        ble_hold_ms: 1_800_000,
+        ble_scan_duration_s: 8,
+      }),
+    });
+    assert.equal(cfgRes.status, 200);
+    const cfgJson = (await cfgRes.json()) as { ble_max_connections: number; ble_hold_ms: number };
+    assert.equal(cfgJson.ble_max_connections, 2);
+    assert.equal(cfgJson.ble_hold_ms, 1_800_000);
+
+    // Register 30 BLE devices to verify scan handles large device counts without truncation
+    const manyAddrs: string[] = [];
+    for (let i = 1; i <= 30; i++) {
+      const hex = i.toString(16).padStart(2, "0").toUpperCase();
+      const addr = `DE:AD:BE:EF:00:${hex}`;
+      manyAddrs.push(addr);
+      const p = bleSim.createFromInput({
+        template_id: i <= 3 ? "govee_h617a" : "duoco_strip",
+        name: i <= 3 ? `Govee_Pool_${i}` : `Strip_Scan_${i}`,
+        address: addr,
+      });
+      await bleSim.syncToBridge(bridge, p.address);
+    }
+
+    const bigScan = (await (
+      await fetch(`${srv.baseUrl}/api/ble/scan`, { method: "POST", headers: hdrs, body: JSON.stringify({}) })
+    ).json()) as { discovered: Array<{ address: string }>; message: string };
+    assert.equal(bigScan.discovered.length, 30, "BLE scan must return all 30 discovered BLE devices");
+
+    // Add 3 BLE devices (D1, D2, D3)
+    const added: Array<{ id: number; bundle_id: number; address: string }> = [];
+    for (let i = 0; i < 3; i++) {
+      const addRes = await fetch(`${srv.baseUrl}/api/devices/ble`, {
+        method: "POST",
+        headers: hdrs,
+        body: JSON.stringify({
+          name: `Pool-LED-${i + 1}`,
+          address: manyAddrs[i],
+          plugin_id: "govee_h617a",
+          group_id: 1,
+        }),
+      });
+      assert.equal(addRes.status, 201);
+      const j = (await addRes.json()) as { device: { id: number }; bundle_id: number };
+      added.push({ id: j.device.id, bundle_id: j.bundle_id, address: manyAddrs[i] });
+    }
+
+    const ctrl = async (bundleId: number, value: Record<string, unknown>) => {
+      const r = await fetch(`${srv.baseUrl}/api/bundles/${bundleId}/control`, {
+        method: "POST",
+        headers: hdrs,
+        body: JSON.stringify({ value }),
+      });
+      assert.equal(r.status, 200);
+    };
+
+    const getBridgeState = async () =>
+      (await (
+        await fetch(`${srv.baseUrl}/api/test-bridge/ble/peripherals`, { headers: { "X-Test-Api-Key": testKey } })
+      ).json()) as Array<{ address: string; connected: boolean }>;
+    const isConnected = (list: Array<{ address: string; connected: boolean }>, addr: string) =>
+      Boolean(list.find((p) => p.address === addr)?.connected);
+
+    // 1) Control D1 then D2 -> both held connected
+    await ctrl(added[0].bundle_id, { on: true });
+    await ctrl(added[1].bundle_id, { on: true });
+    // Re-controlling D1 extends its hold without resetting its FIFO entry order
+    await ctrl(added[0].bundle_id, { on: true, color: "#ff00aa" });
+
+    let st = await getBridgeState();
+    assert.equal(isConnected(st, added[0].address), true);
+    assert.equal(isConnected(st, added[1].address), true);
+    assert.equal(isConnected(st, added[2].address), false);
+
+    // 2) Control D3 -> exceeds max (2), evicts D1 (longest in pool!) & keeps D2 + D3 connected
+    await ctrl(added[2].bundle_id, { on: true });
+    st = await getBridgeState();
+    assert.equal(isConnected(st, added[0].address), false, "Longest-held D1 must be evicted when max_connections=2 is exceeded");
+    assert.equal(isConnected(st, added[1].address), true, "D2 must remain connected");
+    assert.equal(isConnected(st, added[2].address), true, "D3 must be connected");
+
+    const bleStat1 = (await (
+      await fetch(`${srv.baseUrl}/api/ble/status`, { headers: { Cookie: admin.cookie } })
+    ).json()) as { max_connections: number; held_connections: Array<{ device_id: number }> };
+    assert.equal(bleStat1.max_connections, 2);
+    assert.deepEqual(
+      bleStat1.held_connections.map((h) => h.device_id),
+      [added[1].id, added[2].id],
+    );
+
+    // 3) Re-controlling evicted D1 reconnects it seamlessly and evicts D2 (now longest in pool)
+    await ctrl(added[0].bundle_id, { on: false });
+    st = await getBridgeState();
+    assert.equal(isConnected(st, added[0].address), true, "Evicted D1 must reconnect cleanly on next command");
+    assert.equal(isConnected(st, added[1].address), false, "D2 (now oldest in pool) must be evicted");
+    assert.equal(isConnected(st, added[2].address), true, "D3 must stay connected");
+  } finally {
+    for (const b of bleSim.list()) bleSim.stopAutoStream(b.address);
+    await srv.stop();
+  }
 });
 

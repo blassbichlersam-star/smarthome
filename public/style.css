@@ -1563,7 +1563,7 @@ dialog::backdrop { background: rgba(5, 10, 18, 0.62); backdrop-filter: blur(4px)
 .scan-list {
   display: grid;
   gap: 8px;
-  max-height: 250px;
+  max-height: 360px;
   overflow-y: auto;
 }
 .scan-item {

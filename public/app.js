@@ -1981,6 +1981,14 @@ async function renderAdminBundles(body) {
         const offIn = h("input", { type: "number", min: 1, max: 20, value: d.settings.offline_threshold ?? 3 });
         const cmdToIn = h("input", { type: "number", min: 200, max: 30000, value: d.settings.command_timeout_ms ?? 4000 });
         const retryIn = h("input", { type: "number", min: 0, max: 5, value: d.settings.command_max_retries ?? 2 });
+        const bleMaxIn = h("input", { type: "number", min: 1, max: 20, value: d.settings.ble_max_connections ?? 5 });
+        const bleHoldMinIn = h("input", {
+          type: "number",
+          min: 0,
+          max: 1440,
+          value: Math.round((d.settings.ble_hold_ms ?? 3600000) / 60000),
+        });
+        const bleScanSecIn = h("input", { type: "number", min: 2, max: 30, value: d.settings.ble_scan_duration_s ?? 6 });
         return h(
           "form",
           {
@@ -1995,8 +2003,11 @@ async function renderAdminBundles(body) {
                   offline_threshold: +offIn.value,
                   command_timeout_ms: +cmdToIn.value,
                   command_max_retries: +retryIn.value,
+                  ble_max_connections: +bleMaxIn.value,
+                  ble_hold_ms: Math.max(0, +bleHoldMinIn.value) * 60000,
+                  ble_scan_duration_s: +bleScanSecIn.value,
                 });
-                toast("Überwachungs- & Timeout-Einstellungen gespeichert.");
+                toast("Überwachungs-, Timeout- & BLE-Einstellungen gespeichert.");
               });
             },
           },
@@ -2006,6 +2017,9 @@ async function renderAdminBundles(body) {
           field("Schwelle Offline", offIn),
           field("Befehls-Timeout (ms)", cmdToIn),
           field("Max. Wiederholungen", retryIn),
+          field("Max. aktive BLE-Geräte", bleMaxIn),
+          field("BLE-Haltezeit (Min, 0=unbegrenzt)", bleHoldMinIn),
+          field("BLE-Scan-Dauer (s)", bleScanSecIn),
           h("button", { class: "primary", type: "submit" }, "Parameter speichern"),
         );
       })(),
@@ -2322,6 +2336,7 @@ const loadDevicesView = act(async () => {
     let probeResult = null;
     let scanMsg = "";
     let isScanning = false;
+    let filterText = "";
 
     const body = h("div", { style: "display:grid;gap:14px" });
     const msgCenter = createModalMessageCenter();
@@ -2363,10 +2378,34 @@ const loadDevicesView = act(async () => {
 
       if (tab === "scan") {
         const listBox = h("div", { class: "scan-list" });
-        if (foundList.length) {
+        const countEl = h("div", { class: "small muted" });
+
+        function renderScanItems() {
+          const q = filterText.trim().toLowerCase();
+          const filtered = q
+            ? foundList.filter((item) =>
+                `${item.name || ""} ${item.address || ""} ${item.plugin_label || ""}`.toLowerCase().includes(q),
+              )
+            : foundList;
+          countEl.textContent = foundList.length
+            ? q
+              ? `${filtered.length} von ${foundList.length} BLE-Geräten angezeigt`
+              : `${foundList.length} BLE-Gerät(e) in der Liste`
+            : "";
+
+          if (!filtered.length) {
+            setChildren(
+              listBox,
+              foundList.length
+                ? h("p", { class: "muted small", style: "padding:8px" }, "Kein BLE-Gerät entspricht dem Filter.")
+                : null,
+            );
+            return;
+          }
+
           setChildren(
             listBox,
-            foundList.map((item) =>
+            filtered.map((item) =>
               h(
                 "div",
                 { class: "scan-item" + (selectedAdv?.address === item.address ? " selected" : "") },
@@ -2398,6 +2437,19 @@ const loadDevicesView = act(async () => {
             ),
           );
         }
+        renderScanItems();
+
+        const filterInput = foundList.length
+          ? h("input", {
+              type: "search",
+              value: filterText,
+              placeholder: "Gefundene BLE-Geräte filtern (Name, MAC, Profil)…",
+              oninput: (e) => {
+                filterText = e.target.value;
+                renderScanItems();
+              },
+            })
+          : null;
 
         let configForm = null;
         if (selectedAdv && probeResult) {
@@ -2530,6 +2582,8 @@ const loadDevicesView = act(async () => {
               : null,
           ),
           scanMsg ? h("div", { class: "notice-box" + (foundList.length ? "" : " warn") }, scanMsg) : null,
+          filterInput,
+          foundList.length ? countEl : null,
           listBox,
           configForm,
         );

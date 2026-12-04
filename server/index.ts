@@ -716,6 +716,9 @@ app.get("/api/admin/overview", (req: Request, res: Response) => {
     settings: {
       buffer_offline: store.settings.get("buffer_offline") === "1",
       ...store.getHealthSettings(),
+      ble_max_connections: store.bleConfig.max_connections,
+      ble_hold_ms: store.bleConfig.hold_ms,
+      ble_scan_duration_s: store.bleConfig.duration_s,
     },
   });
 });
@@ -1134,6 +1137,9 @@ app.get("/api/admin/settings", (req: Request, res: Response) => {
   res.json({
     buffer_offline: store.settings.get("buffer_offline") === "1",
     ...store.getHealthSettings(),
+    ble_max_connections: store.bleConfig.max_connections,
+    ble_hold_ms: store.bleConfig.hold_ms,
+    ble_scan_duration_s: store.bleConfig.duration_s,
   });
 });
 
@@ -1162,12 +1168,43 @@ app.put("/api/admin/settings", (req: Request, res: Response) => {
       healthChanged = true;
     }
   }
+  let blePoolChanged = false;
+  if (req.body?.ble_max_connections !== undefined) {
+    const val = Number(req.body.ble_max_connections);
+    if (!Number.isFinite(val)) {
+      res.status(400).json({ detail: "Ungültiger Zahlenwert für ble_max_connections." });
+      return;
+    }
+    store.bleConfig.max_connections = Math.max(1, Math.min(20, Math.round(val)));
+    blePoolChanged = true;
+  }
+  if (req.body?.ble_hold_ms !== undefined) {
+    const val = Number(req.body.ble_hold_ms);
+    if (!Number.isFinite(val)) {
+      res.status(400).json({ detail: "Ungültiger Zahlenwert für ble_hold_ms." });
+      return;
+    }
+    store.bleConfig.hold_ms = Math.max(0, Math.min(86_400_000, Math.round(val)));
+    blePoolChanged = true;
+  }
+  if (req.body?.ble_scan_duration_s !== undefined) {
+    const val = Number(req.body.ble_scan_duration_s);
+    if (!Number.isFinite(val)) {
+      res.status(400).json({ detail: "Ungültiger Zahlenwert für ble_scan_duration_s." });
+      return;
+    }
+    store.bleConfig.duration_s = Math.max(2, Math.min(30, Math.round(val)));
+  }
   store.save();
   if (healthChanged) comms.startHealthMonitor();
+  if (blePoolChanged) comms.enforceBlePoolLimit();
   res.json({
     ok: true,
     buffer_offline: store.settings.get("buffer_offline") === "1",
     ...store.getHealthSettings(),
+    ble_max_connections: store.bleConfig.max_connections,
+    ble_hold_ms: store.bleConfig.hold_ms,
+    ble_scan_duration_s: store.bleConfig.duration_s,
   });
 });
 
@@ -1595,6 +1632,7 @@ function deleteDeviceById(did: number): boolean {
     deviceSockets.delete(did);
   }
   if (dev.kind === "ble") {
+    comms.releaseBleConnection(did);
     const bleAddr = dev.ble_address || dev.address || dev.mac || "";
     disconnectBleDevice(IS_TEST_INSTANCE, bleAddr);
     clearBleDiscoveryAndIgnoreFor(bleAddr);
@@ -1865,6 +1903,7 @@ app.post("/api/admin/devices/:did/disconnect", (req: Request, res: Response) => 
     deviceSockets.delete(did);
   }
   if (dev.kind === "ble") {
+    comms.releaseBleConnection(did);
     disconnectBleDevice(IS_TEST_INSTANCE, dev.ble_address || dev.address);
   }
   dev.online = false;
@@ -2127,13 +2166,19 @@ app.get("/api/ble/config", (req: Request, res: Response) => {
 
 app.put("/api/ble/config", (req: Request, res: Response) => {
   if (!requireAdmin(req, res)) return;
+  const maxConn = Number(req.body?.max_connections ?? store.bleConfig.max_connections ?? 5);
+  const holdMs = Number(req.body?.hold_ms ?? store.bleConfig.hold_ms ?? 3_600_000);
+  const durSec = Number(req.body?.duration_s ?? store.bleConfig.duration_s ?? 6);
   store.bleConfig = {
     enabled: Boolean(req.body?.enabled ?? store.bleConfig.enabled),
     interval_s: Math.max(5, Number(req.body?.interval_s ?? store.bleConfig.interval_s)),
-    duration_s: Math.max(1, Number(req.body?.duration_s ?? store.bleConfig.duration_s)),
+    duration_s: Math.max(2, Math.min(30, Number.isFinite(durSec) ? Math.round(durSec) : 6)),
     adapter: String(req.body?.adapter ?? store.bleConfig.adapter),
+    max_connections: Math.max(1, Math.min(20, Number.isFinite(maxConn) ? Math.round(maxConn) : 5)),
+    hold_ms: Math.max(0, Math.min(86_400_000, Number.isFinite(holdMs) ? Math.round(holdMs) : 3_600_000)),
   };
   store.save();
+  comms.enforceBlePoolLimit();
   res.json(store.bleConfig);
 });
 
@@ -2154,6 +2199,10 @@ app.get("/api/ble/status", (req: Request, res: Response) => {
       capabilities: p.capabilities(),
     })),
     discovered_count: store.bleDiscovered.size,
+    max_connections: store.bleConfig.max_connections,
+    hold_ms: store.bleConfig.hold_ms,
+    duration_s: store.bleConfig.duration_s,
+    held_connections: comms.getHeldBleConnections(),
   });
 });
 
@@ -2166,9 +2215,13 @@ function findBleDiscovered(address: string) {
   return undefined;
 }
 
-async function runBleDiscoveryScan(activeScan = true) {
+async function runBleDiscoveryScan(activeScan = true, durationOverride?: number) {
+  const scanDuration =
+    durationOverride && Number.isFinite(durationOverride)
+      ? Math.max(2, Math.min(30, Math.round(durationOverride)))
+      : store.bleConfig.duration_s || 6;
   const hw = activeScan
-    ? await scanRealBluetoothAsync(store.bleConfig.adapter, store.bleConfig.duration_s || 4)
+    ? await scanRealBluetoothAsync(store.bleConfig.adapter, scanDuration)
     : scanRealBluetooth(store.bleConfig.adapter);
   const adverts = [...hw.items];
 
@@ -2227,24 +2280,36 @@ async function runBleDiscoveryScan(activeScan = true) {
     });
   }
 
+  const discovered = Array.from(store.bleDiscovered.values()).sort((a, b) => {
+    const aKnown = a.plugin !== "generic_gatt" ? 1 : 0;
+    const bKnown = b.plugin !== "generic_gatt" ? 1 : 0;
+    if (aKnown !== bKnown) return bKnown - aKnown;
+    const aNamed = a.name && a.name !== a.address ? 1 : 0;
+    const bNamed = b.name && b.name !== b.address ? 1 : 0;
+    if (aNamed !== bNamed) return bNamed - aNamed;
+    return (b.rssi ?? -99) - (a.rssi ?? -99);
+  });
+
   store.bleStatus = hw.available || IS_TEST_INSTANCE ? "idle" : "no_bluetooth";
   return {
     available: hw.available || (IS_TEST_INSTANCE && testBridge.blePeripherals.size > 0),
     status: store.bleStatus,
     reason: !hw.available && !IS_TEST_INSTANCE ? hw.reason : undefined,
     already_added_count: alreadyAddedCount,
-    discovered: Array.from(store.bleDiscovered.values()),
+    discovered,
   };
 }
 
 app.get("/api/discovery/ble", async (req: Request, res: Response) => {
   if (!requireAdmin(req, res)) return;
-  res.json(await runBleDiscoveryScan(true));
+  const dur = req.query?.duration_s !== undefined ? Number(req.query.duration_s) : undefined;
+  res.json(await runBleDiscoveryScan(true, dur));
 });
 
 app.post("/api/ble/scan", async (req: Request, res: Response) => {
   if (!requireAdmin(req, res)) return;
-  const result = await runBleDiscoveryScan(true);
+  const dur = req.body?.duration_s !== undefined ? Number(req.body.duration_s) : undefined;
+  const result = await runBleDiscoveryScan(true, dur);
   res.json({
     ...result,
     message:
@@ -2649,6 +2714,18 @@ if (IS_TEST_INSTANCE) {
   app.get("/api/test-bridge/ble/writes", (req: Request, res: Response) => {
     if (!requireTestKey(req, res)) return;
     res.json(testBridge.bleWriteLog);
+  });
+
+  app.get("/api/test-bridge/ble/peripherals", (req: Request, res: Response) => {
+    if (!requireTestKey(req, res)) return;
+    res.json(
+      Array.from(testBridge.blePeripherals.values()).map((p) => ({
+        address: p.address,
+        name: p.name,
+        connected: Boolean(p.connected),
+        fault_mode: p.fault_mode || "none",
+      })),
+    );
   });
 
   app.post("/api/test-bridge/mcu/register", (req: Request, res: Response) => {

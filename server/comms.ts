@@ -2,11 +2,13 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import { WebSocket } from "ws";
 import {
+  disconnectBleDevice,
   ensureBleConnection,
   findTestBlePeripheral,
   probeTcpEndpoint,
   readBleCharacteristic,
   scanRealBluetooth,
+  setBluezCacheMaxEntries,
   testBridge,
   writeBleCharacteristic,
 } from "./adapters.js";
@@ -81,16 +83,26 @@ export interface CommsCallbacks {
   }) => void;
 }
 
+interface HeldBleConnection {
+  deviceId: number;
+  address: string;
+  pluginId: string;
+  enteredAt: number;
+  lastActivityAt: number;
+  expiresAt: number;
+  svcUuid: string;
+  charUuid: string;
+  sendGoveeKeepAlive: boolean;
+  timer: NodeJS.Timeout;
+}
+
 export class DeviceCommsManager {
   private pendingAcks = new Map<string, PendingAckWaiter>();
   private processedClientKeys = new Map<string, { at: number; result: CommandExecutionResult }>();
   private lastPongAt = new Map<number, number>();
   private checkingDevices = new Set<number>();
   private bleDeviceQueues = new Map<number, Promise<unknown>>();
-  private bleKeepAliveTimers = new Map<
-    number,
-    { timer: NodeJS.Timeout; expiresAt: number; svcUuid: string; charUuid: string }
-  >();
+  private heldBleConnections = new Map<number, HeldBleConnection>();
   private healthTimer: NodeJS.Timeout | null = null;
   public logs: CommsLogEntry[] = [];
 
@@ -99,7 +111,27 @@ export class DeviceCommsManager {
     private readonly deviceSockets: Map<number, WebSocket>,
     private readonly isTestInstance: boolean,
     private readonly callbacks: CommsCallbacks,
-  ) {}
+  ) {
+    setBluezCacheMaxEntries(this.getBlePoolLimits().maxConnections);
+  }
+
+  private getBlePoolLimits() {
+    const maxConnections = Math.max(1, Math.min(20, Math.round(this.store.bleConfig.max_connections || 5)));
+    const rawHold = this.store.bleConfig.hold_ms;
+    const holdMs = Number.isFinite(rawHold) ? Math.max(0, Math.round(rawHold)) : 3_600_000;
+    return { maxConnections, holdMs };
+  }
+
+  public getHeldBleConnections() {
+    return Array.from(this.heldBleConnections.values()).map((e) => ({
+      device_id: e.deviceId,
+      address: e.address,
+      plugin_id: e.pluginId,
+      entered_at: new Date(e.enteredAt).toISOString(),
+      last_activity_at: new Date(e.lastActivityAt).toISOString(),
+      expires_at: e.expiresAt === Number.MAX_SAFE_INTEGER ? null : new Date(e.expiresAt).toISOString(),
+    }));
+  }
 
   private enqueueBleTask<T>(deviceId: number, fn: () => Promise<T>): Promise<T> {
     const prev = this.bleDeviceQueues.get(deviceId) || Promise.resolve();
@@ -113,29 +145,104 @@ export class DeviceCommsManager {
     return run;
   }
 
-  private stopGoveeKeepAlive(deviceId: number) {
-    const entry = this.bleKeepAliveTimers.get(deviceId);
-    if (entry) {
-      clearInterval(entry.timer);
-      this.bleKeepAliveTimers.delete(deviceId);
+  public releaseBleConnection(deviceId: number, opts?: { disconnect?: boolean; reason?: string }) {
+    const entry = this.heldBleConnections.get(deviceId);
+    if (!entry) return;
+    clearInterval(entry.timer);
+    this.heldBleConnections.delete(deviceId);
+    if (opts?.disconnect) {
+      disconnectBleDevice(this.isTestInstance, entry.address);
+      this.logEvent({
+        device_id: deviceId,
+        level: "info",
+        protocol: "ble",
+        message: opts.reason || `BLE-Verbindung für ${entry.address} getrennt.`,
+      });
     }
   }
 
-  private touchGoveeKeepAlive(dev: Device, svcUuid: string, charUuid: string) {
-    if (this.isTestInstance) return;
-    const expiresAt = Date.now() + 90_000;
-    const existing = this.bleKeepAliveTimers.get(dev.id);
+  private evictOldestBleIfNeeded(incomingDeviceId?: number, reserveOneSlot = false): boolean {
+    const { maxConnections } = this.getBlePoolLimits();
+    if (incomingDeviceId !== undefined && this.heldBleConnections.has(incomingDeviceId)) {
+      if (this.heldBleConnections.size <= maxConnections) return false;
+    }
+    const targetLimit = reserveOneSlot ? Math.max(0, maxConnections - 1) : maxConnections;
+    let evictedAny = false;
+    while (this.heldBleConnections.size > targetLimit) {
+      const oldestId = this.heldBleConnections.keys().next().value;
+      if (oldestId === undefined) break;
+      if (incomingDeviceId !== undefined && oldestId === incomingDeviceId && this.heldBleConnections.size === 1) {
+        break;
+      }
+      const oldest = this.heldBleConnections.get(oldestId);
+      this.releaseBleConnection(oldestId, {
+        disconnect: true,
+        reason: `Max. aktive BLE-Geräte (${maxConnections}) überschritten – ältestes Gerät (${oldest?.address || oldestId}) getrennt.`,
+      });
+      evictedAny = true;
+    }
+    return evictedAny;
+  }
+
+  public enforceBlePoolLimit() {
+    setBluezCacheMaxEntries(this.getBlePoolLimits().maxConnections);
+    this.evictOldestBleIfNeeded(undefined, false);
+  }
+
+  private async prepareBleConnectionSlot(dev: Device): Promise<void> {
+    if (dev.kind !== "ble") return;
+    const evicted = this.evictOldestBleIfNeeded(dev.id, true);
+    if (evicted && !this.isTestInstance) {
+      await new Promise((r) => setTimeout(r, 80));
+    }
+  }
+
+  private holdBleConnection(
+    dev: Device,
+    svcUuid = "",
+    charUuid = "",
+    opts?: { sendGoveeKeepAlive?: boolean },
+  ) {
+    if (dev.kind !== "ble") return;
+    const { holdMs } = this.getBlePoolLimits();
+    const now = Date.now();
+    const expiresAt = holdMs > 0 ? now + holdMs : Number.MAX_SAFE_INTEGER;
+    const pluginId = dev.ble?.plugin_id || dev.ble_plugin || "generic_gatt";
+    const addr = dev.address || dev.ble_address || "";
+    const existing = this.heldBleConnections.get(dev.id);
     if (existing) {
+      // Preserve FIFO insertion order ("longest held in pool") while extending active retention window
+      existing.address = addr || existing.address;
+      existing.pluginId = pluginId;
+      existing.lastActivityAt = now;
       existing.expiresAt = expiresAt;
-      existing.svcUuid = svcUuid;
-      existing.charUuid = charUuid;
+      if (svcUuid) existing.svcUuid = svcUuid;
+      if (charUuid) existing.charUuid = charUuid;
+      if (opts?.sendGoveeKeepAlive !== undefined) {
+        existing.sendGoveeKeepAlive = opts.sendGoveeKeepAlive;
+      }
       return;
     }
+
+    // Ensure maximum pool capacity is never exceeded (FIFO eviction of longest-held entry)
+    this.evictOldestBleIfNeeded(dev.id, true);
+
+    const tickMs = !this.isTestInstance && pluginId === "govee_h617a" ? 3500 : 10_000;
     const timer = setInterval(() => {
-      const current = this.bleKeepAliveTimers.get(dev.id);
+      const current = this.heldBleConnections.get(dev.id);
       const liveDev = this.store.devices.get(dev.id);
-      if (!current || !liveDev || !liveDev.online || Date.now() > current.expiresAt) {
-        this.stopGoveeKeepAlive(dev.id);
+      if (!current || !liveDev) {
+        this.releaseBleConnection(dev.id);
+        return;
+      }
+      if (Date.now() > current.expiresAt) {
+        this.releaseBleConnection(dev.id, {
+          disconnect: true,
+          reason: `BLE-Haltezeit abgelaufen – Verbindung zu ${current.address} freigegeben.`,
+        });
+        return;
+      }
+      if (this.isTestInstance || !current.sendGoveeKeepAlive || !liveDev.online || !current.svcUuid || !current.charUuid) {
         return;
       }
       // Do not queue behind active user commands
@@ -152,12 +259,24 @@ export class DeviceCommsManager {
           { skipConnect: true, preferWithoutResponse: true },
         );
         if (!res.ok && res.code === "DISCONNECTED") {
-          this.stopGoveeKeepAlive(dev.id);
+          this.releaseBleConnection(dev.id);
         }
       });
-    }, 3500);
+    }, tickMs);
     timer.unref?.();
-    this.bleKeepAliveTimers.set(dev.id, { timer, expiresAt, svcUuid, charUuid });
+
+    this.heldBleConnections.set(dev.id, {
+      deviceId: dev.id,
+      address: addr,
+      pluginId,
+      enteredAt: now,
+      lastActivityAt: now,
+      expiresAt,
+      svcUuid,
+      charUuid,
+      sendGoveeKeepAlive: Boolean(opts?.sendGoveeKeepAlive),
+      timer,
+    });
   }
 
   private logEvent(entry: Omit<CommsLogEntry, "at">) {
@@ -189,8 +308,8 @@ export class DeviceCommsManager {
       clearTimeout(waiter.timer);
     }
     this.pendingAcks.clear();
-    for (const id of Array.from(this.bleKeepAliveTimers.keys())) {
-      this.stopGoveeKeepAlive(id);
+    for (const id of Array.from(this.heldBleConnections.keys())) {
+      this.releaseBleConnection(id);
     }
   }
 
@@ -448,12 +567,39 @@ export class DeviceCommsManager {
             );
           }
           const wasConnected = Boolean(periph.connected);
+          if (!opts.isBackgroundSweep) {
+            await this.prepareBleConnectionSlot(dev);
+          }
           periph.connected = true;
           if (dev.ble) {
             dev.ble.rssi = periph.rssi;
             if (periph.services?.length) dev.ble.services = periph.services;
           }
+          if (!opts.isBackgroundSweep) {
+            this.holdBleConnection(dev);
+          }
           return this.applyHealthSuccess(dev, Date.now() - started, !wasConnected);
+        }
+
+        if (!opts.isBackgroundSweep) {
+          await this.prepareBleConnectionSlot(dev);
+          const conn = await ensureBleConnection(false, dev.address, this.store.bleConfig.adapter);
+          if (conn.ok) {
+            this.holdBleConnection(dev);
+            return this.applyHealthSuccess(dev, Date.now() - started, Boolean(conn.reconnected));
+          }
+          return this.applyHealthMiss(
+            dev,
+            {
+              cause: conn.error || `BLE-Gerät ${dev.address} aktuell nicht in Reichweite.`,
+              code: conn.code || "NOT_IN_RANGE",
+              timestamp: new Date().toISOString(),
+              protocol: "ble",
+              device_id: dev.id,
+              address: dev.address,
+            },
+            true,
+          );
         }
 
         const bt = scanRealBluetooth(this.store.bleConfig.adapter);
@@ -468,30 +614,12 @@ export class DeviceCommsManager {
               device_id: dev.id,
               address: dev.address,
             },
-            !opts.isBackgroundSweep,
+            false,
           );
         }
         const devNorm = normalizeMac(dev.address);
         const found = bt.items.find((i) => normalizeMac(i.address) === devNorm);
         if (!found) {
-          if (!opts.isBackgroundSweep) {
-            const conn = await ensureBleConnection(false, dev.address, this.store.bleConfig.adapter);
-            if (conn.ok) {
-              return this.applyHealthSuccess(dev, Date.now() - started, Boolean(conn.reconnected));
-            }
-            return this.applyHealthMiss(
-              dev,
-              {
-                cause: conn.error || `BLE-Gerät ${dev.address} aktuell nicht in Reichweite.`,
-                code: conn.code || "NOT_IN_RANGE",
-                timestamp: new Date().toISOString(),
-                protocol: "ble",
-                device_id: dev.id,
-                address: dev.address,
-              },
-              true,
-            );
-          }
           return this.applyHealthMiss(
             dev,
             {
@@ -837,6 +965,7 @@ export class DeviceCommsManager {
       let attempts = 0;
 
       const writeRes = await this.enqueueBleTask(dev.id, async () => {
+        await this.prepareBleConnectionSlot(dev);
         let localSucceeded = false;
         let localAttempts = 0;
         let localErr: { error?: string; code?: string } = {};
@@ -897,12 +1026,10 @@ export class DeviceCommsManager {
       attempts = writeRes.attempts;
       lastErr = writeRes.lastErr;
 
-      if (succeeded && plugin.id === "govee_h617a") {
-        if (nextState.on) {
-          this.touchGoveeKeepAlive(dev, targetSvc.uuid, targetChar.uuid);
-        } else {
-          this.stopGoveeKeepAlive(dev.id);
-        }
+      if (succeeded) {
+        this.holdBleConnection(dev, targetSvc.uuid, targetChar.uuid, {
+          sendGoveeKeepAlive: plugin.id === "govee_h617a" && Boolean(nextState.on),
+        });
       }
 
       if (!succeeded) {

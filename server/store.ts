@@ -200,7 +200,14 @@ interface PersistedSnapshot {
   bundles: Bundle[];
   layouts: Array<[number, LayoutWidget[]]>;
   settings: Array<[string, string]>;
-  bleConfig: { enabled: boolean; interval_s: number; duration_s: number; adapter: string };
+  bleConfig: {
+    enabled: boolean;
+    interval_s: number;
+    duration_s: number;
+    adapter: string;
+    max_connections?: number;
+    hold_ms?: number;
+  };
   bleIgnored: string[];
 }
 
@@ -233,7 +240,14 @@ export class Store {
   pinStates = new Map<number, Record<number, number>>();
   fails = new Map<string, { count: number; lockedUntil: number; lastAt: number }>();
 
-  bleConfig = { enabled: false, interval_s: 30, duration_s: 5, adapter: "" };
+  bleConfig = {
+    enabled: false,
+    interval_s: 30,
+    duration_s: 6,
+    adapter: "",
+    max_connections: 5,
+    hold_ms: 3_600_000,
+  };
   bleStatus: "idle" | "scanning" | "no_bluetooth" | "no_permission" | "error" = "no_bluetooth";
   bleDiscovered = new Map<
     string,
@@ -329,7 +343,14 @@ export class Store {
       if (raw.settings) {
         for (const [k, v] of raw.settings) this.settings.set(k, v);
       }
-      if (raw.bleConfig) this.bleConfig = raw.bleConfig;
+      if (raw.bleConfig) {
+        this.bleConfig = {
+          ...this.bleConfig,
+          ...raw.bleConfig,
+          max_connections: Math.max(1, Math.min(20, Math.round(raw.bleConfig.max_connections ?? this.bleConfig.max_connections))),
+          hold_ms: Math.max(0, Math.round(raw.bleConfig.hold_ms ?? this.bleConfig.hold_ms)),
+        };
+      }
       if (raw.bleIgnored) this.bleIgnored = new Set(raw.bleIgnored);
       return true;
     } catch {
