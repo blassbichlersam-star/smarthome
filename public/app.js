@@ -2287,6 +2287,7 @@ const loadDevicesView = act(async () => {
     let selectedAdv = null;
     let probeResult = null;
     let scanMsg = "";
+    let isScanning = false;
 
     const body = h("div", { style: "display:grid;gap:14px" });
     const msgCenter = createModalMessageCenter();
@@ -2444,16 +2445,30 @@ const loadDevicesView = act(async () => {
               {
                 type: "button",
                 class: "primary",
-                onclick: act(async () => {
+                disabled: isScanning,
+                onclick: async () => {
+                  if (isScanning) return;
                   msgCenter.clear();
-                  const r = await api("/api/ble/scan", "POST", {});
-                  foundList = r.discovered || [];
-                  scanMsg = r.message || "";
+                  isScanning = true;
                   renderPopup();
-                }),
+                  try {
+                    const r = await api("/api/ble/scan", "POST", {});
+                    foundList = r.discovered || [];
+                    scanMsg = r.message || "";
+                    if (selectedAdv && !foundList.some((x) => x.address === selectedAdv.address)) {
+                      selectedAdv = null;
+                      probeResult = null;
+                    }
+                  } catch (err) {
+                    msgCenter.add("error", err.message, err.error_details);
+                  } finally {
+                    isScanning = false;
+                    renderPopup();
+                  }
+                },
               },
               svgIcon("refresh", 16),
-              "BLE-Geräte scannen",
+              isScanning ? "Scanne BLE-Geräte…" : "BLE-Geräte scannen",
             ),
             navigator.bluetooth
               ? h(
@@ -3177,6 +3192,7 @@ const loadDevicesView = act(async () => {
                 );
                 if (!ok) return;
                 await api(`/api/admin/devices/${did}`, "DELETE");
+                dlg.close();
                 toast("Gerät gelöscht.");
                 await refreshDevices();
               }),

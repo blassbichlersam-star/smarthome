@@ -1,8 +1,11 @@
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
+import { promisify } from "node:util";
 import { BleAdvert } from "./ble.js";
-import { BleDataFormat, BleServiceConfig, ConnectionType, DeviceType } from "./devices.js";
+import { BleDataFormat, BleServiceConfig, ConnectionType, DeviceType, normalizeMac } from "./devices.js";
+
+const execFileAsync = promisify(execFile);
 
 export interface HardwareScanResult<T> {
   available: boolean;
@@ -57,13 +60,21 @@ export const testBridge = {
   bleWriteLog: [] as Array<{ address: string; serviceUuid: string; charUuid: string; hex: string; at: string }>,
 };
 
-export function scanRealBluetooth(adapterName = ""): HardwareScanResult<BleAdvert> {
+export function findTestBlePeripheral(address: string): TestBleRegistration | undefined {
+  const norm = normalizeMac(address);
+  return (
+    testBridge.blePeripherals.get(norm) ||
+    testBridge.blePeripherals.get(address.toUpperCase()) ||
+    testBridge.blePeripherals.get(address)
+  );
+}
+
+function checkBluetoothAdapter(adapterName = ""): { available: boolean; reason?: string } {
   const btDir = "/sys/class/bluetooth";
   if (!fs.existsSync(btDir)) {
     return {
       available: false,
       reason: "Kein Bluetooth-Adapter (HCI) auf diesem System gefunden.",
-      items: [],
     };
   }
   const adapters = fs.readdirSync(btDir).filter((x) => !adapterName || x === adapterName);
@@ -71,30 +82,90 @@ export function scanRealBluetooth(adapterName = ""): HardwareScanResult<BleAdver
     return {
       available: false,
       reason: adapterName ? `Bluetooth-Adapter '${adapterName}' nicht vorhanden.` : "Kein aktiver Bluetooth-Adapter erkannt.",
-      items: [],
     };
+  }
+  return { available: true };
+}
+
+function parseBluetoothctlDevices(out: string): BleAdvert[] {
+  const items: BleAdvert[] = [];
+  const seen = new Set<string>();
+  for (const line of out.split("\n")) {
+    const m = line.match(/^Device\s+([0-9A-Fa-f:]{17})\s*(.*)$/);
+    if (m) {
+      const address = normalizeMac(m[1]);
+      if (seen.has(address)) continue;
+      seen.add(address);
+      items.push({
+        address,
+        name: (m[2] || "").trim() || address,
+        rssi: -65,
+        service_uuids: [],
+      });
+    }
+  }
+  return items;
+}
+
+export function scanRealBluetooth(adapterName = ""): HardwareScanResult<BleAdvert> {
+  const adapter = checkBluetoothAdapter(adapterName);
+  if (!adapter.available) {
+    return { available: false, reason: adapter.reason, items: [] };
   }
   try {
     const out = execFileSync("bluetoothctl", ["devices"], { timeout: 2000, encoding: "utf8" });
-    const items: BleAdvert[] = [];
-    for (const line of out.split("\n")) {
-      const m = line.match(/^Device\s+([0-9A-Fa-f:]{17})\s+(.+)$/);
-      if (m) {
-        items.push({
-          address: m[1].toUpperCase(),
-          name: m[2].trim(),
-          rssi: -65,
-          service_uuids: [],
-        });
-      }
-    }
-    return { available: true, items };
+    return { available: true, items: parseBluetoothctlDevices(out) };
   } catch {
     return {
       available: false,
       reason: "Bluetooth-Dienst (bluez/bluetoothctl) ist nicht aktiv oder Berechtigung fehlt.",
       items: [],
     };
+  }
+}
+
+export async function scanRealBluetoothAsync(adapterName = "", durationSec = 4): Promise<HardwareScanResult<BleAdvert>> {
+  const adapter = checkBluetoothAdapter(adapterName);
+  if (!adapter.available) {
+    return { available: false, reason: adapter.reason, items: [] };
+  }
+  const clampedSec = Math.max(2, Math.min(10, Math.round(durationSec || 4)));
+  try {
+    // Trigger active BLE discovery scan (ignore InProgress / timeout exit codes cleanly)
+    await execFileAsync("bluetoothctl", ["--timeout", String(clampedSec), "scan", "on"], {
+      timeout: (clampedSec + 3) * 1000,
+      encoding: "utf8",
+    }).catch(() => {});
+    const { stdout } = await execFileAsync("bluetoothctl", ["devices"], {
+      timeout: 2500,
+      encoding: "utf8",
+    });
+    return { available: true, items: parseBluetoothctlDevices(stdout) };
+  } catch {
+    return {
+      available: false,
+      reason: "Bluetooth-Dienst (bluez/bluetoothctl) ist nicht aktiv oder Berechtigung fehlt.",
+      items: [],
+    };
+  }
+}
+
+export function disconnectBleDevice(isTestInstance: boolean, address: string): void {
+  const cleanAddr = normalizeMac(address) || address.trim();
+  if (!cleanAddr) return;
+  if (isTestInstance) {
+    const periph = findTestBlePeripheral(cleanAddr);
+    if (periph) {
+      periph.connected = false;
+    }
+    return;
+  }
+  const adapter = checkBluetoothAdapter();
+  if (!adapter.available) return;
+  try {
+    execFileSync("bluetoothctl", ["disconnect", cleanAddr], { timeout: 3000, encoding: "utf8" });
+  } catch {
+    // Ignore if already disconnected or not known to BlueZ
   }
 }
 
@@ -170,10 +241,11 @@ export function ensureBleConnection(
         error: bt.reason || "Kein Bluetooth-Adapter verfügbar.",
       };
     }
+    const btAddr = normalizeMac(address) || address;
     try {
-      const info = execFileSync("bluetoothctl", ["info", address], { timeout: 2500, encoding: "utf8" });
+      const info = execFileSync("bluetoothctl", ["info", btAddr], { timeout: 2500, encoding: "utf8" });
       if (!/Connected:\s*yes/i.test(info)) {
-        execFileSync("bluetoothctl", ["connect", address], { timeout: 5000, encoding: "utf8" });
+        execFileSync("bluetoothctl", ["connect", btAddr], { timeout: 5000, encoding: "utf8" });
         return { ok: true, reconnected: true };
       }
       return { ok: true, reconnected: false };
@@ -181,12 +253,12 @@ export function ensureBleConnection(
       return {
         ok: false,
         code: "BLE_CONNECT_FAILED",
-        error: err instanceof Error ? err.message : `BLE-Verbindung zu ${address} fehlgeschlagen.`,
+        error: err instanceof Error ? err.message : `BLE-Verbindung zu ${btAddr} fehlgeschlagen.`,
       };
     }
   }
 
-  const periph = testBridge.blePeripherals.get(address.toUpperCase()) || testBridge.blePeripherals.get(address);
+  const periph = findTestBlePeripheral(address);
   if (!periph) {
     return { ok: false, code: "NOT_FOUND", error: "BLE-Gerät im Test-Bridge-Scanner nicht erreichbar." };
   }
@@ -218,7 +290,7 @@ export function readBleCharacteristic(
   const conn = ensureBleConnection(isTestInstance, address);
   if (!conn.ok) return { ok: false, error: conn.error, code: conn.code };
 
-  const periph = testBridge.blePeripherals.get(address.toUpperCase()) || testBridge.blePeripherals.get(address);
+  const periph = findTestBlePeripheral(address);
   if (!periph) return { ok: false, code: "NOT_FOUND", error: "BLE-Gerät nicht erreichbar." };
   const svc = periph.services.find((s) => !serviceUuid || s.uuid.toLowerCase() === serviceUuid.toLowerCase());
   const ch = svc?.characteristics.find((c) => !charUuid || c.uuid.toLowerCase() === charUuid.toLowerCase());
@@ -254,7 +326,7 @@ export function writeBleCharacteristic(
     }
   }
 
-  const periph = testBridge.blePeripherals.get(address.toUpperCase()) || testBridge.blePeripherals.get(address);
+  const periph = findTestBlePeripheral(address);
   if (!periph) return { ok: false, code: "NOT_FOUND", error: "BLE-Gerät nicht verbunden." };
   if (periph.fault_mode === "disconnect") {
     periph.connected = false;

@@ -6,9 +6,12 @@ import cookieParser from "cookie-parser";
 import express, { Request, Response, NextFunction } from "express";
 import { WebSocketServer, WebSocket } from "ws";
 import {
+  disconnectBleDevice,
+  findTestBlePeripheral,
   probeTcpEndpoint,
   readBleCharacteristic,
   scanRealBluetooth,
+  scanRealBluetoothAsync,
   scanRealSerialPorts,
   testBridge,
   writeBleCharacteristic,
@@ -31,6 +34,7 @@ import {
   ConnectionType,
   DeviceType,
   inferAddressType,
+  normalizeMac,
   TechnicalErrorDetails,
 } from "./devices.js";
 import { bus, FIRMWARE_VARIANTS, flashJobs } from "./flasher.js";
@@ -1559,13 +1563,28 @@ app.get("/api/devices/:did", (req: Request, res: Response) => {
   res.json(deviceEditorView(dev));
 });
 
-app.delete("/api/devices/:did", (req: Request, res: Response) => {
-  if (!requireAdmin(req, res)) return;
-  const did = Number(req.params.did);
-  if (!store.devices.has(did)) {
-    res.status(404).json({ detail: "Gerät nicht gefunden." });
-    return;
+function clearBleDiscoveryAndIgnoreFor(address?: string | null) {
+  const raw = String(address || "").trim();
+  if (!raw) return;
+  const norm = normalizeMac(raw);
+  const low = raw.toLowerCase();
+
+  for (const key of Array.from(store.bleDiscovered.keys())) {
+    if (key.toLowerCase() === low || (norm && normalizeMac(key) === norm)) {
+      store.bleDiscovered.delete(key);
+    }
   }
+  for (const ign of Array.from(store.bleIgnored.values())) {
+    if (ign.toLowerCase() === low || (norm && normalizeMac(ign) === norm)) {
+      store.bleIgnored.delete(ign);
+    }
+  }
+}
+
+function deleteDeviceById(did: number): boolean {
+  const dev = store.devices.get(did);
+  if (!dev) return false;
+  comms.handleDeviceDisconnect(did, "Gerät entfernt.");
   const sock = deviceSockets.get(did);
   if (sock) {
     try {
@@ -1575,12 +1594,29 @@ app.delete("/api/devices/:did", (req: Request, res: Response) => {
     }
     deviceSockets.delete(did);
   }
+  if (dev.kind === "ble") {
+    const bleAddr = dev.ble_address || dev.address || dev.mac || "";
+    disconnectBleDevice(IS_TEST_INSTANCE, bleAddr);
+    clearBleDiscoveryAndIgnoreFor(bleAddr);
+  }
   store.devices.delete(did);
+  store.pinStates.delete(did);
   for (const [bid, b] of store.bundles.entries()) {
     if (b.device_id === did) store.bundles.delete(bid);
   }
   store.pruneLayouts();
+  store.save();
   hub.refresh();
+  return true;
+}
+
+app.delete("/api/devices/:did", (req: Request, res: Response) => {
+  if (!requireAdmin(req, res)) return;
+  const did = Number(req.params.did);
+  if (!deleteDeviceById(did)) {
+    res.status(404).json({ detail: "Gerät nicht gefunden." });
+    return;
+  }
   res.status(204).end();
 });
 
@@ -1828,8 +1864,12 @@ app.post("/api/admin/devices/:did/disconnect", (req: Request, res: Response) => 
     }
     deviceSockets.delete(did);
   }
+  if (dev.kind === "ble") {
+    disconnectBleDevice(IS_TEST_INSTANCE, dev.ble_address || dev.address);
+  }
   dev.online = false;
   dev.status = "offline";
+  dev.connectivity_status = "offline";
   dev.offline_since = new Date().toISOString();
   store.save();
   bus.publish("device.offline", { id: did });
@@ -1925,25 +1965,10 @@ app.post("/api/admin/devices/:did/revoke", (req: Request, res: Response) => {
 app.delete("/api/admin/devices/:did", (req: Request, res: Response) => {
   if (!requireAdmin(req, res)) return;
   const did = Number(req.params.did);
-  if (!store.devices.has(did)) {
+  if (!deleteDeviceById(did)) {
     res.status(404).json({ detail: "Gerät nicht gefunden." });
     return;
   }
-  const sock = deviceSockets.get(did);
-  if (sock) {
-    try {
-      sock.close(4001);
-    } catch {
-      // ignore
-    }
-    deviceSockets.delete(did);
-  }
-  store.devices.delete(did);
-  for (const [bid, b] of store.bundles.entries()) {
-    if (b.device_id === did) store.bundles.delete(bid);
-  }
-  store.pruneLayouts();
-  hub.refresh();
   res.json({ ok: true });
 });
 
@@ -2132,8 +2157,19 @@ app.get("/api/ble/status", (req: Request, res: Response) => {
   });
 });
 
-function runBleDiscoveryScan() {
-  const hw = scanRealBluetooth(store.bleConfig.adapter);
+function findBleDiscovered(address: string) {
+  const norm = normalizeMac(address);
+  const low = address.trim().toLowerCase();
+  for (const [key, item] of store.bleDiscovered.entries()) {
+    if (key.toLowerCase() === low || (norm && normalizeMac(key) === norm)) return item;
+  }
+  return undefined;
+}
+
+async function runBleDiscoveryScan(activeScan = true) {
+  const hw = activeScan
+    ? await scanRealBluetoothAsync(store.bleConfig.adapter, store.bleConfig.duration_s || 4)
+    : scanRealBluetooth(store.bleConfig.adapter);
   const adverts = [...hw.items];
 
   if (IS_TEST_INSTANCE) {
@@ -2144,19 +2180,43 @@ function runBleDiscoveryScan() {
     }
   }
 
-  const alreadyAdded = new Set(
-    Array.from(store.devices.values())
-      .map((d) => (d.ble_address || d.address || "").toLowerCase())
-      .filter(Boolean),
-  );
+  const alreadyAdded = new Set<string>();
+  for (const d of store.devices.values()) {
+    for (const raw of [d.ble_address, d.address, d.mac]) {
+      const s = String(raw || "").trim();
+      if (!s) continue;
+      alreadyAdded.add(s.toLowerCase());
+      const nm = normalizeMac(s);
+      if (nm) alreadyAdded.add(nm);
+    }
+  }
+
+  const ignoredSet = new Set<string>();
+  for (const ign of store.bleIgnored.values()) {
+    ignoredSet.add(ign.toLowerCase());
+    const nm = normalizeMac(ign);
+    if (nm) ignoredSet.add(nm);
+  }
+
+  store.bleDiscovered.clear();
+  let alreadyAddedCount = 0;
 
   for (const adv of adverts) {
-    if (alreadyAdded.has(adv.address.toLowerCase()) || store.bleIgnored.has(adv.address)) continue;
+    const normAddr = normalizeMac(adv.address);
+    const isAdded = alreadyAdded.has(adv.address.toLowerCase()) || (Boolean(normAddr) && alreadyAdded.has(normAddr));
+    if (isAdded) {
+      alreadyAddedCount++;
+      continue;
+    }
+    const isIgnored = ignoredSet.has(adv.address.toLowerCase()) || (Boolean(normAddr) && ignoredSet.has(normAddr));
+    if (isIgnored) continue;
+
     const plugin = matchPlugin(adv);
-    const bridgeItem = IS_TEST_INSTANCE ? testBridge.blePeripherals.get(adv.address.toUpperCase()) || testBridge.blePeripherals.get(adv.address) : undefined;
-    store.bleDiscovered.set(adv.address, {
-      address: adv.address,
-      name: adv.name || adv.address,
+    const bridgeItem = IS_TEST_INSTANCE ? findTestBlePeripheral(adv.address) : undefined;
+    const key = normAddr || adv.address;
+    store.bleDiscovered.set(key, {
+      address: key,
+      name: adv.name || key,
       rssi: adv.rssi,
       plugin: plugin.id,
       plugin_label: plugin.label,
@@ -2172,23 +2232,29 @@ function runBleDiscoveryScan() {
     available: hw.available || (IS_TEST_INSTANCE && testBridge.blePeripherals.size > 0),
     status: store.bleStatus,
     reason: !hw.available && !IS_TEST_INSTANCE ? hw.reason : undefined,
+    already_added_count: alreadyAddedCount,
     discovered: Array.from(store.bleDiscovered.values()),
   };
 }
 
-app.get("/api/discovery/ble", (req: Request, res: Response) => {
+app.get("/api/discovery/ble", async (req: Request, res: Response) => {
   if (!requireAdmin(req, res)) return;
-  res.json(runBleDiscoveryScan());
+  res.json(await runBleDiscoveryScan(true));
 });
 
-app.post("/api/ble/scan", (req: Request, res: Response) => {
+app.post("/api/ble/scan", async (req: Request, res: Response) => {
   if (!requireAdmin(req, res)) return;
-  const result = runBleDiscoveryScan();
+  const result = await runBleDiscoveryScan(true);
   res.json({
     ...result,
     message:
-      result.reason ||
-      (result.discovered.length ? `${result.discovered.length} BLE-Gerät(e) gefunden.` : "Keine neuen BLE-Geräte gefunden."),
+      result.discovered.length > 0
+        ? `${result.discovered.length} BLE-Gerät(e) gefunden.`
+        : result.reason
+          ? result.reason
+          : result.already_added_count > 0
+            ? `Keine neuen BLE-Geräte gefunden (${result.already_added_count} bereits hinzugefügte(s) Gerät(e) erkannt).`
+            : "Keine neuen BLE-Geräte gefunden.",
   });
 });
 
@@ -2201,10 +2267,8 @@ app.post("/api/ble/probe", (req: Request, res: Response) => {
   if (!requireAdmin(req, res)) return;
   const address = String(req.body?.address || "").trim();
   const pluginId = String(req.body?.plugin_id || "");
-  const disc = store.bleDiscovered.get(address);
-  const bridgeItem = IS_TEST_INSTANCE
-    ? testBridge.blePeripherals.get(address.toUpperCase()) || testBridge.blePeripherals.get(address)
-    : undefined;
+  const disc = findBleDiscovered(address);
+  const bridgeItem = IS_TEST_INSTANCE ? findTestBlePeripheral(address) : undefined;
   const plugin =
     (pluginId && BLE_PLUGINS[pluginId]) ||
     (disc && BLE_PLUGINS[disc.plugin]) ||
@@ -2310,14 +2374,16 @@ function createBleDeviceRecord(input: {
     options: bundleType === "rgb" || bundleType === "rgbw" ? { order: "RGB" } : {},
     assumed: !notificationsEnabled,
   });
-  store.bleDiscovered.delete(input.address);
+  clearBleDiscoveryAndIgnoreFor(input.address);
+  store.save();
   hub.refresh();
   return { dev, bundle };
 }
 
 app.post("/api/devices/ble", async (req: Request, res: Response) => {
   if (!requireAdmin(req, res)) return;
-  const address = String(req.body?.address ?? "").trim().slice(0, 60);
+  const rawAddr = String(req.body?.address ?? "").trim().slice(0, 60);
+  const address = normalizeMac(rawAddr) || rawAddr;
   const name = String(req.body?.name ?? "").trim().slice(0, 60);
   if (!address || !name) {
     res.status(422).json({ detail: "Gerätename und BLE-Adresse (MAC/UUID) sind erforderlich." });
@@ -2341,10 +2407,8 @@ app.post("/api/devices/ble", async (req: Request, res: Response) => {
   }
 
   const pluginId = String(req.body?.plugin_id || "generic_gatt");
-  const disc = store.bleDiscovered.get(address);
-  const bridgeItem = IS_TEST_INSTANCE
-    ? testBridge.blePeripherals.get(address.toUpperCase()) || testBridge.blePeripherals.get(address)
-    : undefined;
+  const disc = findBleDiscovered(address);
+  const bridgeItem = IS_TEST_INSTANCE ? findTestBlePeripheral(address) : undefined;
 
   const { dev, bundle } = createBleDeviceRecord({
     name,
@@ -2371,7 +2435,7 @@ app.post("/api/devices/ble", async (req: Request, res: Response) => {
 app.post("/api/ble/discovered/:address/add", async (req: Request, res: Response) => {
   if (!requireAdmin(req, res)) return;
   const address = decodeURIComponent(String(req.params.address));
-  const found = store.bleDiscovered.get(address);
+  const found = findBleDiscovered(address);
   if (!found) {
     res.status(404).json({ detail: "Gerät nicht (mehr) entdeckt." });
     return;
@@ -2384,17 +2448,17 @@ app.post("/api/ble/discovered/:address/add", async (req: Request, res: Response)
   const dup = store.findDuplicateDevice({
     kind: "ble",
     connection_type: "ble",
-    address,
-    mac: address,
+    address: found.address,
+    mac: found.address,
   });
   if (dup) {
-    sendDuplicateError(res, dup, "ble", address);
+    sendDuplicateError(res, dup, "ble", found.address);
     return;
   }
   const name = String(req.body?.name ?? found.name).trim().slice(0, 60) || found.name;
   const { dev, bundle } = createBleDeviceRecord({
     name,
-    address,
+    address: found.address,
     plugin_id: found.plugin,
     group_id: grpCheck.groupId,
     secondary_group_id: grpCheck.secondaryGroupId,
@@ -2411,8 +2475,9 @@ app.post("/api/ble/discovered/:address/add", async (req: Request, res: Response)
 app.post("/api/ble/discovered/:address/ignore", (req: Request, res: Response) => {
   if (!requireAdmin(req, res)) return;
   const address = decodeURIComponent(String(req.params.address));
-  store.bleIgnored.add(address);
-  store.bleDiscovered.delete(address);
+  const norm = normalizeMac(address) || address;
+  clearBleDiscoveryAndIgnoreFor(address);
+  store.bleIgnored.add(norm);
   store.save();
   res.json({ ok: true });
 });

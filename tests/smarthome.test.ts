@@ -856,3 +856,98 @@ test("duplicate prevention, Govee persistent control with drop_after_write, ack/
   }
 });
 
+test("BLE scan finds previously added (or ignored) BLE device again after removal and allows re-adding", async () => {
+  const testKey = "test-ble-rescan-key";
+  const srv = await startEphemeralServer({
+    SMARTHOME_INSTANCE: "test",
+    SMARTHOME_TEST_API_KEY: testKey,
+    SMARTHOME_ADMIN_PASSWORD: "TestAdminPass!2026",
+  });
+  const bleSim = new BleSimulatorManager();
+
+  try {
+    const bridge = new TestBridgeClient(srv.baseUrl, testKey);
+    await bridge.verifyTestTarget();
+    const admin = await loginAs(srv.baseUrl, "admin", "TestAdminPass!2026");
+    const hdrs = { Cookie: admin.cookie, "X-CSRF-Token": admin.csrf, "Content-Type": "application/json" };
+
+    const govee = bleSim.createFromInput({
+      template_id: "govee_h617a",
+      name: "Govee_Rescan_Test",
+      address: "A4:C1:38:77:88:99",
+    });
+    await bleSim.syncToBridge(bridge, govee.address);
+
+    // 1) Initial scan finds the BLE device
+    const scan1 = (await (
+      await fetch(`${srv.baseUrl}/api/ble/scan`, { method: "POST", headers: hdrs, body: JSON.stringify({}) })
+    ).json()) as { discovered: Array<{ address: string }>; message: string };
+    assert.equal(scan1.discovered.length, 1);
+    assert.equal(scan1.discovered[0].address, "A4:C1:38:77:88:99");
+
+    // 2) Ignore then add manually (simulate edge case where address was ignored earlier)
+    await fetch(`${srv.baseUrl}/api/ble/discovered/${encodeURIComponent(govee.address)}/ignore`, {
+      method: "POST",
+      headers: hdrs,
+    });
+    const addRes1 = await fetch(`${srv.baseUrl}/api/devices/ble`, {
+      method: "POST",
+      headers: hdrs,
+      body: JSON.stringify({
+        name: "Govee Wohnzimmer",
+        address: "a4-c1-38-77-88-99",
+        plugin_id: "govee_h617a",
+        group_id: 1,
+      }),
+    });
+    assert.equal(addRes1.status, 201);
+    const created1 = (await addRes1.json()) as { device: { id: number } };
+
+    // 3) While added, scan acknowledges 1 already-added device and 0 new
+    const scanWhileAdded = (await (
+      await fetch(`${srv.baseUrl}/api/ble/scan`, { method: "POST", headers: hdrs, body: JSON.stringify({}) })
+    ).json()) as { discovered: Array<{ address: string }>; already_added_count: number };
+    assert.equal(scanWhileAdded.discovered.length, 0);
+    assert.equal(scanWhileAdded.already_added_count, 1);
+
+    // 4) Delete the BLE device via admin API -> next BLE scan MUST discover it again!
+    const delRes1 = await fetch(`${srv.baseUrl}/api/admin/devices/${created1.device.id}`, {
+      method: "DELETE",
+      headers: hdrs,
+    });
+    assert.equal(delRes1.status, 200);
+
+    const scanAfterDelete1 = (await (
+      await fetch(`${srv.baseUrl}/api/ble/scan`, { method: "POST", headers: hdrs, body: JSON.stringify({}) })
+    ).json()) as { discovered: Array<{ address: string }>; message: string };
+    assert.equal(scanAfterDelete1.discovered.length, 1);
+    assert.equal(scanAfterDelete1.discovered[0].address, "A4:C1:38:77:88:99");
+
+    // 5) Re-add via discovered endpoint, then delete via /api/devices/:did, and scan a third time
+    const reAddRes = await fetch(`${srv.baseUrl}/api/ble/discovered/${encodeURIComponent("A4:C1:38:77:88:99")}/add`, {
+      method: "POST",
+      headers: hdrs,
+      body: JSON.stringify({ name: "Govee Re-Added", group_id: 1 }),
+    });
+    assert.equal(reAddRes.status, 200);
+    const reAdded = (await reAddRes.json()) as { id: number };
+
+    const delRes2 = await fetch(`${srv.baseUrl}/api/devices/${reAdded.id}`, {
+      method: "DELETE",
+      headers: hdrs,
+    });
+    assert.equal(delRes2.status, 204);
+
+    const scanAfterDelete2 = (await (
+      await fetch(`${srv.baseUrl}/api/ble/scan`, { method: "POST", headers: hdrs, body: JSON.stringify({}) })
+    ).json()) as { discovered: Array<{ address: string }>; already_added_count: number };
+    assert.equal(scanAfterDelete2.discovered.length, 1);
+    assert.equal(scanAfterDelete2.discovered[0].address, "A4:C1:38:77:88:99");
+    assert.equal(scanAfterDelete2.already_added_count, 0);
+  } finally {
+    for (const b of bleSim.list()) bleSim.stopAutoStream(b.address);
+    await srv.stop();
+  }
+});
+
+
