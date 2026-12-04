@@ -1879,7 +1879,7 @@ app.post("/api/admin/devices/:did/disconnect", (req: Request, res: Response) => 
   res.json({ ok: true, device: deviceFullView(dev) });
 });
 
-app.post("/api/admin/devices/:did/ble/read", (req: Request, res: Response) => {
+app.post("/api/admin/devices/:did/ble/read", async (req: Request, res: Response) => {
   if (!requireAdmin(req, res)) return;
   const did = Number(req.params.did);
   const dev = store.devices.get(did);
@@ -1890,7 +1890,7 @@ app.post("/api/admin/devices/:did/ble/read", (req: Request, res: Response) => {
   const serviceUuid = String(req.body?.service_uuid || "");
   const charUuid = String(req.body?.characteristic_uuid || "");
   const fmt = (req.body?.data_format || dev.ble?.data_format || "hex") as BleDataFormat;
-  const r = readBleCharacteristic(IS_TEST_INSTANCE, dev.address, serviceUuid, charUuid);
+  const r = await readBleCharacteristic(IS_TEST_INSTANCE, dev.address, serviceUuid, charUuid, store.bleConfig.adapter);
   if (!r.ok) {
     res.status(502).json({ detail: r.error });
     return;
@@ -1899,7 +1899,7 @@ app.post("/api/admin/devices/:did/ble/read", (req: Request, res: Response) => {
   res.json({ ok: true, hex: r.hex, decoded, format: fmt });
 });
 
-app.post("/api/admin/devices/:did/ble/write", (req: Request, res: Response) => {
+app.post("/api/admin/devices/:did/ble/write", async (req: Request, res: Response) => {
   if (!requireAdmin(req, res)) return;
   const did = Number(req.params.did);
   const dev = store.devices.get(did);
@@ -1911,7 +1911,7 @@ app.post("/api/admin/devices/:did/ble/write", (req: Request, res: Response) => {
   const charUuid = String(req.body?.characteristic_uuid || "");
   const fmt = (req.body?.data_format || dev.ble?.data_format || "hex") as BleDataFormat;
   const hex = encodeBleValue(req.body?.value ?? "", fmt);
-  const r = writeBleCharacteristic(IS_TEST_INSTANCE, dev.address, serviceUuid, charUuid, hex, fmt);
+  const r = await writeBleCharacteristic(IS_TEST_INSTANCE, dev.address, serviceUuid, charUuid, hex, fmt, store.bleConfig.adapter);
   if (!r.ok) {
     res.status(502).json({ detail: r.error });
     return;
@@ -2767,36 +2767,47 @@ wssUi.on("connection", (ws: WebSocket, uid: number) => {
       return;
     }
     const idempKey = typeof msg.idempotency_key === "string" ? msg.idempotency_key : undefined;
-    const result = await comms.executeBundleCommand({
-      bundle: b,
-      value: msg.value,
-      userId: curUser.id,
-      reqId,
-      idempotencyKey: idempKey,
-    });
-    if (!result.ok) {
+    try {
+      const result = await comms.executeBundleCommand({
+        bundle: b,
+        value: msg.value,
+        userId: curUser.id,
+        reqId,
+        idempotencyKey: idempKey,
+      });
+      if (!result.ok) {
+        hub.send(client, {
+          type: "error",
+          bundle_id: b.id,
+          req_id: reqId,
+          command_id: result.command_id,
+          stage: result.stage,
+          message: result.message,
+          error_details: result.error_details || null,
+        });
+        return;
+      }
       hub.send(client, {
-        type: "error",
+        type: "ack",
         bundle_id: b.id,
         req_id: reqId,
         command_id: result.command_id,
         stage: result.stage,
+        assumed: result.assumed,
+        feedback_confirmed: result.feedback_confirmed,
+        attempts: result.attempts,
         message: result.message,
-        error_details: result.error_details || null,
       });
-      return;
+    } catch (err) {
+      hub.send(client, {
+        type: "error",
+        bundle_id: b.id,
+        req_id: reqId,
+        stage: "failed",
+        message: err instanceof Error ? err.message : "Unerwarteter Fehler bei der Befehlsausführung.",
+        error_details: null,
+      });
     }
-    hub.send(client, {
-      type: "ack",
-      bundle_id: b.id,
-      req_id: reqId,
-      command_id: result.command_id,
-      stage: result.stage,
-      assumed: result.assumed,
-      feedback_confirmed: result.feedback_confirmed,
-      attempts: result.attempts,
-      message: result.message,
-    });
   });
 
   ws.on("close", () => {

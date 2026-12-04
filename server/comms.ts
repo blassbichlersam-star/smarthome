@@ -3,6 +3,7 @@ import fs from "node:fs";
 import { WebSocket } from "ws";
 import {
   ensureBleConnection,
+  findTestBlePeripheral,
   probeTcpEndpoint,
   readBleCharacteristic,
   scanRealBluetooth,
@@ -15,6 +16,7 @@ import {
   CommandStage,
   ConnectivityStatus,
   defaultPortForProtocol,
+  normalizeMac,
   TechnicalErrorDetails,
 } from "./devices.js";
 import { bus } from "./flasher.js";
@@ -333,8 +335,7 @@ export class DeviceCommsManager {
       if (dev.kind === "ble") {
         const started = Date.now();
         if (this.isTestInstance) {
-          const periph =
-            testBridge.blePeripherals.get(dev.address.toUpperCase()) || testBridge.blePeripherals.get(dev.address);
+          const periph = findTestBlePeripheral(dev.address);
           if (!periph) {
             return this.applyHealthMiss(
               dev,
@@ -403,8 +404,27 @@ export class DeviceCommsManager {
             !opts.isBackgroundSweep,
           );
         }
-        const found = bt.items.find((i) => i.address.toLowerCase() === dev.address.toLowerCase());
+        const devNorm = normalizeMac(dev.address);
+        const found = bt.items.find((i) => normalizeMac(i.address) === devNorm);
         if (!found) {
+          if (!opts.isBackgroundSweep) {
+            const conn = await ensureBleConnection(false, dev.address, this.store.bleConfig.adapter);
+            if (conn.ok) {
+              return this.applyHealthSuccess(dev, Date.now() - started, Boolean(conn.reconnected));
+            }
+            return this.applyHealthMiss(
+              dev,
+              {
+                cause: conn.error || `BLE-Gerät ${dev.address} aktuell nicht in Reichweite.`,
+                code: conn.code || "NOT_IN_RANGE",
+                timestamp: new Date().toISOString(),
+                protocol: "ble",
+                device_id: dev.id,
+                address: dev.address,
+              },
+              true,
+            );
+          }
           return this.applyHealthMiss(
             dev,
             {
@@ -415,7 +435,7 @@ export class DeviceCommsManager {
               device_id: dev.id,
               address: dev.address,
             },
-            !opts.isBackgroundSweep,
+            false,
           );
         }
         return this.applyHealthSuccess(dev, Date.now() - started);
@@ -588,7 +608,30 @@ export class DeviceCommsManager {
       return failRes;
     }
 
-    const nextState = clean(bundle.type, value, bundle.state);
+    let nextState;
+    try {
+      nextState = clean(bundle.type, value, bundle.state);
+    } catch (err) {
+      return {
+        ok: false,
+        command_id: commandId,
+        stage: "failed",
+        bundle_id: bundle.id,
+        device_id: dev.id,
+        attempts: 0,
+        assumed: false,
+        feedback_confirmed: false,
+        message: err instanceof Error ? err.message : "Ungültiger Steuerwert.",
+        error_details: {
+          cause: err instanceof Error ? err.message : "Ungültiger Steuerwert.",
+          code: "INVALID_VALUE",
+          timestamp: new Date().toISOString(),
+          protocol: dev.connection_type,
+          device_id: dev.id,
+          address: dev.address,
+        },
+      };
+    }
     const cfg = this.store.getHealthSettings();
 
     if (!dev.online && this.store.settings.get("buffer_offline") === "1") {
@@ -713,6 +756,8 @@ export class DeviceCommsManager {
       }
 
       const maxAttempts = cfg.command_max_retries + 1;
+      const preferWithoutResponse = targetChar.properties?.some((p) => p.toLowerCase() === "writewithoutresponse");
+      const bleAddr = dev.address || dev.ble_address || "";
       let lastErr: { error?: string; code?: string } = {};
       let succeeded = false;
       let attempts = 0;
@@ -720,9 +765,9 @@ export class DeviceCommsManager {
       for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         attempts = attempt;
         // Always ensure/refresh BLE session before writing packets
-        const conn = ensureBleConnection(
+        const conn = await ensureBleConnection(
           this.isTestInstance,
-          dev.address || dev.ble_address || "",
+          bleAddr,
           this.store.bleConfig.adapter,
         );
         if (!conn.ok) {
@@ -735,15 +780,17 @@ export class DeviceCommsManager {
         }
 
         let allPacketsOk = true;
-        for (const pktHex of encoded.packetsHex) {
-          const w = writeBleCharacteristic(
+        for (let pi = 0; pi < encoded.packetsHex.length; pi++) {
+          const pktHex = encoded.packetsHex[pi];
+          const w = await writeBleCharacteristic(
             this.isTestInstance,
-            dev.address || dev.ble_address || "",
+            bleAddr,
             targetSvc.uuid,
             targetChar.uuid,
             pktHex,
             targetChar.data_format,
             this.store.bleConfig.adapter,
+            { skipConnect: true, preferWithoutResponse },
           );
           if (!w.ok) {
             allPacketsOk = false;
@@ -751,6 +798,9 @@ export class DeviceCommsManager {
             break;
           }
           targetChar.value_hex = pktHex;
+          if (!this.isTestInstance && pi < encoded.packetsHex.length - 1) {
+            await new Promise((r) => setTimeout(r, 35));
+          }
         }
 
         if (allPacketsOk) {
@@ -816,11 +866,12 @@ export class DeviceCommsManager {
         feedbackConfirmed = true;
       } else if (notifyEnabled && targetChar.properties.includes("read")) {
         // Attempt GATT read-back verification when characteristic supports read
-        const readBack = readBleCharacteristic(
+        const readBack = await readBleCharacteristic(
           this.isTestInstance,
-          dev.address || dev.ble_address || "",
+          bleAddr,
           targetSvc.uuid,
           targetChar.uuid,
+          this.store.bleConfig.adapter,
         );
         feedbackConfirmed = Boolean(readBack.ok);
       }

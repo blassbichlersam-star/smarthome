@@ -1,4 +1,4 @@
-import { execFile, execFileSync } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
 import { promisify } from "node:util";
@@ -50,6 +50,15 @@ export interface TestMcuRegistration {
   online: boolean;
 }
 
+export interface BluezGattAttribute {
+  kind: "service" | "characteristic" | "descriptor";
+  path: string;
+  uuid: string;
+  handle?: string;
+  servicePath?: string;
+  flags?: string[];
+}
+
 /**
  * Isolated test-bridge storage. Populated ONLY when SMARTHOME_INSTANCE === "test".
  * In production mode these maps remain permanently empty and unreachable.
@@ -67,6 +76,23 @@ export function findTestBlePeripheral(address: string): TestBleRegistration | un
     testBridge.blePeripherals.get(address.toUpperCase()) ||
     testBridge.blePeripherals.get(address)
   );
+}
+
+function stripAnsi(text: string): string {
+  return String(text || "")
+    .replace(/[\u001b\u009b][[()#;?]*(?:[0-9]{1,4}(?:;[0-9]{0,4})*)?[0-9A-ORZcf-nqry=><~]/g, "")
+    .replace(/\r/g, "");
+}
+
+export function expandUuid128(raw: string): string {
+  const clean = String(raw || "").trim().toLowerCase().replace(/^0x/, "");
+  if (/^[0-9a-f]{4}$/.test(clean)) {
+    return `0000${clean}-0000-1000-8000-00805f9b34fb`;
+  }
+  if (/^[0-9a-f]{8}$/.test(clean)) {
+    return `${clean}-0000-1000-8000-00805f9b34fb`;
+  }
+  return clean;
 }
 
 function checkBluetoothAdapter(adapterName = ""): { available: boolean; reason?: string } {
@@ -90,8 +116,8 @@ function checkBluetoothAdapter(adapterName = ""): { available: boolean; reason?:
 function parseBluetoothctlDevices(out: string): BleAdvert[] {
   const items: BleAdvert[] = [];
   const seen = new Set<string>();
-  for (const line of out.split("\n")) {
-    const m = line.match(/^Device\s+([0-9A-Fa-f:]{17})\s*(.*)$/);
+  for (const line of stripAnsi(out).split("\n")) {
+    const m = line.trim().match(/^Device\s+([0-9A-Fa-f:]{17})\s*(.*)$/);
     if (m) {
       const address = normalizeMac(m[1]);
       if (seen.has(address)) continue;
@@ -105,6 +131,347 @@ function parseBluetoothctlDevices(out: string): BleAdvert[] {
     }
   }
   return items;
+}
+
+export function parseBluetoothctlAttributes(raw: string): BluezGattAttribute[] {
+  const lines = stripAnsi(raw).split("\n");
+  const attrs: BluezGattAttribute[] = [];
+  let current: Partial<BluezGattAttribute> | null = null;
+  let lastServicePath = "";
+
+  const flush = () => {
+    if (current?.kind && current.path && current.uuid) {
+      if (current.kind === "service") {
+        lastServicePath = current.path;
+      }
+      attrs.push({
+        kind: current.kind,
+        path: current.path,
+        uuid: expandUuid128(current.uuid),
+        handle: current.handle,
+        servicePath: current.kind === "characteristic" ? current.servicePath || lastServicePath : undefined,
+        flags: current.flags,
+      });
+    }
+    current = null;
+  };
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+
+    const svcMatch = line.match(/^(?:Primary\s+)?Service(?:\s*\(Handle\s*(0x[0-9a-fA-F]+)\))?/i);
+    if (svcMatch && !line.startsWith("/")) {
+      flush();
+      current = { kind: "service", handle: svcMatch[1]?.toLowerCase() };
+      continue;
+    }
+    const charMatch = line.match(/^Characteristic(?:\s*\(Handle\s*(0x[0-9a-fA-F]+)\))?/i);
+    if (charMatch && !line.startsWith("/")) {
+      flush();
+      current = { kind: "characteristic", handle: charMatch[1]?.toLowerCase(), servicePath: lastServicePath };
+      continue;
+    }
+    const descMatch = line.match(/^Descriptor(?:\s*\(Handle\s*(0x[0-9a-fA-F]+)\))?/i);
+    if (descMatch && !line.startsWith("/")) {
+      flush();
+      current = { kind: "descriptor", handle: descMatch[1]?.toLowerCase() };
+      continue;
+    }
+
+    if (!current) continue;
+    if (line.startsWith("/org/bluez/")) {
+      const pathToken = line.split(/\s+/)[0];
+      current.path = pathToken;
+      if (current.kind === "characteristic") {
+        const svcMatchFromPath = pathToken.match(/^(\/org\/bluez\/[^/]+\/dev_[^/]+\/service[^/]+)\//);
+        if (svcMatchFromPath) current.servicePath = svcMatchFromPath[1];
+      }
+      continue;
+    }
+    const uuidMatch = line.match(/^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|(?:0x)?[0-9a-fA-F]{4})$/);
+    if (uuidMatch && !current.uuid) {
+      current.uuid = expandUuid128(uuidMatch[1]);
+      continue;
+    }
+  }
+  flush();
+  return attrs;
+}
+
+export function parseBusctlManagedObjects(rawJson: string, btAddr: string): BluezGattAttribute[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch {
+    return [];
+  }
+  const devSlug = `dev_${normalizeMac(btAddr).replace(/:/g, "_")}`;
+  const objRoot = (parsed as { data?: unknown })?.data;
+  const objectsMap: Record<string, Record<string, Record<string, { data?: unknown }>>> =
+    Array.isArray(objRoot) && objRoot[0] && typeof objRoot[0] === "object"
+      ? (objRoot[0] as Record<string, Record<string, Record<string, { data?: unknown }>>>)
+      : objRoot && typeof objRoot === "object" && !Array.isArray(objRoot)
+        ? (objRoot as Record<string, Record<string, Record<string, { data?: unknown }>>>)
+        : {};
+
+  const out: BluezGattAttribute[] = [];
+  for (const [objPath, ifaces] of Object.entries(objectsMap)) {
+    if (!objPath.includes(`/${devSlug}/`)) continue;
+    const svc = ifaces?.["org.bluez.GattService1"];
+    if (svc) {
+      const uuid = String(svc.UUID?.data || "");
+      if (uuid) {
+        out.push({ kind: "service", path: objPath, uuid: expandUuid128(uuid) });
+      }
+    }
+    const ch = ifaces?.["org.bluez.GattCharacteristic1"];
+    if (ch) {
+      const uuid = String(ch.UUID?.data || "");
+      const servicePath = ch.Service?.data ? String(ch.Service.data) : undefined;
+      const flags = Array.isArray(ch.Flags?.data) ? ch.Flags.data.map((f) => String(f).toLowerCase()) : [];
+      if (uuid) {
+        out.push({
+          kind: "characteristic",
+          path: objPath,
+          uuid: expandUuid128(uuid),
+          servicePath,
+          flags,
+        });
+      }
+    }
+  }
+  return out;
+}
+
+export function pickMatchingBluezCharacteristic(
+  attrs: BluezGattAttribute[],
+  serviceUuid?: string,
+  charUuid?: string,
+): BluezGattAttribute | undefined {
+  const chars = attrs.filter((a) => a.kind === "characteristic");
+  if (!chars.length) return undefined;
+
+  const targetChar = charUuid ? expandUuid128(charUuid) : "";
+  const targetSvc = serviceUuid ? expandUuid128(serviceUuid) : "";
+  const matchedServices = targetSvc
+    ? new Set(attrs.filter((a) => a.kind === "service" && a.uuid === targetSvc).map((a) => a.path))
+    : new Set<string>();
+
+  if (targetChar) {
+    if (matchedServices.size > 0) {
+      const exactInSvc = chars.find(
+        (c) => c.uuid === targetChar && c.servicePath && matchedServices.has(c.servicePath),
+      );
+      if (exactInSvc) return exactInSvc;
+    }
+    const exact = chars.find((c) => c.uuid === targetChar);
+    if (exact) return exact;
+  }
+
+  const isWritable = (c: BluezGattAttribute) =>
+    !c.flags ||
+    c.flags.length === 0 ||
+    c.flags.includes("write-without-response") ||
+    c.flags.includes("write");
+
+  if (matchedServices.size > 0) {
+    const inSvcWritable = chars.find((c) => c.servicePath && matchedServices.has(c.servicePath) && isWritable(c));
+    if (inSvcWritable) return inSvcWritable;
+    const inSvcAny = chars.find((c) => c.servicePath && matchedServices.has(c.servicePath));
+    if (inSvcAny) return inSvcAny;
+  }
+
+  // Fallback: avoid standard GAP/GATT/DeviceInformation services (0x1800, 0x1801, 0x180a)
+  const stdGapUuids = new Set([
+    "00001800-0000-1000-8000-00805f9b34fb",
+    "00001801-0000-1000-8000-00805f9b34fb",
+    "0000180a-0000-1000-8000-00805f9b34fb",
+  ]);
+  const nonStdPaths = new Set(attrs.filter((a) => a.kind === "service" && !stdGapUuids.has(a.uuid)).map((a) => a.path));
+  const customWritable = chars.find((c) => (!c.servicePath || nonStdPaths.has(c.servicePath)) && isWritable(c));
+  return customWritable || chars.find(isWritable) || chars[0];
+}
+
+export function parseBluezReadOutput(raw: string): string | null {
+  const clean = stripAnsi(raw).trim();
+  if (!clean) return null;
+
+  // 1) busctl --json=short output: {"type":"ay","data":[51,1,1,...]}
+  if (clean.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(clean) as { data?: unknown };
+      if (Array.isArray(parsed.data)) {
+        return parsed.data.map((n) => (Number(n) & 0xff).toString(16).padStart(2, "0")).join(" ");
+      }
+    } catch {
+      // fall through
+    }
+  }
+
+  // 2) busctl text output: ay 3 51 1 1  OR  ay 3 0x33 0x01 0x01
+  const busctlMatch = clean.match(/^ay\s+\d+\s+(.+)$/i);
+  if (busctlMatch) {
+    const tokens = busctlMatch[1].trim().split(/\s+/);
+    const bytes = tokens
+      .map((t) => (t.toLowerCase().startsWith("0x") ? Number.parseInt(t, 16) : Number.parseInt(t, 10)))
+      .filter((n) => Number.isFinite(n) && n >= 0 && n <= 255);
+    if (bytes.length > 0) {
+      return bytes.map((b) => b.toString(16).padStart(2, "0")).join(" ");
+    }
+  }
+
+  // 3) gdbus output: ([byte 0x33, 0x01],) or ([0x33, 0x01],)
+  const gdbusMatch = clean.match(/\(\s*\[([^\]]*)\]/);
+  if (gdbusMatch) {
+    const tokens = gdbusMatch[1]
+      .replace(/byte\s+/gi, "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const bytes = tokens
+      .map((t) => (t.toLowerCase().startsWith("0x") ? Number.parseInt(t, 16) : Number.parseInt(t, 10)))
+      .filter((n) => Number.isFinite(n) && n >= 0 && n <= 255);
+    if (bytes.length > 0) {
+      return bytes.map((b) => b.toString(16).padStart(2, "0")).join(" ");
+    }
+  }
+
+  // 4) bluetoothctl gatt read output: Value: \n 33 01 01 ... OR [0x33, ...]
+  const hexPairs = clean.match(/\b[0-9a-fA-F]{2}\b/g);
+  if (hexPairs && hexPairs.length > 0 && /Value:/i.test(clean)) {
+    const afterValue = clean.split(/Value:/i).pop() || "";
+    const valPairs = afterValue.match(/\b[0-9a-fA-F]{2}\b/g);
+    if (valPairs && valPairs.length > 0) {
+      return valPairs.map((b) => b.toLowerCase()).join(" ");
+    }
+  }
+
+  return null;
+}
+
+async function runBluetoothctlScript(
+  commands: string[],
+  timeoutMs = 4500,
+): Promise<{ stdout: string; stderr: string; timedOut: boolean }> {
+  return new Promise((resolve) => {
+    let stdout = "";
+    let stderr = "";
+    let finished = false;
+
+    const child = spawn("bluetoothctl", [], { stdio: ["pipe", "pipe", "pipe"] });
+    const done = (timedOut: boolean) => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      clearTimeout(quitTimer);
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+      resolve({ stdout: stripAnsi(stdout), stderr: stripAnsi(stderr), timedOut });
+    };
+
+    const timer = setTimeout(() => done(true), timeoutMs);
+    child.stdout.on("data", (d) => {
+      stdout += d.toString();
+    });
+    child.stderr.on("data", (d) => {
+      stderr += d.toString();
+    });
+    child.on("error", (err) => {
+      stderr += err.message || "bluetoothctl spawn error";
+      done(false);
+    });
+    child.on("close", () => done(false));
+
+    let delay = 120;
+    for (const cmd of commands) {
+      setTimeout(() => {
+        if (!finished && child.stdin.writable) {
+          child.stdin.write(`${cmd}\n`);
+        }
+      }, delay);
+      delay += 220;
+    }
+
+    const quitTimer = setTimeout(() => {
+      if (!finished && child.stdin.writable) {
+        child.stdin.write("quit\n");
+      }
+    }, delay + 500);
+  });
+}
+
+async function resolveBluezCharacteristic(
+  btAddr: string,
+  serviceUuid: string,
+  charUuid: string,
+): Promise<{ attr?: BluezGattAttribute; attrsCount: number }> {
+  // Fast path: query BlueZ ObjectManager via busctl --json=short
+  try {
+    const { stdout } = await execFileAsync(
+      "busctl",
+      ["--json=short", "call", "org.bluez", "/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects"],
+      { timeout: 3500, encoding: "utf8", maxBuffer: 4 * 1024 * 1024 },
+    );
+    const attrs = parseBusctlManagedObjects(stdout, btAddr);
+    if (attrs.length > 0) {
+      return { attr: pickMatchingBluezCharacteristic(attrs, serviceUuid, charUuid), attrsCount: attrs.length };
+    }
+  } catch {
+    // busctl not present or older version without --json=short -> fallback to bluetoothctl
+  }
+
+  const btOut = await runBluetoothctlScript([`select ${btAddr}`, "menu gatt", `list-attributes ${btAddr}`], 4500);
+  let attrs = parseBluetoothctlAttributes(btOut.stdout);
+  if (attrs.length === 0) {
+    const btFallback = await runBluetoothctlScript(["menu gatt", "list-attributes"], 4000);
+    const devSlug = `dev_${normalizeMac(btAddr).replace(/:/g, "_")}`;
+    attrs = parseBluetoothctlAttributes(btFallback.stdout).filter((a) => a.path.includes(`/${devSlug}/`));
+  }
+  if (attrs.length === 0) return { attrsCount: 0 };
+
+  const picked = pickMatchingBluezCharacteristic(attrs, serviceUuid, charUuid);
+  if (picked && (!picked.flags || picked.flags.length === 0)) {
+    try {
+      const { stdout } = await execFileAsync(
+        "busctl",
+        ["--json=short", "get-property", "org.bluez", picked.path, "org.bluez.GattCharacteristic1", "Flags"],
+        { timeout: 1500, encoding: "utf8" },
+      );
+      const parsed = JSON.parse(stdout) as { data?: unknown };
+      if (Array.isArray(parsed.data)) {
+        picked.flags = parsed.data.map((f) => String(f).toLowerCase());
+      }
+    } catch {
+      // ignore if flags property read fails
+    }
+  }
+  return { attr: picked, attrsCount: attrs.length };
+}
+
+function formatBluezError(err: unknown, fallback: string): { code: string; error: string } {
+  const raw = err instanceof Error ? stripAnsi(err.message) : String(err || fallback);
+  const stderr =
+    err && typeof err === "object" && "stderr" in err && typeof (err as { stderr?: unknown }).stderr === "string"
+      ? stripAnsi((err as { stderr: string }).stderr)
+      : "";
+  const combined = `${raw} ${stderr}`.trim();
+  if (/NotConnected|not connected|le-connection-abort/i.test(combined)) {
+    return { code: "DISCONNECTED", error: "BLE-Verbindung getrennt oder Gerät nicht verbunden." };
+  }
+  if (/InProgress|in progress/i.test(combined)) {
+    return { code: "BLE_BUSY", error: "Bluetooth-Adapter beschäftigt (InProgress) – erneuter Versuch erforderlich." };
+  }
+  if (/timed?\s*out|timeout/i.test(combined)) {
+    return { code: "TIMEOUT", error: "BLE-GATT Zeitüberschreitung." };
+  }
+  if (/NotPermitted|NotAuthorized|AccessDenied/i.test(combined)) {
+    return { code: "BLE_PERMISSION", error: "GATT-Zugriff nicht erlaubt (Bluetooth-/D-Bus-Berechtigung prüfen)." };
+  }
+  return { code: "BLE_WRITE_FAILED", error: stderr.trim() || raw || fallback };
 }
 
 export function scanRealBluetooth(adapterName = ""): HardwareScanResult<BleAdvert> {
@@ -227,35 +594,79 @@ export async function probeTcpEndpoint(
   });
 }
 
-export function ensureBleConnection(
+export async function ensureBleConnection(
   isTestInstance: boolean,
   address: string,
   adapterName = "",
-): { ok: boolean; reconnected?: boolean; rssi?: number; services?: BleServiceConfig[]; error?: string; code?: string } {
+): Promise<{ ok: boolean; reconnected?: boolean; rssi?: number; services?: BleServiceConfig[]; error?: string; code?: string }> {
   if (!isTestInstance) {
-    const bt = scanRealBluetooth(adapterName);
-    if (!bt.available) {
+    const adapter = checkBluetoothAdapter(adapterName);
+    if (!adapter.available) {
       return {
         ok: false,
         code: "NO_BLE_ADAPTER",
-        error: bt.reason || "Kein Bluetooth-Adapter verfügbar.",
+        error: adapter.reason || "Kein Bluetooth-Adapter verfügbar.",
       };
     }
-    const btAddr = normalizeMac(address) || address;
-    try {
-      const info = execFileSync("bluetoothctl", ["info", btAddr], { timeout: 2500, encoding: "utf8" });
-      if (!/Connected:\s*yes/i.test(info)) {
-        execFileSync("bluetoothctl", ["connect", btAddr], { timeout: 5000, encoding: "utf8" });
-        return { ok: true, reconnected: true };
+    const btAddr = normalizeMac(address) || address.trim();
+    const readInfo = async (): Promise<string | null> => {
+      try {
+        const { stdout } = await execFileAsync("bluetoothctl", ["info", btAddr], { timeout: 2500, encoding: "utf8" });
+        return stripAnsi(stdout);
+      } catch {
+        return null;
       }
-      return { ok: true, reconnected: false };
-    } catch (err) {
-      return {
-        ok: false,
-        code: "BLE_CONNECT_FAILED",
-        error: err instanceof Error ? err.message : `BLE-Verbindung zu ${btAddr} fehlgeschlagen.`,
-      };
+    };
+
+    let info = await readInfo();
+    if (!info || /Device\s+\S+\s+not available/i.test(info)) {
+      // Device isn't in BlueZ cache yet (e.g. manually added or post-restart) -> short active discovery scan
+      await execFileAsync("bluetoothctl", ["--timeout", "3", "scan", "on"], {
+        timeout: 5500,
+        encoding: "utf8",
+      }).catch(() => {});
+      info = await readInfo();
+      if (!info || /Device\s+\S+\s+not available/i.test(info)) {
+        return {
+          ok: false,
+          code: "NOT_IN_RANGE",
+          error: `BLE-Gerät ${btAddr} ist aktuell nicht in Reichweite oder unbekannt.`,
+        };
+      }
     }
+
+    const wasConnected = /Connected:\s*yes/i.test(info);
+    if (!wasConnected) {
+      try {
+        await execFileAsync("bluetoothctl", ["connect", btAddr], { timeout: 8000, encoding: "utf8" });
+      } catch (err) {
+        const mapped = formatBluezError(err, `BLE-Verbindung zu ${btAddr} fehlgeschlagen.`);
+        return {
+          ok: false,
+          code: mapped.code === "BLE_WRITE_FAILED" ? "BLE_CONNECT_FAILED" : mapped.code,
+          error: mapped.error,
+        };
+      }
+    }
+
+    // Wait briefly until BlueZ finishes GATT service discovery (ServicesResolved: yes)
+    for (let i = 0; i < 8; i++) {
+      const latest = await readInfo();
+      if (latest && /Connected:\s*yes/i.test(latest) && /ServicesResolved:\s*yes/i.test(latest)) {
+        return { ok: true, reconnected: !wasConnected };
+      }
+      await new Promise((r) => setTimeout(r, 250));
+    }
+
+    const finalInfo = await readInfo();
+    if (finalInfo && /Connected:\s*yes/i.test(finalInfo)) {
+      return { ok: true, reconnected: !wasConnected };
+    }
+    return {
+      ok: false,
+      code: "BLE_CONNECT_FAILED",
+      error: `BLE-Verbindung zu ${btAddr} konnte nicht stabil aufgebaut werden.`,
+    };
   }
 
   const periph = findTestBlePeripheral(address);
@@ -274,31 +685,103 @@ export function ensureBleConnection(
   return { ok: true, reconnected, rssi: periph.rssi, services: periph.services };
 }
 
-export function readBleCharacteristic(
+export async function readBleCharacteristic(
   isTestInstance: boolean,
   address: string,
   serviceUuid: string,
   charUuid: string,
-): { ok: boolean; hex?: string; error?: string; code?: string } {
+  adapterName = "",
+): Promise<{ ok: boolean; hex?: string; error?: string; code?: string }> {
   if (!isTestInstance) {
+    const conn = await ensureBleConnection(false, address, adapterName);
+    if (!conn.ok) return { ok: false, error: conn.error, code: conn.code };
+
+    const btAddr = normalizeMac(address) || address.trim();
+    const resolved = await resolveBluezCharacteristic(btAddr, serviceUuid, charUuid);
+    if (!resolved.attr) {
+      return {
+        ok: false,
+        code: "CHAR_NOT_FOUND",
+        error: `GATT-Characteristic (${charUuid || serviceUuid || "unbekannt"}) auf ${btAddr} nicht gefunden.`,
+      };
+    }
+
+    const charPath = resolved.attr.path;
+
+    // 1) Try busctl --json=short ReadValue
+    try {
+      const { stdout } = await execFileAsync(
+        "busctl",
+        ["--json=short", "call", "org.bluez", charPath, "org.bluez.GattCharacteristic1", "ReadValue", "a{sv}", "0"],
+        { timeout: 4000, encoding: "utf8" },
+      );
+      const parsedHex = parseBluezReadOutput(stdout);
+      if (parsedHex) return { ok: true, hex: parsedHex };
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code !== "ENOENT") {
+        // Check if busctl failed due to GATT error rather than missing binary
+        try {
+          const { stdout: txtOut } = await execFileAsync(
+            "busctl",
+            ["call", "org.bluez", charPath, "org.bluez.GattCharacteristic1", "ReadValue", "a{sv}", "0"],
+            { timeout: 4000, encoding: "utf8" },
+          );
+          const parsedHex = parseBluezReadOutput(txtOut);
+          if (parsedHex) return { ok: true, hex: parsedHex };
+        } catch {
+          // fall through to gdbus/bluetoothctl
+        }
+      }
+    }
+
+    // 2) Fallback: gdbus
+    try {
+      const { stdout } = await execFileAsync(
+        "gdbus",
+        [
+          "call",
+          "--system",
+          "--dest",
+          "org.bluez",
+          "--object-path",
+          charPath,
+          "--method",
+          "org.bluez.GattCharacteristic1.ReadValue",
+          "{}",
+        ],
+        { timeout: 4000, encoding: "utf8" },
+      );
+      const parsedHex = parseBluezReadOutput(stdout);
+      if (parsedHex) return { ok: true, hex: parsedHex };
+    } catch {
+      // fall through to bluetoothctl
+    }
+
+    // 3) Fallback: bluetoothctl menu gatt read
+    const btRead = await runBluetoothctlScript(["menu gatt", `select-attribute ${charPath}`, "read"], 4000);
+    const btHex = parseBluezReadOutput(btRead.stdout);
+    if (btHex) return { ok: true, hex: btHex };
+
     return {
       ok: false,
-      code: "NO_BLE_ADAPTER",
-      error: "Direktes GATT-Lesen erfordert einen aktiven lokalen BLE-Adapter (BlueZ/Web Bluetooth).",
+      code: "BLE_READ_FAILED",
+      error: `GATT-Lesevorgang für ${btAddr} fehlgeschlagen.`,
     };
   }
-  const conn = ensureBleConnection(isTestInstance, address);
+
+  const conn = await ensureBleConnection(isTestInstance, address);
   if (!conn.ok) return { ok: false, error: conn.error, code: conn.code };
 
   const periph = findTestBlePeripheral(address);
   if (!periph) return { ok: false, code: "NOT_FOUND", error: "BLE-Gerät nicht erreichbar." };
-  const svc = periph.services.find((s) => !serviceUuid || s.uuid.toLowerCase() === serviceUuid.toLowerCase());
-  const ch = svc?.characteristics.find((c) => !charUuid || c.uuid.toLowerCase() === charUuid.toLowerCase());
+  const svc = periph.services.find((s) => !serviceUuid || expandUuid128(s.uuid) === expandUuid128(serviceUuid));
+  const ch = svc?.characteristics.find((c) => !charUuid || expandUuid128(c.uuid) === expandUuid128(charUuid));
   if (!ch) return { ok: false, code: "CHAR_NOT_FOUND", error: "GATT-Characteristic nicht gefunden." };
   return { ok: true, hex: ch.value_hex || "00" };
 }
 
-export function writeBleCharacteristic(
+export async function writeBleCharacteristic(
   isTestInstance: boolean,
   address: string,
   serviceUuid: string,
@@ -306,24 +789,162 @@ export function writeBleCharacteristic(
   hex: string,
   _format: BleDataFormat = "hex",
   adapterName = "",
-): { ok: boolean; reconnected?: boolean; error?: string; code?: string } {
+  opts?: { skipConnect?: boolean; preferWithoutResponse?: boolean },
+): Promise<{ ok: boolean; reconnected?: boolean; error?: string; code?: string }> {
   if (!isTestInstance) {
-    const conn = ensureBleConnection(false, address, adapterName);
-    if (!conn.ok) return { ok: false, error: conn.error, code: conn.code };
-    try {
-      const cleanHex = hex.replace(/[^0-9a-fA-F]/g, "");
-      execFileSync("gatttool", ["-b", address, "--char-write-req", "--value", cleanHex], {
-        timeout: 4000,
-        encoding: "utf8",
-      });
-      return { ok: true, reconnected: conn.reconnected };
-    } catch (err) {
+    let reconnected = false;
+    if (!opts?.skipConnect) {
+      const conn = await ensureBleConnection(false, address, adapterName);
+      if (!conn.ok) return { ok: false, error: conn.error, code: conn.code };
+      reconnected = Boolean(conn.reconnected);
+    }
+
+    const btAddr = normalizeMac(address) || address.trim();
+    const cleanHex = hex.replace(/[^0-9a-fA-F]/g, "");
+    if (!cleanHex || cleanHex.length % 2 !== 0) {
+      return { ok: false, code: "INVALID_PAYLOAD", error: "Ungültige Hex-Payload für BLE-Schreibvorgang." };
+    }
+    const bytes = Array.from(Buffer.from(cleanHex, "hex"));
+    const byteDecimals = bytes.map((b) => String(b));
+    const byteHexPrefixed = bytes.map((b) => `0x${b.toString(16).padStart(2, "0")}`);
+
+    let resolved = await resolveBluezCharacteristic(btAddr, serviceUuid, charUuid);
+    if (!resolved.attr) {
+      await new Promise((r) => setTimeout(r, 350));
+      resolved = await resolveBluezCharacteristic(btAddr, serviceUuid, charUuid);
+    }
+    if (!resolved.attr) {
       return {
         ok: false,
-        code: "BLE_WRITE_FAILED",
-        error: err instanceof Error ? err.message : "GATT-Schreibvorgang fehlgeschlagen.",
+        code: "CHAR_NOT_FOUND",
+        error: `Keine passende beschreibbare GATT-Characteristic auf ${btAddr} gefunden (UUID ${charUuid || serviceUuid || "-"}).`,
       };
     }
+
+    const target = resolved.attr;
+    const flags = new Set((target.flags || []).map((f) => f.toLowerCase()));
+    const preferCmd =
+      opts?.preferWithoutResponse ??
+      (flags.has("write-without-response") && !flags.has("write"));
+    const writeModes: Array<"command" | "request"> = [];
+    if (preferCmd) {
+      if (flags.size === 0 || flags.has("write-without-response")) writeModes.push("command");
+      if (flags.size === 0 || flags.has("write")) writeModes.push("request");
+    } else {
+      if (flags.size === 0 || flags.has("write")) writeModes.push("request");
+      if (flags.size === 0 || flags.has("write-without-response")) writeModes.push("command");
+    }
+    if (writeModes.length === 0) {
+      writeModes.push("command", "request");
+    }
+
+    let dbusMissing = false;
+    let lastErr: { code: string; error: string } = {
+      code: "BLE_WRITE_FAILED",
+      error: "GATT-Schreibvorgang fehlgeschlagen.",
+    };
+
+    // 1) Preferred path: BlueZ D-Bus GattCharacteristic1.WriteValue via busctl
+    for (const mode of writeModes) {
+      try {
+        await execFileAsync(
+          "busctl",
+          [
+            "call",
+            "org.bluez",
+            target.path,
+            "org.bluez.GattCharacteristic1",
+            "WriteValue",
+            "aya{sv}",
+            String(bytes.length),
+            ...byteDecimals,
+            "1",
+            "type",
+            "s",
+            mode,
+          ],
+          { timeout: 4500, encoding: "utf8" },
+        );
+        return { ok: true, reconnected };
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+          dbusMissing = true;
+          break;
+        }
+        lastErr = formatBluezError(err, "busctl WriteValue fehlgeschlagen.");
+        // If connected dropped mid-write, stop retrying modes here so comms retry handles reconnect
+        if (lastErr.code === "DISCONNECTED") break;
+      }
+    }
+
+    // 2) Fallback: gdbus (if busctl missing or rejected option syntax)
+    if (dbusMissing || lastErr.code === "BLE_WRITE_FAILED") {
+      const gvariantBytes = `[${byteHexPrefixed.join(", ")}]`;
+      for (const mode of writeModes) {
+        try {
+          await execFileAsync(
+            "gdbus",
+            [
+              "call",
+              "--system",
+              "--dest",
+              "org.bluez",
+              "--object-path",
+              target.path,
+              "--method",
+              "org.bluez.GattCharacteristic1.WriteValue",
+              gvariantBytes,
+              `{'type': <'${mode}'>}`,
+            ],
+            { timeout: 4500, encoding: "utf8" },
+          );
+          return { ok: true, reconnected };
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+            dbusMissing = true;
+            break;
+          }
+          lastErr = formatBluezError(err, "gdbus WriteValue fehlgeschlagen.");
+          if (lastErr.code === "DISCONNECTED") break;
+        }
+      }
+    }
+
+    // 3) Fallback: bluetoothctl interactive gatt write (works without busctl/gdbus)
+    if (lastErr.code !== "DISCONNECTED") {
+      const btWriteCmd = `write "${byteHexPrefixed.join(" ")}"`;
+      const btRes = await runBluetoothctlScript(
+        ["menu gatt", `select-attribute ${target.path}`, btWriteCmd],
+        4500,
+      );
+      if (
+        btRes.stdout &&
+        !/Failed to write|Attribute .* not found|No attribute selected|Not connected/i.test(btRes.stdout) &&
+        !btRes.timedOut
+      ) {
+        return { ok: true, reconnected };
+      }
+    }
+
+    // 4) Last resort: gatttool ONLY when ATT handle is explicitly known & D-Bus failed/unavailable
+    if (target.handle && dbusMissing) {
+      const handleArg = `--handle=${target.handle}`;
+      const writeFlag = preferCmd ? "--char-write" : "--char-write-req";
+      for (const addrArgs of [[], ["-t", "random"]]) {
+        try {
+          await execFileAsync(
+            "gatttool",
+            ["-b", btAddr, ...addrArgs, writeFlag, handleArg, `--value=${cleanHex}`],
+            { timeout: 4500, encoding: "utf8" },
+          );
+          return { ok: true, reconnected };
+        } catch (err) {
+          lastErr = formatBluezError(err, "gatttool Schreibvorgang fehlgeschlagen.");
+        }
+      }
+    }
+
+    return { ok: false, code: lastErr.code, error: lastErr.error };
   }
 
   const periph = findTestBlePeripheral(address);
@@ -343,8 +964,8 @@ export function writeBleCharacteristic(
     reconnected = true;
   }
 
-  const svc = periph.services.find((s) => !serviceUuid || s.uuid.toLowerCase() === serviceUuid.toLowerCase());
-  const ch = svc?.characteristics.find((c) => !charUuid || c.uuid.toLowerCase() === charUuid.toLowerCase());
+  const svc = periph.services.find((s) => !serviceUuid || expandUuid128(s.uuid) === expandUuid128(serviceUuid));
+  const ch = svc?.characteristics.find((c) => !charUuid || expandUuid128(c.uuid) === expandUuid128(charUuid));
   if (!ch) return { ok: false, code: "CHAR_NOT_FOUND", error: "GATT-Characteristic nicht gefunden." };
 
   ch.value_hex = hex;

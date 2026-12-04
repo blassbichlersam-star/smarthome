@@ -5,6 +5,13 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import WebSocket from "ws";
+import {
+  expandUuid128,
+  parseBluetoothctlAttributes,
+  parseBluezReadOutput,
+  parseBusctlManagedObjects,
+  pickMatchingBluezCharacteristic,
+} from "../server/adapters.js";
 import { loadBoards, validatePins } from "../server/boards.js";
 import { decodeBleValue, encodeBleValue, matchPlugin } from "../server/ble.js";
 import { clean, toPins, validOptions } from "../server/bundles.js";
@@ -944,6 +951,154 @@ test("BLE scan finds previously added (or ignored) BLE device again after remova
     assert.equal(scanAfterDelete2.discovered.length, 1);
     assert.equal(scanAfterDelete2.discovered[0].address, "A4:C1:38:77:88:99");
     assert.equal(scanAfterDelete2.already_added_count, 0);
+  } finally {
+    for (const b of bleSim.list()) bleSim.stopAutoStream(b.address);
+    await srv.stop();
+  }
+});
+
+test("BlueZ GATT attribute resolution, UUID expansion, and ReadValue parsing helpers", () => {
+  assert.equal(expandUuid128("fff3"), "0000fff3-0000-1000-8000-00805f9b34fb");
+  assert.equal(expandUuid128("0x2b11"), "00002b11-0000-1000-8000-00805f9b34fb");
+
+  const sampleListAttributes = `
+\x1b[0;94mPrimary Service (Handle 0x0010)\x1b[0m
+\t/org/bluez/hci0/dev_A4_C1_38_11_22_33/service0010
+\t00010203-0405-0607-0809-0a0b0c0d1910
+\tVendor specific
+Characteristic (Handle 0x0011)
+\t/org/bluez/hci0/dev_A4_C1_38_11_22_33/service0010/char0011
+\t00010203-0405-0607-0809-0a0b0c0d2b11
+\tVendor specific
+Characteristic (Handle 0x0014)
+\t/org/bluez/hci0/dev_A4_C1_38_11_22_33/service0010/char0014
+\t00010203-0405-0607-0809-0a0b0c0d2b10
+\tVendor specific
+`;
+  const btAttrs = parseBluetoothctlAttributes(sampleListAttributes);
+  assert.equal(btAttrs.length, 3);
+  const pickedGovee = pickMatchingBluezCharacteristic(
+    btAttrs,
+    "00010203-0405-0607-0809-0a0b0c0d1910",
+    "00010203-0405-0607-0809-0a0b0c0d2b11",
+  );
+  assert.ok(pickedGovee);
+  assert.equal(pickedGovee.path, "/org/bluez/hci0/dev_A4_C1_38_11_22_33/service0010/char0011");
+  assert.equal(pickedGovee.handle, "0x0011");
+
+  const sampleBusctlJson = JSON.stringify({
+    type: "a{oa{sa{sv}}}",
+    data: [
+      {
+        "/org/bluez/hci0/dev_BE_FF_10_20_30_40/service000c": {
+          "org.bluez.GattService1": {
+            UUID: { type: "s", data: "0000fff0-0000-1000-8000-00805f9b34fb" },
+          },
+        },
+        "/org/bluez/hci0/dev_BE_FF_10_20_30_40/service000c/char000d": {
+          "org.bluez.GattCharacteristic1": {
+            UUID: { type: "s", data: "0000fff3-0000-1000-8000-00805f9b34fb" },
+            Service: { type: "o", data: "/org/bluez/hci0/dev_BE_FF_10_20_30_40/service000c" },
+            Flags: { type: "as", data: ["write-without-response"] },
+          },
+        },
+      },
+    ],
+  });
+  const managedAttrs = parseBusctlManagedObjects(sampleBusctlJson, "be-ff-10-20-30-40");
+  const pickedElk = pickMatchingBluezCharacteristic(managedAttrs, "fff0", "fff3");
+  assert.ok(pickedElk);
+  assert.equal(pickedElk.path, "/org/bluez/hci0/dev_BE_FF_10_20_30_40/service000c/char000d");
+  assert.deepEqual(pickedElk.flags, ["write-without-response"]);
+
+  // ReadValue parsing across busctl json, busctl text, gdbus, and bluetoothctl
+  assert.equal(parseBluezReadOutput('{"type":"ay","data":[51,1,1,0]}'), "33 01 01 00");
+  assert.equal(parseBluezReadOutput("ay 4 51 1 0 50"), "33 01 00 32");
+  assert.equal(parseBluezReadOutput("([byte 0x7e, 0x04, 0x01],)"), "7e 04 01");
+  assert.equal(parseBluezReadOutput("Value:\n  33 01 01 00"), "33 01 01 00");
+});
+
+test("LED strip commands work reliably via both /ws/ui WebSocket and HTTP fallback", async () => {
+  const testKey = "test-led-ws-http-key";
+  const srv = await startEphemeralServer({
+    SMARTHOME_INSTANCE: "test",
+    SMARTHOME_TEST_API_KEY: testKey,
+    SMARTHOME_ADMIN_PASSWORD: "TestAdminPass!2026",
+  });
+  const bleSim = new BleSimulatorManager();
+
+  try {
+    const bridge = new TestBridgeClient(srv.baseUrl, testKey);
+    await bridge.verifyTestTarget();
+    const admin = await loginAs(srv.baseUrl, "admin", "TestAdminPass!2026");
+    const hdrs = { Cookie: admin.cookie, "X-CSRF-Token": admin.csrf, "Content-Type": "application/json" };
+
+    const strip = bleSim.createFromInput({
+      template_id: "duoco_strip",
+      name: "ELK-BLEDOM",
+      address: "BE:FF:12:34:56:78",
+      drop_after_write: true,
+    });
+    await bleSim.syncToBridge(bridge, strip.address);
+
+    const addRes = await fetch(`${srv.baseUrl}/api/devices/ble`, {
+      method: "POST",
+      headers: hdrs,
+      body: JSON.stringify({
+        name: "LED Streifen Schreibtisch",
+        address: strip.address,
+        plugin_id: "duoco_strip",
+        group_id: 1,
+      }),
+    });
+    assert.equal(addRes.status, 201);
+    const created = (await addRes.json()) as { bundle_id: number };
+
+    // Connect UI WebSocket just like public/app.js does
+    const wsUrl = srv.baseUrl.replace("http://", "ws://") + "/ws/ui";
+    const uiWs = new WebSocket(wsUrl, { headers: { Cookie: admin.cookie } });
+    await new Promise<void>((resolve, reject) => {
+      uiWs.once("open", () => resolve());
+      uiWs.once("error", reject);
+    });
+
+    const waitForAckOrError = (reqId: number) =>
+      new Promise<Record<string, unknown>>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("UI WS ACK timeout")), 4000);
+        const onMsg = (raw: WebSocket.RawData) => {
+          const msg = JSON.parse(raw.toString()) as Record<string, unknown>;
+          if ((msg.type === "ack" || msg.type === "error") && msg.req_id === reqId) {
+            clearTimeout(timer);
+            uiWs.off("message", onMsg);
+            resolve(msg);
+          }
+        };
+        uiWs.on("message", onMsg);
+      });
+
+    // Turn ON via UI WebSocket
+    const ackOnPromise = waitForAckOrError(101);
+    uiWs.send(JSON.stringify({ type: "set", bundle_id: created.bundle_id, value: { on: true }, req_id: 101, idempotency_key: "ws_on_1" }));
+    const ackOn = await ackOnPromise;
+    assert.equal(ackOn.type, "ack");
+    assert.equal(ackOn.bundle_id, created.bundle_id);
+
+    // Turn OFF via HTTP fallback endpoint
+    const httpOffRes = await fetch(`${srv.baseUrl}/api/bundles/${created.bundle_id}/control`, {
+      method: "POST",
+      headers: hdrs,
+      body: JSON.stringify({ value: { on: false }, req_id: 102, idempotency_key: "http_off_1" }),
+    });
+    assert.equal(httpOffRes.status, 200);
+    const httpOffJson = (await httpOffRes.json()) as { ok: boolean; bundle: { state: { on: boolean } } };
+    assert.equal(httpOffJson.ok, true);
+    assert.equal(httpOffJson.bundle.state.on, false);
+
+    uiWs.close();
+
+    const writeLog = (await (await fetch(`${srv.baseUrl}/api/test-bridge/ble/writes`, { headers: { "X-Test-Api-Key": testKey } })).json()) as Array<{ hex: string }>;
+    assert.ok(writeLog.some((w) => w.hex.startsWith("7e 04 04 01")), "duoCo power-ON hex must be written");
+    assert.ok(writeLog.some((w) => w.hex.startsWith("7e 04 04 00")), "duoCo power-OFF hex must be written");
   } finally {
     for (const b of bleSim.list()) bleSim.stopAutoStream(b.address);
     await srv.stop();

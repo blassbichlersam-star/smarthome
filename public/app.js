@@ -522,6 +522,7 @@ async function onMsg(m) {
       prev?.warning_acknowledged !== m.bundle.warning_acknowledged;
     paint(m.bundle.id, changedHeader);
   } else if (m.type === "error") {
+    const errMsg = m.error_details?.cause || m.message || "Befehl fehlgeschlagen.";
     if (m.bundle_id) {
       const st = ctlState.get(m.bundle_id);
       if (st) clearTimeout(st.ackTimer);
@@ -534,11 +535,11 @@ async function onMsg(m) {
       pendLastState.delete(m.bundle_id);
       setControlStatus(
         m.bundle_id,
-        m.stage === "no_response" ? "Keine Rückmeldung" : m.message || "Fehlgeschlagen",
+        m.stage === "no_response" ? "Keine Rückmeldung" : errMsg,
         "err",
       );
     }
-    toast(m.message || "Befehl fehlgeschlagen.");
+    toast(errMsg);
   }
 }
 
@@ -1415,28 +1416,61 @@ function push(id, value, immediate = false) {
   }
 }
 
-function flush(id) {
+async function flush(id) {
   const p = pend.get(id);
   if (!p || !p.value) return;
   const v = p.value;
   p.value = null;
 
+  const rid = reqSeq++;
+  const idempotencyKey = `ui_${rid}_${Date.now()}`;
+  const st = ctlState.get(id);
+
   if (ws?.readyState === 1) {
-    const rid = reqSeq++;
-    const idempotencyKey = `ui_${rid}_${Date.now()}`;
-    ws.send(JSON.stringify({ type: "set", bundle_id: id, value: v, req_id: rid, idempotency_key: idempotencyKey }));
-    const st = ctlState.get(id);
-    if (st) {
-      clearTimeout(st.ackTimer);
-      st.ackTimer = setTimeout(() => {
-        if (st.text === "Sendet…" || st.text === "Gesendet…" || st.text === "Empfangen…") {
-          setControlStatus(id, "Keine Rückmeldung (Timeout)", "err");
-        }
-      }, 6500);
+    try {
+      ws.send(JSON.stringify({ type: "set", bundle_id: id, value: v, req_id: rid, idempotency_key: idempotencyKey }));
+      if (st) {
+        clearTimeout(st.ackTimer);
+        st.ackTimer = setTimeout(() => {
+          if (st.text === "Sendet…" || st.text === "Gesendet…" || st.text === "Empfangen…") {
+            setControlStatus(id, "Keine Rückmeldung (Timeout)", "err");
+          }
+        }, 16000);
+      }
+      return;
+    } catch {
+      // Fall through to HTTP control endpoint if ws.send fails
     }
-  } else {
-    setControlStatus(id, "Keine Verbindung", "err");
-    toast("Keine Verbindung zum Server.");
+  }
+
+  // Fallback over HTTP when WebSocket is temporarily unavailable or reconnecting
+  try {
+    const res = await api(`/api/bundles/${id}/control`, "POST", {
+      value: v,
+      req_id: rid,
+      idempotency_key: idempotencyKey,
+    });
+    if (res.bundle) {
+      store.set(id, res.bundle);
+    }
+    pendLastState.delete(id);
+    if (res.result?.assumed || res.result?.stage === "sent") {
+      setControlStatus(id, "Gesendet (ohne Rückmeldung)", "warn");
+    } else {
+      setControlStatus(id, "Ausgeführt", "ok");
+    }
+    paint(id, true);
+  } catch (err) {
+    const prevState = pendLastState.get(id);
+    const b = store.get(id);
+    if (prevState && b && err.status !== 504) {
+      b.state = prevState;
+    }
+    pendLastState.delete(id);
+    const errMsg = err.error_details?.cause || err.message || "Befehl fehlgeschlagen.";
+    setControlStatus(id, err.status === 504 ? "Keine Rückmeldung" : errMsg, "err");
+    paint(id, true);
+    toast(errMsg);
   }
 }
 
