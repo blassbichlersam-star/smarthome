@@ -1034,8 +1034,16 @@ export function buildMacropadFirmwareFiles(
       if (bind.action === "next_profile" || bind.action === "set_profile") {
         const tgt = bind.action === "set_profile" ? Math.max(0, Math.trunc(Number(bind.target_profile_index) || 0)) : -1;
         profileSwitchRules.push(`{ "${cEscape(ctrl.id)}", "${cEscape(bind.trigger)}", ${tgt} }`);
-      } else if (bind.target_kind === "direct_led" && bind.direct_target_id) {
-        const tIdx = directTargets.findIndex((t) => t.id === bind.direct_target_id);
+      } else if (bind.action === "cycle_mode" && (bind.target_kind === "direct_led" || directTargets.length > 0)) {
+        const pFilter = bind.profile_index !== null && bind.profile_index !== undefined ? bind.profile_index : -1;
+        const tIdx = bind.direct_target_id ? directTargets.findIndex((t) => t.id === bind.direct_target_id) : -1;
+        directActionRules.push(
+          `{ "${cEscape(ctrl.id)}", "${cEscape(bind.trigger)}", ${pFilter}, ${tIdx}, DACT_CYCLE_MODE, 0, 0, 0, 0 }`,
+        );
+      } else if (bind.target_kind === "direct_led" && (bind.direct_target_id || directTargets.length > 0)) {
+        const tIdx = bind.direct_target_id
+          ? directTargets.findIndex((t) => t.id === bind.direct_target_id)
+          : 0;
         if (tIdx >= 0) {
           const pFilter = bind.profile_index !== null && bind.profile_index !== undefined ? bind.profile_index : -1;
           const actCode =
@@ -1047,12 +1055,14 @@ export function buildMacropadFirmwareFiles(
                   ? "DACT_STEP_BRIGHT"
                   : bind.action === "step_hue"
                     ? "DACT_STEP_HUE"
-                    : bind.action === "set_color"
-                      ? "DACT_SET_COLOR"
-                      : "DACT_TOGGLE";
+                    : bind.action === "mode_step"
+                      ? "DACT_MODE_STEP"
+                      : bind.action === "set_color"
+                        ? "DACT_SET_COLOR"
+                        : "DACT_TOGGLE";
           const [cr, cg, cb] = hexToRgbTuple(bind.color || "#3b82f6");
           directActionRules.push(
-            `{ "${cEscape(ctrl.id)}", "${cEscape(bind.trigger)}", ${pFilter}, ${tIdx}, ${actCode}, ${Math.trunc(Number(bind.step) || 10)}, ${cr}, ${cg}, ${cb} }`,
+            `{ "${cEscape(ctrl.id)}", "${cEscape(bind.trigger)}", ${pFilter}, ${tIdx}, ${actCode}, ${Math.trunc(Number(bind.step) || 15)}, ${cr}, ${cg}, ${cb} }`,
           );
         }
       }
@@ -1149,12 +1159,16 @@ ${useUsbConsumer ? `#include "USBHIDConsumerControl.h"\nUSBHIDConsumerControl Co
 const int8_t STATUS_GPIO_PINS[3] = { ${sled.pins[0] ?? -1}, ${sled.pins[1] ?? -1}, ${sled.pins[2] ?? -1} };
 ${useWs2812Status ? "Adafruit_NeoPixel statusStrip(3, STATUS_WS2812_PIN, NEO_GRB + NEO_KHZ800);" : ""}
 
-enum LedHealthState { LED_OK, LED_CONNECTING, LED_TX_OK, LED_ERROR };
-LedHealthState currentHealth = LED_OK;
+const uint8_t LED_OK = 0;
+const uint8_t LED_CONNECTING = 1;
+const uint8_t LED_TX_OK = 2;
+const uint8_t LED_ERROR = 3;
+uint8_t currentHealth = LED_OK;
 uint32_t txFlashUntilMs = 0;
 uint32_t lastLedBlinkMs = 0;
 bool ledBlinkPhase = false;
 String lastErrorMsg = "";
+uint8_t directEncoderMode = 0; // 0 = Helligkeit, 1 = Farbe (Hue)
 
 enum ProfileMode { PMODE_LED, PMODE_MACRO, PMODE_MIXED };
 struct MacropadProfileCfg {
@@ -1206,15 +1220,16 @@ struct DirectBtn {
   uint32_t lastReleaseMs;
 };
 
-DirectBtn directBtns[] = {
-  ${directBtnDefs.map((d) => d.replace(/\}$/, ", HIGH, HIGH, 0, 0, false, 0, 0 }")).join(",\n  ")}
-};
-const size_t DIRECT_BTN_COUNT = sizeof(directBtns) / sizeof(directBtns[0]);
+${
+  directBtnDefs.length > 0
+    ? `DirectBtn directBtns[] = {\n  ${directBtnDefs.map((d) => d.replace(/\}$/, ", false, false, 0, 0, false, 0, 0 }")).join(",\n  ")}\n};\nconst size_t DIRECT_BTN_COUNT = sizeof(directBtns) / sizeof(directBtns[0]);`
+    : `DirectBtn directBtns[1] = {};\nconst size_t DIRECT_BTN_COUNT = 0;`
+}
 
-const int8_t MATRIX_ROW_PINS[] = { ${controller.matrix_row_pins.join(", ")} };
-const int8_t MATRIX_COL_PINS[] = { ${controller.matrix_col_pins.join(", ")} };
-const size_t MATRIX_ROWS = sizeof(MATRIX_ROW_PINS) / sizeof(MATRIX_ROW_PINS[0]);
-const size_t MATRIX_COLS = sizeof(MATRIX_COL_PINS) / sizeof(MATRIX_COL_PINS[0]);
+const int8_t MATRIX_ROW_PINS[] = { ${controller.matrix_row_pins.length ? controller.matrix_row_pins.join(", ") : "-1"} };
+const int8_t MATRIX_COL_PINS[] = { ${controller.matrix_col_pins.length ? controller.matrix_col_pins.join(", ") : "-1"} };
+const size_t MATRIX_ROWS = ${controller.matrix_row_pins.length};
+const size_t MATRIX_COLS = ${controller.matrix_col_pins.length};
 
 struct MatrixBtn {
   const char* id;
@@ -1231,10 +1246,11 @@ struct MatrixBtn {
   uint32_t lastReleaseMs;
 };
 
-MatrixBtn matrixBtns[] = {
-  ${matrixBtnDefs.map((d) => d.replace(/\}$/, ", false, false, 0, 0, false, 0, 0 }")).join(",\n  ")}
-};
-const size_t MATRIX_BTN_COUNT = sizeof(matrixBtns) / sizeof(matrixBtns[0]);
+${
+  matrixBtnDefs.length > 0
+    ? `MatrixBtn matrixBtns[] = {\n  ${matrixBtnDefs.map((d) => d.replace(/\}$/, ", false, false, 0, 0, false, 0, 0 }")).join(",\n  ")}\n};\nconst size_t MATRIX_BTN_COUNT = sizeof(matrixBtns) / sizeof(matrixBtns[0]);`
+    : `MatrixBtn matrixBtns[1] = {};\nconst size_t MATRIX_BTN_COUNT = 0;`
+}
 
 struct EncoderCfg {
   const char* id;
@@ -1253,10 +1269,11 @@ struct EncoderCfg {
   uint32_t swReleaseMs;
 };
 
-EncoderCfg encoders[] = {
-  ${encoderDefs.map((e) => e.replace(/\}$/, ", 0, 0, HIGH, HIGH, 0, 0, false, 0, 0 }")).join(",\n  ")}
-};
-const size_t ENCODER_COUNT = sizeof(encoders) / sizeof(encoders[0]);
+${
+  encoderDefs.length > 0
+    ? `EncoderCfg encoders[] = {\n  ${encoderDefs.map((e) => e.replace(/\}$/, ", 0, 0, false, false, 0, 0, false, 0, 0 }")).join(",\n  ")}\n};\nconst size_t ENCODER_COUNT = sizeof(encoders) / sizeof(encoders[0]);`
+    : `EncoderCfg encoders[1] = {};\nconst size_t ENCODER_COUNT = 0;`
+}
 
 // --- 3 Status-LED Engine (Aktives Profil + Fehler Rot + Verbinden + Bestätigung) ---
 void refreshStatusLeds(uint32_t now) {
@@ -1309,7 +1326,7 @@ void refreshStatusLeds(uint32_t now) {
 #endif
 }
 
-void setLedHealth(LedHealthState st, const char* msg = "") {
+void setLedHealth(uint8_t st, const char* msg = "") {
   currentHealth = st;
   if (st == LED_TX_OK) txFlashUntilMs = millis() + 450;
   if (st == LED_ERROR && msg && strlen(msg) > 0) {
@@ -1330,7 +1347,7 @@ void switchProfile(int targetIdx) {
 
 // --- Direkte LED-Steuerung durch den Microcontroller (ohne Server-Umweg) ---
 enum DirectTransport { DTRANS_BLE, DTRANS_HTTP, DTRANS_PWM, DTRANS_NEOPIXEL };
-enum DirectActionCode { DACT_TOGGLE, DACT_ON, DACT_OFF, DACT_STEP_BRIGHT, DACT_STEP_HUE, DACT_SET_COLOR };
+enum DirectActionCode { DACT_TOGGLE, DACT_ON, DACT_OFF, DACT_STEP_BRIGHT, DACT_STEP_HUE, DACT_SET_COLOR, DACT_CYCLE_MODE, DACT_MODE_STEP };
 
 struct DirectLedTargetCfg {
   const char* id;
@@ -1355,10 +1372,11 @@ struct DirectLedTargetCfg {
   uint8_t b;
 };
 
-DirectLedTargetCfg directTargets[] = {
-  ${directTargetStructs.join(",\n  ")}
-};
-const size_t DIRECT_TARGET_COUNT = sizeof(directTargets) / sizeof(directTargets[0]);
+${
+  directTargetStructs.length > 0
+    ? `DirectLedTargetCfg directTargets[] = {\n  ${directTargetStructs.join(",\n  ")}\n};\nconst size_t DIRECT_TARGET_COUNT = sizeof(directTargets) / sizeof(directTargets[0]);`
+    : `DirectLedTargetCfg directTargets[1] = {};\nconst size_t DIRECT_TARGET_COUNT = 0;`
+}
 
 struct ProfileSwitchRule {
   const char* controlId;
@@ -1366,16 +1384,17 @@ struct ProfileSwitchRule {
   int8_t targetProfile; // -1 = next_profile
 };
 
-ProfileSwitchRule profileSwitchRules[] = {
-  ${profileSwitchRules.join(",\n  ")}
-};
-const size_t PROFILE_SWITCH_COUNT = sizeof(profileSwitchRules) / sizeof(profileSwitchRules[0]);
+${
+  profileSwitchRules.length > 0
+    ? `ProfileSwitchRule profileSwitchRules[] = {\n  ${profileSwitchRules.join(",\n  ")}\n};\nconst size_t PROFILE_SWITCH_COUNT = sizeof(profileSwitchRules) / sizeof(profileSwitchRules[0]);`
+    : `ProfileSwitchRule profileSwitchRules[1] = {};\nconst size_t PROFILE_SWITCH_COUNT = 0;`
+}
 
 struct DirectActionRule {
   const char* controlId;
   const char* trigger;
   int8_t profileFilter; // -1 = jedes LED/Mixed-Profil
-  uint8_t targetIdx;
+  int8_t targetIdx;
   DirectActionCode action;
   int16_t step;
   uint8_t r;
@@ -1383,10 +1402,11 @@ struct DirectActionRule {
   uint8_t b;
 };
 
-DirectActionRule directActionRules[] = {
-  ${directActionRules.join(",\n  ")}
-};
-const size_t DIRECT_ACTION_COUNT = sizeof(directActionRules) / sizeof(directActionRules[0]);
+${
+  directActionRules.length > 0
+    ? `DirectActionRule directActionRules[] = {\n  ${directActionRules.join(",\n  ")}\n};\nconst size_t DIRECT_ACTION_COUNT = sizeof(directActionRules) / sizeof(directActionRules[0]);`
+    : `DirectActionRule directActionRules[1] = {};\nconst size_t DIRECT_ACTION_COUNT = 0;`
+}
 
 struct LocalMacroRule {
   const char* controlId;
@@ -1396,10 +1416,11 @@ struct LocalMacroRule {
   const char* payload;
 };
 
-LocalMacroRule localMacroRules[] = {
-  ${localMacroRules.join(",\n  ")}
-};
-const size_t LOCAL_MACRO_COUNT = sizeof(localMacroRules) / sizeof(localMacroRules[0]);
+${
+  localMacroRules.length > 0
+    ? `LocalMacroRule localMacroRules[] = {\n  ${localMacroRules.join(",\n  ")}\n};\nconst size_t LOCAL_MACRO_COUNT = sizeof(localMacroRules) / sizeof(localMacroRules[0]);`
+    : `LocalMacroRule localMacroRules[1] = {};\nconst size_t LOCAL_MACRO_COUNT = 0;`
+}
 
 void hueToRgb(uint16_t hue, uint8_t& r, uint8_t& g, uint8_t& b) {
   uint16_t h = hue % 360;
@@ -1412,7 +1433,9 @@ void hueToRgb(uint16_t hue, uint8_t& r, uint8_t& g, uint8_t& b) {
   else { r = 255; g = 0; b = x; }
 }
 
-bool applyDirectTarget(DirectLedTargetCfg& t) {
+bool applyDirectTarget(size_t targetIdx) {
+  if (targetIdx >= DIRECT_TARGET_COUNT) return false;
+  DirectLedTargetCfg& t = directTargets[targetIdx];
   uint8_t outR = t.on ? (uint8_t)((uint16_t)t.r * t.brightness / 100) : 0;
   uint8_t outG = t.on ? (uint8_t)((uint16_t)t.g * t.brightness / 100) : 0;
   uint8_t outB = t.on ? (uint8_t)((uint16_t)t.b * t.brightness / 100) : 0;
@@ -1627,17 +1650,24 @@ void emitMacropadTrigger(const char* controlId, const char* trigger, int steps =
     DirectActionRule& rule = directActionRules[i];
     if (strcmp(rule.controlId, controlId) != 0 || strcmp(rule.trigger, trigger) != 0) continue;
     if (rule.profileFilter >= 0 && rule.profileFilter != (int8_t)activeProfile) continue;
-    if (rule.targetIdx >= DIRECT_TARGET_COUNT) continue;
+    if (rule.action == DACT_CYCLE_MODE) {
+      directEncoderMode = (directEncoderMode == 0) ? 1 : 0;
+      Serial.printf("{\\"t\\":\\"encoder_mode\\",\\"mode\\":\\"%s\\"}\\n", directEncoderMode == 0 ? "brightness" : "hue");
+      setLedHealth(LED_TX_OK);
+      continue;
+    }
+    if (rule.targetIdx < 0 || (size_t)rule.targetIdx >= DIRECT_TARGET_COUNT) continue;
     DirectLedTargetCfg& t = directTargets[rule.targetIdx];
     if (rule.action == DACT_TOGGLE) t.on = !t.on;
     else if (rule.action == DACT_ON) t.on = true;
     else if (rule.action == DACT_OFF) t.on = false;
-    else if (rule.action == DACT_STEP_BRIGHT) {
+    else if (rule.action == DACT_STEP_BRIGHT || (rule.action == DACT_MODE_STEP && directEncoderMode == 0)) {
       int nb = (int)t.brightness + (int)rule.step * steps;
       t.brightness = (uint8_t)max(0, min(100, nb));
       if (t.brightness > 0) t.on = true;
-    } else if (rule.action == DACT_STEP_HUE) {
-      int nh = ((int)t.hue + (int)rule.step * steps) % 360;
+    } else if (rule.action == DACT_STEP_HUE || (rule.action == DACT_MODE_STEP && directEncoderMode == 1)) {
+      int hStep = (rule.action == DACT_MODE_STEP) ? ((rule.step >= 0 ? 24 : -24)) : (int)rule.step;
+      int nh = ((int)t.hue + hStep * steps) % 360;
       if (nh < 0) nh += 360;
       t.hue = (uint16_t)nh;
       hueToRgb(t.hue, t.r, t.g, t.b);
@@ -1645,7 +1675,7 @@ void emitMacropadTrigger(const char* controlId, const char* trigger, int steps =
     } else if (rule.action == DACT_SET_COLOR) {
       t.r = rule.r; t.g = rule.g; t.b = rule.b; t.on = true;
     }
-    applyDirectTarget(t);
+    applyDirectTarget((size_t)rule.targetIdx);
   }
 
   // 4) Optionales SmartHome-Server-Plugin über /ws/device WebSocket

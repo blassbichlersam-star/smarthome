@@ -3,10 +3,10 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
-    <title>Macropad Studio – Konfigurator &amp; Firmware-Generator</title>
+    <title>Macropad Studio – ESP32 Konfigurator</title>
     <meta
       name="description"
-      content="Eigenständige Macropad-Programmier-App für Taster, Drehgeber, lokale Makros, ESP32-Firmware und optionale SmartHome-Server-Integration."
+      content="Übersichtlicher ESP32-Macropad-Konfigurator mit symbolischer Tasten- & Drehgeber-Auswahl, BLE-LED-Scan und direktem ESP32-USB-Flash."
     />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -19,108 +19,52 @@
   <body>
     <div id="a11yLive" class="sr-only" aria-live="polite"></div>
 
-    <div class="shell">
-      <aside class="sidebar" aria-label="Macropad-Projekte">
-        <div class="brand-row">
-          <svg class="brand-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true">
-            <rect x="3" y="4" width="18" height="16" rx="3" />
-            <rect x="6.5" y="7.5" width="3" height="3" rx="0.5" />
-            <rect x="10.5" y="7.5" width="3" height="3" rx="0.5" />
-            <rect x="14.5" y="7.5" width="3" height="3" rx="0.5" />
-            <rect x="6.5" y="12.5" width="3" height="3" rx="0.5" />
-            <rect x="10.5" y="12.5" width="3" height="3" rx="0.5" />
-            <circle cx="16" cy="14" r="1.7" />
-          </svg>
-          <div>
-            <div class="brand-title">Macropad Studio</div>
-            <div class="brand-sub">Eigenständiger Konfigurator</div>
+    <div class="app-frame">
+      <header class="topbar">
+        <div class="topbar-left">
+          <div class="brand-badge">
+            <svg class="brand-icon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true">
+              <rect x="3" y="4" width="18" height="16" rx="3" />
+              <rect x="6.5" y="7.5" width="3" height="3" rx="0.5" />
+              <rect x="10.5" y="7.5" width="3" height="3" rx="0.5" />
+              <rect x="14.5" y="7.5" width="3" height="3" rx="0.5" />
+              <rect x="6.5" y="12.5" width="3" height="3" rx="0.5" />
+              <rect x="10.5" y="12.5" width="3" height="3" rx="0.5" />
+              <circle cx="16" cy="14" r="1.7" />
+            </svg>
+            <span class="brand-title">Macropad Studio</span>
           </div>
+          <input id="projNameInput" class="title-input" type="text" maxlength="60" aria-label="Macropad-Name" />
+          <span id="boardChipBadge" class="chip-badge mono">ESP32</span>
         </div>
 
-        <div class="side-actions">
-          <button type="button" id="newProjectBtn" class="primary full">+ Neues Macropad</button>
+        <div id="profileSwitchBar" class="profile-switcher" role="tablist" aria-label="Aktives Profil"></div>
+
+        <div class="topbar-right">
+          <span id="dirtyHint" class="dirty-hint" hidden>Ungespeichert</span>
+          <button type="button" id="hardwareBtn" class="sm">Pins &amp; LEDs</button>
+          <button type="button" id="openWizardBtn" class="sm">Neues Macropad einrichten</button>
+          <button type="button" id="flashBtn" class="sm">Auf ESP32 flashen</button>
+          <button type="button" id="saveProjectBtn" class="primary sm">Speichern</button>
+          <button type="button" id="themeToggleBtn" class="ghost sm" title="Design wechseln" aria-label="Design wechseln">◐</button>
+          <button type="button" id="exitAppBtn" class="danger ghost sm" hidden>Beenden</button>
         </div>
+      </header>
 
-        <div class="side-sec-label">Gespeicherte Macropads</div>
-        <div id="projectList" class="project-list" role="list"></div>
-
-        <div class="side-footer">
-          <button type="button" id="themeToggleBtn" class="ghost full">Design wechseln</button>
-          <button type="button" id="exitAppBtn" class="danger ghost full" hidden>App beenden</button>
-        </div>
-      </aside>
-
-      <div class="main-col">
-        <nav id="macropadTabsBar" class="macropad-tabs-bar" role="tablist" aria-label="Eigene Macropads"></nav>
-
-        <header class="topbar">
-          <div class="topbar-left">
-            <input id="projNameInput" class="title-input" type="text" maxlength="60" aria-label="Macropad-Name" />
-            <select id="boardSelect" aria-label="Microcontroller-Platine"></select>
-            <select id="variantSelect" aria-label="Board-Variante"></select>
+      <main class="workspace">
+        <section class="canvas-pane" aria-label="Macropad-Layout">
+          <div class="pad-enclosure">
+            <div id="statusLedBezel" class="pad-bezel" aria-label="Status-LEDs"></div>
+            <div id="padGrid" class="pad-grid"></div>
           </div>
-          <div class="topbar-right">
-            <span id="dirtyHint" class="dirty-hint" hidden>Ungespeichert</span>
-            <button type="button" id="openWizardBtn" class="sm">Setup-Assistent</button>
-            <button type="button" id="deleteProjectBtn" class="danger sm">Löschen</button>
-            <button type="button" id="saveProjectBtn" class="primary">Speichern</button>
-          </div>
-        </header>
+          <div id="validationStrip" class="validation-strip" role="status" aria-live="polite"></div>
+        </section>
 
-        <div class="mode-tabs" role="tablist" aria-label="Arbeitsbereiche">
-          <button type="button" role="tab" data-tab="hardware" aria-selected="true">Layout &amp; Hardware-Pins</button>
-          <button type="button" role="tab" data-tab="macros" aria-selected="false">Profile &amp; Makros</button>
-          <button type="button" role="tab" data-tab="direct" aria-selected="false">Direkt-LED (ESP32)</button>
-          <button type="button" role="tab" data-tab="plugin" aria-selected="false">SmartHome-Plugin (Optional)</button>
-          <button type="button" role="tab" data-tab="firmware" aria-selected="false">ESP32-Firmware &amp; Export</button>
-        </div>
-
-        <main class="workspace">
-          <section class="canvas-pane" aria-label="Macropad-Layout">
-            <div class="canvas-toolbar">
-              <label>
-                Spalten
-                <input id="colsInput" type="number" min="1" max="8" />
-              </label>
-              <label>
-                Zeilen
-                <input id="rowsInput" type="number" min="1" max="6" />
-              </label>
-              <label>
-                Verdrahtung
-                <select id="wiringSelect">
-                  <option value="direct">Direkte GPIOs (1 Pin pro Taste)</option>
-                  <option value="matrix">Schalter-Matrix (Zeilen × Spalten)</option>
-                </select>
-              </label>
-              <label>
-                3 Status-LEDs
-                <select id="statusLedModeSelect">
-                  <option value="triple_ws2812">3× RGB-LEDs (WS2812, 1 GPIO)</option>
-                  <option value="triple_gpio">3× Einzel-LEDs (3 GPIOs)</option>
-                  <option value="single">1× Einzel-LED (Legacy)</option>
-                  <option value="none">Keine Status-LED</option>
-                </select>
-              </label>
-            </div>
-
-            <div id="statusLedPinsBar" class="matrix-bar"></div>
-            <div id="matrixPinsBar" class="matrix-bar" hidden></div>
-            <div id="statusLedPreviewBar" class="status-led-strip" aria-label="Status-LED-Vorschau und Profil-Umschalter"></div>
-
-            <div id="padGridWrap" class="pad-grid-wrap">
-              <div id="padGrid" class="pad-grid"></div>
-            </div>
-
-            <div id="validationBox" class="validation-box" role="status" aria-live="polite"></div>
-          </section>
-
-          <aside id="inspectorPane" class="inspector-pane" aria-label="Steuerelement-Konfiguration"></aside>
-        </main>
-      </div>
+        <aside id="inspectorPane" class="inspector-pane" aria-label="Symbol-Funktion auswählen"></aside>
+      </main>
     </div>
 
-    <div id="setupModalRoot" hidden></div>
+    <div id="modalRoot" hidden></div>
     <div id="toast" role="status" aria-live="polite"></div>
     <script src="/app.js"></script>
   </body>

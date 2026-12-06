@@ -905,22 +905,77 @@ export function disconnectBleDevice(isTestInstance: boolean, address: string): v
 
 export function scanRealSerialPorts(): HardwareScanResult<DiscoveredMcu> {
   const items: DiscoveredMcu[] = [];
+  const seen = new Set<string>();
+  const pushPort = (port: string, label: string, chipHint = "ESP32 / Seriell", isUsb = true) => {
+    const clean = port.trim();
+    if (!clean || seen.has(clean.toUpperCase())) return;
+    seen.add(clean.toUpperCase());
+    items.push({
+      id: `serial:${clean}`,
+      name: label || `Serielles Gerät (${clean})`,
+      board_id: chipHint.toLowerCase().includes("s3") ? "esp32s3-devkitc-1" : "esp32-devkit-30",
+      chip: chipHint,
+      manufacturer: "USB-Seriell",
+      architecture: "ESP32 / Seriell",
+      connection_type: isUsb ? "usb" : "serial",
+      address: clean,
+      source: isUsb ? "usb" : "serial",
+      supported_protocols: ["usb", "serial", "gpio", "uart"],
+    });
+  };
+
+  if (process.platform === "win32") {
+    try {
+      const psOut = execFileSync(
+        "powershell",
+        [
+          "-NoProfile",
+          "-Command",
+          "Get-CimInstance Win32_PnPEntity | Where-Object { $_.Name -match '\\(COM\\d+\\)' } | Select-Object Name | ForEach-Object { $_.Name }",
+        ],
+        { timeout: 3500, encoding: "utf8", windowsHide: true },
+      );
+      for (const line of String(psOut || "").split(/\r?\n/)) {
+        const trimmed = line.trim();
+        const m = trimmed.match(/\((COM\d+)\)/i);
+        if (m) {
+          pushPort(m[1].toUpperCase(), trimmed, trimmed.includes("S3") ? "ESP32-S3" : "ESP32 / COM", true);
+        }
+      }
+    } catch {
+      // fall back to registry query below
+    }
+    if (items.length === 0) {
+      try {
+        const regOut = execFileSync("reg", ["query", "HKLM\\HARDWARE\\DEVICEMAP\\SERIALCOMM"], {
+          timeout: 2500,
+          encoding: "utf8",
+          windowsHide: true,
+        });
+        for (const line of String(regOut || "").split(/\r?\n/)) {
+          const m = line.match(/\b(COM\d+)\b/i);
+          if (m) pushPort(m[1].toUpperCase(), `USB-Seriell (${m[1].toUpperCase()})`, "ESP32 / COM", true);
+        }
+      } catch {
+        // registry unavailable
+      }
+    }
+    return {
+      available: items.length > 0,
+      reason: items.length === 0 ? "Keine COM-Ports erkannt. ESP32 per USB-Datenkabel anschließen." : undefined,
+      items,
+    };
+  }
+
   try {
-    const devFiles = fs.readdirSync("/dev").filter((f) => /^(ttyUSB|ttyACM)\d+$/.test(f));
+    const devFiles = fs
+      .readdirSync("/dev")
+      .filter((f) =>
+        process.platform === "darwin" ? /^(cu\.(usbserial|usbmodem|SLAB_USBtoUART).*)$/.test(f) : /^(ttyUSB|ttyACM)\d+$/.test(f),
+      );
     for (const f of devFiles) {
       const port = `/dev/${f}`;
-      items.push({
-        id: `serial:${port}`,
-        name: `Serielles Gerät (${f})`,
-        board_id: "esp32-devkit-30",
-        chip: "ESP32 / Seriell",
-        manufacturer: "USB-Seriell",
-        architecture: "Unbekannt (per Seriell erkennen)",
-        connection_type: f.startsWith("ttyACM") ? "usb" : "serial",
-        address: port,
-        source: f.startsWith("ttyACM") ? "usb" : "serial",
-        supported_protocols: ["usb", "serial", "gpio", "uart"],
-      });
+      pushPort(port, `Serielles Gerät (${f})`, "ESP32 / Seriell", f.includes("ttyACM") || f.includes("usbmodem"));
     }
   } catch {
     // /dev not readable or empty

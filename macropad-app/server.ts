@@ -171,7 +171,7 @@ function createStarterProject(): MacropadController {
             {
               id: "b_enc_cw",
               trigger: "cw",
-              action: "step_brightness",
+              action: "mode_step",
               step: 15,
               target_kind: "direct_led",
               direct_target_id: "d_led_desk",
@@ -180,7 +180,7 @@ function createStarterProject(): MacropadController {
             {
               id: "b_enc_ccw",
               trigger: "ccw",
-              action: "step_brightness",
+              action: "mode_step",
               step: -15,
               target_kind: "direct_led",
               direct_target_id: "d_led_desk",
@@ -189,7 +189,8 @@ function createStarterProject(): MacropadController {
             {
               id: "b_enc_press",
               trigger: "enc_press",
-              action: "toggle",
+              action: "cycle_mode",
+              modes: ["brightness", "hue"],
               target_kind: "direct_led",
               direct_target_id: "d_led_desk",
               profile_index: 0,
@@ -364,6 +365,15 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
     res.status(201).json(ctrl);
   });
 
+  app.post("/api/macropads/replace", (req: Request, res: Response) => {
+    const id = String(req.body?.id || "mp_studio_1").trim();
+    const ctrl = normalizeMacropadController({ ...req.body, id, updated_at: new Date().toISOString() }, id);
+    projects.clear();
+    projects.set(ctrl.id, ctrl);
+    saveProjects();
+    res.status(200).json(ctrl);
+  });
+
   app.put("/api/macropads/:id", (req: Request, res: Response) => {
     const id = String(req.params.id);
     const existing = projects.get(id);
@@ -464,20 +474,174 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
     res.json({ ...files, validation });
   });
 
-  function detectFlashToolchain(): { arduino_cli: boolean; platformio: boolean } {
-    const hasBin = (bin: string) => {
-      try {
-        const cmd = process.platform === "win32" ? "where" : "which";
-        execFileSync(cmd, [bin], { stdio: "ignore", timeout: 1500 });
-        return true;
-      } catch {
-        return false;
-      }
-    };
+  const managedToolchainDir = path.join(APP_PATHS.dataDir, "toolchain");
+  const managedArduinoRoot = path.join(APP_PATHS.dataDir, "arduino");
+  const managedArduinoBin = path.join(
+    managedToolchainDir,
+    process.platform === "win32" ? "arduino-cli.exe" : "arduino-cli",
+  );
+
+  function arduinoEnv(): NodeJS.ProcessEnv {
     return {
-      arduino_cli: hasBin("arduino-cli"),
-      platformio: hasBin("pio"),
+      ...process.env,
+      ARDUINO_DIRECTORIES_DATA: path.join(managedArduinoRoot, "data"),
+      ARDUINO_DIRECTORIES_DOWNLOADS: path.join(managedArduinoRoot, "downloads"),
+      ARDUINO_DIRECTORIES_USER: path.join(managedArduinoRoot, "user"),
+      ARDUINO_BOARD_MANAGER_ADDITIONAL_URLS: "https://espressif.github.io/arduino-esp32/package_esp32_index.json",
     };
+  }
+
+  function resolveArduinoCliBin(): string | null {
+    try {
+      const cmd = process.platform === "win32" ? "where" : "which";
+      execFileSync(cmd, ["arduino-cli"], { stdio: "ignore", timeout: 1500, windowsHide: true });
+      return "arduino-cli";
+    } catch {
+      // check managed location
+    }
+    if (fs.existsSync(managedArduinoBin)) return managedArduinoBin;
+    return null;
+  }
+
+  function hasPlatformIoBin(): boolean {
+    try {
+      const cmd = process.platform === "win32" ? "where" : "which";
+      execFileSync(cmd, ["pio"], { stdio: "ignore", timeout: 1500, windowsHide: true });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function detectFlashToolchain(): { arduino_cli: boolean; platformio: boolean; managed_ready: boolean } {
+    return {
+      arduino_cli: Boolean(resolveArduinoCliBin()),
+      platformio: hasPlatformIoBin(),
+      managed_ready: fs.existsSync(managedArduinoBin),
+    };
+  }
+
+  function runExec(
+    cmd: string,
+    args: string[],
+    opts: { cwd?: string; timeout?: number; env?: NodeJS.ProcessEnv } = {},
+  ): Promise<string> {
+    return new Promise((resolve, reject) => {
+      execFile(
+        cmd,
+        args,
+        {
+          cwd: opts.cwd,
+          timeout: opts.timeout ?? 180_000,
+          env: opts.env ?? arduinoEnv(),
+          maxBuffer: 16 * 1024 * 1024,
+          windowsHide: true,
+        },
+        (err, stdout, stderr) => {
+          const combined = `${stdout || ""}\n${stderr || ""}`.trim();
+          if (err) reject(new Error(combined || err.message));
+          else resolve(combined);
+        },
+      );
+    });
+  }
+
+  async function ensureArduinoCliAndEsp32(neededLibs: string[]): Promise<{ bin: string; setupLog: string[] }> {
+    const setupLog: string[] = [];
+    let bin = resolveArduinoCliBin();
+
+    if (!bin) {
+      fs.mkdirSync(managedToolchainDir, { recursive: true });
+      fs.mkdirSync(managedArduinoRoot, { recursive: true });
+      const arch = process.arch === "arm64" ? "ARM64" : "64bit";
+      let dlUrl = "";
+      let archiveName = "";
+      if (process.platform === "win32") {
+        archiveName = "arduino-cli.zip";
+        dlUrl = "https://downloads.arduino.cc/arduino-cli/arduino-cli_latest_Windows_64bit.zip";
+      } else if (process.platform === "darwin") {
+        archiveName = "arduino-cli.tar.gz";
+        dlUrl = `https://downloads.arduino.cc/arduino-cli/arduino-cli_latest_macOS_${arch}.tar.gz`;
+      } else {
+        archiveName = "arduino-cli.tar.gz";
+        dlUrl = `https://downloads.arduino.cc/arduino-cli/arduino-cli_latest_Linux_${arch}.tar.gz`;
+      }
+
+      setupLog.push(`Lade arduino-cli herunter (${dlUrl})...`);
+      const resp = await fetch(dlUrl, { signal: AbortSignal.timeout(90_000) });
+      if (!resp.ok) {
+        throw new Error(`arduino-cli Download fehlgeschlagen (HTTP ${resp.status}).`);
+      }
+      const archivePath = path.join(managedToolchainDir, archiveName);
+      fs.writeFileSync(archivePath, Buffer.from(await resp.arrayBuffer()));
+
+      if (process.platform === "win32") {
+        await runExec("powershell", [
+          "-NoProfile",
+          "-Command",
+          `Expand-Archive -LiteralPath '${archivePath.replace(/'/g, "''")}' -DestinationPath '${managedToolchainDir.replace(/'/g, "''")}' -Force`,
+        ]);
+      } else {
+        await runExec("tar", ["-xzf", archivePath, "-C", managedToolchainDir]);
+        fs.chmodSync(managedArduinoBin, 0o755);
+      }
+      try {
+        fs.unlinkSync(archivePath);
+      } catch {
+        // ignore cleanup error
+      }
+      if (!fs.existsSync(managedArduinoBin)) {
+        throw new Error("arduino-cli wurde entpackt, aber die ausführbare Datei fehlt.");
+      }
+      bin = managedArduinoBin;
+      setupLog.push("arduino-cli erfolgreich eingerichtet.");
+    }
+
+    // Ensure ESP32 core installed
+    const coreList = await runExec(bin, ["core", "list"]).catch(() => "");
+    if (!/\besp32:esp32\b/.test(coreList)) {
+      setupLog.push("Installiere ESP32-Platinenpaket (esp32:esp32)...");
+      await runExec(bin, [
+        "core",
+        "update-index",
+        "--additional-urls",
+        "https://espressif.github.io/arduino-esp32/package_esp32_index.json",
+      ]);
+      await runExec(
+        bin,
+        [
+          "core",
+          "install",
+          "esp32:esp32",
+          "--additional-urls",
+          "https://espressif.github.io/arduino-esp32/package_esp32_index.json",
+        ],
+        { timeout: 420_000 },
+      );
+      setupLog.push("ESP32-Core installiert.");
+    }
+
+    if (neededLibs.length > 0) {
+      const installedLibs = await runExec(bin, ["lib", "list"]).catch(() => "");
+      for (const lib of neededLibs) {
+        if (!installedLibs.toLowerCase().includes(lib.toLowerCase())) {
+          setupLog.push(`Installiere Bibliothek: ${lib}...`);
+          await runExec(bin, ["lib", "install", lib], { timeout: 120_000 });
+        }
+      }
+    }
+
+    return { bin, setupLog };
+  }
+
+  function formatFlashError(raw: string): string {
+    if (/Failed to connect|Wrong boot mode|Timed out waiting for packet header/i.test(raw)) {
+      return "ESP32 antwortet nicht im Bootloader-Modus. Halte beim Starten des Uploads die BOOT-Taste am ESP32 gedrückt (und tippe ggf. kurz EN/RST), oder prüfe USB-Datenkabel & Port.";
+    }
+    if (/Access is denied|Permission denied|Resource busy|could not open port/i.test(raw)) {
+      return "USB-Port ist blockiert oder Zugriff verweigert (z. B. anderer Serial Monitor / Arduino IDE geöffnet). Bitte Port freigeben und erneut versuchen.";
+    }
+    return raw;
   }
 
   function mapBleProto(pluginId: string): DirectBleLedProtocol {
@@ -532,6 +696,15 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
     });
   });
 
+  app.post("/api/esp32/bootstrap", async (_req: Request, res: Response) => {
+    try {
+      const info = await ensureArduinoCliAndEsp32(["Adafruit NeoPixel"]);
+      res.json({ ok: true, bin: info.bin, log: info.setupLog.join("\n"), toolchain: detectFlashToolchain() });
+    } catch (err) {
+      res.status(500).json({ detail: err instanceof Error ? err.message : "ESP32 Flash-Toolchain Setup fehlgeschlagen." });
+    }
+  });
+
   app.post("/api/macropads/:id/upload", async (req: Request, res: Response) => {
     const id = String(req.params.id);
     const saved = projects.get(id);
@@ -569,12 +742,15 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
     });
 
     const port = String(req.body?.port || "").trim();
-    const toolchain = detectFlashToolchain();
-    if (!toolchain.platformio && !toolchain.arduino_cli) {
+    const autoInstall = req.body?.auto_install === true;
+    const usePio = hasPlatformIoBin();
+    const existingArduino = resolveArduinoCliBin();
+
+    if (!usePio && !existingArduino && !autoInstall) {
       res.status(501).json({
         code: "NO_FLASH_TOOLCHAIN",
         detail:
-          "Auf diesem Rechner ist weder PlatformIO (pio) noch arduino-cli installiert. Bitte Sketch (.ino) / platformio.ini herunterladen oder WLAN/Profil per WebSerial senden.",
+          "Kein lokales ESP32-Flashtool installiert. Starte den Flash mit automatischer Einrichtung oder lade den Sketch (.ino) herunter.",
         includedModules: files.includedModules,
         sketchIno: files.sketchIno,
         platformioIni: files.platformioIni,
@@ -588,50 +764,55 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
       return;
     }
 
+    const neededLibs: string[] = [];
+    if (files.sketchIno.includes("Adafruit_NeoPixel")) neededLibs.push("Adafruit NeoPixel");
+    if (files.pluginEnabled) {
+      neededLibs.push("ArduinoJson", "WebSockets");
+    }
+
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mp-flash-"));
     try {
-      const tool = toolchain.platformio ? "platformio" : "arduino-cli";
+      let tool = "arduino-cli";
+      const setupLogs: string[] = [];
       let cmd = "";
       let args: string[] = [];
       let cwd = tmpDir;
-      if (toolchain.platformio) {
+
+      if (usePio && !autoInstall) {
+        tool = "platformio";
         fs.mkdirSync(path.join(tmpDir, "src"), { recursive: true });
         fs.writeFileSync(path.join(tmpDir, "platformio.ini"), files.platformioIni, "utf8");
         fs.writeFileSync(path.join(tmpDir, "src", "main.cpp"), files.sketchIno, "utf8");
         cmd = "pio";
         args = ["run", "-t", "upload", "--upload-port", port];
       } else {
+        const ensured = await ensureArduinoCliAndEsp32(neededLibs);
+        setupLogs.push(...ensured.setupLog);
         const sketchDir = path.join(tmpDir, "macropad_fw");
         fs.mkdirSync(sketchDir, { recursive: true });
         fs.writeFileSync(path.join(sketchDir, "macropad_fw.ino"), files.sketchIno, "utf8");
         const chip = String(board.chip || "esp32").toLowerCase();
         const fqbn =
           chip === "esp32s3"
-            ? "esp32:esp32:esp32s3"
+            ? "esp32:esp32:esp32s3:CDCOnBoot=cdc"
             : chip === "esp32s2"
-              ? "esp32:esp32:esp32s2"
+              ? "esp32:esp32:esp32s2:CDCOnBoot=cdc"
               : chip === "esp32c3"
                 ? "esp32:esp32:esp32c3"
                 : chip === "esp32c6"
                   ? "esp32:esp32:esp32c6"
                   : "esp32:esp32:esp32";
-        cmd = "arduino-cli";
+        cmd = ensured.bin;
         args = ["compile", "--fqbn", fqbn, "--upload", "-p", port, sketchDir];
         cwd = sketchDir;
       }
 
-      const log = await new Promise<string>((resolve, reject) => {
-        execFile(cmd, args, { cwd, timeout: 120_000 }, (err, stdout, stderr) => {
-          const combined = `${stdout || ""}\n${stderr || ""}`.trim();
-          if (err) reject(new Error(combined || err.message));
-          else resolve(combined);
-        });
-      });
-      res.json({ ok: true, tool, port, log, includedModules: files.includedModules });
+      const uploadLog = await runExec(cmd, args, { cwd, timeout: 300_000 });
+      const combinedLog = [...setupLogs, uploadLog].filter(Boolean).join("\n");
+      res.json({ ok: true, tool, port, log: combinedLog, includedModules: files.includedModules });
     } catch (err) {
-      res.status(500).json({
-        detail: err instanceof Error ? err.message : "Upload auf ESP32 fehlgeschlagen.",
-      });
+      const raw = err instanceof Error ? err.message : "Upload auf ESP32 fehlgeschlagen.";
+      res.status(500).json({ detail: formatFlashError(raw), raw_log: raw });
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

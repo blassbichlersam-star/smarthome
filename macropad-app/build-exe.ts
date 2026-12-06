@@ -77,12 +77,40 @@ async function build() {
     { cwd: ROOT, stdio: "inherit" },
   );
 
+  // Switch Windows PE Subsystem from CUI (3 = Console) to GUI (2 = No background terminal window)
+  setPeWindowsGuiSubsystem(winOut);
+
   fs.chmodSync(linuxOut, 0o755);
   fs.rmSync(STAGE_DIR, { recursive: true, force: true });
 
   const winMb = (fs.statSync(winOut).size / (1024 * 1024)).toFixed(1);
   const linuxMb = (fs.statSync(linuxOut).size / (1024 * 1024)).toFixed(1);
-  console.log(`Fertig:\n  - ${winOut} (${winMb} MB)\n  - ${linuxOut} (${linuxMb} MB)`);
+  console.log(`Fertig (ohne Hintergrund-Terminal):\n  - ${winOut} (${winMb} MB)\n  - ${linuxOut} (${linuxMb} MB)`);
+}
+
+function setPeWindowsGuiSubsystem(exePath: string): void {
+  const fd = fs.openSync(exePath, "r+");
+  try {
+    const hdr = Buffer.alloc(1024);
+    fs.readSync(fd, hdr, 0, hdr.length, 0);
+    if (hdr.readUInt16LE(0) !== 0x5a4d) throw new Error("Keine gültige MZ-Signatur in Windows-EXE.");
+    const peOff = hdr.readUInt32LE(0x3c);
+    if (hdr.toString("ascii", peOff, peOff + 4) !== "PE\0\0") {
+      throw new Error("Keine gültige PE-Signatur in Windows-EXE.");
+    }
+    const optOff = peOff + 24;
+    const magic = hdr.readUInt16LE(optOff);
+    if (magic !== 0x10b && magic !== 0x20b) {
+      throw new Error(`Unbekanntes PE Optional Header Format: 0x${magic.toString(16)}`);
+    }
+    const subsysBuf = Buffer.alloc(2);
+    subsysBuf.writeUInt16LE(2, 0); // IMAGE_SUBSYSTEM_WINDOWS_GUI
+    fs.writeSync(fd, subsysBuf, 0, 2, optOff + 68);
+    const zeroChecksum = Buffer.alloc(4);
+    fs.writeSync(fd, zeroChecksum, 0, 4, optOff + 64);
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 build().catch((err) => {

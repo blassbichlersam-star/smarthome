@@ -613,13 +613,17 @@ test("macropad standalone desktop mode, PE binary check, and SmartHome download 
     const badDl = await fetch(`${srv.baseUrl}/api/admin/macropad-app/download/package.json`, { headers: hdrs });
     assert.equal(badDl.status, 404);
 
-    // Downloading the .exe serves a real Windows PE executable ("MZ")
+    // Downloading the .exe serves a real Windows PE GUI executable ("MZ", Subsystem = 2 -> no terminal window)
     const winRes = await fetch(`${srv.baseUrl}${winItem!.url}`, { headers: hdrs });
     assert.equal(winRes.status, 200);
     const winBytes = new Uint8Array(await winRes.arrayBuffer());
     assert.equal(winBytes[0], 0x4d); // 'M'
     assert.equal(winBytes[1], 0x5a); // 'Z'
     assert.ok(winBytes.byteLength > 10_000_000);
+    const winView = new DataView(winBytes.buffer, winBytes.byteOffset, winBytes.byteLength);
+    const peOffset = winView.getUint32(0x3c, true);
+    const subsystem = winView.getUint16(peOffset + 24 + 68, true);
+    assert.equal(subsystem, 2, "Windows exe must use GUI subsystem (2) so no terminal opens in background");
   } finally {
     await new Promise<void>((resolve) => mpServer.close(() => resolve()));
     await srv.stop();
@@ -798,9 +802,43 @@ test("autoAssignMacropadPins, protocol-selective BLE drivers, encoder trigger HI
       assert.equal(uJson.code, "NO_FLASH_TOOLCHAIN");
       assert.equal(Array.isArray(uJson.includedModules), true);
       assert.ok(uJson.sketchIno.includes("#define DIRECT_BLE_PROTO_GOVEE"));
+      // Verify Arduino prototype-hoisting-safe signatures and zero-length array guard
+      assert.equal(uJson.sketchIno.includes("void setLedHealth(uint8_t"), true);
+      assert.equal(uJson.sketchIno.includes("bool applyDirectTarget(size_t"), true);
+      assert.equal(uJson.sketchIno.includes("= {\n  \n};"), false);
     } else {
       assert.equal(uploadRes.status, 400); // port missing when toolchain present
     }
+
+    // 5) Encoder & separate-button cycle_mode/mode_step compiles into DACT_CYCLE_MODE & DACT_MODE_STEP
+    const starterFwRes = await fetch(`${mpBase}/api/macropads/${starter.id}/firmware`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    assert.equal(starterFwRes.status, 200);
+    const starterFw = (await starterFwRes.json()) as { sketchIno: string };
+    assert.equal(starterFw.sketchIno.includes("DACT_CYCLE_MODE"), true);
+    assert.equal(starterFw.sketchIno.includes("DACT_MODE_STEP"), true);
+    assert.equal(starterFw.sketchIno.includes("directEncoderMode"), true);
+
+    // 6) Single-Macropad /replace replaces old setup so only 1 active setup exists
+    const replaceRes = await fetch(`${mpBase}/api/macropads/replace`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        id: "mp_replaced",
+        name: "Ersetztes ESP32 Pad",
+        board_id: "esp32-devkit-30",
+        cols: 2,
+        rows: 1,
+        controls: assigned.controller.controls.slice(0, 2),
+      }),
+    });
+    assert.equal(replaceRes.status, 200);
+    const afterList = (await (await fetch(`${mpBase}/api/macropads`)).json()) as Array<{ id: string; name: string }>;
+    assert.equal(afterList.length, 1);
+    assert.equal(afterList[0].id, "mp_replaced");
   } finally {
     await new Promise<void>((resolve) => mpServer.close(() => resolve()));
   }

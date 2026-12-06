@@ -1,3017 +1,1135 @@
-const $ = (s, el = document) => el.querySelector(s);
+const $ = (s) => document.querySelector(s);
 
-function h(tag, attrs = {}, ...kids) {
-  const e = document.createElement(tag);
-  for (const [k, v] of Object.entries(attrs)) {
-    if (k.startsWith("on") && typeof v === "function") e.addEventListener(k.slice(2), v);
-    else if (k === "class") e.className = v;
-    else if (v === true) e.setAttribute(k, "");
-    else if (v !== false && v != null) e.setAttribute(k, String(v));
+function h(tag, attrs = {}, ...children) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v === null || v === undefined || v === false) continue;
+    if (k === "class") el.className = v;
+    else if (k === "style" && typeof v === "string") el.setAttribute("style", v);
+    else if (k.startsWith("on") && typeof v === "function") el.addEventListener(k.slice(2).toLowerCase(), v);
+    else if (k === "value") el.value = v;
+    else if (k === "checked") el.checked = Boolean(v);
+    else el.setAttribute(k, v === true ? "" : String(v));
   }
-  for (const k of kids.flat(Infinity)) if (k != null && k !== false) e.append(k);
-  return e;
+  const add = (c) => {
+    if (c === null || c === undefined || c === false) return;
+    if (Array.isArray(c)) c.forEach(add);
+    else el.append(c instanceof Node ? c : document.createTextNode(String(c)));
+  };
+  add(children);
+  return el;
 }
 
-function setChildren(el, ...kids) {
-  el.replaceChildren(...kids.flat(Infinity).filter((k) => k != null && k !== false));
+function setChildren(el, ...children) {
+  el.replaceChildren();
+  const add = (c) => {
+    if (c === null || c === undefined || c === false) return;
+    if (Array.isArray(c)) c.forEach(add);
+    else el.append(c instanceof Node ? c : document.createTextNode(String(c)));
+  };
+  add(children);
 }
 
-let toastTimer;
+let toastTimer = null;
 function toast(msg) {
-  const el = $("#toast");
-  el.textContent = msg;
-  el.classList.add("show");
+  const t = $("#toast");
+  t.textContent = msg;
+  t.classList.add("show");
+  $("#a11yLive").textContent = msg;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.classList.remove("show"), 3200);
+  toastTimer = setTimeout(() => t.classList.remove("show"), 3200);
 }
 
 async function api(url, method = "GET", body) {
-  const res = await fetch(url, {
-    method,
-    headers: body ? { "Content-Type": "application/json" } : {},
-    body: body ? JSON.stringify(body) : undefined,
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    const err = new Error(typeof data.detail === "string" ? data.detail : `Fehler ${res.status}`);
-    err.status = res.status;
-    err.code = data.code || null;
+  const opts = { method, headers: {} };
+  if (body !== undefined) {
+    opts.headers["Content-Type"] = "application/json";
+    opts.body = JSON.stringify(body);
+  }
+  const r = await fetch(url, opts);
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    const err = new Error(data.detail || data.message || r.statusText || "Fehler");
+    err.status = r.status;
+    err.data = data;
     throw err;
   }
   return data;
 }
 
-// Theme
-try {
-  const savedTheme = localStorage.getItem("macropad_theme");
-  if (savedTheme) document.documentElement.dataset.theme = savedTheme;
-} catch {
-  // ignore
+// --- Inline Crisp SVG Symbols ---
+function svgIcon(kind, size = 22) {
+  const ns = "http://www.w3.org/2000/svg";
+  const el = document.createElementNS(ns, "svg");
+  el.setAttribute("width", String(size));
+  el.setAttribute("height", String(size));
+  el.setAttribute("viewBox", "0 0 24 24");
+  el.setAttribute("fill", "none");
+  el.setAttribute("stroke", "currentColor");
+  el.setAttribute("stroke-width", "1.9");
+  el.setAttribute("stroke-linecap", "round");
+  el.setAttribute("stroke-linejoin", "round");
+  el.setAttribute("aria-hidden", "true");
+
+  const paths = {
+    encoder:
+      '<circle cx="12" cy="12" r="8"/><path d="M12 12l4-4"/><path d="M5 4a9 9 0 0 0-2 5"/><path d="M19 4a9 9 0 0 1 2 5"/>',
+    bulb:
+      '<path d="M9 18h6"/><path d="M10 22h4"/><path d="M15.09 14c.18-.98.65-1.74 1.41-2.5A4.65 4.65 0 0 0 18 8 6 6 0 0 0 6 8c0 1 .23 2.23 1.5 3.5A4.61 4.61 0 0 1 8.91 14"/>',
+    power: '<path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/>',
+    palette:
+      '<circle cx="13.5" cy="6.5" r="1"/><circle cx="17.5" cy="10.5" r="1"/><circle cx="8.5" cy="7.5" r="1"/><circle cx="6.5" cy="12.5" r="1"/><path d="M12 2a10 10 0 0 0 0 20c1.1 0 2-.9 2-2v-.5c0-.5.4-1 1-1h1.5a4.5 4.5 0 0 0 0-9H12z"/>',
+    mode: '<path d="M17 2l4 4-4 4"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><path d="M7 22l-4-4 4-4"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/>',
+    profile: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 4v16"/><path d="M7 10h2"/><path d="M15 14h2"/>',
+    keyboard:
+      '<rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 9h.01"/><path d="M10 9h.01"/><path d="M14 9h.01"/><path d="M18 9h.01"/><path d="M7 15h10"/>',
+    media: '<polygon points="5 3 19 12 5 21 5 3"/>',
+    key: '<rect x="4" y="4" width="16" height="16" rx="3"/><rect x="8" y="8" width="8" height="8" rx="1"/>',
+  };
+  el.innerHTML = paths[kind] || paths.key;
+  return el;
 }
 
-function isDark() {
-  return document.documentElement.dataset.theme === "dark";
-}
-function syncThemeBtn() {
-  $("#themeToggleBtn").textContent = isDark() ? "Hellmodus aktivieren" : "Dunkelmodus aktivieren";
-}
-$("#themeToggleBtn").addEventListener("click", () => {
-  const next = isDark() ? "light" : "dark";
-  document.documentElement.dataset.theme = next;
-  try {
-    localStorage.setItem("macropad_theme", next);
-  } catch {
-    // ignore
-  }
-  syncThemeBtn();
-});
-
-// State
-let boards = [];
-let projects = [];
-let activeId = null;
+// --- State ---
+let allBoards = [];
+let espBoards = [];
+let project = null;
 let selectedControlId = null;
-let activeTab = "hardware";
-let activeLayer = "0";
+let validationState = { valid: true, errors: [], warnings: [], usedPins: [] };
+let smarthomeTargets = { bundles: [], groups: [] };
 let dirty = false;
-let lastValidation = null;
-let firmwareOut = null;
-let simLedHealth = "ok"; // "ok" | "connecting" | "tx" | "error"
-let simLedErrorReason = "BLE / WLAN Kommunikationsfehler";
+let isDesktopMode = false;
 
-const bleScanState = {
-  scanning: false,
-  available: true,
-  reason: null,
-  items: [],
-  duration: 5,
-};
+let activeModal = null; // null | "flash" | "hardware" | "wizard"
+let hardwareTab = "pins"; // "pins" | "leds" | "smarthome"
 
-const serialState = {
-  scanning: false,
-  available: false,
-  reason: null,
-  ports: [],
-  toolchain: { arduino_cli: false, platformio: false },
-  selectedPort: "",
-  uploading: false,
-  uploadLog: "",
-  uploadError: "",
-};
+let bleScanResults = [];
+let bleScanLoading = false;
+let bleScanError = "";
+let serialPorts = [];
+let serialToolchain = { arduino_cli: false, platformio: false, managed_ready: false };
+let serialScanMsg = "";
+let flashRunning = false;
+let flashLogText = "";
+let flashErrorText = "";
+let wizardState = null;
 
-const shConn = {
-  url: localStorage.getItem("mp_sh_url") || "http://127.0.0.1:3000",
-  pluginKey: localStorage.getItem("mp_sh_key") || "",
-  connected: false,
-  statusMsg: "",
-  statusKind: "info",
-  targets: { groups: [], bundles: [] },
-  lastSyncResult: null,
-};
+function applyTheme(theme) {
+  document.documentElement.dataset.theme = theme;
+  localStorage.setItem("macropad_theme", theme);
+}
+applyTheme(localStorage.getItem("macropad_theme") || (matchMedia("(prefers-color-scheme:dark)").matches ? "dark" : "light"));
 
-function ensureStatusLeds(p) {
-  if (!p.status_leds || typeof p.status_leds !== "object") {
-    p.status_leds = {
-      mode: "triple_ws2812",
-      ws2812_pin: p.status_led_pin ?? 4,
-      pins: [p.status_led_pin ?? 4, 22, 23],
-      error_behavior: "all_red",
-      error_color: "#ef4444",
-      connecting_color: "#f59e0b",
-      ok_flash_color: "#22c55e",
-    };
-  }
-  if (!Array.isArray(p.status_leds.pins)) p.status_leds.pins = [4, 22, 23];
-  return p.status_leds;
+function currentBoard() {
+  return espBoards.find((b) => b.id === project?.board_id) || espBoards[0] || allBoards[0];
 }
 
-function ensureProfiles(p) {
-  if (!Array.isArray(p.profiles) || p.profiles.length === 0) {
-    p.profiles = [
+function getPinsForBoard(boardId, variantId) {
+  const b = allBoards.find((x) => x.id === boardId) || espBoards[0];
+  if (!b) return [];
+  const v = variantId || b.variants?.[0]?.id || "a";
+  return (b.pins_by_variant?.[v] || Object.values(b.pins_by_variant || {})[0] || []).filter((p) => p.gpio !== null);
+}
+
+function markDirty() {
+  dirty = true;
+  $("#dirtyHint").hidden = false;
+  refreshValidation();
+}
+
+function activeProfileIndex() {
+  return Number(project?.active_profile ?? 0);
+}
+
+function ensureDefaultProfiles(ctrl) {
+  if (!ctrl) return;
+  if (!Array.isArray(ctrl.profiles) || ctrl.profiles.length === 0) {
+    ctrl.profiles = [
       { id: "prof_led", index: 0, name: "Profil 1 · LED & Geräte", mode: "led", color: "#0284c7", led_slot: 0 },
       { id: "prof_macro", index: 1, name: "Profil 2 · Normales Macropad", mode: "macro", color: "#10b981", led_slot: 1 },
     ];
   }
-  if (p.active_profile == null || !Number.isFinite(Number(p.active_profile))) {
-    p.active_profile = Math.max(0, Math.min(p.profiles.length - 1, Number(p.active_layer) || 0));
-  }
-  return p.profiles;
+  ctrl.active_profile = Math.max(0, Math.min(ctrl.profiles.length - 1, Number(ctrl.active_profile || 0)));
+  ctrl.active_layer = ctrl.active_profile;
 }
 
-function ensureDirectTargets(p) {
-  if (!Array.isArray(p.direct_targets)) p.direct_targets = [];
-  return p.direct_targets;
-}
-
-function currentProj() {
-  const p = projects.find((x) => x.id === activeId) || null;
-  if (p) {
-    ensureStatusLeds(p);
-    ensureProfiles(p);
-    ensureDirectTargets(p);
-  }
-  return p;
-}
-
-function currentBoard() {
-  const p = currentProj();
-  return boards.find((b) => b.id === p?.board_id) || boards[0] || null;
-}
-
-function boardPins() {
-  const p = currentProj();
-  const b = currentBoard();
-  if (!b || !p) return [];
-  return b.pins_by_variant?.[p.variant] || Object.values(b.pins_by_variant || {})[0] || [];
-}
-
-function markDirty(flag = true) {
-  dirty = flag;
-  $("#dirtyHint").hidden = !flag;
-}
-
-function selectOpt(options, cur, onChange) {
-  return h(
-    "select",
-    { onchange: (e) => onChange(e.target.value) },
-    options.map(([v, l]) => h("option", { value: v, selected: String(v) === String(cur) }, l)),
+function getProfileBinding(ctrl, trigger, profIdx = activeProfileIndex()) {
+  return (ctrl.bindings || []).find(
+    (b) => b.trigger === trigger && (b.profile_index === null || b.profile_index === undefined || Number(b.profile_index) === profIdx),
   );
 }
 
-function field(label, control) {
-  return h("label", { class: "field" }, h("span", {}, label), control);
-}
-
-function pinOptions(includeNone = false, needCap = null) {
-  const pins = boardPins().filter((p) => !needCap || (p.capabilities || []).includes(needCap));
-  const opts = pins.map((p) => {
-    const warn = (p.flags || []).length ? ` [${p.flags.join(",")}]` : "";
-    return [p.gpio, `${p.label || "GPIO " + p.gpio} (GPIO ${p.gpio})${warn}`];
-  });
-  return includeNone ? [["", "Nicht belegt"], ...opts] : opts;
-}
-
-function collectUsedGpios(p) {
-  const used = new Set();
-  if (!p) return used;
-  const sled = p.status_leds;
-  if (sled && sled.mode !== "none") {
-    if (sled.mode === "triple_ws2812" && sled.ws2812_pin != null) used.add(sled.ws2812_pin);
-    else if (sled.mode === "triple_gpio") (sled.pins || []).forEach((pin) => pin != null && used.add(pin));
-    else if (sled.mode === "single" && sled.pins?.[0] != null) used.add(sled.pins[0]);
-  }
-  for (const dt of p.direct_targets || []) {
-    if (dt.transport === "gpio_pwm") {
-      [dt.gpio_r, dt.gpio_g, dt.gpio_b, dt.gpio_w].forEach((pin) => pin != null && used.add(pin));
-    } else if (dt.transport === "neopixel" && dt.neopixel_pin != null) {
-      used.add(dt.neopixel_pin);
-    }
-  }
-  if (p.wiring_mode === "matrix") {
-    [...(p.matrix_row_pins || []), ...(p.matrix_col_pins || [])].forEach((pin) => used.add(pin));
-  }
-  for (const c of p.controls || []) {
-    [c.pin, c.pin_a, c.pin_b, c.pin_sw].forEach((pin) => pin != null && used.add(pin));
-  }
-  return used;
-}
-
-function nextFreeGpio(needCap = "digital_in") {
-  const p = currentProj();
-  const used = collectUsedGpios(p);
-  const clean = boardPins().find(
-    (pin) => (pin.capabilities || []).includes(needCap) && !(pin.flags || []).length && !used.has(pin.gpio),
+function upsertProfileBinding(ctrl, trigger, patch, profIdx = activeProfileIndex()) {
+  ctrl.bindings = (ctrl.bindings || []).filter(
+    (b) => !(b.trigger === trigger && (b.profile_index === null || b.profile_index === undefined || Number(b.profile_index) === profIdx)),
   );
-  if (clean) return clean.gpio;
-  const any = boardPins().find((pin) => (pin.capabilities || []).includes(needCap) && !used.has(pin.gpio));
-  return any ? any.gpio : boardPins()[0]?.gpio ?? 4;
-}
-
-function computeClientStatusLedPreview(p, health = "ok", errorReason = "Kommunikations-/Hardwarefehler") {
-  const cfg = ensureStatusLeds(p);
-  const profiles = ensureProfiles(p);
-  const activeIdx = Math.max(0, Math.min(profiles.length - 1, Math.trunc(Number(p.active_profile) || 0)));
-  const activeProfile = profiles[activeIdx] || profiles[0];
-  const activeSlot = Math.max(0, Math.min(2, Math.trunc(Number(activeProfile?.led_slot ?? activeIdx) || 0)));
-
-  if (health === "error") {
-    if (cfg.mode === "triple_gpio" || cfg.error_behavior === "led3_red_blink" || cfg.error_behavior === "led3_steady") {
-      return [0, 1, 2].map((i) => {
-        if (i === 2) {
-          return {
-            index: i,
-            active: true,
-            color: cfg.error_color || "#ef4444",
-            blink: cfg.error_behavior !== "led3_steady",
-            roleLabel: "LED 3 · Fehler (Rot)",
-            stateLabel: errorReason,
-          };
-        }
-        const prof = profiles.find((x) => x.led_slot === i);
-        const isProfActive = i === activeSlot;
-        return {
-          index: i,
-          active: isProfActive,
-          color: prof?.color || "#0284c7",
-          blink: false,
-          roleLabel: `LED ${i + 1} · ${prof?.name || `Profil ${i + 1}`}`,
-          stateLabel: isProfActive ? "Aktiv (Profil)" : "Aus",
-        };
-      });
-    }
-    return [0, 1, 2].map((i) => ({
-      index: i,
-      active: true,
-      color: cfg.error_color || "#ef4444",
-      blink: true,
-      roleLabel: `LED ${i + 1}`,
-      stateLabel: `Fehler: ${errorReason}`,
-    }));
-  }
-
-  if (health === "connecting") {
-    return [0, 1, 2].map((i) => ({
-      index: i,
-      active: i === activeSlot || i === 2,
-      color: cfg.connecting_color || "#f59e0b",
-      blink: true,
-      roleLabel: `LED ${i + 1}`,
-      stateLabel: "Verbindungsaufbau…",
-    }));
-  }
-
-  if (health === "tx") {
-    return [0, 1, 2].map((i) => {
-      const prof = profiles.find((x) => x.led_slot === i);
-      const isSlot = i === activeSlot;
-      return {
-        index: i,
-        active: isSlot || i === 2,
-        color: i === 2 ? cfg.ok_flash_color || "#22c55e" : prof?.color || "#0284c7",
-        blink: false,
-        roleLabel: i === 2 && !prof ? "LED 3 · Rückmeldung" : `LED ${i + 1} · ${prof?.name || `Profil ${i + 1}`}`,
-        stateLabel: i === 2 ? "Befehl bestätigt" : isSlot ? "Aktiv" : "Bereit",
-      };
+  if (patch) {
+    ctrl.bindings.push({
+      id: `b_${ctrl.id}_${profIdx}_${trigger}_${Math.random().toString(36).slice(2, 6)}`,
+      trigger,
+      profile_index: profIdx,
+      ...patch,
     });
   }
-
-  return [0, 1, 2].map((i) => {
-    const prof = profiles.find((x) => x.led_slot === i);
-    const isSlot = i === activeSlot;
-    return {
-      index: i,
-      active: isSlot,
-      color: isSlot ? activeProfile?.color || "#0284c7" : "#475569",
-      blink: false,
-      roleLabel: prof ? `LED ${i + 1} · ${prof.name}` : `LED ${i + 1} · Fehler / Status`,
-      stateLabel: isSlot ? `Aktiv (${activeProfile?.name})` : prof ? "Inaktiv" : "Bereit (Rot bei Fehler)",
-    };
-  });
 }
 
-function switchProfileLocal(p, nextIdx) {
-  const profiles = ensureProfiles(p);
-  const count = profiles.length;
-  const target =
-    nextIdx === undefined || nextIdx === null
-      ? ((Math.trunc(Number(p.active_profile) || 0) + 1) % count)
-      : Math.max(0, Math.min(count - 1, Math.trunc(Number(nextIdx) || 0)));
-  p.active_profile = target;
-  p.active_layer = target;
-  activeLayer = String(target);
-  simLedHealth = "ok";
-  renderCanvas();
-  renderInspector();
+function getLayerMacro(ctrl, trigger = null, profIdx = activeProfileIndex()) {
+  if (!ctrl.layers) ctrl.layers = {};
+  const k = String(profIdx);
+  if (!ctrl.layers[k]) ctrl.layers[k] = { macro: { kind: "none" } };
+  if (trigger && ctrl.kind === "encoder") {
+    return ctrl.layers[k].triggers?.[trigger] || ctrl.layers[k].macro || { kind: "none" };
+  }
+  return ctrl.layers[k].macro || { kind: "none" };
 }
 
-async function autoAssignPinsForController(ctrlObj) {
-  const res = await api(`/api/macropads/${encodeURIComponent(ctrlObj.id || "new")}/auto-pins`, "POST", {
-    controller: ctrlObj,
-  });
+function setLayerMacro(ctrl, macroObj, trigger = null, profIdx = activeProfileIndex()) {
+  if (!ctrl.layers) ctrl.layers = {};
+  const k = String(profIdx);
+  if (!ctrl.layers[k]) ctrl.layers[k] = { macro: { kind: "none" } };
+  if (trigger && ctrl.kind === "encoder") {
+    if (!ctrl.layers[k].triggers) ctrl.layers[k].triggers = {};
+    ctrl.layers[k].triggers[trigger] = macroObj;
+    if (trigger === "enc_press") ctrl.layers[k].macro = macroObj;
+  } else {
+    ctrl.layers[k].macro = macroObj;
+  }
+}
+
+function defaultDirectTargetId() {
+  return project?.direct_targets?.[0]?.id || "";
+}
+
+function formatMacroShort(m) {
+  if (!m || m.kind === "none") return "Keine Aktion";
+  if (m.kind === "hotkey") return `⌨️ ${(m.keys || []).join("+") || "Hotkey"}`;
+  if (m.kind === "text") return `📝 „${(m.text || "").slice(0, 14)}“`;
+  if (m.kind === "media") {
+    const names = { play_pause: "Play/Pause", vol_up: "Vol +", vol_down: "Vol −", mute: "Stumm", next: "Nächster", prev: "Vorheriger" };
+    return `🎵 ${names[m.media] || m.media}`;
+  }
+  return m.kind;
+}
+
+function controlSymbolInfo(ctrl) {
+  const pIdx = activeProfileIndex();
+  const prof = project.profiles?.[pIdx];
+  const isMacroProf = prof?.mode === "macro";
+
+  const profBind = getProfileBinding(ctrl, ctrl.kind === "encoder" ? "enc_press" : "click", pIdx);
+  if (profBind && (profBind.action === "next_profile" || profBind.action === "set_profile")) {
+    return { icon: "profile", summary: "Profil 1 ↔ Profil 2" };
+  }
+
+  if (ctrl.kind === "encoder") {
+    if (isMacroProf) {
+      const cw = getLayerMacro(ctrl, "cw", pIdx);
+      const pr = getLayerMacro(ctrl, "enc_press", pIdx);
+      if (cw?.media === "vol_up") return { icon: "encoder", summary: "Vol ± · Klick: Stumm" };
+      if (cw?.media === "next") return { icon: "encoder", summary: "Titel ± · Klick: Play" };
+      if (cw?.kind === "hotkey") return { icon: "encoder", summary: `${(cw.keys || []).join("+")} · Klick: ${formatMacroShort(pr)}` };
+      return { icon: "encoder", summary: `${formatMacroShort(cw)}` };
+    }
+    const cwBind = getProfileBinding(ctrl, "cw", pIdx);
+    const prBind = getProfileBinding(ctrl, "enc_press", pIdx);
+    if (cwBind?.action === "mode_step" || prBind?.action === "cycle_mode") {
+      return { icon: "encoder", summary: "Klick: Helligkeit ↔ Farbe" };
+    }
+    if (cwBind?.action === "step_hue") return { icon: "encoder", summary: "Drehen: Farbe · Klick: An/Aus" };
+    if (cwBind?.action === "step_brightness") return { icon: "encoder", summary: "Drehen: Helligkeit · Klick: An/Aus" };
+    return { icon: "encoder", summary: "Drehgeber einrichten" };
+  }
+
+  if (isMacroProf) {
+    const m = getLayerMacro(ctrl, null, pIdx);
+    if (!m || m.kind === "none") return { icon: "key", summary: "Nicht belegt" };
+    return { icon: m.kind === "media" ? "media" : "keyboard", summary: formatMacroShort(m) };
+  }
+
+  const b = getProfileBinding(ctrl, "click", pIdx);
+  if (!b) return { icon: "key", summary: "Nicht belegt" };
+  if (b.action === "cycle_mode") return { icon: "mode", summary: "Modus: Hell ↔ Farbe" };
+  if (b.action === "toggle") return { icon: "bulb", summary: "LED An / Aus" };
+  if (b.action === "turn_on") return { icon: "power", summary: "LED Einschalten" };
+  if (b.action === "turn_off") return { icon: "power", summary: "LED Ausschalten" };
+  if (b.action === "set_color") return { icon: "palette", summary: `Farbe ${b.color || ""}` };
+  return { icon: "bulb", summary: b.action };
+}
+
+async function refreshValidation() {
+  if (!project) return;
+  try {
+    validationState = await api(`/api/macropads/${encodeURIComponent(project.id)}/validate`, "POST", { controller: project });
+  } catch {
+    validationState = { valid: false, errors: ["Validierung fehlgeschlagen."], warnings: [], usedPins: [] };
+  }
+  renderValidationStrip();
+}
+
+async function saveProject(silent = false) {
+  if (!project) return;
+  const saved = await api(`/api/macropads/${encodeURIComponent(project.id)}`, "PUT", project);
+  project = saved;
+  ensureDefaultProfiles(project);
+  dirty = false;
+  $("#dirtyHint").hidden = true;
+  if (!silent) toast("Macropad gespeichert.");
+  renderAll();
+}
+
+async function autoAssignPinsForController(ctrl) {
+  const res = await api(`/api/macropads/${encodeURIComponent(ctrl.id)}/auto-pins`, "POST", { controller: ctrl });
   return res;
 }
 
-async function runBleScan() {
-  bleScanState.scanning = true;
-  renderAll();
-  if (wizardState.open) renderSetupWizard();
-  try {
-    const res = await api("/api/ble/scan", "POST", { duration_s: bleScanState.duration || 5 });
-    bleScanState.available = Boolean(res.available);
-    bleScanState.reason = res.reason || null;
-    bleScanState.items = Array.isArray(res.items) ? res.items : [];
-    if (bleScanState.items.length > 0) {
-      toast(`${bleScanState.items.length} BLE-Gerät(e) gefunden.`);
-    } else if (!bleScanState.available) {
-      toast(bleScanState.reason || "Kein Bluetooth-Adapter auf diesem Host.");
-    } else {
-      toast("Keine BLE-Geräte in Reichweite gefunden.");
+// --- Topbar & Profile Switcher ---
+function renderTopbar() {
+  if (!project) return;
+  $("#projNameInput").value = project.name || "Mein ESP32 Macropad";
+  const b = currentBoard();
+  $("#boardChipBadge").textContent = b ? b.name : project.board_id;
+
+  const pIdx = activeProfileIndex();
+  setChildren(
+    $("#profileSwitchBar"),
+    (project.profiles || []).map((prof, idx) =>
+      h(
+        "button",
+        {
+          type: "button",
+          role: "tab",
+          class: "prof-pill",
+          "aria-selected": idx === pIdx ? "true" : "false",
+          onclick: () => {
+            project.active_profile = idx;
+            project.active_layer = idx;
+            markDirty();
+            renderAll();
+          },
+        },
+        h("span", { class: "swatch-dot", style: `background:${prof.color || "#0284c7"}` }),
+        prof.name,
+      ),
+    ),
+  );
+}
+
+// --- Status-LED Bezel ---
+function renderStatusLedBezel() {
+  if (!project) return;
+  const pIdx = activeProfileIndex();
+  const prof = project.profiles?.[pIdx];
+  const color = prof?.color || "#0284c7";
+  const sledDisabled = project.status_leds?.mode === "none";
+  const leds = [
+    { label: "Profil 1", active: !sledDisabled && pIdx === 0, color: project.profiles?.[0]?.color || "#0284c7" },
+    { label: "Profil 2", active: !sledDisabled && pIdx === 1, color: project.profiles?.[1]?.color || "#10b981" },
+    { label: "Status", active: !sledDisabled, color: "#22c55e" },
+  ];
+
+  setChildren(
+    $("#statusLedBezel"),
+    h(
+      "div",
+      { class: "bezel-leds" },
+      leds.map((l) =>
+        h(
+          "div",
+          { class: "bezel-led-item" },
+          h("span", {
+            class: `led-bulb${l.active ? " on" : ""}`,
+            style: l.active ? `background:${l.color}; color:${l.color}` : "",
+          }),
+          h("span", {}, l.label),
+        ),
+      ),
+    ),
+    h(
+      "div",
+      { class: "row-inline" },
+      h("span", { class: "meta-line" }, `Aktiv: ${prof?.name || "Profil 1"}`),
+      h(
+        "button",
+        {
+          type: "button",
+          class: "sm ghost",
+          onclick: () => {
+            project.active_profile = (pIdx + 1) % (project.profiles?.length || 2);
+            project.active_layer = project.active_profile;
+            markDirty();
+            renderAll();
+          },
+        },
+        "Profil wechseln",
+      ),
+    ),
+  );
+}
+
+// --- Symbolic Layout Grid ---
+function renderPadGrid() {
+  if (!project) return;
+  const grid = $("#padGrid");
+  const cols = Number(project.cols) || 3;
+  const rows = Number(project.rows) || 2;
+  grid.style.gridTemplateColumns = `repeat(${cols}, minmax(120px, 1fr))`;
+
+  const cells = [];
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      const ctrl = (project.controls || []).find((x) => Number(x.row) === r && Number(x.col) === c);
+      if (!ctrl) {
+        cells.push(
+          h(
+            "button",
+            {
+              type: "button",
+              class: "sym-cell-empty",
+              onclick: async () => {
+                const newCtrl = {
+                  id: `btn_${r}_${c}_${Date.now().toString(36)}`,
+                  label: `Taste ${r * cols + c + 1}`,
+                  kind: "button",
+                  row: r,
+                  col: c,
+                  pin: null,
+                  layers: { "0": { macro: { kind: "none" } }, "1": { macro: { kind: "none" } } },
+                  bindings: [],
+                };
+                project.controls.push(newCtrl);
+                const autoRes = await autoAssignPinsForController(project);
+                project = autoRes.controller;
+                selectedControlId = newCtrl.id;
+                markDirty();
+                renderAll();
+              },
+            },
+            "+ Taste",
+          ),
+        );
+        continue;
+      }
+
+      const info = controlSymbolInfo(ctrl);
+      const isSelected = ctrl.id === selectedControlId;
+      const isProfile = info.icon === "profile";
+      cells.push(
+        h(
+          "button",
+          {
+            type: "button",
+            class: `sym-key${ctrl.kind === "encoder" ? " encoder" : ""}${isSelected ? " selected" : ""}${isProfile ? " is-profile-key" : ""}`,
+            onclick: () => {
+              selectedControlId = ctrl.id;
+              renderPadGrid();
+              renderInspector();
+            },
+          },
+          h("div", { class: "sym-icon-wrap" }, svgIcon(info.icon, 24)),
+          h("div", { class: "sym-key-title" }, ctrl.label),
+          h("div", { class: "sym-key-action" }, info.summary),
+        ),
+      );
     }
-  } catch (err) {
-    bleScanState.available = false;
-    bleScanState.reason = err.message;
-    toast(err.message);
-  } finally {
-    bleScanState.scanning = false;
-    renderAll();
-    if (wizardState.open) renderSetupWizard();
+  }
+  setChildren(grid, cells);
+}
+
+function renderValidationStrip() {
+  const strip = $("#validationStrip");
+  if (!project) return;
+  if (validationState.valid) {
+    strip.className = "validation-strip ok";
+    setChildren(
+      strip,
+      h("span", {}, `✓ Alle ESP32-Pins gültig (${validationState.usedPins?.length || 0} GPIOs vergeben)`),
+      h(
+        "button",
+        {
+          type: "button",
+          class: "sm ghost",
+          onclick: () => openHardwareModal("pins"),
+        },
+        "Pins anzeigen",
+      ),
+    );
+  } else {
+    strip.className = "validation-strip err";
+    setChildren(
+      strip,
+      h("span", {}, `⚠ ${validationState.errors?.[0] || "Pin-Konfiguration unvollständig"}`),
+      h(
+        "button",
+        {
+          type: "button",
+          class: "sm primary",
+          onclick: async () => {
+            const res = await autoAssignPinsForController(project);
+            project = res.controller;
+            validationState = res.validation;
+            markDirty();
+            renderAll();
+            toast("Freie ESP32-Pins automatisch vergeben.");
+          },
+        },
+        "Pins automatisch korrigieren",
+      ),
+    );
   }
 }
 
-async function scanWebBluetoothDevice(onFound) {
+// --- Click-a-Symbol Contextual Action Picker (Right Drawer) ---
+function applyLedButtonChoice(ctrl, choice, targetId, colorHex) {
+  const pIdx = activeProfileIndex();
+  if (choice === "none") {
+    upsertProfileBinding(ctrl, "click", null, pIdx);
+  } else if (choice === "next_profile") {
+    upsertProfileBinding(ctrl, "click", { action: "next_profile", target_kind: "profile", profile_index: null }, pIdx);
+  } else if (choice === "cycle_mode") {
+    upsertProfileBinding(
+      ctrl,
+      "click",
+      { action: "cycle_mode", modes: ["brightness", "hue"], target_kind: "direct_led", direct_target_id: targetId || null },
+      pIdx,
+    );
+  } else {
+    const tgt = targetId || defaultDirectTargetId();
+    const bindObj = {
+      action: choice,
+      target_kind: "direct_led",
+      direct_target_id: tgt,
+    };
+    if (choice === "set_color") bindObj.color = colorHex || "#ff9b3d";
+    upsertProfileBinding(ctrl, "click", bindObj, pIdx);
+  }
+  markDirty();
+  renderAll();
+}
+
+function applyEncoderLedPreset(ctrl, preset, targetId) {
+  const pIdx = activeProfileIndex();
+  const tgt = targetId || defaultDirectTargetId();
+  if (preset === "bright_color_toggle") {
+    upsertProfileBinding(ctrl, "cw", { action: "mode_step", step: 15, target_kind: "direct_led", direct_target_id: tgt }, pIdx);
+    upsertProfileBinding(ctrl, "ccw", { action: "mode_step", step: -15, target_kind: "direct_led", direct_target_id: tgt }, pIdx);
+    upsertProfileBinding(ctrl, "enc_press", { action: "cycle_mode", modes: ["brightness", "hue"], target_kind: "direct_led", direct_target_id: tgt }, pIdx);
+  } else if (preset === "bright_toggle") {
+    upsertProfileBinding(ctrl, "cw", { action: "step_brightness", step: 15, target_kind: "direct_led", direct_target_id: tgt }, pIdx);
+    upsertProfileBinding(ctrl, "ccw", { action: "step_brightness", step: -15, target_kind: "direct_led", direct_target_id: tgt }, pIdx);
+    upsertProfileBinding(ctrl, "enc_press", { action: "toggle", target_kind: "direct_led", direct_target_id: tgt }, pIdx);
+  } else if (preset === "hue_toggle") {
+    upsertProfileBinding(ctrl, "cw", { action: "step_hue", step: 24, target_kind: "direct_led", direct_target_id: tgt }, pIdx);
+    upsertProfileBinding(ctrl, "ccw", { action: "step_hue", step: -24, target_kind: "direct_led", direct_target_id: tgt }, pIdx);
+    upsertProfileBinding(ctrl, "enc_press", { action: "toggle", target_kind: "direct_led", direct_target_id: tgt }, pIdx);
+  } else if (preset === "bright_only_no_press") {
+    upsertProfileBinding(ctrl, "cw", { action: "mode_step", step: 15, target_kind: "direct_led", direct_target_id: tgt }, pIdx);
+    upsertProfileBinding(ctrl, "ccw", { action: "mode_step", step: -15, target_kind: "direct_led", direct_target_id: tgt }, pIdx);
+    upsertProfileBinding(ctrl, "enc_press", { action: "toggle", target_kind: "direct_led", direct_target_id: tgt }, pIdx);
+  }
+  markDirty();
+  renderAll();
+}
+
+function applyEncoderMacroPreset(ctrl, preset) {
+  const pIdx = activeProfileIndex();
+  if (preset === "volume") {
+    setLayerMacro(ctrl, { kind: "media", media: "vol_up" }, "cw", pIdx);
+    setLayerMacro(ctrl, { kind: "media", media: "vol_down" }, "ccw", pIdx);
+    setLayerMacro(ctrl, { kind: "media", media: "mute" }, "enc_press", pIdx);
+  } else if (preset === "media") {
+    setLayerMacro(ctrl, { kind: "media", media: "next" }, "cw", pIdx);
+    setLayerMacro(ctrl, { kind: "media", media: "prev" }, "ccw", pIdx);
+    setLayerMacro(ctrl, { kind: "media", media: "play_pause" }, "enc_press", pIdx);
+  } else if (preset === "zoom") {
+    setLayerMacro(ctrl, { kind: "hotkey", keys: ["Ctrl", "="] }, "cw", pIdx);
+    setLayerMacro(ctrl, { kind: "hotkey", keys: ["Ctrl", "-"] }, "ccw", pIdx);
+    setLayerMacro(ctrl, { kind: "hotkey", keys: ["Ctrl", "0"] }, "enc_press", pIdx);
+  }
+  markDirty();
+  renderAll();
+}
+
+function renderInspector() {
+  const pane = $("#inspectorPane");
+  if (!project) return;
+  const ctrl = (project.controls || []).find((c) => c.id === selectedControlId) || project.controls?.[0];
+  if (!ctrl) {
+    setChildren(pane, h("p", { class: "meta-line" }, "Klicke links auf ein Symbol auf dem Macropad, um seine Funktion auszuwählen."));
+    return;
+  }
+  selectedControlId = ctrl.id;
+
+  const pIdx = activeProfileIndex();
+  const prof = project.profiles?.[pIdx];
+  const isMacroProf = prof?.mode === "macro";
+  const pinSummary =
+    ctrl.kind === "encoder"
+      ? `GPIO ${ctrl.pin_a ?? "?"}/${ctrl.pin_b ?? "?"}/SW ${ctrl.pin_sw ?? "?"}`
+      : project.wiring_mode === "matrix"
+        ? `Matrix R${ctrl.matrix_row ?? 0}×C${ctrl.matrix_col ?? 0}`
+        : `GPIO ${ctrl.pin ?? "?"}`;
+
+  const sections = [];
+
+  // Header + Name
+  sections.push(
+    h(
+      "div",
+      { class: "insp-head" },
+      h(
+        "div",
+        {},
+        h("h2", {}, ctrl.kind === "encoder" ? "Drehgeber" : "Taste"),
+        h("div", { class: "meta-line" }, `Konfiguration für ${prof?.name || "Profil"}`),
+      ),
+      h("span", { class: "insp-chip mono" }, pinSummary),
+    ),
+    h(
+      "label",
+      { class: "field" },
+      "Beschriftung",
+      h("input", {
+        type: "text",
+        maxlength: "40",
+        value: ctrl.label || "",
+        oninput: (e) => {
+          ctrl.label = e.target.value;
+          markDirty();
+          renderPadGrid();
+        },
+      }),
+    ),
+  );
+
+  // Contextual Action Picker
+  if (ctrl.kind === "encoder") {
+    if (!isMacroProf) {
+      const targets = project.direct_targets || [];
+      const cwBind = getProfileBinding(ctrl, "cw", pIdx);
+      const prBind = getProfileBinding(ctrl, "enc_press", pIdx);
+      const currentTargetId = cwBind?.direct_target_id || prBind?.direct_target_id || defaultDirectTargetId();
+
+      const activePreset =
+        cwBind?.action === "mode_step" && prBind?.action === "cycle_mode"
+          ? "bright_color_toggle"
+          : cwBind?.action === "mode_step"
+            ? "bright_only_no_press"
+            : cwBind?.action === "step_brightness"
+              ? "bright_toggle"
+              : cwBind?.action === "step_hue"
+                ? "hue_toggle"
+                : "custom";
+
+      sections.push(
+        targets.length
+          ? h(
+              "label",
+              { class: "field" },
+              "Gesteuerte LED",
+              h(
+                "select",
+                {
+                  onchange: (e) => {
+                    const tid = e.target.value;
+                    if (cwBind) cwBind.direct_target_id = tid;
+                    const ccwBind = getProfileBinding(ctrl, "ccw", pIdx);
+                    if (ccwBind) ccwBind.direct_target_id = tid;
+                    if (prBind) prBind.direct_target_id = tid;
+                    markDirty();
+                    renderAll();
+                  },
+                },
+                targets.map((t) => h("option", { value: t.id, selected: t.id === currentTargetId }, `${t.name}`)),
+              ),
+            )
+          : h(
+              "div",
+              { class: "status-banner info" },
+              "Noch keine LED ausgewählt. ",
+              h(
+                "button",
+                { type: "button", class: "sm", onclick: () => openHardwareModal("leds") },
+                "LED per Bluetooth suchen",
+              ),
+            ),
+        h(
+          "div",
+          { class: "preset-grid" },
+          h(
+            "button",
+            {
+              type: "button",
+              class: `preset-btn${activePreset === "bright_color_toggle" ? " active" : ""}`,
+              onclick: () => applyEncoderLedPreset(ctrl, "bright_color_toggle", currentTargetId),
+            },
+            h("strong", {}, "Drücken: Helligkeit ↔ Farbe wechseln"),
+            h("span", {}, "Drehen ändert je nach Modus Helligkeit oder Farbe."),
+          ),
+          h(
+            "button",
+            {
+              type: "button",
+              class: `preset-btn${activePreset === "bright_toggle" ? " active" : ""}`,
+              onclick: () => applyEncoderLedPreset(ctrl, "bright_toggle", currentTargetId),
+            },
+            h("strong", {}, "Drehen: Helligkeit · Drücken: LED An/Aus"),
+            h("span", {}, "Falls der Modus lieber über eine separate Taste umgeschaltet wird."),
+          ),
+          h(
+            "button",
+            {
+              type: "button",
+              class: `preset-btn${activePreset === "bright_only_no_press" ? " active" : ""}`,
+              onclick: () => applyEncoderLedPreset(ctrl, "bright_only_no_press", currentTargetId),
+            },
+            h("strong", {}, "Drehen: Modus (Hell/Farbe) · Drücken: LED An/Aus"),
+            h("span", {}, "Umschaltung Helligkeit ↔ Farbe per separater Taste."),
+          ),
+          h(
+            "button",
+            {
+              type: "button",
+              class: `preset-btn${activePreset === "hue_toggle" ? " active" : ""}`,
+              onclick: () => applyEncoderLedPreset(ctrl, "hue_toggle", currentTargetId),
+            },
+            h("strong", {}, "Drehen: Farbe wechseln · Drücken: LED An/Aus"),
+            h("span", {}, "Dreht direkt durch den Farbkreis."),
+          ),
+        ),
+      );
+    } else {
+      const cwM = getLayerMacro(ctrl, "cw", pIdx);
+      const prM = getLayerMacro(ctrl, "enc_press", pIdx);
+      const activeMacroPreset =
+        cwM?.media === "vol_up" ? "volume" : cwM?.media === "next" ? "media" : cwM?.kind === "hotkey" ? "zoom" : "custom";
+
+      sections.push(
+        h(
+          "div",
+          { class: "preset-grid" },
+          h(
+            "button",
+            {
+              type: "button",
+              class: `preset-btn${activeMacroPreset === "volume" ? " active" : ""}`,
+              onclick: () => applyEncoderMacroPreset(ctrl, "volume"),
+            },
+            h("strong", {}, "Lautstärke (+ / − / Stumm)"),
+            h("span", {}, "Rechts = Lauter · Links = Leiser · Druck = Stumm"),
+          ),
+          h(
+            "button",
+            {
+              type: "button",
+              class: `preset-btn${activeMacroPreset === "media" ? " active" : ""}`,
+              onclick: () => applyEncoderMacroPreset(ctrl, "media"),
+            },
+            h("strong", {}, "Medien-Steuerung"),
+            h("span", {}, "Rechts = Nächster Titel · Links = Zurück · Druck = Play/Pause"),
+          ),
+          h(
+            "button",
+            {
+              type: "button",
+              class: `preset-btn${activeMacroPreset === "zoom" ? " active" : ""}`,
+              onclick: () => applyEncoderMacroPreset(ctrl, "zoom"),
+            },
+            h("strong", {}, "Zoom / Timeline"),
+            h("span", {}, "Rechts = Strg + · Links = Strg − · Druck = Strg 0"),
+          ),
+        ),
+        h(
+          "div",
+          { class: "card-box" },
+          h("div", { class: "meta-line" }, "Oder eigene Hotkeys festlegen:"),
+          h(
+            "label",
+            { class: "field" },
+            "Rechts drehen",
+            h("input", {
+              type: "text",
+              class: "mono",
+              value: cwM.kind === "hotkey" ? (cwM.keys || []).join("+") : formatMacroShort(cwM),
+              placeholder: "z. B. Ctrl+Right",
+              onchange: (e) => {
+                const raw = e.target.value.trim();
+                if (!raw) return;
+                setLayerMacro(ctrl, { kind: "hotkey", keys: raw.split("+").map((x) => x.trim()).filter(Boolean) }, "cw", pIdx);
+                markDirty();
+                renderAll();
+              },
+            }),
+          ),
+          h(
+            "label",
+            { class: "field" },
+            "Drücken",
+            h("input", {
+              type: "text",
+              class: "mono",
+              value: prM.kind === "hotkey" ? (prM.keys || []).join("+") : formatMacroShort(prM),
+              placeholder: "z. B. Ctrl+M",
+              onchange: (e) => {
+                const raw = e.target.value.trim();
+                if (!raw) return;
+                setLayerMacro(ctrl, { kind: "hotkey", keys: raw.split("+").map((x) => x.trim()).filter(Boolean) }, "enc_press", pIdx);
+                markDirty();
+                renderAll();
+              },
+            }),
+          ),
+        ),
+      );
+    }
+  } else {
+    // Button Action Picker
+    if (!isMacroProf) {
+      const b = getProfileBinding(ctrl, "click", pIdx);
+      const currentAction = b ? b.action : "none";
+      const currentTarget = b?.direct_target_id || defaultDirectTargetId();
+      const targets = project.direct_targets || [];
+
+      sections.push(
+        h(
+          "label",
+          { class: "field" },
+          "Was soll beim Drücken passieren?",
+          h(
+            "select",
+            {
+              onchange: (e) => applyLedButtonChoice(ctrl, e.target.value, currentTarget, b?.color),
+            },
+            [
+              ["toggle", "LED An / Aus (Umschalten)"],
+              ["turn_on", "LED Einschalten"],
+              ["turn_off", "LED Ausschalten"],
+              ["set_color", "Bestimmte Farbe setzen"],
+              ["cycle_mode", "Drehgeber-Modus wechseln (Helligkeit ↔ Farbe)"],
+              ["next_profile", "Profil wechseln (LED ↔ Macropad)"],
+              ["none", "Keine Aktion"],
+            ].map(([val, lbl]) => h("option", { value: val, selected: currentAction === val }, lbl)),
+          ),
+        ),
+        currentAction === "set_color"
+          ? h(
+              "label",
+              { class: "field" },
+              "Farbe auswählen",
+              h("input", {
+                type: "color",
+                value: b?.color || "#ff9b3d",
+                oninput: (e) => applyLedButtonChoice(ctrl, "set_color", currentTarget, e.target.value),
+              }),
+            )
+          : null,
+        targets.length && currentAction !== "none" && currentAction !== "next_profile"
+          ? h(
+              "label",
+              { class: "field" },
+              "Ziel-LED",
+              h(
+                "select",
+                {
+                  onchange: (e) => applyLedButtonChoice(ctrl, currentAction, e.target.value, b?.color),
+                },
+                targets.map((t) => h("option", { value: t.id, selected: t.id === currentTarget }, t.name)),
+              ),
+            )
+          : null,
+      );
+    } else {
+      const profBind = getProfileBinding(ctrl, "click", pIdx);
+      const m = getLayerMacro(ctrl, null, pIdx);
+      const modeVal = profBind?.action === "next_profile" ? "next_profile" : m?.kind || "none";
+
+      sections.push(
+        h(
+          "label",
+          { class: "field" },
+          "Tasten-Funktion (Profil 2)",
+          h(
+            "select",
+            {
+              onchange: (e) => {
+                const v = e.target.value;
+                if (v === "next_profile") {
+                  upsertProfileBinding(ctrl, "click", { action: "next_profile", target_kind: "profile", profile_index: null }, pIdx);
+                  setLayerMacro(ctrl, { kind: "none" }, null, pIdx);
+                } else {
+                  upsertProfileBinding(ctrl, "click", null, pIdx);
+                  if (v === "hotkey") setLayerMacro(ctrl, { kind: "hotkey", keys: ["Ctrl", "C"] }, null, pIdx);
+                  else if (v === "text") setLayerMacro(ctrl, { kind: "text", text: "Hallo" }, null, pIdx);
+                  else if (v === "media") setLayerMacro(ctrl, { kind: "media", media: "play_pause" }, null, pIdx);
+                  else setLayerMacro(ctrl, { kind: "none" }, null, pIdx);
+                }
+                markDirty();
+                renderAll();
+              },
+            },
+            [
+              ["hotkey", "Tastenkombination (Hotkey)"],
+              ["media", "Medientaste (Play / Vol / Mute)"],
+              ["text", "Text schreiben"],
+              ["next_profile", "Profil wechseln (LED ↔ Macropad)"],
+              ["none", "Keine Aktion"],
+            ].map(([val, lbl]) => h("option", { value: val, selected: modeVal === val }, lbl)),
+          ),
+        ),
+        modeVal === "hotkey"
+          ? h(
+              "div",
+              { class: "card-box" },
+              h(
+                "label",
+                { class: "field" },
+                "Tastenkombination",
+                h("input", {
+                  type: "text",
+                  class: "mono",
+                  value: (m.keys || []).join("+"),
+                  placeholder: "Ctrl+Shift+M",
+                  oninput: (e) => {
+                    setLayerMacro(
+                      ctrl,
+                      { kind: "hotkey", keys: e.target.value.split("+").map((x) => x.trim()).filter(Boolean) },
+                      null,
+                      pIdx,
+                    );
+                    markDirty();
+                    renderPadGrid();
+                  },
+                }),
+              ),
+              h(
+                "div",
+                { class: "row-inline" },
+                [
+                  ["Strg+C", ["Ctrl", "C"]],
+                  ["Strg+V", ["Ctrl", "V"]],
+                  ["Mute", ["Ctrl", "Shift", "M"]],
+                  ["Alt+Tab", ["Alt", "Tab"]],
+                ].map(([lbl, keys]) =>
+                  h(
+                    "button",
+                    {
+                      type: "button",
+                      class: "sm",
+                      onclick: () => {
+                        setLayerMacro(ctrl, { kind: "hotkey", keys }, null, pIdx);
+                        markDirty();
+                        renderAll();
+                      },
+                    },
+                    lbl,
+                  ),
+                ),
+              ),
+            )
+          : null,
+        modeVal === "text"
+          ? h(
+              "label",
+              { class: "field" },
+              "Text",
+              h("input", {
+                type: "text",
+                value: m.text || "",
+                oninput: (e) => {
+                  setLayerMacro(ctrl, { kind: "text", text: e.target.value }, null, pIdx);
+                  markDirty();
+                  renderPadGrid();
+                },
+              }),
+            )
+          : null,
+        modeVal === "media"
+          ? h(
+              "label",
+              { class: "field" },
+              "Medientaste",
+              h(
+                "select",
+                {
+                  onchange: (e) => {
+                    setLayerMacro(ctrl, { kind: "media", media: e.target.value }, null, pIdx);
+                    markDirty();
+                    renderAll();
+                  },
+                },
+                [
+                  ["play_pause", "Play / Pause"],
+                  ["vol_up", "Lauter (+)"],
+                  ["vol_down", "Leiser (−)"],
+                  ["mute", "Stumm"],
+                  ["next", "Nächster Titel"],
+                  ["prev", "Vorheriger Titel"],
+                ].map(([val, lbl]) => h("option", { value: val, selected: m.media === val }, lbl)),
+              ),
+            )
+          : null,
+      );
+    }
+  }
+
+  // Quiet bottom hardware link
+  sections.push(
+    h(
+      "div",
+      { class: "row-inline", style: "justify-content:space-between; padding-top:8px; border-top:1px solid var(--line);" },
+      h("span", { class: "meta-line" }, `Typ: ${ctrl.kind === "encoder" ? "Drehgeber" : "Taste"}`),
+      h(
+        "button",
+        {
+          type: "button",
+          class: "sm ghost",
+          onclick: () => openHardwareModal("pins"),
+        },
+        "Pins & LEDs bearbeiten",
+      ),
+    ),
+  );
+
+  setChildren(pane, sections);
+}
+
+// --- Hardware BLE Scan & Serial Ports ---
+async function runBleScan() {
+  bleScanLoading = true;
+  bleScanError = "";
+  renderModal();
+  try {
+    const res = await api("/api/ble/scan", "POST", { duration_s: 5 });
+    bleScanResults = res.items || [];
+    if (!res.available) {
+      bleScanError = res.reason || "Bluetooth-Scan auf diesem System nicht aktiv. Gerät kann unten manuell per MAC hinzugefügt werden.";
+    }
+  } catch (err) {
+    bleScanError = err.message;
+  } finally {
+    bleScanLoading = false;
+    renderModal();
+  }
+}
+
+async function scanWebBluetoothDevice(onTargetAdded) {
   if (!navigator.bluetooth?.requestDevice) {
-    toast("Browser Web-Bluetooth wird in diesem Fenster nicht unterstützt. Nutze den BLE-Scan oder gib die MAC direkt ein.");
+    toast("Web-Bluetooth wird in diesem Browser nicht unterstützt (Chrome/Edge nutzen).");
     return;
   }
   try {
     const dev = await navigator.bluetooth.requestDevice({
       acceptAllDevices: true,
-      optionalServices: [
-        "00010203-0405-0607-0809-0a0b0c0d1910",
-        "0000fff0-0000-1000-8000-00805f9b34fb",
-        "0000ffe0-0000-1000-8000-00805f9b34fb",
-        "00001815-0000-1000-8000-00805f9b34fb",
-      ],
+      optionalServices: ["00010203-0405-0607-0809-0a0b0c0d1910", "0000fff0-0000-1000-8000-00805f9b34fb", "cba20d00-224d-11e6-9fb8-0002a5d5c51b"],
     });
-    const name = dev.name || "Bluetooth-LED";
-    const upper = name.toUpperCase();
-    const proto =
-      upper.includes("GOVEE") || upper.includes("H61") || upper.includes("H60") || upper.includes("H167") || upper.includes("IHOMENT")
-        ? "govee_h617a"
-        : upper.includes("ELK") || upper.includes("BLEDOM") || upper.includes("DUOCO") || upper.includes("MELK")
-          ? "duoco_strip"
-          : upper.includes("SWITCHBOT")
-            ? "switchbot_relay"
-            : "generic_gatt";
-    onFound({
+    const label = dev.name || "Bluetooth LED";
+    const lower = label.toLowerCase();
+    const proto = lower.includes("govee") || lower.includes("ihoment") || lower.includes("h61")
+      ? "govee_h617a"
+      : lower.includes("elk") || lower.includes("bledom") || lower.includes("duoco")
+        ? "duoco_strip"
+        : lower.includes("switchbot")
+          ? "switchbot_relay"
+          : "generic_gatt";
+    await onTargetAdded({
+      name: label,
       address: "",
-      name,
       ble_protocol: proto,
-      plugin_label: `Web-Bluetooth (${proto})`,
     });
+    toast(`Bluetooth-Gerät „${label}“ übernommen. Bitte ggf. MAC-Adresse prüfen.`);
   } catch (err) {
-    if (err?.name !== "NotFoundError") toast(err.message || "Web-Bluetooth abgebrochen.");
+    if (err.name !== "NotFoundError") toast(err.message);
   }
 }
 
 async function refreshSerialPorts() {
-  serialState.scanning = true;
-  if (activeTab === "firmware") renderInspector();
-  if (wizardState.open) renderSetupWizard();
   try {
     const res = await api("/api/serial/ports");
-    serialState.available = Boolean(res.available);
-    serialState.reason = res.reason || null;
-    serialState.ports = Array.isArray(res.ports) ? res.ports : [];
-    serialState.toolchain = res.toolchain || { arduino_cli: false, platformio: false };
-    if (!serialState.selectedPort && serialState.ports[0]?.path) {
-      serialState.selectedPort = serialState.ports[0].path;
-    }
+    serialPorts = res.ports || [];
+    serialToolchain = res.toolchain || { arduino_cli: false, platformio: false, managed_ready: false };
+    serialScanMsg = serialPorts.length ? `${serialPorts.length} USB/COM-Port(s) gefunden.` : res.reason || "Kein ESP32-USB-Port erkannt.";
   } catch (err) {
-    serialState.reason = err.message;
-  } finally {
-    serialState.scanning = false;
-    if (activeTab === "firmware") renderInspector();
-    if (wizardState.open) renderSetupWizard();
+    serialScanMsg = err.message;
   }
+  renderModal();
 }
 
-async function sendConfigViaWebSerial(configLine) {
-  if (!navigator.serial?.requestPort) {
-    toast("WebSerial wird nur in Chromium/Edge über HTTPS oder localhost unterstützt.");
-    return;
-  }
-  let port;
-  try {
-    port = await navigator.serial.requestPort();
-    await port.open({ baudRate: 115200 });
-    const writer = port.writable.getWriter();
-    await writer.write(new TextEncoder().encode(`${configLine}\n`));
-    writer.releaseLock();
-    toast("Konfiguration (WLAN/Profil) per USB-Serial an ESP32 gesendet.");
-  } catch (err) {
-    if (err?.name !== "NotFoundError") toast(err.message || "WebSerial fehlgeschlagen.");
-  } finally {
-    if (port?.readable || port?.writable) {
-      await port.close().catch(() => {});
-    }
-  }
+// --- Modals ---
+function closeModal() {
+  activeModal = null;
+  $("#modalRoot").hidden = true;
+  setChildren($("#modalRoot"));
 }
 
-function bleProtoLabel(proto) {
-  if (proto === "govee_h617a") return "Govee H617A / H167";
-  if (proto === "duoco_strip") return "ELK-BLEDOM / duoCo Strip";
-  if (proto === "switchbot_relay") return "SwitchBot / Relais";
-  return "Generisches GATT";
+function openFlashModal() {
+  activeModal = "flash";
+  flashLogText = "";
+  flashErrorText = "";
+  renderModal();
+  refreshSerialPorts();
 }
 
-function addBleItemToController(p, item) {
-  const targets = ensureDirectTargets(p);
-  const normMac = String(item.address || "").trim().toUpperCase();
-  if (normMac && targets.some((t) => String(t.ble_mac || "").toUpperCase() === normMac)) {
-    toast(`„${item.name}“ (${normMac}) ist bereits als Direkt-LED-Ziel hinzugefügt.`);
-    return false;
-  }
-  targets.push({
-    id: `d_ble_${Date.now().toString(36)}_${targets.length + 1}`,
-    name: item.name && item.name !== normMac ? item.name : `BLE-LED (${bleProtoLabel(item.ble_protocol)})`,
-    transport: "ble_gatt",
-    ble_mac: normMac || "AA:BB:CC:DD:EE:FF",
-    ble_protocol: item.ble_protocol || "govee_h617a",
-    ble_service_uuid: item.ble_service_uuid || undefined,
-    ble_char_uuid: item.ble_char_uuid || undefined,
-  });
-  return true;
+function openHardwareModal(tab = "pins") {
+  activeModal = "hardware";
+  hardwareTab = tab;
+  renderModal();
 }
 
-function switchToProject(id) {
-  const p = projects.find((x) => x.id === id);
-  if (!p) return;
-  activeId = p.id;
-  selectedControlId = p.controls?.[0]?.id || null;
-  activeLayer = String(p.active_profile || 0);
-  firmwareOut = null;
-  simLedHealth = "ok";
-  markDirty(false);
-  renderAll();
-}
+function openSetupWizard() {
+  const b0 = currentBoard();
+  const baseBoardId = b0?.id || "esp32-devkit-30";
+  const baseVariant = b0?.variants?.[0]?.id || "a";
+  const cols = 3;
+  const rows = 2;
 
-async function deleteProjectById(id) {
-  if (projects.length <= 1) {
-    toast("Mindestens ein Macropad-Projekt muss vorhanden bleiben.");
-    return;
-  }
-  try {
-    await api(`/api/macropads/${encodeURIComponent(id)}`, "DELETE");
-    projects = projects.filter((x) => x.id !== id);
-    if (activeId === id) {
-      activeId = projects[0]?.id || null;
-      selectedControlId = projects[0]?.controls?.[0]?.id || null;
-      firmwareOut = null;
-      markDirty(false);
-    }
-    renderAll();
-    toast("Macropad gelöscht.");
-  } catch (err) {
-    toast(err.message);
-  }
-}
-
-async function runValidation() {
-  const p = currentProj();
-  const box = $("#validationBox");
-  if (!p) {
-    box.className = "validation-box";
-    box.textContent = "";
-    return;
-  }
-  try {
-    lastValidation = await api(`/api/macropads/${encodeURIComponent(p.id)}/validate`, "POST", { controller: p });
-    const autoBtn = h(
-      "button",
-      {
-        type: "button",
-        id: "autoPinsBtn",
-        class: "sm",
-        onclick: async () => {
-          try {
-            const fixed = await autoAssignPinsForController(p);
-            Object.assign(p, fixed.controller);
-            markDirty();
-            renderAll();
-            toast(
-              fixed.validation.valid
-                ? "Alle benötigten Pins wurden konfliktfrei vergeben."
-                : "Pins aktualisiert – bitte Konflikte prüfen.",
-            );
-          } catch (err) {
-            toast(err.message);
-          }
-        },
-      },
-      "Alle freien Pins automatisch vergeben",
-    );
-    if (lastValidation.valid) {
-      box.className = "validation-box ok";
-      setChildren(
-        box,
-        h(
-          "div",
-          { class: "profile-card-head" },
-          h("strong", {}, `Hardware-Prüfung bestanden · ${lastValidation.usedPins.length} GPIO-Pin(s) vergeben`),
-          autoBtn,
-        ),
-        lastValidation.warnings?.length
-          ? h("div", { class: "small" }, `Hinweise: ${lastValidation.warnings.join(" · ")}`)
-          : null,
-      );
-    } else {
-      box.className = "validation-box err";
-      setChildren(
-        box,
-        h(
-          "div",
-          { class: "profile-card-head" },
-          h("strong", {}, "Pin-Konflikt oder fehlende Pin-Belegung:"),
-          autoBtn,
-        ),
-        lastValidation.errors.map((e) => h("div", {}, `• ${e}`)),
-      );
-    }
-  } catch (err) {
-    box.className = "validation-box err";
-    box.textContent = err.message;
-  }
-}
-
-function renderMacropadTabs() {
-  const bar = $("#macropadTabsBar");
-  if (!bar) return;
-  setChildren(
-    bar,
-    projects.map((p) => {
-      const brd = boards.find((b) => b.id === p.board_id);
-      const isAct = p.id === activeId;
-      return h(
-        "div",
-        { class: `mp-tab-wrap ${isAct ? "active" : ""}` },
-        h(
-          "button",
-          {
-            type: "button",
-            class: "mp-tab-btn",
-            role: "tab",
-            "aria-selected": String(isAct),
-            onclick: () => switchToProject(p.id),
-          },
-          h("span", {}, p.name),
-          isAct && dirty ? h("span", { title: "Ungespeichert", style: "color:var(--amber)" }, "●") : null,
-          h("span", { class: "mp-tab-chip" }, (brd?.chip || "ESP32").toUpperCase()),
-        ),
-        projects.length > 1
-          ? h(
-              "button",
-              {
-                type: "button",
-                class: "mp-tab-close",
-                title: "Macropad-Tab schließen/löschen",
-                onclick: (e) => {
-                  e.stopPropagation();
-                  deleteProjectById(p.id);
-                },
-              },
-              "×",
-            )
-          : null,
-      );
-    }),
-    h(
-      "button",
-      {
-        type: "button",
-        id: "addTabBtn",
-        class: "mp-tab-add",
-        onclick: () => openSetupWizard(),
-      },
-      "+ Neues Macropad",
-    ),
-  );
-}
-
-function renderSidebar() {
-  setChildren(
-    $("#projectList"),
-    projects.map((p) =>
-      h(
-        "button",
-        {
-          type: "button",
-          class: "project-btn",
-          role: "listitem",
-          "aria-current": p.id === activeId ? "true" : null,
-          onclick: () => switchToProject(p.id),
-        },
-        h("span", { class: "p-name" }, p.name),
-        h(
-          "span",
-          { class: "p-meta" },
-          `${p.cols}×${p.rows} · ${(p.profiles || []).length || 2} Profile · ${
-            p.plugin_connected ? "SmartHome-Plugin" : (p.direct_targets || []).length ? "Direkt-LED" : "Stand-Alone"
-          }`,
-        ),
-      ),
-    ),
-  );
-}
-
-function renderTopbar() {
-  const p = currentProj();
-  if (!p) return;
-  $("#projNameInput").value = p.name;
-
-  setChildren(
-    $("#boardSelect"),
-    boards.map((b) => h("option", { value: b.id, selected: b.id === p.board_id }, `${b.name} (${b.chip})`)),
-  );
-
-  const brd = currentBoard();
-  setChildren(
-    $("#variantSelect"),
-    (brd?.variants || [{ id: "a", name: "Standard" }]).map((v) =>
-      h("option", { value: v.id, selected: v.id === p.variant }, v.name || v.id),
-    ),
-  );
-
-  $("#colsInput").value = String(p.cols);
-  $("#rowsInput").value = String(p.rows);
-  $("#wiringSelect").value = p.wiring_mode || "direct";
-  $("#statusLedModeSelect").value = ensureStatusLeds(p).mode || "triple_ws2812";
-
-  for (const btn of document.querySelectorAll(".mode-tabs button")) {
-    btn.setAttribute("aria-selected", String(btn.dataset.tab === activeTab));
-  }
-}
-
-function renderStatusLedPinsBar(p) {
-  const bar = $("#statusLedPinsBar");
-  const sled = ensureStatusLeds(p);
-  if (sled.mode === "none") {
-    bar.hidden = true;
-    return;
-  }
-  bar.hidden = false;
-  const outOpts = pinOptions(false, "digital_out");
-  const errBehaviorOpts = [
-    ["all_red", "Alle 3 LEDs blinken Rot bei Fehler"],
-    ["led3_red_blink", "LED 3 blinkt Rot · Profil-LED bleibt sichtbar"],
-    ["led3_steady", "LED 3 leuchtet dauerhaft Rot bei Fehler"],
-  ];
-
-  const items = [];
-  if (sled.mode === "triple_ws2812") {
-    items.push(
-      h(
-        "label",
-        {},
-        "WS2812 / NeoPixel Daten-GPIO (3 Status-LEDs)",
-        selectOpt(outOpts, sled.ws2812_pin ?? 4, (v) => {
-          sled.ws2812_pin = Number(v);
-          p.status_led_pin = sled.ws2812_pin;
-          markDirty();
-          renderCanvas();
-        }),
-      ),
-    );
-  } else if (sled.mode === "triple_gpio") {
-    ["LED 1 GPIO (Profil 1)", "LED 2 GPIO (Profil 2)", "LED 3 GPIO (Fehler Rot / Profil 3)"].forEach((lbl, idx) => {
-      items.push(
-        h(
-          "label",
-          {},
-          lbl,
-          selectOpt(outOpts, sled.pins[idx] ?? [4, 22, 23][idx], (v) => {
-            sled.pins[idx] = Number(v);
-            if (idx === 0) p.status_led_pin = Number(v);
-            markDirty();
-            renderCanvas();
-          }),
-        ),
-      );
-    });
-  } else if (sled.mode === "single") {
-    items.push(
-      h(
-        "label",
-        {},
-        "Einzel-Status-LED GPIO",
-        selectOpt(pinOptions(true, "digital_out"), sled.pins[0] ?? "", (v) => {
-          const pin = v === "" ? null : Number(v);
-          sled.pins[0] = pin;
-          p.status_led_pin = pin;
-          markDirty();
-          renderCanvas();
-        }),
-      ),
-    );
-  }
-
-  items.push(
-    h(
-      "label",
-      {},
-      "Fehler-Signalisierung",
-      selectOpt(errBehaviorOpts, sled.error_behavior || "all_red", (v) => {
-        sled.error_behavior = v;
-        markDirty();
-        renderStatusLedPreviewBar(p);
-      }),
-    ),
-  );
-
-  setChildren(bar, items);
-}
-
-function renderStatusLedPreviewBar(p) {
-  const bar = $("#statusLedPreviewBar");
-  const profiles = ensureProfiles(p);
-  const items = computeClientStatusLedPreview(p, simLedHealth, simLedErrorReason);
-
-  setChildren(
-    bar,
-    h(
-      "div",
-      { class: "status-led-strip-head" },
-      h(
-        "div",
-        { class: "row-inline" },
-        h("strong", {}, "3 Status-LEDs & Profil-Vorschau"),
-        profiles.map((prof, idx) =>
-          h(
-            "button",
-            {
-              type: "button",
-              class: `sm ${Number(p.active_profile) === idx ? "primary" : ""}`,
-              onclick: () => switchProfileLocal(p, idx),
-            },
-            h("span", { class: "swatch-dot", style: `background:${prof.color || "#0284c7"}` }),
-            prof.name,
-          ),
-        ),
-        h(
-          "button",
-          {
-            type: "button",
-            id: "nextProfileSimBtn",
-            class: "sm",
-            onclick: () => switchProfileLocal(p),
-          },
-          "Nächstes Profil",
-        ),
-      ),
-      h(
-        "div",
-        { class: "row-inline" },
-        h(
-          "button",
-          {
-            type: "button",
-            id: "simOkBtn",
-            class: `sm ${simLedHealth === "ok" ? "primary" : ""}`,
-            onclick: () => {
-              simLedHealth = "ok";
-              renderStatusLedPreviewBar(p);
+  const controls = [];
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      if (r === 0 && c === cols - 1) {
+        controls.push({
+          id: "enc_1",
+          label: "Drehgeber",
+          kind: "encoder",
+          row: r,
+          col: c,
+          layers: {
+            "0": { macro: { kind: "none" } },
+            "1": {
+              macro: { kind: "media", media: "mute" },
+              triggers: { cw: { kind: "media", media: "vol_up" }, ccw: { kind: "media", media: "vol_down" }, enc_press: { kind: "media", media: "mute" } },
             },
           },
-          "Status OK",
-        ),
-        h(
-          "button",
-          {
-            type: "button",
-            id: "simConnectBtn",
-            class: `sm ${simLedHealth === "connecting" ? "primary" : ""}`,
-            onclick: () => {
-              simLedHealth = "connecting";
-              renderStatusLedPreviewBar(p);
-            },
-          },
-          "Verbinden",
-        ),
-        h(
-          "button",
-          {
-            type: "button",
-            id: "simTxBtn",
-            class: `sm ${simLedHealth === "tx" ? "primary" : ""}`,
-            onclick: () => {
-              simLedHealth = "tx";
-              renderStatusLedPreviewBar(p);
-            },
-          },
-          "Befehl OK",
-        ),
-        h(
-          "button",
-          {
-            type: "button",
-            id: "simErrBtn",
-            class: `sm danger`,
-            onclick: () => {
-              simLedHealth = "error";
-              renderStatusLedPreviewBar(p);
-            },
-          },
-          "Fehler simulieren (Rot)",
-        ),
-      ),
-    ),
-    h(
-      "div",
-      { class: "status-led-slots" },
-      items.map((led) =>
-        h(
-          "div",
-          { class: `led-slot ${simLedHealth === "error" && (led.color === "#ef4444" || led.index === 2) ? "is-error" : ""}` },
-          h("span", {
-            class: `led-bulb ${led.active ? "on" : ""} ${led.blink ? "blink" : ""}`,
-            style: `background-color:${led.active ? led.color : "#475569"};color:${led.color}`,
-            "aria-hidden": "true",
-          }),
-          h(
-            "div",
-            { class: "led-slot-meta" },
-            h("span", { class: "led-slot-role" }, led.roleLabel),
-            h("span", { class: "led-slot-state" }, led.stateLabel),
-          ),
-        ),
-      ),
-    ),
-  );
-}
-
-function renderMatrixBar() {
-  const p = currentProj();
-  const bar = $("#matrixPinsBar");
-  if (!p || p.wiring_mode !== "matrix") {
-    bar.hidden = true;
-    return;
-  }
-  bar.hidden = false;
-  const rowIn = h("input", {
-    class: "mono",
-    value: (p.matrix_row_pins || []).join(", "),
-    placeholder: "z. B. 16, 17",
-    onchange: (e) => {
-      p.matrix_row_pins = e.target.value
-        .split(",")
-        .map((x) => parseInt(x.trim(), 10))
-        .filter(Number.isInteger);
-      markDirty();
-      renderCanvas();
-    },
-  });
-  const colIn = h("input", {
-    class: "mono",
-    value: (p.matrix_col_pins || []).join(", "),
-    placeholder: "z. B. 18, 19, 21",
-    onchange: (e) => {
-      p.matrix_col_pins = e.target.value
-        .split(",")
-        .map((x) => parseInt(x.trim(), 10))
-        .filter(Number.isInteger);
-      markDirty();
-      renderCanvas();
-    },
-  });
-  setChildren(
-    bar,
-    h("label", {}, "Matrix-Zeilenpins (Outputs, Komma-getrennt)", rowIn),
-    h("label", {}, "Matrix-Spaltenpins (Inputs, Komma-getrennt)", colIn),
-  );
-}
-
-function controlPinSummary(p, ctrl) {
-  if (ctrl.kind === "encoder") {
-    return `GPIO ${ctrl.pin_a ?? "?"}/${ctrl.pin_b ?? "?"}${ctrl.pin_sw != null ? `/${ctrl.pin_sw}` : ""}`;
-  }
-  if (p.wiring_mode === "matrix") {
-    return `R${ctrl.matrix_row ?? "?"} / C${ctrl.matrix_col ?? "?"}`;
-  }
-  return `GPIO ${ctrl.pin ?? "?"}`;
-}
-
-function activeProfileIdx(p) {
-  return Math.max(0, Math.min((p.profiles?.length || 1) - 1, Math.trunc(Number(p.active_profile) || 0)));
-}
-
-function formatMacroShort(m) {
-  if (!m || m.kind === "none") return "–";
-  if (m.kind === "hotkey") return (m.keys || []).join("+") || "Hotkey";
-  if (m.kind === "text") return `„${(m.text || "").slice(0, 12)}“`;
-  if (m.kind === "media") return m.media;
-  if (m.kind === "serial_msg") return m.serial_msg || "Seriell";
-  return m.kind;
-}
-
-function controlActionSummary(p, ctrl) {
-  const profIdx = activeProfileIdx(p);
-  const binds = ctrl.bindings || [];
-
-  const profSwitch = binds.find((b) => b.action === "next_profile" || b.action === "set_profile");
-  if (profSwitch) {
-    if (profSwitch.action === "set_profile" && profSwitch.target_profile_index != null) {
-      const targetProf = (p.profiles || [])[profSwitch.target_profile_index];
-      return `Profil-Taste → ${targetProf?.name || `Profil ${profSwitch.target_profile_index + 1}`}`;
-    }
-    return "Profil wechseln (1 ↔ 2)";
-  }
-
-  const activeBinds = binds.filter(
-    (b) => b.profile_index === null || b.profile_index === undefined || Number(b.profile_index) === profIdx,
-  );
-  const directBinds = activeBinds.filter((b) => b.target_kind === "direct_led");
-  if (directBinds.length > 0) {
-    const dt = (p.direct_targets || []).find((t) => t.id === directBinds[0].direct_target_id);
-    const label = dt ? dt.name.split(" (")[0] : "Direkt-LED";
-    if (ctrl.kind === "encoder") {
-      return `Direkt-LED (${label}): ${directBinds.map((b) => `${b.trigger}→${b.action}`).join(", ")}`;
-    }
-    return `Direkt-LED: ${label} (${directBinds[0].action})`;
-  }
-
-  const shBinds = activeBinds.filter((b) => b.target_kind !== "direct_led");
-  if (p.plugin_connected && shBinds.length > 0) {
-    return `SmartHome: ${shBinds.map((b) => `${b.trigger}→${b.action}`).join(", ")}`;
-  }
-
-  const layerKey = String(profIdx);
-  const layer = ctrl.layers?.[layerKey] || ctrl.layers?.["0"];
-  if (ctrl.kind === "encoder" && layer?.triggers) {
-    const parts = Object.entries(layer.triggers)
-      .filter(([, tm]) => tm && tm.kind !== "none")
-      .map(([tr, tm]) => `${tr}:${formatMacroShort(tm)}`);
-    if (parts.length > 0) return parts.join(" · ");
-  }
-  const m = layer?.macro;
-  if (!m || m.kind === "none") return "Unbelegt in diesem Profil";
-  if (m.kind === "hotkey") return `Hotkey: ${(m.keys || []).join("+")}`;
-  if (m.kind === "text") return `Text: ${m.text || ""}`;
-  if (m.kind === "media") return `Media: ${m.media}`;
-  if (m.kind === "serial_msg") return `Seriell: ${m.serial_msg || ""}`;
-  return "Lokal";
-}
-
-function addControlAt(row, col, kind) {
-  const p = currentProj();
-  if (!p) return;
-  const idx = (p.controls?.length || 0) + 1;
-  const id = `${kind === "encoder" ? "enc" : "btn"}_${Date.now().toString(36)}_${idx}`;
-  let ctrl;
-  if (kind === "encoder") {
-    const pinA = nextFreeGpio("digital_in");
-    p.controls.push({
-      id,
-      label: `Drehgeber ${idx}`,
-      kind: "encoder",
-      row,
-      col,
-      pin_a: pinA,
-      pin_b: null,
-      pin_sw: null,
-      layers: { "0": { macro: { kind: "none" } } },
-      bindings: [],
-    });
-    p.controls[p.controls.length - 1].pin_b = nextFreeGpio("digital_in");
-    p.controls[p.controls.length - 1].pin_sw = nextFreeGpio("digital_in");
-    ctrl = p.controls[p.controls.length - 1];
-  } else {
-    ctrl = {
-      id,
-      label: `Taste ${idx}`,
-      kind: "button",
-      row,
-      col,
-      pin: p.wiring_mode === "direct" ? nextFreeGpio("digital_in") : null,
-      matrix_row: p.wiring_mode === "matrix" ? Math.min(row, Math.max(0, (p.matrix_row_pins?.length || 1) - 1)) : null,
-      matrix_col: p.wiring_mode === "matrix" ? Math.min(col, Math.max(0, (p.matrix_col_pins?.length || 1) - 1)) : null,
-      debounce_ms: 25,
-      layers: { "0": { macro: { kind: "none" } } },
-      bindings: [],
-    };
-    p.controls.push(ctrl);
-  }
-  selectedControlId = ctrl.id;
-  markDirty();
-  renderAll();
-}
-
-function renderCanvas() {
-  const p = currentProj();
-  const grid = $("#padGrid");
-  if (!p) return;
-
-  renderStatusLedPinsBar(p);
-  renderMatrixBar();
-  renderStatusLedPreviewBar(p);
-  grid.style.gridTemplateColumns = `repeat(${p.cols}, minmax(112px, 1fr))`;
-
-  const occupied = new Map();
-  for (const ctrl of p.controls || []) {
-    const w = Math.max(1, ctrl.w || 1);
-    const hSpan = Math.max(1, ctrl.h || 1);
-    for (let r = ctrl.row; r < ctrl.row + hSpan; r++) {
-      for (let c = ctrl.col; c < ctrl.col + w; c++) {
-        occupied.set(`${r}:${c}`, { ctrl, anchor: r === ctrl.row && c === ctrl.col });
-      }
-    }
-  }
-
-  const cells = [];
-  for (let r = 0; r < p.rows; r++) {
-    for (let c = 0; c < p.cols; c++) {
-      const hit = occupied.get(`${r}:${c}`);
-      if (hit) {
-        if (!hit.anchor) continue;
-        const ctrl = hit.ctrl;
-        const isProfKey = (ctrl.bindings || []).some((b) => b.action === "next_profile" || b.action === "set_profile");
-        cells.push(
-          h(
-            "button",
-            {
-              type: "button",
-              class: `pad-key ${ctrl.kind === "encoder" ? "encoder" : ""}${isProfKey ? " is-profile-key" : ""}${
-                ctrl.id === selectedControlId ? " selected" : ""
-              }`,
-              style: `grid-column: ${ctrl.col + 1} / span ${ctrl.w || 1}; grid-row: ${ctrl.row + 1} / span ${ctrl.h || 1}`,
-              onclick: () => {
-                selectedControlId = ctrl.id;
-                renderCanvas();
-                renderInspector();
-              },
-            },
-            h(
-              "div",
-              { class: "pad-key-top" },
-              h("span", { class: "pad-key-label" }, ctrl.label),
-              h("span", { class: "pad-key-pin" }, controlPinSummary(p, ctrl)),
-            ),
-            ctrl.kind === "encoder"
-              ? h("div", { class: "pad-key-mid" }, h("div", { class: "encoder-dial", "aria-hidden": "true" }))
-              : null,
-            h("div", { class: "pad-key-foot" }, controlActionSummary(p, ctrl)),
-          ),
-        );
-      } else {
-        cells.push(
-          h(
-            "div",
-            { class: "pad-cell-empty", style: `grid-column: ${c + 1}; grid-row: ${r + 1}` },
-            h("span", { class: "mono" }, `Feld ${c + 1}/${r + 1}`),
-            h(
-              "div",
-              { class: "row-inline" },
-              h("button", { type: "button", class: "sm", onclick: () => addControlAt(r, c, "button") }, "+ Taster"),
-              h("button", { type: "button", class: "sm", onclick: () => addControlAt(r, c, "encoder") }, "+ Drehgeber"),
-            ),
-          ),
-        );
-      }
-    }
-  }
-
-  setChildren(grid, cells);
-  void runValidation();
-}
-
-function renderInspectorHardware(pane, p, ctrl) {
-  if (!ctrl) {
-    setChildren(
-      pane,
-      h("h2", {}, "Hardware & GPIO-Pins"),
-      h("p", { class: "meta-line" }, "Wähle ein Feld auf dem Macropad-Raster oder füge über „+ Taster“ bzw. „+ Drehgeber“ ein Steuerelement hinzu."),
-    );
-    return;
-  }
-
-  const labelIn = h("input", {
-    value: ctrl.label,
-    maxlength: 48,
-    oninput: (e) => {
-      ctrl.label = e.target.value;
-      markDirty();
-      renderCanvas();
-    },
-  });
-
-  const kindSel = selectOpt(
-    [
-      ["button", "Taster / Switch"],
-      ["encoder", "Drehgeber (Rotary Encoder)"],
-    ],
-    ctrl.kind,
-    (v) => {
-      ctrl.kind = v;
-      if (v === "encoder") {
-        if (ctrl.pin_a == null) ctrl.pin_a = ctrl.pin ?? nextFreeGpio("digital_in");
-        if (ctrl.pin_b == null) ctrl.pin_b = nextFreeGpio("digital_in");
-      } else if (ctrl.pin == null) {
-        ctrl.pin = ctrl.pin_a ?? nextFreeGpio("digital_in");
-      }
-      markDirty();
-      renderAll();
-    },
-  );
-
-  const wIn = h("input", {
-    type: "number",
-    min: 1,
-    max: Math.max(1, p.cols - ctrl.col),
-    value: ctrl.w || 1,
-    onchange: (e) => {
-      ctrl.w = Math.max(1, Math.min(p.cols - ctrl.col, +e.target.value || 1));
-      markDirty();
-      renderCanvas();
-    },
-  });
-
-  const hIn = h("input", {
-    type: "number",
-    min: 1,
-    max: Math.max(1, p.rows - ctrl.row),
-    value: ctrl.h || 1,
-    onchange: (e) => {
-      ctrl.h = Math.max(1, Math.min(p.rows - ctrl.row, +e.target.value || 1));
-      markDirty();
-      renderCanvas();
-    },
-  });
-
-  let pinSection;
-  if (ctrl.kind === "encoder") {
-    const opts = pinOptions(false, "digital_in");
-    const optSw = pinOptions(true, "digital_in");
-    pinSection = h(
-      "div",
-      { class: "sec" },
-      h("h3", {}, "Drehgeber-Anschlüsse (Quadratur)"),
-      field(
-        "Pin A (CLK)",
-        selectOpt(opts, ctrl.pin_a ?? "", (v) => {
-          ctrl.pin_a = Number(v);
-          markDirty();
-          renderCanvas();
-        }),
-      ),
-      field(
-        "Pin B (DT)",
-        selectOpt(opts, ctrl.pin_b ?? "", (v) => {
-          ctrl.pin_b = Number(v);
-          markDirty();
-          renderCanvas();
-        }),
-      ),
-      field(
-        "Drucktaster SW (Optional)",
-        selectOpt(optSw, ctrl.pin_sw ?? "", (v) => {
-          ctrl.pin_sw = v === "" ? null : Number(v);
-          markDirty();
-          renderCanvas();
-        }),
-      ),
-    );
-  } else if (p.wiring_mode === "matrix") {
-    const rOpts = (p.matrix_row_pins || []).map((gpio, i) => [i, `Reihe R${i} (GPIO ${gpio})`]);
-    const cOpts = (p.matrix_col_pins || []).map((gpio, i) => [i, `Spalte C${i} (GPIO ${gpio})`]);
-    pinSection = h(
-      "div",
-      { class: "sec" },
-      h("h3", {}, "Matrix-Position"),
-      h(
-        "div",
-        { class: "grid-2" },
-        field(
-          "Matrix-Zeile",
-          selectOpt(rOpts, ctrl.matrix_row ?? 0, (v) => {
-            ctrl.matrix_row = Number(v);
-            markDirty();
-            renderCanvas();
-          }),
-        ),
-        field(
-          "Matrix-Spalte",
-          selectOpt(cOpts, ctrl.matrix_col ?? 0, (v) => {
-            ctrl.matrix_col = Number(v);
-            markDirty();
-            renderCanvas();
-          }),
-        ),
-      ),
-    );
-  } else {
-    pinSection = h(
-      "div",
-      { class: "sec" },
-      h("h3", {}, "Direkte GPIO-Zuweisung"),
-      field(
-        "Taster-GPIO (INPUT_PULLUP gegen GND)",
-        selectOpt(pinOptions(false, "digital_in"), ctrl.pin ?? "", (v) => {
-          ctrl.pin = Number(v);
-          markDirty();
-          renderCanvas();
-        }),
-      ),
-      field(
-        "Entprellzeit (ms)",
-        h("input", {
-          type: "number",
-          min: 5,
-          max: 200,
-          value: ctrl.debounce_ms ?? 25,
-          onchange: (e) => {
-            ctrl.debounce_ms = Math.max(5, Math.min(200, +e.target.value || 25));
-            markDirty();
-          },
-        }),
-      ),
-    );
-  }
-
-  const isProfSwitch = (ctrl.bindings || []).some((b) => b.action === "next_profile" || b.action === "set_profile");
-  const profSwitchChk = h("input", {
-    type: "checkbox",
-    checked: isProfSwitch,
-    onchange: (e) => {
-      if (!ctrl.bindings) ctrl.bindings = [];
-      if (e.target.checked) {
-        ctrl.bindings.push({
-          id: `b_prof_${Date.now().toString(36)}`,
-          trigger: ctrl.kind === "encoder" ? "enc_press" : "click",
-          action: "next_profile",
-          target_kind: "profile",
+          bindings: [],
         });
       } else {
-        ctrl.bindings = ctrl.bindings.filter((b) => b.action !== "next_profile" && b.action !== "set_profile");
+        const idx = r * cols + c + 1;
+        const isProf = r === rows - 1 && c === cols - 1;
+        controls.push({
+          id: `btn_${r}_${c}`,
+          label: isProf ? "Profil 1/2" : `Taste ${idx}`,
+          kind: "button",
+          row: r,
+          col: c,
+          isProfileSwitch: isProf,
+          layers: {
+            "0": { macro: { kind: "none" } },
+            "1": { macro: isProf ? { kind: "none" } : { kind: "hotkey", keys: ["Ctrl", String(idx)] } },
+          },
+          bindings: isProf ? [{ id: "bp", trigger: "click", action: "next_profile", target_kind: "profile" }] : [],
+        });
       }
-      markDirty();
-      renderAll();
-    },
-  });
-
-  setChildren(
-    pane,
-    h(
-      "div",
-      { class: "sec" },
-      h("h2", {}, `Ausgewählt: ${ctrl.label}`),
-      field("Beschriftung", labelIn),
-      field("Komponententyp", kindSel),
-      h("div", { class: "grid-2" }, field("Breite (Spalten)", wIn), field("Höhe (Zeilen)", hIn)),
-      h(
-        "label",
-        { class: "check-row" },
-        profSwitchChk,
-        "Als Profil-Umschalt-Taste verwenden (Profil 1 ↔ 2)",
-      ),
-    ),
-    pinSection,
-    h(
-      "div",
-      { class: "sec" },
-      h(
-        "button",
-        {
-          type: "button",
-          class: "danger",
-          onclick: () => {
-            p.controls = p.controls.filter((c) => c.id !== ctrl.id);
-            selectedControlId = p.controls[0]?.id || null;
-            markDirty();
-            renderAll();
-          },
-        },
-        "Steuerelement entfernen",
-      ),
-    ),
-  );
-}
-
-function renderInspectorMacros(pane, p, ctrl) {
-  const profiles = ensureProfiles(p);
-  const curProfIdx = activeProfileIdx(p);
-  const layerKey = String(curProfIdx);
-
-  const profilesSection = h(
-    "div",
-    { class: "sec" },
-    h("h2", {}, "Profile verwalten"),
-    h("p", { class: "meta-line" }, "Wechsle per Taste zwischen z. B. LED-Steuerung und Makros. Die 3 Status-LEDs zeigen das aktive Profil und leuchten bei Fehlern Rot."),
-    profiles.map((prof, idx) =>
-      h(
-        "div",
-        { class: `profile-card ${idx === curProfIdx ? "active" : ""}` },
-        h(
-          "div",
-          { class: "profile-card-head" },
-          h(
-            "div",
-            { class: "row-inline" },
-            h("span", { class: "swatch-dot", style: `background:${prof.color || "#0284c7"}` }),
-            h("strong", {}, `Profil ${idx + 1}`),
-          ),
-          h(
-            "div",
-            { class: "row-inline" },
-            h(
-              "button",
-              {
-                type: "button",
-                class: `sm ${idx === curProfIdx ? "primary" : ""}`,
-                onclick: () => switchProfileLocal(p, idx),
-              },
-              idx === curProfIdx ? "Aktiv" : "Aktivieren",
-            ),
-            profiles.length > 1
-              ? h(
-                  "button",
-                  {
-                    type: "button",
-                    class: "sm danger",
-                    onclick: () => {
-                      profiles.splice(idx, 1);
-                      profiles.forEach((pr, k) => (pr.index = k));
-                      if (p.active_profile >= profiles.length) p.active_profile = profiles.length - 1;
-                      markDirty();
-                      renderAll();
-                    },
-                  },
-                  "×",
-                )
-              : null,
-          ),
-        ),
-        field(
-          "Profilname",
-          h("input", {
-            value: prof.name,
-            maxlength: 48,
-            oninput: (e) => {
-              prof.name = e.target.value;
-              markDirty();
-              renderStatusLedPreviewBar(p);
-            },
-          }),
-        ),
-        h(
-          "div",
-          { class: "grid-2" },
-          field(
-            "Profil-Schwerpunkt",
-            selectOpt(
-              [
-                ["led", "LED-Steuerung"],
-                ["macro", "Makros & Hotkeys"],
-                ["mixed", "Gemischt (LED + Makro)"],
-              ],
-              prof.mode || "led",
-              (v) => {
-                prof.mode = v;
-                markDirty();
-              },
-            ),
-          ),
-          field(
-            "Status-LED Zuordnung",
-            selectOpt(
-              [
-                ["0", "LED 1"],
-                ["1", "LED 2"],
-                ["2", "LED 3"],
-              ],
-              String(prof.led_slot ?? idx),
-              (v) => {
-                prof.led_slot = Number(v);
-                markDirty();
-                renderStatusLedPreviewBar(p);
-              },
-            ),
-          ),
-        ),
-        h(
-          "div",
-          { class: "row-inline" },
-          h("span", { class: "meta-line" }, "Status-LED Farbe:"),
-          h("input", {
-            type: "color",
-            value: prof.color || "#0284c7",
-            onchange: (e) => {
-              prof.color = e.target.value;
-              markDirty();
-              renderStatusLedPreviewBar(p);
-            },
-          }),
-        ),
-      ),
-    ),
-    profiles.length < 4
-      ? h(
-          "button",
-          {
-            type: "button",
-            class: "sm",
-            onclick: () => {
-              const idx = profiles.length;
-              profiles.push({
-                id: `prof_${Date.now().toString(36)}`,
-                index: idx,
-                name: `Profil ${idx + 1}`,
-                mode: idx === 1 ? "macro" : "mixed",
-                color: ["#0284c7", "#10b981", "#7c3aed", "#0ea5e9"][idx] || "#0284c7",
-                led_slot: Math.min(2, idx),
-              });
-              markDirty();
-              renderAll();
-            },
-          },
-          "+ Profil hinzufügen",
-        )
-      : null,
-  );
-
-  if (!ctrl) {
-    setChildren(pane, profilesSection, h("p", { class: "meta-line" }, "Wähle ein Steuerelement im Raster, um Profil-Umschaltung oder lokale Makros zuzuweisen."));
-    return;
-  }
-
-  if (!ctrl.layers) ctrl.layers = {};
-  if (!ctrl.layers[layerKey]) ctrl.layers[layerKey] = { macro: { kind: "none" } };
-  const macro = ctrl.layers[layerKey].macro || (ctrl.layers[layerKey].macro = { kind: "none" });
-  const profSwitchBind = (ctrl.bindings || []).find((b) => b.action === "next_profile" || b.action === "set_profile");
-
-  function renderMacroFieldsFor(targetMacro, onChanged) {
-    return h(
-      "div",
-      { style: "display:grid;gap:6px" },
-      field(
-        "Aktionstyp",
-        selectOpt(
-          [
-            ["none", "Keine Aktion"],
-            ["hotkey", "Tastenkombination (USB HID)"],
-            ["text", "Textbaustein tippen"],
-            ["media", "Medien-Steuerung (Vol/Mute/Play)"],
-            ["serial_msg", "USB-Seriell-Kommando"],
-          ],
-          targetMacro.kind || "none",
-          (v) => {
-            targetMacro.kind = v;
-            if (v === "media" && !targetMacro.media) targetMacro.media = "play_pause";
-            if (v === "hotkey" && !Array.isArray(targetMacro.keys)) targetMacro.keys = ["Ctrl", "C"];
-            onChanged();
-          },
-        ),
-      ),
-      targetMacro.kind === "hotkey"
-        ? field(
-            "Tasten (Komma-getrennt, z. B. Ctrl, Shift, M)",
-            h("input", {
-              class: "mono",
-              value: (targetMacro.keys || []).join(", "),
-              oninput: (e) => {
-                targetMacro.keys = e.target.value
-                  .split(",")
-                  .map((s) => s.trim())
-                  .filter(Boolean);
-                markDirty();
-                renderCanvas();
-              },
-            }),
-          )
-        : null,
-      targetMacro.kind === "text"
-        ? field(
-            "Texteingabe",
-            h("input", {
-              value: targetMacro.text || "",
-              oninput: (e) => {
-                targetMacro.text = e.target.value;
-                markDirty();
-                renderCanvas();
-              },
-            }),
-          )
-        : null,
-      targetMacro.kind === "media"
-        ? field(
-            "Medienbefehl",
-            selectOpt(
-              [
-                ["play_pause", "Play / Pause"],
-                ["next", "Nächster Titel"],
-                ["prev", "Vorheriger Titel"],
-                ["vol_up", "Lauter (Vol +)"],
-                ["vol_down", "Leiser (Vol -)"],
-                ["mute", "Stumm (Mute)"],
-              ],
-              targetMacro.media || "play_pause",
-              (v) => {
-                targetMacro.media = v;
-                markDirty();
-                renderCanvas();
-              },
-            ),
-          )
-        : null,
-      targetMacro.kind === "serial_msg"
-        ? field(
-            "Serielle Nachricht",
-            h("input", {
-              class: "mono",
-              value: targetMacro.serial_msg || "",
-              oninput: (e) => {
-                targetMacro.serial_msg = e.target.value;
-                markDirty();
-                renderCanvas();
-              },
-            }),
-          )
-        : null,
-    );
-  }
-
-  let macroFieldsBlock;
-  if (ctrl.kind === "encoder") {
-    if (!ctrl.layers[layerKey].triggers || typeof ctrl.layers[layerKey].triggers !== "object") {
-      ctrl.layers[layerKey].triggers = {};
-    }
-    const trigMap = ctrl.layers[layerKey].triggers;
-    const encDefs = [
-      ["cw", "Rechts drehen (CW)"],
-      ["ccw", "Links drehen (CCW)"],
-      ["enc_press", "Drehgeber drücken"],
-      ["enc_double", "Doppelklick"],
-      ["enc_long", "Gedrückt halten"],
-    ];
-    macroFieldsBlock = h(
-      "div",
-      { style: "display:grid;gap:8px" },
-      h(
-        "div",
-        { class: "row-inline" },
-        h(
-          "button",
-          {
-            type: "button",
-            class: "sm",
-            onclick: () => {
-              trigMap.cw = { kind: "media", media: "vol_up" };
-              trigMap.ccw = { kind: "media", media: "vol_down" };
-              trigMap.enc_press = { kind: "media", media: "mute" };
-              markDirty();
-              renderAll();
-            },
-          },
-          "Vorlage: Lautstärke (Vol +/- / Mute)",
-        ),
-        h(
-          "button",
-          {
-            type: "button",
-            class: "sm",
-            onclick: () => {
-              trigMap.cw = { kind: "media", media: "next" };
-              trigMap.ccw = { kind: "media", media: "prev" };
-              trigMap.enc_press = { kind: "media", media: "play_pause" };
-              markDirty();
-              renderAll();
-            },
-          },
-          "Vorlage: Medien (Vor/Zurück/Play)",
-        ),
-        h(
-          "button",
-          {
-            type: "button",
-            class: "sm",
-            onclick: () => {
-              trigMap.cw = { kind: "hotkey", keys: ["Ctrl", "+"] };
-              trigMap.ccw = { kind: "hotkey", keys: ["Ctrl", "-"] };
-              trigMap.enc_press = { kind: "hotkey", keys: ["Ctrl", "0"] };
-              markDirty();
-              renderAll();
-            },
-          },
-          "Vorlage: Zoom (Ctrl +/- / Reset)",
-        ),
-      ),
-      encDefs.map(([trigKey, trigLabel]) => {
-        if (!trigMap[trigKey]) trigMap[trigKey] = { kind: "none" };
-        return h(
-          "div",
-          { class: "enc-trigger-card" },
-          h("strong", { style: "font-size:12.5px" }, trigLabel),
-          renderMacroFieldsFor(trigMap[trigKey], () => {
-            markDirty();
-            renderAll();
-          }),
-        );
-      }),
-    );
-  } else {
-    macroFieldsBlock = renderMacroFieldsFor(macro, () => {
-      markDirty();
-      renderAll();
-    });
-  }
-
-  const macroSection = h(
-    "div",
-    { class: "sec" },
-    h("h3", {}, `${ctrl.kind === "encoder" ? "Drehgeber" : "Taste"} „${ctrl.label}“ in ${profiles[curProfIdx]?.name || `Profil ${curProfIdx + 1}`}`),
-    h(
-      "div",
-      { class: "binding-card" },
-      h(
-        "label",
-        { class: "check-row" },
-        h("input", {
-          type: "checkbox",
-          checked: Boolean(profSwitchBind),
-          onchange: (e) => {
-            if (!ctrl.bindings) ctrl.bindings = [];
-            if (e.target.checked) {
-              ctrl.bindings.push({
-                id: `b_prof_${Date.now().toString(36)}`,
-                trigger: ctrl.kind === "encoder" ? "enc_press" : "click",
-                action: "next_profile",
-                target_kind: "profile",
-              });
-            } else {
-              ctrl.bindings = ctrl.bindings.filter((b) => b.action !== "next_profile" && b.action !== "set_profile");
-            }
-            markDirty();
-            renderAll();
-          },
-        }),
-        "Dieses Element wechselt zwischen den Profilen",
-      ),
-      profSwitchBind
-        ? h(
-            "div",
-            { class: "grid-2" },
-            field(
-              "Wechsel-Modus",
-              selectOpt(
-                [
-                  ["next_profile", "Nächstes Profil (Durchschalten)"],
-                  ["set_profile", "Festes Profil aktivieren"],
-                ],
-                profSwitchBind.action,
-                (v) => {
-                  profSwitchBind.action = v;
-                  if (v === "set_profile" && profSwitchBind.target_profile_index == null) {
-                    profSwitchBind.target_profile_index = curProfIdx === 0 && profiles.length > 1 ? 1 : 0;
-                  }
-                  markDirty();
-                  renderAll();
-                },
-              ),
-            ),
-            profSwitchBind.action === "set_profile"
-              ? field(
-                  "Ziel-Profil",
-                  selectOpt(
-                    profiles.map((pr, k) => [String(k), pr.name]),
-                    String(profSwitchBind.target_profile_index ?? 0),
-                    (v) => {
-                      profSwitchBind.target_profile_index = Number(v);
-                      markDirty();
-                      renderCanvas();
-                    },
-                  ),
-                )
-              : null,
-          )
-        : null,
-    ),
-    macroFieldsBlock,
-  );
-
-  setChildren(pane, profilesSection, macroSection);
-}
-
-function renderInspectorDirectLed(pane, p, ctrl) {
-  const targets = ensureDirectTargets(p);
-  const profiles = ensureProfiles(p);
-  const pwmOpts = pinOptions(true, "pwm");
-  const outOpts = pinOptions(false, "digital_out");
-
-  const targetsSection = h(
-    "div",
-    { class: "sec" },
-    h("h2", {}, "Direkt-LED Ziele (ohne Server)"),
-    h(
-      "p",
-      { class: "meta-line" },
-      "Der ESP32 steuert LEDs direkt per Bluetooth (BLE GATT), WLAN-HTTP (WLED) oder über lokale GPIO-PWM-/NeoPixel-Pins.",
-    ),
-    targets.length === 0
-      ? h("p", { class: "meta-line" }, "Noch kein Direkt-LED-Ziel angelegt.")
-      : targets.map((t, idx) =>
-          h(
-            "div",
-            { class: "binding-card" },
-            h(
-              "div",
-              { class: "profile-card-head" },
-              h("strong", {}, t.name || `Direkt-LED ${idx + 1}`),
-              h(
-                "button",
-                {
-                  type: "button",
-                  class: "sm danger",
-                  onclick: () => {
-                    targets.splice(idx, 1);
-                    markDirty();
-                    renderAll();
-                  },
-                },
-                "Entfernen",
-              ),
-            ),
-            h(
-              "div",
-              { class: "grid-2" },
-              field(
-                "Bezeichnung",
-                h("input", {
-                  value: t.name || "",
-                  maxlength: 48,
-                  oninput: (e) => {
-                    t.name = e.target.value;
-                    markDirty();
-                    renderCanvas();
-                  },
-                }),
-              ),
-              field(
-                "Protokoll / Verbindung",
-                selectOpt(
-                  [
-                    ["ble_gatt", "BLE GATT (Direkt Bluetooth)"],
-                    ["http_json", "WLAN HTTP / WLED JSON"],
-                    ["gpio_pwm", "ESP32 GPIO PWM (RGB/RGBW)"],
-                    ["neopixel", "ESP32 NeoPixel / WS2812"],
-                  ],
-                  t.transport || "ble_gatt",
-                  (v) => {
-                    t.transport = v;
-                    if (v === "neopixel" && t.neopixel_pin == null) t.neopixel_pin = nextFreeGpio("digital_out");
-                    if (v === "gpio_pwm" && t.gpio_r == null) t.gpio_r = nextFreeGpio("pwm");
-                    markDirty();
-                    renderAll();
-                  },
-                ),
-              ),
-            ),
-            t.transport === "ble_gatt"
-              ? h(
-                  "div",
-                  { style: "display:grid;gap:8px" },
-                  h(
-                    "div",
-                    { class: "grid-2" },
-                    field(
-                      "BLE MAC-Adresse",
-                      h("input", {
-                        class: "mono",
-                        value: t.ble_mac || "",
-                        placeholder: "A4:C1:38:00:11:22",
-                        oninput: (e) => {
-                          t.ble_mac = e.target.value.toUpperCase();
-                          markDirty();
-                        },
-                      }),
-                    ),
-                    field(
-                      "LED-Protokoll",
-                      selectOpt(
-                        [
-                          ["govee_h617a", "Govee BLE (H617A / H61xx)"],
-                          ["duoco_strip", "ELK-BLEDOM / duoCo Strip"],
-                          ["switchbot_relay", "SwitchBot / Relais"],
-                          ["generic_gatt", "Generisches GATT Write"],
-                        ],
-                        t.ble_protocol || "govee_h617a",
-                        (v) => {
-                          t.ble_protocol = v;
-                          markDirty();
-                        },
-                      ),
-                    ),
-                  ),
-                  h(
-                    "div",
-                    { class: "grid-2" },
-                    field(
-                      "Service UUID (Optional)",
-                      h("input", {
-                        class: "mono",
-                        value: t.ble_service_uuid || "",
-                        placeholder: "Automatisch nach Protokoll",
-                        oninput: (e) => {
-                          t.ble_service_uuid = e.target.value.trim();
-                          markDirty();
-                        },
-                      }),
-                    ),
-                    field(
-                      "Characteristic UUID (Optional)",
-                      h("input", {
-                        class: "mono",
-                        value: t.ble_char_uuid || "",
-                        placeholder: "Automatisch nach Protokoll",
-                        oninput: (e) => {
-                          t.ble_char_uuid = e.target.value.trim();
-                          markDirty();
-                        },
-                      }),
-                    ),
-                  ),
-                )
-              : null,
-            t.transport === "http_json"
-              ? field(
-                  "WLED / HTTP JSON Endpoint URL",
-                  h("input", {
-                    class: "mono",
-                    value: t.http_url || "",
-                    placeholder: "http://192.168.178.45/json/state",
-                    oninput: (e) => {
-                      t.http_url = e.target.value.trim();
-                      markDirty();
-                    },
-                  }),
-                )
-              : null,
-            t.transport === "gpio_pwm"
-              ? h(
-                  "div",
-                  { class: "grid-2" },
-                  field(
-                    "Rot PWM GPIO",
-                    selectOpt(pwmOpts, t.gpio_r ?? "", (v) => {
-                      t.gpio_r = v === "" ? null : Number(v);
-                      markDirty();
-                      renderCanvas();
-                    }),
-                  ),
-                  field(
-                    "Grün PWM GPIO",
-                    selectOpt(pwmOpts, t.gpio_g ?? "", (v) => {
-                      t.gpio_g = v === "" ? null : Number(v);
-                      markDirty();
-                      renderCanvas();
-                    }),
-                  ),
-                  field(
-                    "Blau PWM GPIO",
-                    selectOpt(pwmOpts, t.gpio_b ?? "", (v) => {
-                      t.gpio_b = v === "" ? null : Number(v);
-                      markDirty();
-                      renderCanvas();
-                    }),
-                  ),
-                  field(
-                    "Weiß PWM GPIO",
-                    selectOpt(pwmOpts, t.gpio_w ?? "", (v) => {
-                      t.gpio_w = v === "" ? null : Number(v);
-                      markDirty();
-                      renderCanvas();
-                    }),
-                  ),
-                )
-              : null,
-            t.transport === "neopixel"
-              ? h(
-                  "div",
-                  { class: "grid-2" },
-                  field(
-                    "NeoPixel Daten-GPIO",
-                    selectOpt(outOpts, t.neopixel_pin ?? "", (v) => {
-                      t.neopixel_pin = Number(v);
-                      markDirty();
-                      renderCanvas();
-                    }),
-                  ),
-                  field(
-                    "Anzahl LEDs",
-                    h("input", {
-                      type: "number",
-                      min: 1,
-                      max: 300,
-                      value: t.neopixel_count ?? 12,
-                      onchange: (e) => {
-                        t.neopixel_count = Math.max(1, Math.min(300, +e.target.value || 12));
-                        markDirty();
-                      },
-                    }),
-                  ),
-                )
-              : null,
-          ),
-        ),
-    h(
-      "div",
-      { class: "row-inline" },
-      h(
-        "button",
-        {
-          type: "button",
-          id: "bleScanBtn",
-          class: "sm primary",
-          disabled: bleScanState.scanning,
-          onclick: runBleScan,
-        },
-        bleScanState.scanning ? "BLE-Scan läuft…" : "Nach BLE-LEDs scannen",
-      ),
-      navigator.bluetooth?.requestDevice
-        ? h(
-            "button",
-            {
-              type: "button",
-              class: "sm",
-              onclick: () =>
-                scanWebBluetoothDevice((item) => {
-                  addBleItemToController(p, item);
-                  markDirty();
-                  renderAll();
-                }),
-            },
-            "Browser-Bluetooth",
-          )
-        : null,
-      h(
-        "button",
-        {
-          type: "button",
-          id: "addDirectTargetBtn",
-          class: "sm",
-          onclick: () => {
-            targets.push({
-              id: `d_led_${Date.now().toString(36)}`,
-              name: `Direkt-LED ${targets.length + 1}`,
-              transport: "ble_gatt",
-              ble_mac: "A4:C1:38:11:22:33",
-              ble_protocol: "govee_h617a",
-            });
-            markDirty();
-            renderAll();
-          },
-        },
-        "+ Manuelles LED-Ziel",
-      ),
-      shConn.connected && (shConn.targets.bundles || []).some((b) => b.address)
-        ? h(
-            "button",
-            {
-              type: "button",
-              id: "importBleFromShBtn",
-              class: "sm",
-              onclick: () => {
-                const bleBundle = (shConn.targets.bundles || []).find(
-                  (b) =>
-                    (b.device_kind === "ble" || String(b.address || "").includes(":")) &&
-                    !targets.some((t) => t.source_bundle_id === b.id),
-                );
-                if (!bleBundle) {
-                  toast("Alle SmartHome-BLE-LEDs wurden bereits übernommen.");
-                  return;
-                }
-                const proto =
-                  bleBundle.ble_plugin === "duoco_strip" ||
-                  bleBundle.ble_plugin === "switchbot_relay" ||
-                  bleBundle.ble_plugin === "govee_h617a"
-                    ? bleBundle.ble_plugin
-                    : "generic_gatt";
-                targets.push({
-                  id: `d_sh_${bleBundle.id}`,
-                  name: `${bleBundle.name} (Direkt)`,
-                  transport: "ble_gatt",
-                  ble_mac: String(bleBundle.address || "").toUpperCase(),
-                  ble_protocol: proto,
-                  ble_service_uuid: bleBundle.ble_service_uuid || undefined,
-                  ble_char_uuid: bleBundle.ble_char_uuid || undefined,
-                  source_bundle_id: bleBundle.id,
-                });
-                markDirty();
-                toast(`„${bleBundle.name}“ als ESP32-Direktziel übernommen.`);
-                renderAll();
-              },
-            },
-            "BLE-LED aus SmartHome übernehmen",
-          )
-        : null,
-    ),
-    !bleScanState.available && bleScanState.reason
-      ? h("div", { class: "status-banner err" }, bleScanState.reason)
-      : null,
-    bleScanState.items.length > 0
-      ? h(
-          "div",
-          { class: "ble-scan-list" },
-          bleScanState.items.map((item) => {
-            const added = targets.some((t) => String(t.ble_mac || "").toUpperCase() === String(item.address || "").toUpperCase());
-            return h(
-              "div",
-              { class: `ble-scan-item ${added ? "selected" : ""}` },
-              h(
-                "div",
-                { style: "min-width:0" },
-                h("div", { style: "font-weight:600;font-size:13px" }, item.name || item.address),
-                h(
-                  "div",
-                  { class: "meta-line mono" },
-                  `${item.address} · ${bleProtoLabel(item.ble_protocol)} · ${item.rssi ?? "?"} dBm`,
-                ),
-              ),
-              h(
-                "button",
-                {
-                  type: "button",
-                  class: `sm ${added ? "" : "primary"}`,
-                  disabled: added,
-                  onclick: () => {
-                    if (addBleItemToController(p, item)) {
-                      markDirty();
-                      toast(`„${item.name}“ übernommen.`);
-                      renderAll();
-                    }
-                  },
-                },
-                added ? "Übernommen" : "Auswählen",
-              ),
-            );
-          }),
-        )
-      : null,
-  );
-
-  if (!ctrl) {
-    setChildren(pane, targetsSection);
-    return;
-  }
-
-  const triggerOpts =
-    ctrl.kind === "encoder"
-      ? [
-          ["cw", "Rechts drehen (CW)"],
-          ["ccw", "Links drehen (CCW)"],
-          ["enc_press", "Drehgeber drücken"],
-          ["enc_double", "Drehgeber Doppelklick"],
-          ["enc_long", "Drehgeber gedrückt halten"],
-        ]
-      : [
-          ["click", "Einfachklick"],
-          ["double_click", "Doppelklick"],
-          ["long_press", "Gedrückt halten"],
-          ["release", "Loslassen"],
-        ];
-
-  const directActionOpts = [
-    ["toggle", "Ein/Aus umschalten"],
-    ["turn_on", "Einschalten"],
-    ["turn_off", "Ausschalten"],
-    ["step_brightness", "Helligkeit anpassen (+/- %)"],
-    ["step_hue", "Farbton drehen (+/- Grad)"],
-    ["set_color", "Feste Farbe setzen"],
-    ["step_white", "Weißanteil anpassen (+/- %)"],
-  ];
-
-  const targetOpts = targets.map((t) => [t.id, `${t.name} (${t.transport})`]);
-  const profScopeOpts = [["", "In jedem Profil aktiv"], ...profiles.map((pr, k) => [String(k), `Nur in: ${pr.name}`])];
-
-  const directBindings = (ctrl.bindings || []).filter((b) => b.target_kind === "direct_led");
-
-  const bindSection = h(
-    "div",
-    { class: "sec" },
-    h("h3", {}, `Direkt-LED Aktionen · ${ctrl.label}`),
-    directBindings.map((bind) =>
-      h(
-        "div",
-        { class: "binding-card" },
-        h(
-          "div",
-          { class: "grid-2" },
-          field(
-            "Auslöser",
-            selectOpt(triggerOpts, bind.trigger, (v) => {
-              bind.trigger = v;
-              markDirty();
-              renderCanvas();
-            }),
-          ),
-          field(
-            "Direkt-Aktion",
-            selectOpt(directActionOpts, bind.action, (v) => {
-              bind.action = v;
-              markDirty();
-              renderAll();
-            }),
-          ),
-        ),
-        field(
-          "Ziel-LED (Direkt am ESP32)",
-          targetOpts.length
-            ? selectOpt([["", "Bitte wählen…"], ...targetOpts], bind.direct_target_id || "", (v) => {
-                bind.direct_target_id = v || null;
-                markDirty();
-                renderCanvas();
-              })
-            : h("span", { class: "meta-line" }, "Zuerst oben ein Direkt-LED-Ziel anlegen."),
-        ),
-        field(
-          "Profil-Filter",
-          selectOpt(profScopeOpts, bind.profile_index ?? "", (v) => {
-            bind.profile_index = v === "" ? null : Number(v);
-            markDirty();
-            renderCanvas();
-          }),
-        ),
-        bind.action === "step_brightness" || bind.action === "step_hue" || bind.action === "step_white"
-          ? field(
-              "Schrittweite (+ / -)",
-              h("input", {
-                type: "number",
-                value: bind.step ?? (bind.trigger === "ccw" ? -15 : 15),
-                onchange: (e) => {
-                  bind.step = Number(e.target.value);
-                  markDirty();
-                },
-              }),
-            )
-          : null,
-        bind.action === "set_color"
-          ? field(
-              "Farbe",
-              h("input", {
-                type: "color",
-                value: bind.color || "#3b82f6",
-                onchange: (e) => {
-                  bind.color = e.target.value;
-                  markDirty();
-                },
-              }),
-            )
-          : null,
-        h(
-          "button",
-          {
-            type: "button",
-            class: "sm danger",
-            onclick: () => {
-              ctrl.bindings = (ctrl.bindings || []).filter((x) => x !== bind);
-              markDirty();
-              renderAll();
-            },
-          },
-          "Direkt-Aktion entfernen",
-        ),
-      ),
-    ),
-    h(
-      "button",
-      {
-        type: "button",
-        class: "sm",
-        disabled: targets.length === 0,
-        onclick: () => {
-          if (!ctrl.bindings) ctrl.bindings = [];
-          ctrl.bindings.push({
-            id: `b_dir_${Date.now().toString(36)}`,
-            trigger: ctrl.kind === "encoder" ? "cw" : "click",
-            action: ctrl.kind === "encoder" ? "step_brightness" : "toggle",
-            target_kind: "direct_led",
-            direct_target_id: targets[0]?.id || null,
-            profile_index: activeProfileIdx(p),
-            step: ctrl.kind === "encoder" ? 15 : undefined,
-          });
-          markDirty();
-          renderAll();
-        },
-      },
-      "+ Direkt-LED-Aktion hinzufügen",
-    ),
-  );
-
-  setChildren(pane, targetsSection, bindSection);
-}
-
-async function connectSmartHome() {
-  try {
-    localStorage.setItem("mp_sh_url", shConn.url);
-    localStorage.setItem("mp_sh_key", shConn.pluginKey);
-  } catch {
-    // ignore
-  }
-  try {
-    const res = await api("/api/smarthome/connect", "POST", {
-      url: shConn.url,
-      pluginKey: shConn.pluginKey,
-    });
-    shConn.connected = true;
-    shConn.targets = res.targets || { groups: [], bundles: [] };
-    shConn.statusKind = "ok";
-    shConn.statusMsg = `Verbunden mit SmartHome · ${(shConn.targets.bundles || []).length} steuerbare LEDs/Geräte verfügbar.`;
-    toast("Mit SmartHome-Plugin verbunden.");
-  } catch (err) {
-    shConn.connected = false;
-    shConn.statusKind = "err";
-    shConn.statusMsg = err.message;
-    toast(err.message);
-  }
-  renderInspector();
-}
-
-function renderInspectorPlugin(pane, p, ctrl) {
-  const profiles = ensureProfiles(p);
-  const enableChk = h("input", {
-    type: "checkbox",
-    id: "pluginModeToggle",
-    checked: Boolean(p.plugin_connected),
-    onchange: (e) => {
-      p.plugin_connected = Boolean(e.target.checked);
-      markDirty();
-      renderAll();
-    },
-  });
-
-  const urlIn = h("input", {
-    id: "shUrlInput",
-    value: p.smarthome_url || shConn.url,
-    placeholder: "http://127.0.0.1:3000",
-    oninput: (e) => {
-      shConn.url = e.target.value.trim();
-      p.smarthome_url = shConn.url;
-      markDirty();
-    },
-  });
-
-  const keyIn = h("input", {
-    id: "shKeyInput",
-    type: "password",
-    value: shConn.pluginKey,
-    placeholder: "Aus SmartHome → Verwaltung → Einstellungen",
-    oninput: (e) => {
-      shConn.pluginKey = e.target.value.trim();
-    },
-  });
-
-  const statusBox = shConn.statusMsg
-    ? h("div", { class: `status-banner ${shConn.statusKind}` }, shConn.statusMsg)
-    : null;
-
-  let bindingSection = null;
-  if (p.plugin_connected && ctrl) {
-    const bundleOpts = (shConn.targets.bundles || []).map((b) => [
-      b.id,
-      `${b.name} (${b.type} · ${b.group_name})`,
-    ]);
-    const groupOpts = (shConn.targets.groups || []).map((g) => [g.id, g.name]);
-    const profScopeOpts = [["", "In jedem Profil aktiv"], ...profiles.map((pr, k) => [String(k), `Nur in: ${pr.name}`])];
-
-    const triggerOpts =
-      ctrl.kind === "encoder"
-        ? [
-            ["cw", "Rechts drehen (CW)"],
-            ["ccw", "Links drehen (CCW)"],
-            ["enc_press", "Drehgeber drücken"],
-            ["enc_double", "Drehgeber Doppelklick"],
-            ["enc_long", "Drehgeber gedrückt halten"],
-          ]
-        : [
-            ["click", "Einfachklick"],
-            ["double_click", "Doppelklick"],
-            ["long_press", "Gedrückt halten (Long-Press)"],
-            ["release", "Loslassen"],
-          ];
-
-    const actionOpts = [
-      ["toggle", "Ein/Aus umschalten"],
-      ["turn_on", "Einschalten"],
-      ["turn_off", "Ausschalten"],
-      ["step_brightness", "Helligkeit anpassen (+/- %)"],
-      ["step_hue", "LED-Farbton drehen (+/- Grad)"],
-      ["set_color", "Feste LED-Farbe setzen"],
-      ["step_white", "Weißanteil anpassen (+/- %)"],
-      ["cycle_mode", "Drehgeber-Modus umschalten (Helligkeit/Farbe/Weiß)"],
-      ["mode_step", "Nach aktuellem Drehgeber-Modus steuern"],
-      ["group_toggle", "Ganze Gruppe Ein/Aus"],
-      ["group_brightness", "Ganze Gruppe Helligkeit (+/- %)"],
-      ["next_profile", "Profil wechseln (Nächstes Profil)"],
-    ];
-
-    const shBindings = (ctrl.bindings || []).filter((b) => b.target_kind !== "direct_led");
-
-    bindingSection = h(
-      "div",
-      { class: "sec" },
-      h("h3", {}, `SmartHome-Zuweisung · ${ctrl.label}`),
-      shBindings.map((bind) => {
-        const needsGroup = bind.action === "group_toggle" || bind.action === "group_brightness";
-        const needsBundle =
-          !needsGroup &&
-          bind.action !== "cycle_mode" &&
-          bind.action !== "next_profile" &&
-          bind.action !== "set_profile" &&
-          bind.action !== "none";
-        const needsStep =
-          bind.action === "step_brightness" ||
-          bind.action === "step_hue" ||
-          bind.action === "step_white" ||
-          bind.action === "group_brightness" ||
-          bind.action === "mode_step";
-
-        return h(
-          "div",
-          { class: "binding-card" },
-          h(
-            "div",
-            { class: "grid-2" },
-            field(
-              "Auslöser",
-              selectOpt(triggerOpts, bind.trigger, (v) => {
-                bind.trigger = v;
-                markDirty();
-                renderCanvas();
-              }),
-            ),
-            field(
-              "Aktion",
-              selectOpt(actionOpts, bind.action, (v) => {
-                bind.action = v;
-                if (v === "next_profile") bind.target_kind = "profile";
-                if (v === "step_hue" && bind.step == null) bind.step = bind.trigger === "ccw" ? -24 : 24;
-                if ((v === "step_brightness" || v === "step_white" || v === "group_brightness") && bind.step == null) {
-                  bind.step = bind.trigger === "ccw" ? -10 : 10;
-                }
-                markDirty();
-                renderAll();
-              }),
-            ),
-          ),
-          field(
-            "Profil-Filter",
-            selectOpt(profScopeOpts, bind.profile_index ?? "", (v) => {
-              bind.profile_index = v === "" ? null : Number(v);
-              markDirty();
-              renderCanvas();
-            }),
-          ),
-          needsBundle
-            ? field(
-                "Ziel-Gerät / LED-Bündel",
-                bundleOpts.length
-                  ? selectOpt([["", "Bitte wählen…"], ...bundleOpts], bind.bundle_id ?? "", (v) => {
-                      bind.bundle_id = v === "" ? null : Number(v);
-                      markDirty();
-                      renderCanvas();
-                    })
-                  : h("input", {
-                      type: "number",
-                      placeholder: "Bündel-ID",
-                      value: bind.bundle_id ?? "",
-                      oninput: (e) => {
-                        bind.bundle_id = e.target.value ? Number(e.target.value) : null;
-                        markDirty();
-                      },
-                    }),
-              )
-            : null,
-          needsGroup
-            ? field(
-                "Ziel-Gruppe",
-                groupOpts.length
-                  ? selectOpt([["", "Bitte wählen…"], ...groupOpts], bind.group_id ?? "", (v) => {
-                      bind.group_id = v === "" ? null : Number(v);
-                      markDirty();
-                      renderCanvas();
-                    })
-                  : h("input", {
-                      type: "number",
-                      placeholder: "Gruppen-ID",
-                      value: bind.group_id ?? "",
-                      oninput: (e) => {
-                        bind.group_id = e.target.value ? Number(e.target.value) : null;
-                        markDirty();
-                      },
-                    }),
-              )
-            : null,
-          needsStep
-            ? field(
-                "Schrittweite (+ / -)",
-                h("input", {
-                  type: "number",
-                  value: bind.step ?? (bind.trigger === "ccw" ? -10 : 10),
-                  onchange: (e) => {
-                    bind.step = Number(e.target.value);
-                    markDirty();
-                  },
-                }),
-              )
-            : null,
-          bind.action === "set_color"
-            ? field(
-                "LED-Farbe",
-                h("input", {
-                  type: "color",
-                  value: bind.color || "#3b82f6",
-                  onchange: (e) => {
-                    bind.color = e.target.value;
-                    markDirty();
-                  },
-                }),
-              )
-            : null,
-          h(
-            "div",
-            { class: "row-inline" },
-            h(
-              "button",
-              {
-                type: "button",
-                class: "sm",
-                disabled: !shConn.connected,
-                onclick: async () => {
-                  try {
-                    const r = await api("/api/smarthome/trigger", "POST", {
-                      url: shConn.url,
-                      pluginKey: shConn.pluginKey,
-                      controller_id: p.id,
-                      control_id: ctrl.id,
-                      trigger: bind.trigger,
-                      steps: 1,
-                    });
-                    if (r.active_profile != null) p.active_profile = Number(r.active_profile);
-                    simLedHealth = r.ok ? "tx" : "error";
-                    renderCanvas();
-                    toast(r.message || "SmartHome-Befehl ausgelöst.");
-                  } catch (err) {
-                    simLedHealth = "error";
-                    simLedErrorReason = err.message;
-                    renderCanvas();
-                    toast(err.message);
-                  }
-                },
-              },
-              "Live testen",
-            ),
-            h(
-              "button",
-              {
-                type: "button",
-                class: "sm danger",
-                onclick: () => {
-                  ctrl.bindings = (ctrl.bindings || []).filter((x) => x !== bind);
-                  markDirty();
-                  renderAll();
-                },
-              },
-              "Entfernen",
-            ),
-          ),
-        );
-      }),
-      h(
-        "button",
-        {
-          type: "button",
-          class: "sm",
-          onclick: () => {
-            if (!ctrl.bindings) ctrl.bindings = [];
-            ctrl.bindings.push({
-              id: `b_${Date.now().toString(36)}`,
-              trigger: ctrl.kind === "encoder" ? "cw" : "click",
-              action: ctrl.kind === "encoder" ? "step_brightness" : "toggle",
-              target_kind: "smarthome",
-              bundle_id: shConn.targets.bundles[0]?.id ?? null,
-              profile_index: null,
-              step: ctrl.kind === "encoder" ? 10 : undefined,
-            });
-            markDirty();
-            renderAll();
-          },
-        },
-        "+ SmartHome-Aktion hinzufügen",
-      ),
-    );
-  }
-
-  setChildren(
-    pane,
-    h(
-      "div",
-      { class: "sec" },
-      h("h2", {}, "SmartHome-Plugin (Optional)"),
-      h(
-        "label",
-        { class: "check-row" },
-        enableChk,
-        "Als SmartHome-Plugin verbinden (ESP32 spricht mit Server & steuert LEDs)",
-      ),
-      field("SmartHome Server-URL", urlIn),
-      field("Plugin-Verbindungsschlüssel", keyIn),
-      h(
-        "div",
-        { class: "row-inline" },
-        h(
-          "button",
-          {
-            type: "button",
-            id: "connectShBtn",
-            class: "primary",
-            onclick: connectSmartHome,
-          },
-          "Mit SmartHome verbinden",
-        ),
-        p.plugin_connected
-          ? h(
-              "button",
-              {
-                type: "button",
-                id: "syncShBtn",
-                onclick: async () => {
-                  try {
-                    const synced = await api("/api/smarthome/sync", "POST", {
-                      url: shConn.url,
-                      pluginKey: shConn.pluginKey,
-                      controller: p,
-                    });
-                    if (synced.local_controller) {
-                      const idx = projects.findIndex((x) => x.id === p.id);
-                      if (idx >= 0) projects[idx] = synced.local_controller;
-                    }
-                    shConn.lastSyncResult = synced;
-                    markDirty(false);
-                    toast("Macropad erfolgreich auf SmartHome synchronisiert.");
-                    renderAll();
-                  } catch (err) {
-                    toast(err.message);
-                  }
-                },
-              },
-              "Auf SmartHome synchronisieren",
-            )
-          : null,
-      ),
-      statusBox,
-      p.device_token
-        ? h(
-            "div",
-            { class: "status-banner ok mono" },
-            `ESP32 /ws/device Token erhalten (Geräte-ID #${p.smarthome_device_id})`,
-          )
-        : null,
-    ),
-    bindingSection,
-  );
-}
-
-function downloadText(filename, content) {
-  const blob = new Blob([content], { type: "text/plain;charset=utf-8" });
-  const a = document.createElement("a");
-  a.href = URL.createObjectURL(blob);
-  a.download = filename;
-  a.click();
-  URL.revokeObjectURL(a.href);
-}
-
-function renderInspectorFirmware(pane, p) {
-  const ssidIn = h("input", { id: "fwWifiSsid", placeholder: "MeinWLAN", value: firmwareOut?._ssid || "" });
-  const passIn = h("input", { id: "fwWifiPass", type: "password", placeholder: "WLAN-Passwort", value: firmwareOut?._pass || "" });
-
-  let parsedHost = "192.168.178.10";
-  let parsedPort = 3000;
-  try {
-    const u = new URL(p.smarthome_url || shConn.url);
-    parsedHost = u.hostname;
-    parsedPort = Number(u.port || (u.protocol === "https:" ? 443 : 80));
-  } catch {
-    // fallback
-  }
-
-  const hostIn = h("input", { id: "fwHost", value: parsedHost });
-  const portIn = h("input", { id: "fwPort", type: "number", value: parsedPort });
-  const needsWifi = p.plugin_connected || (p.direct_targets || []).some((t) => t.transport === "http_json");
-  const hasBleDirect = (p.direct_targets || []).some((t) => t.transport === "ble_gatt");
-  const sled = ensureStatusLeds(p);
-
-  const buildUploadSection = () => {
-    const portOpts = serialState.ports.length
-      ? serialState.ports.map((pt) => [pt.path, `${pt.path}${pt.label ? ` (${pt.label})` : ""}`])
-      : [["", "Kein USB-ESP32 erkannt"]];
-    return h(
-      "div",
-      { class: "sec" },
-      h("h3", {}, "Direkt auf ESP32 laden"),
-      h(
-        "div",
-        { class: "row-inline" },
-        h(
-          "button",
-          {
-            type: "button",
-            class: "sm",
-            disabled: serialState.scanning,
-            onclick: refreshSerialPorts,
-          },
-          serialState.scanning ? "Suche USB-Ports…" : "USB-Ports scannen",
-        ),
-        serialState.toolchain.platformio || serialState.toolchain.arduino_cli
-          ? h(
-              "span",
-              { class: "meta-line" },
-              `Toolchain bereit (${serialState.toolchain.platformio ? "PlatformIO" : "arduino-cli"})`,
-            )
-          : h("span", { class: "meta-line" }, "Kein lokales PlatformIO/arduino-cli – Sketch-Download oder WebSerial nutzen"),
-      ),
-      serialState.ports.length > 0
-        ? field(
-            "USB-Port (ESP32)",
-            selectOpt(portOpts, serialState.selectedPort || serialState.ports[0]?.path || "", (v) => {
-              serialState.selectedPort = v;
-            }),
-          )
-        : null,
-      h(
-        "div",
-        { class: "row-inline" },
-        h(
-          "button",
-          {
-            type: "button",
-            class: "sm primary",
-            disabled: serialState.uploading || !serialState.ports.length,
-            onclick: async () => {
-              serialState.uploading = true;
-              serialState.uploadLog = "";
-              serialState.uploadError = "";
-              renderInspector();
-              try {
-                const res = await api(`/api/macropads/${encodeURIComponent(p.id)}/upload`, "POST", {
-                  controller: p,
-                  port: serialState.selectedPort || serialState.ports[0]?.path || "",
-                  wifi_ssid: ssidIn.value,
-                  wifi_pass: passIn.value,
-                  server_host: hostIn.value,
-                  server_port: Number(portIn.value) || 3000,
-                });
-                serialState.uploadLog = res.log || `Upload über ${res.tool} an ${res.port} abgeschlossen.`;
-                toast("Firmware erfolgreich auf ESP32 geladen!");
-              } catch (err) {
-                serialState.uploadError = err.message;
-                toast(err.message);
-              } finally {
-                serialState.uploading = false;
-                renderInspector();
-              }
-            },
-          },
-          serialState.uploading ? "Kompiliere & Flashe ESP32…" : "Auf ESP32 flashen",
-        ),
-        firmwareOut?.configLine && navigator.serial?.requestPort
-          ? h(
-              "button",
-              {
-                type: "button",
-                class: "sm",
-                onclick: () => sendConfigViaWebSerial(firmwareOut.configLine),
-              },
-              "WLAN/Profil per WebSerial senden",
-            )
-          : null,
-      ),
-      serialState.uploadError ? h("div", { class: "status-banner err" }, serialState.uploadError) : null,
-      serialState.uploadLog ? h("pre", { class: "flash-log" }, serialState.uploadLog) : null,
-    );
-  };
-
-  setChildren(
-    pane,
-    h(
-      "div",
-      { class: "sec" },
-      h("h2", {}, "ESP32-Firmware & Export"),
-      h(
-        "p",
-        { class: "meta-line" },
-        [
-          `${(p.profiles || []).length} Profil(e)`,
-          sled.mode === "triple_ws2812"
-            ? `3× WS2812 Status-LEDs (GPIO ${sled.ws2812_pin ?? 4})`
-            : sled.mode === "triple_gpio"
-              ? `3× Einzel-Status-LEDs (GPIO ${sled.pins.join("/")})`
-              : "Status-LED",
-          hasBleDirect ? "Direkt-BLE-GATT" : null,
-          p.plugin_connected ? "SmartHome-/ws/device Plugin" : "Eigenständig ohne Server",
-        ]
-          .filter(Boolean)
-          .join(" · "),
-      ),
-      needsWifi
-        ? h(
-            "div",
-            { style: "display:grid;gap:8px" },
-            h("div", { class: "grid-2" }, field("WLAN SSID", ssidIn), field("WLAN Passwort", passIn)),
-            p.plugin_connected
-              ? h("div", { class: "grid-2" }, field("SmartHome Host / IP", hostIn), field("Port", portIn))
-              : null,
-          )
-        : null,
-      h(
-        "div",
-        { class: "row-inline" },
-        h(
-          "button",
-          {
-            type: "button",
-            id: "genFirmwareBtn",
-            class: "primary",
-            onclick: async () => {
-              try {
-                const res = await api(`/api/macropads/${encodeURIComponent(p.id)}/firmware`, "POST", {
-                  controller: p,
-                  wifi_ssid: ssidIn.value,
-                  wifi_pass: passIn.value,
-                  server_host: hostIn.value,
-                  server_port: Number(portIn.value) || 3000,
-                });
-                res._ssid = ssidIn.value;
-                res._pass = passIn.value;
-                firmwareOut = res;
-                toast("Firmware passend zu gewählten LEDs & Profilen generiert.");
-                renderInspector();
-              } catch (err) {
-                toast(err.message);
-              }
-            },
-          },
-          "Firmware generieren",
-        ),
-        firmwareOut
-          ? h(
-              "button",
-              {
-                type: "button",
-                onclick: () => downloadText(`${p.id}.ino`, firmwareOut.sketchIno),
-              },
-              "Sketch (.ino) laden",
-            )
-          : null,
-        firmwareOut
-          ? h(
-              "button",
-              {
-                type: "button",
-                onclick: () => downloadText("platformio.ini", firmwareOut.platformioIni),
-              },
-              "platformio.ini laden",
-            )
-          : null,
-      ),
-    ),
-    firmwareOut?.includedModules?.length
-      ? h(
-          "div",
-          { class: "sec" },
-          h("h3", {}, "Gebündelte ESP32-Treiber & Module"),
-          h(
-            "div",
-            { class: "module-badges" },
-            firmwareOut.includedModules.map((m) => h("span", { class: "module-badge" }, m)),
-          ),
-        )
-      : null,
-    buildUploadSection(),
-    firmwareOut
-      ? h(
-          "div",
-          { class: "sec" },
-          h("h3", {}, "Generierter Arduino / ESP32 Sketch"),
-          h("textarea", { class: "code-box", readonly: true }, firmwareOut.sketchIno),
-          h("h3", {}, "Serielle Provisionierungszeile (SMARTHOME_CFG)"),
-          h("input", { class: "mono", readonly: true, value: firmwareOut.configLine }),
-        )
-      : null,
-  );
-}
-
-// --- Geführter 5-Schritte Setup-Assistent ---
-const wizardState = {
-  open: false,
-  isNew: true,
-  step: 1, // 1..5
-  encoderCount: 1,
-  ctrl: null,
-  validation: null,
-  firmware: null,
-  wifiSsid: "",
-  wifiPass: "",
-};
-
-function wizardBuildInitialGrid(ctrl, encoderCount) {
-  const cols = Math.max(1, Math.min(8, Math.round(ctrl.cols || 3)));
-  const rows = Math.max(1, Math.min(6, Math.round(ctrl.rows || 2)));
-  const total = cols * rows;
-  const encCount = Math.max(0, Math.min(Math.min(2, total), Math.round(encoderCount || 0)));
-  const controls = [];
-
-  for (let i = 0; i < total; i++) {
-    const r = Math.floor(i / cols);
-    const c = i % cols;
-    const isEncoder = encCount > 0 && ((c === cols - 1 && r < encCount) || (cols === 1 && r < encCount));
-    const isLastBtn = i === total - 1 && !isEncoder;
-    if (isEncoder) {
-      const eNum = controls.filter((x) => x.kind === "encoder").length + 1;
-      controls.push({
-        id: `enc_${eNum}`,
-        label: eNum === 1 ? "Drehgeber 1" : `Drehgeber ${eNum}`,
-        kind: "encoder",
-        row: r,
-        col: c,
-        pin_a: null,
-        pin_b: null,
-        pin_sw: null,
-        layers: {
-          "0": { macro: { kind: "none" } },
-          "1": {
-            macro: { kind: "media", media: "mute" },
-            triggers: {
-              cw: { kind: "media", media: "vol_up" },
-              ccw: { kind: "media", media: "vol_down" },
-              enc_press: { kind: "media", media: "mute" },
-            },
-          },
-        },
-        bindings: [],
-      });
-    } else if (isLastBtn || (encCount >= total && i === total - 1)) {
-      controls.push({
-        id: "btn_profile",
-        label: "Profil 1 / 2",
-        kind: "button",
-        row: r,
-        col: c,
-        pin: null,
-        debounce_ms: 25,
-        layers: { "0": { macro: { kind: "none" } }, "1": { macro: { kind: "none" } } },
-        bindings: [{ id: `b_prof_${i}`, trigger: "click", action: "next_profile", target_kind: "profile" }],
-      });
-    } else {
-      const bNum = controls.filter((x) => x.kind === "button").length + 1;
-      controls.push({
-        id: `btn_${bNum}`,
-        label: `Taste ${bNum}`,
-        kind: "button",
-        row: r,
-        col: c,
-        pin: null,
-        debounce_ms: 25,
-        layers: {
-          "0": { macro: { kind: "none" } },
-          "1": { macro: { kind: "hotkey", keys: ["Ctrl", "Alt", String(bNum)] } },
-        },
-        bindings: [],
-      });
     }
   }
-  ctrl.controls = controls;
-}
 
-function applyEncoderPreset(ctrl, enc, profileIdx, preset) {
-  const targets = ctrl.direct_targets || [];
-  const mainTargetId = targets[0]?.id || null;
-  if (profileIdx === 0) {
-    enc.bindings = (enc.bindings || []).filter((b) => Number(b.profile_index ?? 0) !== 0 || b.action === "next_profile");
-    if (!mainTargetId || preset === "none") return;
-    if (preset === "brightness") {
-      enc.bindings.push(
-        { id: `b_${enc.id}_cw`, trigger: "cw", action: "step_brightness", step: 15, target_kind: "direct_led", direct_target_id: mainTargetId, profile_index: 0 },
-        { id: `b_${enc.id}_ccw`, trigger: "ccw", action: "step_brightness", step: -15, target_kind: "direct_led", direct_target_id: mainTargetId, profile_index: 0 },
-        { id: `b_${enc.id}_pr`, trigger: "enc_press", action: "toggle", target_kind: "direct_led", direct_target_id: mainTargetId, profile_index: 0 },
-      );
-    } else if (preset === "hue") {
-      enc.bindings.push(
-        { id: `b_${enc.id}_cw`, trigger: "cw", action: "step_hue", step: 25, target_kind: "direct_led", direct_target_id: mainTargetId, profile_index: 0 },
-        { id: `b_${enc.id}_ccw`, trigger: "ccw", action: "step_hue", step: -25, target_kind: "direct_led", direct_target_id: mainTargetId, profile_index: 0 },
-        { id: `b_${enc.id}_pr`, trigger: "enc_press", action: "toggle", target_kind: "direct_led", direct_target_id: mainTargetId, profile_index: 0 },
-      );
-    } else if (preset === "profile_switch") {
-      enc.bindings.push({ id: `b_${enc.id}_prof`, trigger: "enc_press", action: "next_profile", target_kind: "profile" });
-    }
-  } else {
-    if (!enc.layers) enc.layers = {};
-    if (!enc.layers["1"]) enc.layers["1"] = { macro: { kind: "none" }, triggers: {} };
-    if (preset === "volume") {
-      enc.layers["1"].triggers = {
-        cw: { kind: "media", media: "vol_up" },
-        ccw: { kind: "media", media: "vol_down" },
-        enc_press: { kind: "media", media: "mute" },
-      };
-    } else if (preset === "media") {
-      enc.layers["1"].triggers = {
-        cw: { kind: "media", media: "next" },
-        ccw: { kind: "media", media: "prev" },
-        enc_press: { kind: "media", media: "play_pause" },
-      };
-    } else if (preset === "zoom") {
-      enc.layers["1"].triggers = {
-        cw: { kind: "hotkey", keys: ["Ctrl", "+"] },
-        ccw: { kind: "hotkey", keys: ["Ctrl", "-"] },
-        enc_press: { kind: "hotkey", keys: ["Ctrl", "0"] },
-      };
-    }
-  }
-}
-
-function applyDefaultButtonLedBindings(ctrl) {
-  const targets = ctrl.direct_targets || [];
-  const mainTargetId = targets[0]?.id || null;
-  if (!mainTargetId) return;
-  const actions = [
-    { action: "toggle", label: "LED Ein/Aus" },
-    { action: "set_color", color: "#ff9b3d", label: "Warmweiß" },
-    { action: "set_color", color: "#3b82f6", label: "Blau" },
-    { action: "turn_off", label: "LED Aus" },
-  ];
-  let idx = 0;
-  for (const c of ctrl.controls || []) {
-    if (c.kind !== "button") continue;
-    const isProf = (c.bindings || []).some((b) => b.action === "next_profile" || b.action === "set_profile");
-    if (isProf) continue;
-    const hasLed = (c.bindings || []).some((b) => b.target_kind === "direct_led" && Number(b.profile_index ?? 0) === 0);
-    if (!hasLed) {
-      const preset = actions[idx % actions.length];
-      if (!c.bindings) c.bindings = [];
-      c.bindings.push({
-        id: `b_wiz_${c.id}`,
-        trigger: "click",
-        action: preset.action,
-        color: preset.color,
-        target_kind: "direct_led",
-        direct_target_id: mainTargetId,
-        profile_index: 0,
-      });
-      if (c.label.startsWith("Taste ")) c.label = preset.label;
-    }
-    idx++;
-  }
-}
-
-async function openSetupWizard(existing = null) {
-  wizardState.open = true;
-  wizardState.step = 1;
-  wizardState.validation = null;
-  wizardState.firmware = null;
-  if (existing) {
-    wizardState.isNew = false;
-    wizardState.ctrl = JSON.parse(JSON.stringify(existing));
-    wizardState.encoderCount = (wizardState.ctrl.controls || []).filter((c) => c.kind === "encoder").length;
-  } else {
-    wizardState.isNew = true;
-    const defBoard = boards.find((b) => b.id === "esp32-devkit-30") || boards[0];
-    wizardState.encoderCount = 1;
-    wizardState.ctrl = {
-      id: `mp_${Date.now().toString(36)}`,
-      name: `Macropad ${projects.length + 1}`,
-      board_id: defBoard?.id || "esp32-devkit-30",
-      variant: defBoard?.variants?.[0]?.id || "a",
-      cols: 3,
-      rows: 2,
+  wizardState = {
+    step: 1,
+    draft: {
+      id: "mp_studio_1",
+      name: project?.name || "Mein ESP32 Macropad",
+      board_id: baseBoardId,
+      variant: baseVariant,
+      cols,
+      rows,
       wiring_mode: "direct",
-      matrix_row_pins: [],
-      matrix_col_pins: [],
       status_leds: {
         mode: "triple_ws2812",
         ws2812_pin: 4,
@@ -3026,737 +1144,674 @@ async function openSetupWizard(existing = null) {
         { id: "prof_macro", index: 1, name: "Profil 2 · Normales Macropad", mode: "macro", color: "#10b981", led_slot: 1 },
       ],
       active_profile: 0,
-      direct_targets: [],
+      direct_targets: project?.direct_targets ? JSON.parse(JSON.stringify(project.direct_targets)) : [],
       plugin_connected: false,
-      controls: [],
-    };
-    wizardBuildInitialGrid(wizardState.ctrl, 1);
-    try {
-      const fixed = await autoAssignPinsForController(wizardState.ctrl);
-      wizardState.ctrl = fixed.controller;
-      wizardState.validation = fixed.validation;
-    } catch {
-      // keep initial
+      controls,
+    },
+    encoderLedPreset: "bright_color_toggle",
+    encoderMacroPreset: "volume",
+    validation: { valid: false, errors: [] },
+    selectedPort: "",
+  };
+
+  activeModal = "wizard";
+  refreshWizardAutoPins().then(() => renderModal());
+  refreshSerialPorts();
+}
+
+async function refreshWizardAutoPins() {
+  if (!wizardState) return;
+  const res = await autoAssignPinsForController(wizardState.draft);
+  wizardState.draft = res.controller;
+  wizardState.validation = res.validation;
+}
+
+function rebuildWizardGrid(cols, rows) {
+  const prev = wizardState.draft.controls || [];
+  const next = [];
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      const old = prev.find((x) => Number(x.row) === r && Number(x.col) === c);
+      if (old) {
+        next.push(old);
+      } else {
+        const idx = r * cols + c + 1;
+        next.push({
+          id: `btn_${r}_${c}`,
+          label: `Taste ${idx}`,
+          kind: "button",
+          row: r,
+          col: c,
+          layers: { "0": { macro: { kind: "none" } }, "1": { macro: { kind: "hotkey", keys: ["Ctrl", String(idx)] } } },
+          bindings: [],
+        });
+      }
     }
   }
-  renderSetupWizard();
+  wizardState.draft.cols = cols;
+  wizardState.draft.rows = rows;
+  wizardState.draft.controls = next;
 }
 
-function closeSetupWizard() {
-  wizardState.open = false;
-  $("#setupModalRoot").hidden = true;
-  setChildren($("#setupModalRoot"));
-}
+function applyWizardDefaultsToDraft() {
+  const d = wizardState.draft;
+  const targets = d.direct_targets || [];
+  const mainTgtId = targets[0]?.id || "";
+  let ledActionIdx = 0;
 
-async function wizardSaveAndFinish() {
-  const c = wizardState.ctrl;
-  if (!c) return;
-  try {
-    let saved;
-    if (wizardState.isNew) {
-      saved = await api("/api/macropads", "POST", c);
-      projects.push(saved);
-    } else {
-      saved = await api(`/api/macropads/${encodeURIComponent(c.id)}`, "PUT", c);
-      const idx = projects.findIndex((x) => x.id === saved.id);
-      if (idx >= 0) projects[idx] = saved;
+  for (const c of d.controls) {
+    if (c.kind === "encoder") {
+      if (wizardState.encoderLedPreset === "bright_color_toggle") {
+        c.bindings = [
+          { id: `b_${c.id}_cw`, trigger: "cw", action: "mode_step", step: 15, target_kind: "direct_led", direct_target_id: mainTgtId, profile_index: 0 },
+          { id: `b_${c.id}_ccw`, trigger: "ccw", action: "mode_step", step: -15, target_kind: "direct_led", direct_target_id: mainTgtId, profile_index: 0 },
+          { id: `b_${c.id}_pr`, trigger: "enc_press", action: "cycle_mode", modes: ["brightness", "hue"], target_kind: "direct_led", direct_target_id: mainTgtId, profile_index: 0 },
+        ];
+      } else {
+        c.bindings = [
+          { id: `b_${c.id}_cw`, trigger: "cw", action: "step_brightness", step: 15, target_kind: "direct_led", direct_target_id: mainTgtId, profile_index: 0 },
+          { id: `b_${c.id}_ccw`, trigger: "ccw", action: "step_brightness", step: -15, target_kind: "direct_led", direct_target_id: mainTgtId, profile_index: 0 },
+          { id: `b_${c.id}_pr`, trigger: "enc_press", action: "toggle", target_kind: "direct_led", direct_target_id: mainTgtId, profile_index: 0 },
+        ];
+      }
+
+      if (wizardState.encoderMacroPreset === "media") {
+        c.layers["1"] = {
+          macro: { kind: "media", media: "play_pause" },
+          triggers: { cw: { kind: "media", media: "next" }, ccw: { kind: "media", media: "prev" }, enc_press: { kind: "media", media: "play_pause" } },
+        };
+      } else {
+        c.layers["1"] = {
+          macro: { kind: "media", media: "mute" },
+          triggers: { cw: { kind: "media", media: "vol_up" }, ccw: { kind: "media", media: "vol_down" }, enc_press: { kind: "media", media: "mute" } },
+        };
+      }
+    } else if (c.bindings?.some((b) => b.action === "next_profile")) {
+      // keep profile switch key
+    } else if (c.bindings?.some((b) => b.action === "cycle_mode")) {
+      // keep dedicated mode switch key
+    } else if (mainTgtId) {
+      const actions = [
+        { action: "toggle" },
+        { action: "set_color", color: "#ff9b3d" },
+        { action: "set_color", color: "#3b82f6" },
+        { action: "turn_off" },
+      ];
+      const pick = actions[ledActionIdx % actions.length];
+      ledActionIdx++;
+      c.bindings = [
+        {
+          id: `b_${c.id}_0`,
+          trigger: "click",
+          action: pick.action,
+          color: pick.color,
+          target_kind: "direct_led",
+          direct_target_id: mainTgtId,
+          profile_index: 0,
+        },
+      ];
     }
-    activeId = saved.id;
-    selectedControlId = saved.controls?.[0]?.id || null;
-    activeLayer = String(saved.active_profile || 0);
-    firmwareOut = wizardState.firmware || null;
-    markDirty(false);
-    closeSetupWizard();
-    renderAll();
-    toast(`Macropad „${saved.name}“ als Tab angelegt und gespeichert.`);
-  } catch (err) {
-    toast(err.message);
   }
 }
 
-async function wizardRevalidatePins() {
-  if (!wizardState.ctrl) return;
-  try {
-    wizardState.validation = await api(`/api/macropads/${encodeURIComponent(wizardState.ctrl.id)}/validate`, "POST", {
-      controller: wizardState.ctrl,
-    });
-  } catch {
-    // ignore
-  }
-  renderSetupWizard();
-}
-
-async function wizardGenerateFirmware() {
-  const c = wizardState.ctrl;
-  if (!c) return;
-  let parsedHost = "192.168.178.10";
-  let parsedPort = 3000;
-  try {
-    const u = new URL(c.smarthome_url || shConn.url);
-    parsedHost = u.hostname;
-    parsedPort = Number(u.port || (u.protocol === "https:" ? 443 : 80));
-  } catch {
-    // fallback
-  }
-  try {
-    wizardState.firmware = await api(`/api/macropads/${encodeURIComponent(c.id)}/firmware`, "POST", {
-      controller: c,
-      wifi_ssid: wizardState.wifiSsid,
-      wifi_pass: wizardState.wifiPass,
-      server_host: parsedHost,
-      server_port: parsedPort,
-    });
-  } catch (err) {
-    toast(err.message);
-  }
-  renderSetupWizard();
-}
-
-function renderSetupWizard() {
-  const root = $("#setupModalRoot");
-  if (!wizardState.open || !wizardState.ctrl) {
+function renderModal() {
+  const root = $("#modalRoot");
+  if (!activeModal) {
     root.hidden = true;
     setChildren(root);
     return;
   }
   root.hidden = false;
-  const c = wizardState.ctrl;
-  const brd = boards.find((b) => b.id === c.board_id) || boards[0];
-  const brdPins = (brd?.pins_by_variant?.[c.variant] || Object.values(brd?.pins_by_variant || {})[0] || []).slice();
-  const pinSelectOpts = (includeNone, cap) => {
-    const filtered = brdPins.filter((p) => !cap || (p.capabilities || []).includes(cap));
-    const list = filtered.map((p) => [p.gpio, `${p.label || "GPIO " + p.gpio} (GPIO ${p.gpio})${(p.flags || []).length ? ` [${p.flags.join(",")}]` : ""}`]);
-    return includeNone ? [["", "Nicht belegt"], ...list] : [["", "Pin wählen…"], ...list];
-  };
 
-  const steps = [
-    [1, "1. Board & Raster"],
-    [2, "2. Wo ist was & Alle Pins"],
-    [3, "3. BLE-Scan & LEDs"],
-    [4, "4. 2 Profile & Drehgeber"],
-    [5, "5. Auf ESP32 laden"],
+  if (activeModal === "flash") {
+    renderFlashModal(root);
+  } else if (activeModal === "hardware") {
+    renderHardwareModal(root);
+  } else if (activeModal === "wizard") {
+    renderWizardModal(root);
+  }
+}
+
+function renderFlashModal(root) {
+  let fwPreview = null;
+  let portSelectEl = null;
+
+  const box = h(
+    "div",
+    { class: "setup-backdrop" },
+    h(
+      "div",
+      { class: "setup-dialog", role: "dialog", "aria-modal": "true", "aria-label": "Auf ESP32 flashen" },
+      h(
+        "div",
+        { class: "setup-head" },
+        h("h2", {}, "Firmware direkt auf den ESP32 flashen"),
+        h("button", { type: "button", class: "sm ghost", onclick: closeModal }, "Schließen"),
+      ),
+      h(
+        "div",
+        { class: "setup-body" },
+        !validationState.valid
+          ? h("div", { class: "status-banner err" }, `Pin-Fehler: ${validationState.errors?.[0] || "Bitte Pins korrigieren."}`)
+          : null,
+        h(
+          "div",
+          { class: "card-box" },
+          h(
+            "div",
+            { class: "row-inline", style: "justify-content:space-between;" },
+            h("strong", {}, "1. ESP32 USB-Port wählen"),
+            h("button", { type: "button", class: "sm", onclick: refreshSerialPorts }, "USB-Ports neu suchen"),
+          ),
+          (() => {
+            portSelectEl = h(
+              "select",
+              {},
+              serialPorts.length
+                ? serialPorts.map((p) => h("option", { value: p.address }, `${p.address} – ${p.name}`))
+                : [h("option", { value: "" }, "Kein USB/COM-Port gefunden – ESP32 per Datenkabel anstecken")],
+            );
+            return portSelectEl;
+          })(),
+          serialScanMsg ? h("div", { class: "meta-line" }, serialScanMsg) : null,
+          h(
+            "div",
+            { class: "row-inline" },
+            h(
+              "button",
+              {
+                type: "button",
+                class: "primary",
+                disabled: flashRunning || !validationState.valid,
+                onclick: async () => {
+                  const chosenPort = portSelectEl?.value || "";
+                  if (!chosenPort) {
+                    toast("Bitte zuerst einen USB/COM-Port auswählen (oder USB-Ports neu suchen).");
+                    return;
+                  }
+                  flashRunning = true;
+                  flashErrorText = "";
+                  flashLogText = "Prüfe ESP32-Flash-Toolchain & kompiliere Firmware (beim ersten Mal ggf. 1–2 Min.)...";
+                  renderModal();
+                  try {
+                    await saveProject(true);
+                    const res = await api(`/api/macropads/${encodeURIComponent(project.id)}/upload`, "POST", {
+                      controller: project,
+                      port: chosenPort,
+                      auto_install: true,
+                    });
+                    flashLogText = res.log || "ESP32 erfolgreich geflasht!";
+                    toast("ESP32 erfolgreich geflasht!");
+                  } catch (err) {
+                    flashErrorText = err.message;
+                    flashLogText = err.data?.raw_log || err.message;
+                  } finally {
+                    flashRunning = false;
+                    renderModal();
+                  }
+                },
+              },
+              flashRunning ? "Flashe auf ESP32..." : "Direkt auf ESP32 flashen",
+            ),
+            h(
+              "span",
+              { class: "meta-line" },
+              serialToolchain.arduino_cli || serialToolchain.platformio
+                ? "Flash-Tool bereit"
+                : "Richtet beim ersten Klick automatisch arduino-cli + ESP32-Core ein",
+            ),
+          ),
+          flashErrorText ? h("div", { class: "status-banner err" }, flashErrorText) : null,
+          flashLogText ? h("pre", { class: "flash-log" }, flashLogText) : null,
+        ),
+        h(
+          "details",
+          { class: "card-box" },
+          h("summary", { style: "cursor:pointer; font-weight:600;" }, "Manueller Sketch (.ino) / PlatformIO Export"),
+          h(
+            "div",
+            { class: "row-inline", style: "margin-top:8px;" },
+            h(
+              "button",
+              {
+                type: "button",
+                class: "sm",
+                onclick: async () => {
+                  fwPreview = await api(`/api/macropads/${encodeURIComponent(project.id)}/firmware`, "POST", { controller: project });
+                  const blob = new Blob([fwPreview.sketchIno], { type: "text/plain;charset=utf-8" });
+                  const a = document.createElement("a");
+                  a.href = URL.createObjectURL(blob);
+                  a.download = "macropad_fw.ino";
+                  a.click();
+                },
+              },
+              "Sketch (.ino) herunterladen",
+            ),
+            h(
+              "button",
+              {
+                type: "button",
+                class: "sm",
+                onclick: async () => {
+                  fwPreview = await api(`/api/macropads/${encodeURIComponent(project.id)}/firmware`, "POST", { controller: project });
+                  const blob = new Blob([fwPreview.platformioIni], { type: "text/plain;charset=utf-8" });
+                  const a = document.createElement("a");
+                  a.href = URL.createObjectURL(blob);
+                  a.download = "platformio.ini";
+                  a.click();
+                },
+              },
+              "platformio.ini herunterladen",
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
+  setChildren(root, box);
+}
+
+function renderHardwareModal(root) {
+  const b = currentBoard();
+  const pins = getPinsForBoard(project.board_id, project.variant);
+  const pinOptions = (cap, currentPin) => [
+    h("option", { value: "", selected: currentPin === null || currentPin === undefined }, "– Kein Pin –"),
+    ...pins
+      .filter((p) => !cap || p.capabilities?.includes(cap))
+      .map((p) =>
+        h(
+          "option",
+          { value: String(p.gpio), selected: Number(currentPin) === p.gpio },
+          `GPIO ${p.gpio} (${p.label})${p.flags?.length ? " [!]" : ""}`,
+        ),
+      ),
   ];
 
-  let bodyEl;
-  if (wizardState.step === 1) {
-    bodyEl = h(
+  let tabBody = null;
+  if (hardwareTab === "pins") {
+    tabBody = h(
       "div",
-      { style: "display:grid;gap:12px" },
-      h("p", { class: "meta-line" }, "Lege Board, Rastergröße, Verdrahtung und die Anzahl der Drehgeber für dein neues Macropad fest."),
+      { class: "card-box" },
       h(
         "div",
         { class: "grid-2" },
-        field(
-          "Macropad-Name (Tab-Titel)",
-          h("input", {
-            id: "wizNameInput",
-            value: c.name,
-            maxlength: 60,
-            oninput: (e) => {
-              c.name = e.target.value;
+        h(
+          "label",
+          { class: "field" },
+          "ESP32 Board",
+          h(
+            "select",
+            {
+              onchange: (e) => {
+                project.board_id = e.target.value;
+                const nb = currentBoard();
+                project.variant = nb?.variants?.[0]?.id || "a";
+                markDirty();
+                renderModal();
+                renderTopbar();
+              },
             },
-          }),
-        ),
-        field(
-          "ESP32 / Board-Typ",
-          selectOpt(
-            boards.map((b) => [b.id, `${b.name} (${b.chip}${String(b.chip).includes("s2") || String(b.chip).includes("s3") ? " · USB-HID" : ""})`]),
-            c.board_id,
-            async (v) => {
-              c.board_id = v;
-              const nb = boards.find((b) => b.id === v);
-              c.variant = nb?.variants?.[0]?.id || "a";
-              const fixed = await autoAssignPinsForController(c);
-              wizardState.ctrl = fixed.controller;
-              wizardState.validation = fixed.validation;
-              renderSetupWizard();
-            },
+            espBoards.map((x) => h("option", { value: x.id, selected: x.id === project.board_id }, x.name)),
           ),
         ),
-        field(
-          "Variante",
-          selectOpt(
-            (brd?.variants || [{ id: "a", name: "Standard" }]).map((v) => [v.id, v.name || v.id]),
-            c.variant,
-            async (v) => {
-              c.variant = v;
-              const fixed = await autoAssignPinsForController(c);
-              wizardState.ctrl = fixed.controller;
-              wizardState.validation = fixed.validation;
-              renderSetupWizard();
+        h(
+          "label",
+          { class: "field" },
+          "Board-Variante",
+          h(
+            "select",
+            {
+              onchange: (e) => {
+                project.variant = e.target.value;
+                markDirty();
+                renderModal();
+              },
             },
-          ),
-        ),
-        field(
-          "Verdrahtung",
-          selectOpt(
-            [
-              ["direct", "Direkte GPIOs (1 Pin pro Taster)"],
-              ["matrix", "Schalter-Matrix (Zeilen × Spalten)"],
-            ],
-            c.wiring_mode,
-            async (v) => {
-              c.wiring_mode = v;
-              const fixed = await autoAssignPinsForController(c);
-              wizardState.ctrl = fixed.controller;
-              wizardState.validation = fixed.validation;
-              renderSetupWizard();
-            },
+            (b?.variants || [{ id: "a", name: "Standard" }]).map((v) =>
+              h("option", { value: v.id, selected: v.id === project.variant }, v.name),
+            ),
           ),
         ),
       ),
       h(
         "div",
-        { class: "grid-2" },
-        field(
-          "Spalten (1–8)",
-          h("input", {
-            type: "number",
-            min: 1,
-            max: 8,
-            value: c.cols,
-            onchange: async (e) => {
-              c.cols = Math.max(1, Math.min(8, +e.target.value || 1));
-              wizardBuildInitialGrid(c, wizardState.encoderCount);
-              const fixed = await autoAssignPinsForController(c);
-              wizardState.ctrl = fixed.controller;
-              wizardState.validation = fixed.validation;
-              renderSetupWizard();
-            },
-          }),
-        ),
-        field(
-          "Zeilen (1–6)",
-          h("input", {
-            type: "number",
-            min: 1,
-            max: 6,
-            value: c.rows,
-            onchange: async (e) => {
-              c.rows = Math.max(1, Math.min(6, +e.target.value || 1));
-              wizardBuildInitialGrid(c, wizardState.encoderCount);
-              const fixed = await autoAssignPinsForController(c);
-              wizardState.ctrl = fixed.controller;
-              wizardState.validation = fixed.validation;
-              renderSetupWizard();
-            },
-          }),
-        ),
-        field(
-          "Anzahl Drehgeber (Encoder)",
-          selectOpt(
-            [
-              ["0", "Kein Drehgeber"],
-              ["1", "1× Drehgeber (mit Drucktaster)"],
-              ["2", "2× Drehgeber"],
-            ],
-            String(wizardState.encoderCount),
-            async (v) => {
-              wizardState.encoderCount = Number(v);
-              wizardBuildInitialGrid(c, wizardState.encoderCount);
-              const fixed = await autoAssignPinsForController(c);
-              wizardState.ctrl = fixed.controller;
-              wizardState.validation = fixed.validation;
-              renderSetupWizard();
-            },
-          ),
-        ),
-        field(
-          "3 Status-LEDs Hardware",
-          selectOpt(
-            [
-              ["triple_ws2812", "3× RGB-LEDs (WS2812, 1 GPIO)"],
-              ["triple_gpio", "3× Einzel-LEDs (3 GPIOs)"],
-              ["single", "1× Einzel-Status-LED"],
-              ["none", "Keine Status-LED"],
-            ],
-            c.status_leds?.mode || "triple_ws2812",
-            async (v) => {
-              c.status_leds.mode = v;
-              const fixed = await autoAssignPinsForController(c);
-              wizardState.ctrl = fixed.controller;
-              wizardState.validation = fixed.validation;
-              renderSetupWizard();
-            },
-          ),
-        ),
-      ),
-    );
-  } else if (wizardState.step === 2) {
-    const cellMap = new Map();
-    for (const item of c.controls || []) {
-      cellMap.set(`${item.row}:${item.col}`, item);
-    }
-    const inOpts = pinSelectOpts(false, "digital_in");
-    const swOpts = pinSelectOpts(true, "digital_in");
-    const outOpts = pinSelectOpts(false, "digital_out");
-    const sled = c.status_leds;
-
-    bodyEl = h(
-      "div",
-      { style: "display:grid;gap:12px" },
-      h(
-        "div",
-        { class: "profile-card-head" },
-        h("div", {}, h("strong", {}, "Wo sitzt welches Element? Alle Pins vollständig vergeben")),
+        { class: "row-inline", style: "justify-content:space-between;" },
+        h("strong", {}, "Status-LEDs & Steuerelement-Pins"),
         h(
           "button",
           {
             type: "button",
-            id: "wizAutoPinsBtn",
             class: "sm primary",
             onclick: async () => {
-              const fixed = await autoAssignPinsForController(c);
-              wizardState.ctrl = fixed.controller;
-              wizardState.validation = fixed.validation;
-              renderSetupWizard();
-              toast("Alle freien Pins automatisch und konfliktfrei vergeben.");
+              const res = await autoAssignPinsForController(project);
+              project = res.controller;
+              validationState = res.validation;
+              markDirty();
+              renderAll();
+              renderModal();
+              toast("Alle ESP32-Pins automatisch & konfliktfrei vergeben.");
             },
           },
           "Alle Pins automatisch vergeben",
         ),
       ),
-      sled.mode !== "none"
-        ? h(
-            "div",
-            { class: "matrix-bar" },
-            sled.mode === "triple_ws2812"
-              ? h(
-                  "label",
-                  {},
-                  "WS2812 Status-LEDs GPIO",
-                  selectOpt(outOpts, sled.ws2812_pin ?? "", (v) => {
-                    sled.ws2812_pin = v === "" ? null : Number(v);
-                    c.status_led_pin = sled.ws2812_pin;
-                    void wizardRevalidatePins();
-                  }),
-                )
-              : sled.mode === "triple_gpio"
-                ? [0, 1, 2].map((i) =>
-                    h(
-                      "label",
-                      {},
-                      `Status-LED ${i + 1} GPIO`,
-                      selectOpt(outOpts, sled.pins[i] ?? "", (v) => {
-                        sled.pins[i] = v === "" ? null : Number(v);
-                        void wizardRevalidatePins();
-                      }),
-                    ),
-                  )
-                : h(
-                    "label",
-                    {},
-                    "Status-LED GPIO",
-                    selectOpt(outOpts, sled.pins[0] ?? "", (v) => {
-                      sled.pins[0] = v === "" ? null : Number(v);
-                      c.status_led_pin = sled.pins[0];
-                      void wizardRevalidatePins();
-                    }),
-                  ),
-          )
-        : null,
       h(
         "div",
-        { class: "setup-grid", style: `grid-template-columns: repeat(${c.cols}, minmax(170px, 1fr))` },
-        Array.from({ length: c.rows * c.cols }, (_, idx) => {
-          const r = Math.floor(idx / c.cols);
-          const colIdx = idx % c.cols;
-          const item = cellMap.get(`${r}:${colIdx}`) || null;
-          const isProf = item && (item.bindings || []).some((b) => b.action === "next_profile" || b.action === "set_profile");
-          const cellRole = !item ? "empty" : item.kind === "encoder" ? "encoder" : isProf ? "profile" : "button";
-
-          return h(
-            "div",
-            { class: `setup-cell ${cellRole === "encoder" ? "is-encoder" : cellRole === "profile" ? "is-profile" : ""}` },
-            h("div", { class: "meta-line mono" }, `Position Spalte ${colIdx + 1} / Zeile ${r + 1}`),
-            selectOpt(
-              [
-                ["button", "Taster"],
-                ["encoder", "Drehgeber (Encoder)"],
-                ["profile", "Profil-Taste (1 ↔ 2)"],
-                ["empty", "Leer / Unbelegt"],
-              ],
-              cellRole,
-              async (roleVal) => {
-                c.controls = (c.controls || []).filter((x) => !(x.row === r && x.col === colIdx));
-                if (roleVal !== "empty") {
-                  const newCtrl =
-                    roleVal === "encoder"
-                      ? {
-                          id: `enc_${r}_${colIdx}`,
-                          label: `Drehgeber ${colIdx + 1}`,
-                          kind: "encoder",
-                          row: r,
-                          col: colIdx,
-                          pin_a: null,
-                          pin_b: null,
-                          pin_sw: null,
-                          layers: { "0": { macro: { kind: "none" } }, "1": { macro: { kind: "media", media: "mute" }, triggers: { cw: { kind: "media", media: "vol_up" }, ccw: { kind: "media", media: "vol_down" }, enc_press: { kind: "media", media: "mute" } } } },
-                          bindings: [],
-                        }
-                      : {
-                          id: `btn_${r}_${colIdx}`,
-                          label: roleVal === "profile" ? "Profil 1 / 2" : `Taste ${idx + 1}`,
-                          kind: "button",
-                          row: r,
-                          col: colIdx,
-                          pin: null,
-                          debounce_ms: 25,
-                          layers: { "0": { macro: { kind: "none" } }, "1": { macro: { kind: "hotkey", keys: ["Ctrl", "Alt", String(idx + 1)] } } },
-                          bindings: roleVal === "profile" ? [{ id: `bp_${idx}`, trigger: "click", action: "next_profile", target_kind: "profile" }] : [],
-                        };
-                  c.controls.push(newCtrl);
-                }
-                const fixed = await autoAssignPinsForController(c);
-                wizardState.ctrl = fixed.controller;
-                wizardState.validation = fixed.validation;
-                renderSetupWizard();
-              },
-            ),
-            item
-              ? h("input", {
-                  value: item.label,
-                  maxlength: 48,
-                  oninput: (e) => {
-                    item.label = e.target.value;
-                  },
-                })
-              : null,
-            item && item.kind === "encoder"
-              ? h(
-                  "div",
-                  { style: "display:grid;gap:4px" },
-                  field(
-                    "Pin A (CLK)",
-                    selectOpt(inOpts, item.pin_a ?? "", (v) => {
-                      item.pin_a = v === "" ? null : Number(v);
-                      void wizardRevalidatePins();
-                    }),
-                  ),
-                  field(
-                    "Pin B (DT)",
-                    selectOpt(inOpts, item.pin_b ?? "", (v) => {
-                      item.pin_b = v === "" ? null : Number(v);
-                      void wizardRevalidatePins();
-                    }),
-                  ),
-                  field(
-                    "Taster SW",
-                    selectOpt(swOpts, item.pin_sw ?? "", (v) => {
-                      item.pin_sw = v === "" ? null : Number(v);
-                      void wizardRevalidatePins();
-                    }),
-                  ),
-                )
-              : item && c.wiring_mode === "direct"
-                ? field(
-                    "GPIO-Pin",
-                    selectOpt(inOpts, item.pin ?? "", (v) => {
-                      item.pin = v === "" ? null : Number(v);
-                      void wizardRevalidatePins();
-                    }),
-                  )
-                : item && c.wiring_mode === "matrix"
-                  ? h("div", { class: "meta-line mono" }, `Matrix R${item.matrix_row ?? 0} / C${item.matrix_col ?? 0}`)
-                  : null,
-          );
-        }),
-      ),
-      wizardState.validation
-        ? wizardState.validation.valid
-          ? h("div", { class: "validation-box ok" }, `Alle Pins vollständig & konfliktfrei vergeben (${wizardState.validation.usedPins.length} GPIOs).`)
-          : h(
-              "div",
-              { class: "validation-box err" },
-              h("strong", {}, "Pin-Prüfung fehlgeschlagen:"),
-              wizardState.validation.errors.map((e) => h("div", {}, `• ${e}`)),
-            )
-        : null,
-    );
-  } else if (wizardState.step === 3) {
-    const targets = ensureDirectTargets(c);
-    bodyEl = h(
-      "div",
-      { style: "display:grid;gap:12px" },
-      h(
-        "p",
-        { class: "meta-line" },
-        "Scanne nach Bluetooth-LEDs (z. B. Govee H617/H167, ELK-BLEDOM/duoCo) oder wähle WLED/GPIO-LEDs. Nur die hier gewählten LED-Protokolle werden später auf deinen ESP32 geladen!",
-      ),
-      h(
-        "div",
-        { class: "row-inline" },
+        { class: "grid-2" },
         h(
-          "button",
-          {
-            type: "button",
-            id: "wizBleScanBtn",
-            class: "sm primary",
-            disabled: bleScanState.scanning,
-            onclick: runBleScan,
-          },
-          bleScanState.scanning ? "BLE-Scan läuft…" : "BLE-Scan nach LEDs starten",
-        ),
-        navigator.bluetooth?.requestDevice
-          ? h(
-              "button",
-              {
-                type: "button",
-                class: "sm",
-                onclick: () =>
-                  scanWebBluetoothDevice((item) => {
-                    addBleItemToController(c, item);
-                    renderSetupWizard();
-                  }),
+          "label",
+          { class: "field" },
+          "Status-LEDs",
+          h(
+            "select",
+            {
+              onchange: (e) => {
+                project.status_leds.mode = e.target.value;
+                markDirty();
+                renderAll();
+                renderModal();
               },
-              "Browser-Bluetooth",
+            },
+            [
+              ["triple_ws2812", "3× RGB-LEDs (WS2812)"],
+              ["triple_gpio", "3× Einzel-LEDs (3 GPIOs)"],
+              ["single", "1× Status-LED"],
+              ["none", "Keine Status-LED"],
+            ].map(([v, l]) => h("option", { value: v, selected: project.status_leds?.mode === v }, l)),
+          ),
+        ),
+        project.status_leds?.mode === "triple_ws2812"
+          ? h(
+              "label",
+              { class: "field" },
+              "WS2812 Data GPIO",
+              h(
+                "select",
+                {
+                  onchange: (e) => {
+                    const p = e.target.value === "" ? null : Number(e.target.value);
+                    project.status_leds.ws2812_pin = p;
+                    project.status_led_pin = p;
+                    markDirty();
+                    renderAll();
+                  },
+                },
+                pinOptions("digital_out", project.status_leds.ws2812_pin),
+              ),
             )
           : null,
-        h(
-          "button",
-          {
-            type: "button",
-            class: "sm",
-            onclick: () => {
-              targets.push({
-                id: `d_man_${Date.now().toString(36)}`,
-                name: `Govee / BLE-LED ${targets.length + 1}`,
-                transport: "ble_gatt",
-                ble_mac: "A4:C1:38:11:22:33",
-                ble_protocol: "govee_h617a",
-              });
-              renderSetupWizard();
-            },
-          },
-          "+ BLE-LED manuell",
-        ),
-        h(
-          "button",
-          {
-            type: "button",
-            class: "sm",
-            onclick: () => {
-              targets.push({
-                id: `d_http_${Date.now().toString(36)}`,
-                name: `WLED HTTP ${targets.length + 1}`,
-                transport: "http_json",
-                http_url: "http://192.168.178.45/json/state",
-              });
-              renderSetupWizard();
-            },
-          },
-          "+ WLED (HTTP)",
+      ),
+      h(
+        "div",
+        { class: "setup-grid", style: `grid-template-columns: repeat(${Math.min(3, Number(project.cols) || 3)}, minmax(0, 1fr))` },
+        (project.controls || []).map((c) =>
+          h(
+            "div",
+            { class: `setup-cell${c.kind === "encoder" ? " is-encoder" : ""}` },
+            h("strong", {}, c.label),
+            c.kind === "encoder"
+              ? h(
+                  "div",
+                  { class: "grid-2" },
+                  h(
+                    "label",
+                    { class: "field" },
+                    "CLK",
+                    h(
+                      "select",
+                      {
+                        onchange: (e) => {
+                          c.pin_a = e.target.value === "" ? null : Number(e.target.value);
+                          markDirty();
+                          renderAll();
+                        },
+                      },
+                      pinOptions("digital_in", c.pin_a),
+                    ),
+                  ),
+                  h(
+                    "label",
+                    { class: "field" },
+                    "DT",
+                    h(
+                      "select",
+                      {
+                        onchange: (e) => {
+                          c.pin_b = e.target.value === "" ? null : Number(e.target.value);
+                          markDirty();
+                          renderAll();
+                        },
+                      },
+                      pinOptions("digital_in", c.pin_b),
+                    ),
+                  ),
+                  h(
+                    "label",
+                    { class: "field" },
+                    "SW",
+                    h(
+                      "select",
+                      {
+                        onchange: (e) => {
+                          c.pin_sw = e.target.value === "" ? null : Number(e.target.value);
+                          markDirty();
+                          renderAll();
+                        },
+                      },
+                      pinOptions("digital_in", c.pin_sw),
+                    ),
+                  ),
+                )
+              : h(
+                  "label",
+                  { class: "field" },
+                  "GPIO",
+                  h(
+                    "select",
+                    {
+                      onchange: (e) => {
+                        c.pin = e.target.value === "" ? null : Number(e.target.value);
+                        markDirty();
+                        renderAll();
+                      },
+                    },
+                    pinOptions("digital_in", c.pin),
+                  ),
+                ),
+          ),
         ),
       ),
-      !bleScanState.available && bleScanState.reason
-        ? h("div", { class: "status-banner err" }, bleScanState.reason)
-        : null,
-      bleScanState.items.length > 0
+    );
+  } else if (hardwareTab === "leds") {
+    tabBody = h(
+      "div",
+      { class: "card-box" },
+      h(
+        "div",
+        { class: "row-inline", style: "justify-content:space-between;" },
+        h("strong", {}, "Direkte LED-Geräte (Bluetooth / WLAN)"),
+        h(
+          "div",
+          { class: "row-inline" },
+          h("button", { type: "button", class: "sm primary", disabled: bleScanLoading, onclick: runBleScan }, bleScanLoading ? "Scanne BLE..." : "BLE-LEDs scannen"),
+          h(
+            "button",
+            {
+              type: "button",
+              class: "sm",
+              onclick: () =>
+                scanWebBluetoothDevice((dev) => {
+                  project.direct_targets.push({
+                    id: `led_${Date.now().toString(36)}`,
+                    name: dev.name,
+                    transport: "ble_gatt",
+                    ble_mac: dev.address,
+                    ble_protocol: dev.ble_protocol,
+                  });
+                  markDirty();
+                  renderAll();
+                  renderModal();
+                }),
+            },
+            "Browser-Bluetooth",
+          ),
+        ),
+      ),
+      bleScanError ? h("div", { class: "meta-line" }, bleScanError) : null,
+      bleScanResults.length
         ? h(
             "div",
             { class: "ble-scan-list" },
-            bleScanState.items.map((item) => {
-              const chosen = targets.some((t) => String(t.ble_mac || "").toUpperCase() === String(item.address || "").toUpperCase());
+            bleScanResults.map((item) => {
+              const exists = (project.direct_targets || []).some((t) => (t.ble_mac || "").toUpperCase() === item.address.toUpperCase());
               return h(
                 "div",
-                { class: `ble-scan-item ${chosen ? "selected" : ""}` },
-                h(
-                  "div",
-                  {},
-                  h("strong", {}, item.name || item.address),
-                  h("div", { class: "meta-line mono" }, `${item.address} · Protokoll: ${bleProtoLabel(item.ble_protocol)} · ${item.rssi ?? "?"} dBm`),
-                ),
+                { class: `ble-scan-item${exists ? " selected" : ""}` },
+                h("div", {}, h("strong", {}, item.name), h("div", { class: "meta-line mono" }, `${item.address} · ${item.plugin_label}`)),
                 h(
                   "button",
                   {
                     type: "button",
-                    class: `sm ${chosen ? "" : "primary"}`,
+                    class: exists ? "sm" : "sm primary",
                     onclick: () => {
-                      if (chosen) {
-                        c.direct_targets = targets.filter((t) => String(t.ble_mac || "").toUpperCase() !== String(item.address || "").toUpperCase());
-                      } else {
-                        addBleItemToController(c, item);
+                      if (!exists) {
+                        project.direct_targets.push({
+                          id: `led_${Date.now().toString(36)}`,
+                          name: item.name,
+                          transport: "ble_gatt",
+                          ble_mac: item.address,
+                          ble_protocol: item.ble_protocol,
+                          ble_service_uuid: item.ble_service_uuid,
+                          ble_char_uuid: item.ble_char_uuid,
+                        });
+                        markDirty();
+                        renderAll();
+                        renderModal();
                       }
-                      renderSetupWizard();
                     },
                   },
-                  chosen ? "Abwählen" : "Auf ESP32 laden",
+                  exists ? "✓ Aktiv" : "Übernehmen",
                 ),
               );
             }),
           )
-        : h("div", { class: "meta-line" }, "Noch keine gescannten BLE-Geräte angezeigt. Starte oben den Scan oder füge ein Ziel manuell hinzu."),
-      targets.length > 0
-        ? h(
-            "div",
-            { class: "sec" },
-            h("h3", {}, `Ausgewählte LEDs für ESP32 (${targets.length})`),
-            targets.map((t, idx) =>
-              h(
-                "div",
-                { class: "ble-scan-item" },
-                h(
-                  "div",
-                  { class: "grid-2", style: "flex:1" },
-                  h("input", {
-                    value: t.name,
-                    oninput: (e) => {
-                      t.name = e.target.value;
-                    },
-                  }),
-                  t.transport === "ble_gatt"
-                    ? selectOpt(
-                        [
-                          ["govee_h617a", "Govee H617A / H167"],
-                          ["duoco_strip", "ELK-BLEDOM / duoCo"],
-                          ["switchbot_relay", "SwitchBot / Relais"],
-                          ["generic_gatt", "Generisches GATT"],
-                        ],
-                        t.ble_protocol || "govee_h617a",
-                        (v) => {
-                          t.ble_protocol = v;
-                        },
-                      )
-                    : h("input", {
-                        class: "mono",
-                        value: t.http_url || "",
-                        oninput: (e) => {
-                          t.http_url = e.target.value;
-                        },
-                      }),
-                ),
-                h(
-                  "button",
-                  {
-                    type: "button",
-                    class: "sm danger",
-                    onclick: () => {
-                      targets.splice(idx, 1);
-                      renderSetupWizard();
-                    },
-                  },
-                  "×",
-                ),
-              ),
-            ),
-          )
         : null,
-    );
-  } else if (wizardState.step === 4) {
-    applyDefaultButtonLedBindings(c);
-    const profiles = ensureProfiles(c);
-    const encoders = (c.controls || []).filter((x) => x.kind === "encoder");
-    bodyEl = h(
-      "div",
-      { style: "display:grid;gap:12px" },
-      h(
-        "p",
-        { class: "meta-line" },
-        "Dein Macropad erhält standardmäßig 2 Profile (Profil 1: LED/Geräte, Profil 2: Normales Macropad). Lege hier fest, was deine Drehgeber jeweils machen.",
-      ),
-      h(
-        "div",
-        { class: "grid-2" },
-        profiles.slice(0, 2).map((pr, idx) =>
+      (project.direct_targets || []).map((t, idx) =>
+        h(
+          "div",
+          { class: "setup-cell" },
           h(
             "div",
-            { class: "profile-card active" },
-            h("strong", {}, `Standard-Profil ${idx + 1}`),
-            field(
-              "Profilname",
+            { class: "row-inline", style: "justify-content:space-between;" },
+            h("strong", {}, t.name),
+            h(
+              "button",
+              {
+                type: "button",
+                class: "sm danger",
+                onclick: () => {
+                  project.direct_targets.splice(idx, 1);
+                  markDirty();
+                  renderAll();
+                  renderModal();
+                },
+              },
+              "Entfernen",
+            ),
+          ),
+          h(
+            "div",
+            { class: "grid-2" },
+            h(
+              "label",
+              { class: "field" },
+              "BLE-Protokoll",
+              h(
+                "select",
+                {
+                  onchange: (e) => {
+                    t.ble_protocol = e.target.value;
+                    markDirty();
+                  },
+                },
+                [
+                  ["govee_h617a", "Govee H617A / H167"],
+                  ["duoco_strip", "ELK-BLEDOM / duoCo Strip"],
+                  ["switchbot_relay", "SwitchBot / Relais"],
+                  ["generic_gatt", "Generisches BLE GATT"],
+                ].map(([v, l]) => h("option", { value: v, selected: t.ble_protocol === v }, l)),
+              ),
+            ),
+            h(
+              "label",
+              { class: "field" },
+              "MAC-Adresse",
               h("input", {
-                value: pr.name,
+                type: "text",
+                class: "mono",
+                value: t.ble_mac || "",
+                placeholder: "A4:C1:38:00:11:22",
                 oninput: (e) => {
-                  pr.name = e.target.value;
+                  t.ble_mac = e.target.value;
+                  markDirty();
                 },
               }),
             ),
-            h("div", { class: "meta-line" }, pr.mode === "macro" ? "Modus: USB-HID Makros & Mediensteuerung" : "Modus: Direkt-LEDs & SmartHome-Geräte"),
           ),
         ),
       ),
-      encoders.length === 0
-        ? h("div", { class: "meta-line" }, "Kein Drehgeber im Layout gewählt – Taster sind in Profil 1 (LEDs) & Profil 2 (Makros) vorbelegt.")
-        : encoders.map((enc) => {
-            const curLedPreset = (enc.bindings || []).some((b) => b.action === "step_hue" && Number(b.profile_index ?? 0) === 0)
-              ? "hue"
-              : (enc.bindings || []).some((b) => b.action === "step_brightness" && Number(b.profile_index ?? 0) === 0)
-                ? "brightness"
-                : (enc.bindings || []).some((b) => b.action === "next_profile")
-                  ? "profile_switch"
-                  : c.direct_targets?.length
-                    ? "brightness"
-                    : "none";
-            if (curLedPreset === "brightness" && !(enc.bindings || []).length && c.direct_targets?.length) {
-              applyEncoderPreset(c, enc, 0, "brightness");
-            }
-            const t1 = enc.layers?.["1"]?.triggers || {};
-            const curMacroPreset =
-              t1.cw?.media === "next" ? "media" : t1.cw?.kind === "hotkey" ? "zoom" : "volume";
-
-            return h(
-              "div",
-              { class: "binding-card" },
-              h("h3", {}, `Drehgeber „${enc.label}“ konfigurieren`),
-              h(
-                "div",
-                { class: "grid-2" },
-                field(
-                  "In Profil 1 (LED & Geräte)",
-                  selectOpt(
-                    [
-                      ["brightness", "Drehen = Helligkeit +/- · Druck = LED Ein/Aus"],
-                      ["hue", "Drehen = Farbe / Farbton · Druck = LED Ein/Aus"],
-                      ["profile_switch", "Druck = Profil wechseln (1 ↔ 2)"],
-                      ["none", "Keine LED-Aktion"],
-                    ],
-                    curLedPreset,
-                    (v) => {
-                      applyEncoderPreset(c, enc, 0, v);
-                      renderSetupWizard();
-                    },
-                  ),
-                ),
-                field(
-                  "In Profil 2 (Normales Macropad)",
-                  selectOpt(
-                    [
-                      ["volume", "Drehen = Lautstärke +/- · Druck = Stumm (Mute)"],
-                      ["media", "Drehen = Nächster/Vorh. Titel · Druck = Play/Pause"],
-                      ["zoom", "Drehen = Zoom (Ctrl +/-) · Druck = Reset (Ctrl+0)"],
-                    ],
-                    curMacroPreset,
-                    (v) => {
-                      applyEncoderPreset(c, enc, 1, v);
-                      renderSetupWizard();
-                    },
-                  ),
-                ),
-              ),
-            );
-          }),
+      h(
+        "button",
+        {
+          type: "button",
+          class: "sm",
+          onclick: () => {
+            project.direct_targets.push({
+              id: `led_${Date.now().toString(36)}`,
+              name: "Neue BLE-LED",
+              transport: "ble_gatt",
+              ble_mac: "",
+              ble_protocol: "govee_h617a",
+            });
+            markDirty();
+            renderAll();
+            renderModal();
+          },
+        },
+        "+ LED manuell hinzufügen",
+      ),
     );
   } else {
-    const fw = wizardState.firmware;
-    const portOpts = serialState.ports.length
-      ? serialState.ports.map((pt) => [pt.path, `${pt.path}${pt.label ? ` (${pt.label})` : ""}`])
-      : [["", "Kein USB-Port erkannt"]];
-    bodyEl = h(
+    tabBody = h(
       "div",
-      { style: "display:grid;gap:12px" },
+      { class: "card-box" },
+      h("strong", {}, "Optional: Mit SmartHome-Server verbinden"),
       h(
-        "p",
-        { class: "meta-line" },
-        "Firmware wird exakt mit den gewählten LED-Protokollen & beiden Profilen erzeugt und kann direkt auf den ESP32 übertragen werden.",
+        "label",
+        { class: "field" },
+        "Server-URL",
+        h("input", {
+          type: "url",
+          value: project.smarthome_url || "http://127.0.0.1:3000",
+          oninput: (e) => {
+            project.smarthome_url = e.target.value;
+            markDirty();
+          },
+        }),
       ),
-      fw?.includedModules?.length
-        ? h(
-            "div",
-            { class: "sec" },
-            h("h3", {}, "Für diesen ESP32 gebündelte Module"),
-            h("div", { class: "module-badges" }, fw.includedModules.map((m) => h("span", { class: "module-badge" }, m))),
-          )
-        : null,
+      h(
+        "label",
+        { class: "field" },
+        "Plugin-Schlüssel",
+        h("input", {
+          type: "password",
+          value: project.smarthome_plugin_key || "",
+          oninput: (e) => {
+            project.smarthome_plugin_key = e.target.value;
+            markDirty();
+          },
+        }),
+      ),
       h(
         "div",
         { class: "row-inline" },
@@ -3764,95 +1819,23 @@ function renderSetupWizard() {
           "button",
           {
             type: "button",
-            class: "sm",
-            disabled: serialState.scanning,
-            onclick: refreshSerialPorts,
+            class: "sm primary",
+            onclick: async () => {
+              const res = await api("/api/smarthome/sync", "POST", {
+                url: project.smarthome_url,
+                pluginKey: project.smarthome_plugin_key || "",
+                controller: project,
+              });
+              project.plugin_connected = true;
+              if (res.device_token) project.device_token = res.device_token;
+              smarthomeTargets = res.targets || smarthomeTargets;
+              await saveProject(true);
+              toast("Mit SmartHome-Server synchronisiert.");
+            },
           },
-          serialState.scanning ? "Suche USB-ESP32…" : "USB-Ports scannen",
+          "Verbinden & synchronisieren",
         ),
-        fw
-          ? h(
-              "button",
-              {
-                type: "button",
-                class: "sm",
-                onclick: () => downloadText(`${c.id}.ino`, fw.sketchIno),
-              },
-              "Sketch (.ino) laden",
-            )
-          : null,
-        fw
-          ? h(
-              "button",
-              {
-                type: "button",
-                class: "sm",
-                onclick: () => downloadText("platformio.ini", fw.platformioIni),
-              },
-              "platformio.ini laden",
-            )
-          : null,
-        fw?.configLine && navigator.serial?.requestPort
-          ? h(
-              "button",
-              {
-                type: "button",
-                class: "sm",
-                onclick: () => sendConfigViaWebSerial(fw.configLine),
-              },
-              "Per WebSerial senden",
-            )
-          : null,
       ),
-      serialState.ports.length > 0
-        ? h(
-            "div",
-            { class: "grid-2" },
-            field(
-              "ESP32 USB-Port",
-              selectOpt(portOpts, serialState.selectedPort || serialState.ports[0]?.path || "", (v) => {
-                serialState.selectedPort = v;
-              }),
-            ),
-            h(
-              "div",
-              { style: "display:flex;align-items:end" },
-              h(
-                "button",
-                {
-                  type: "button",
-                  class: "primary",
-                  disabled: serialState.uploading,
-                  onclick: async () => {
-                    serialState.uploading = true;
-                    serialState.uploadError = "";
-                    serialState.uploadLog = "";
-                    renderSetupWizard();
-                    try {
-                      const res = await api(`/api/macropads/${encodeURIComponent(c.id)}/upload`, "POST", {
-                        controller: c,
-                        port: serialState.selectedPort || serialState.ports[0]?.path || "",
-                        wifi_ssid: wizardState.wifiSsid,
-                        wifi_pass: wizardState.wifiPass,
-                      });
-                      serialState.uploadLog = res.log || "Upload abgeschlossen.";
-                      toast("Auf ESP32 geladen!");
-                    } catch (err) {
-                      serialState.uploadError = err.message;
-                      toast(err.message);
-                    } finally {
-                      serialState.uploading = false;
-                      renderSetupWizard();
-                    }
-                  },
-                },
-                serialState.uploading ? "Lade auf ESP32…" : "Jetzt auf ESP32 laden",
-              ),
-            ),
-          )
-        : null,
-      serialState.uploadError ? h("div", { class: "status-banner err" }, serialState.uploadError) : null,
-      serialState.uploadLog ? h("pre", { class: "flash-log" }, serialState.uploadLog) : null,
     );
   }
 
@@ -3860,259 +1843,716 @@ function renderSetupWizard() {
     root,
     h(
       "div",
-      { class: "setup-backdrop", role: "dialog", "aria-modal": "true", "aria-label": "Macropad Setup-Assistent" },
+      { class: "setup-backdrop" },
       h(
         "div",
-        { class: "setup-dialog" },
+        { class: "setup-dialog", role: "dialog", "aria-modal": "true" },
         h(
           "div",
           { class: "setup-head" },
-          h("h2", {}, wizardState.isNew ? "Neues Macropad einrichten (Setup)" : `Setup: ${c.name}`),
-          h("button", { type: "button", class: "ghost sm", onclick: closeSetupWizard }, "× Abbrechen"),
+          h("h2", {}, "Hardware-Pins & LED-Ziele"),
+          h("button", { type: "button", class: "sm ghost", onclick: closeModal }, "Schließen"),
         ),
         h(
           "div",
           { class: "setup-steps" },
-          steps.map(([num, label]) =>
+          [
+            ["pins", "1. ESP32 & Pins"],
+            ["leds", "2. BLE-LEDs & Scan"],
+            ["smarthome", "3. SmartHome (Optional)"],
+          ].map(([id, lbl]) =>
             h(
               "button",
               {
                 type: "button",
-                class: `setup-step-pill ${wizardState.step === num ? "active" : wizardState.step > num ? "done" : ""}`,
-                onclick: async () => {
-                  if (num === 5) await wizardGenerateFirmware();
-                  wizardState.step = num;
-                  renderSetupWizard();
+                class: `setup-step-pill${hardwareTab === id ? " active" : ""}`,
+                onclick: () => {
+                  hardwareTab = id;
+                  renderModal();
                 },
               },
-              label,
+              lbl,
             ),
           ),
         ),
-        h("div", { class: "setup-body" }, bodyEl),
-        h(
-          "div",
-          { class: "setup-foot" },
-          h(
-            "button",
-            {
-              type: "button",
-              disabled: wizardState.step <= 1,
-              onclick: () => {
-                wizardState.step = Math.max(1, wizardState.step - 1);
-                renderSetupWizard();
-              },
-            },
-            "← Zurück",
-          ),
-          h(
-            "div",
-            { class: "row-inline" },
-            wizardState.step < 5
-              ? h(
-                  "button",
-                  {
-                    type: "button",
-                    id: "wizNextBtn",
-                    class: "primary",
-                    onclick: async () => {
-                      if (wizardState.step === 2) {
-                        await wizardRevalidatePins();
-                        if (wizardState.validation && !wizardState.validation.valid) {
-                          toast("Bitte zuerst alle Pins vollständig und ohne Konflikte vergeben.");
-                          return;
-                        }
-                      }
-                      const nextStep = wizardState.step + 1;
-                      wizardState.step = nextStep;
-                      if (nextStep === 5) {
-                        await wizardGenerateFirmware();
-                        void refreshSerialPorts();
-                      } else {
-                        renderSetupWizard();
-                      }
-                    },
-                  },
-                  "Weiter →",
-                )
-              : h(
-                  "button",
-                  {
-                    type: "button",
-                    id: "wizFinishBtn",
-                    class: "primary",
-                    onclick: wizardSaveAndFinish,
-                  },
-                  "Macropad als Tab speichern & fertigstellen",
-                ),
-          ),
-        ),
+        h("div", { class: "setup-body" }, tabBody),
       ),
     ),
   );
 }
 
-function renderInspector() {
-  const pane = $("#inspectorPane");
-  const p = currentProj();
-  if (!p) {
-    setChildren(pane, h("p", { class: "meta-line" }, "Kein Projekt ausgewählt."));
-    return;
+// --- Guided Setup Wizard ("Neues Macropad einrichten") ---
+function renderWizardModal(root) {
+  const w = wizardState;
+  if (!w) return;
+  const d = w.draft;
+  const b = espBoards.find((x) => x.id === d.board_id) || espBoards[0];
+  const stepNames = [
+    [1, "1. ESP32 & Größe"],
+    [2, "2. Wo ist was & Pins"],
+    [3, "3. BLE-LEDs scannen"],
+    [4, "4. 2 Profile & Drehgeber"],
+    [5, "5. Übernehmen & Flashen"],
+  ];
+
+  let bodyEl = null;
+  if (w.step === 1) {
+    bodyEl = h(
+      "div",
+      { class: "setup-body" },
+      h(
+        "div",
+        { class: "status-banner info" },
+        "Hinweis: Diese App verwaltet genau ein aktives Macropad. Beim Übernehmen wird dein bisheriges Setup durch dieses neue Macropad ersetzt.",
+      ),
+      h(
+        "div",
+        { class: "grid-2" },
+        h(
+          "label",
+          { class: "field" },
+          "Name",
+          h("input", {
+            type: "text",
+            value: d.name,
+            oninput: (e) => {
+              d.name = e.target.value;
+            },
+          }),
+        ),
+        h(
+          "label",
+          { class: "field" },
+          "ESP32-Platine",
+          h(
+            "select",
+            {
+              onchange: async (e) => {
+                d.board_id = e.target.value;
+                const nb = espBoards.find((x) => x.id === d.board_id);
+                d.variant = nb?.variants?.[0]?.id || "a";
+                await refreshWizardAutoPins();
+                renderModal();
+              },
+            },
+            espBoards.map((x) => h("option", { value: x.id, selected: x.id === d.board_id }, x.name)),
+          ),
+        ),
+      ),
+      h(
+        "div",
+        { class: "grid-2" },
+        h(
+          "label",
+          { class: "field" },
+          "Spalten",
+          h("input", {
+            type: "number",
+            min: "1",
+            max: "6",
+            value: String(d.cols),
+            onchange: async (e) => {
+              rebuildWizardGrid(Math.max(1, Math.min(6, Number(e.target.value) || 3)), d.rows);
+              await refreshWizardAutoPins();
+              renderModal();
+            },
+          }),
+        ),
+        h(
+          "label",
+          { class: "field" },
+          "Zeilen",
+          h("input", {
+            type: "number",
+            min: "1",
+            max: "5",
+            value: String(d.rows),
+            onchange: async (e) => {
+              rebuildWizardGrid(d.cols, Math.max(1, Math.min(5, Number(e.target.value) || 2)));
+              await refreshWizardAutoPins();
+              renderModal();
+            },
+          }),
+        ),
+      ),
+    );
+  } else if (w.step === 2) {
+    const pins = getPinsForBoard(d.board_id, d.variant);
+    const pinOpts = (cap, cur) => [
+      h("option", { value: "", selected: cur === null || cur === undefined }, "– Kein Pin –"),
+      ...pins
+        .filter((p) => !cap || p.capabilities?.includes(cap))
+        .map((p) => h("option", { value: String(p.gpio), selected: Number(cur) === p.gpio }, `GPIO ${p.gpio}`)),
+    ];
+
+    bodyEl = h(
+      "div",
+      { class: "setup-body" },
+      h(
+        "div",
+        { class: "row-inline", style: "justify-content:space-between;" },
+        h("div", { class: "meta-line" }, "Lege fest, wo Taster, Drehgeber oder Profil-/Modus-Taste sitzen. Alle Pins werden automatisch vergeben."),
+        h(
+          "button",
+          {
+            type: "button",
+            class: "sm primary",
+            onclick: async () => {
+              await refreshWizardAutoPins();
+              renderModal();
+            },
+          },
+          "Pins automatisch zuweisen",
+        ),
+      ),
+      h(
+        "div",
+        { class: "setup-grid", style: `grid-template-columns: repeat(${d.cols}, minmax(0, 1fr))` },
+        (d.controls || []).map((c) => {
+          const role =
+            c.kind === "encoder"
+              ? "encoder"
+              : c.bindings?.some((x) => x.action === "next_profile")
+                ? "profile"
+                : c.bindings?.some((x) => x.action === "cycle_mode")
+                  ? "mode"
+                  : "button";
+          return h(
+            "div",
+            { class: `setup-cell${role === "encoder" ? " is-encoder" : role === "profile" ? " is-profile" : ""}` },
+            h(
+              "select",
+              {
+                onchange: async (e) => {
+                  const v = e.target.value;
+                  if (v === "encoder") {
+                    c.kind = "encoder";
+                    c.label = "Drehgeber";
+                    c.pin = null;
+                    c.bindings = [];
+                  } else if (v === "profile") {
+                    c.kind = "button";
+                    c.label = "Profil 1/2";
+                    c.pin_a = null;
+                    c.pin_b = null;
+                    c.pin_sw = null;
+                    c.bindings = [{ id: `bp_${c.id}`, trigger: "click", action: "next_profile", target_kind: "profile" }];
+                  } else if (v === "mode") {
+                    c.kind = "button";
+                    c.label = "Hell ↔ Farbe";
+                    c.pin_a = null;
+                    c.pin_b = null;
+                    c.pin_sw = null;
+                    c.bindings = [{ id: `bm_${c.id}`, trigger: "click", action: "cycle_mode", modes: ["brightness", "hue"], target_kind: "direct_led" }];
+                  } else {
+                    c.kind = "button";
+                    c.pin_a = null;
+                    c.pin_b = null;
+                    c.pin_sw = null;
+                    c.bindings = [];
+                  }
+                  await refreshWizardAutoPins();
+                  renderModal();
+                },
+              },
+              [
+                ["button", "Taster"],
+                ["encoder", "Drehgeber"],
+                ["mode", "Taste: Hell ↔ Farbe"],
+                ["profile", "Taste: Profil 1/2"],
+              ].map(([v, l]) => h("option", { value: v, selected: role === v }, l)),
+            ),
+            c.kind === "encoder"
+              ? h(
+                  "div",
+                  { class: "row-inline" },
+                  h(
+                    "select",
+                    {
+                      "aria-label": "CLK",
+                      onchange: async (e) => {
+                        c.pin_a = e.target.value === "" ? null : Number(e.target.value);
+                        w.validation = await api(`/api/macropads/${d.id}/validate`, "POST", { controller: d });
+                        renderModal();
+                      },
+                    },
+                    pinOpts("digital_in", c.pin_a),
+                  ),
+                  h(
+                    "select",
+                    {
+                      "aria-label": "DT",
+                      onchange: async (e) => {
+                        c.pin_b = e.target.value === "" ? null : Number(e.target.value);
+                        w.validation = await api(`/api/macropads/${d.id}/validate`, "POST", { controller: d });
+                        renderModal();
+                      },
+                    },
+                    pinOpts("digital_in", c.pin_b),
+                  ),
+                  h(
+                    "select",
+                    {
+                      "aria-label": "SW",
+                      onchange: async (e) => {
+                        c.pin_sw = e.target.value === "" ? null : Number(e.target.value);
+                        w.validation = await api(`/api/macropads/${d.id}/validate`, "POST", { controller: d });
+                        renderModal();
+                      },
+                    },
+                    pinOpts("digital_in", c.pin_sw),
+                  ),
+                )
+              : h(
+                  "select",
+                  {
+                    onchange: async (e) => {
+                      c.pin = e.target.value === "" ? null : Number(e.target.value);
+                      w.validation = await api(`/api/macropads/${d.id}/validate`, "POST", { controller: d });
+                      renderModal();
+                    },
+                  },
+                  pinOpts("digital_in", c.pin),
+                ),
+          );
+        }),
+      ),
+      w.validation.valid
+        ? h("div", { class: "status-banner ok" }, `Alle Pins gültig & konfliktfrei (${w.validation.usedPins?.length || 0} GPIOs).`)
+        : h("div", { class: "status-banner err" }, w.validation.errors?.[0] || "Bitte offene Pins vergeben."),
+    );
+  } else if (w.step === 3) {
+    bodyEl = h(
+      "div",
+      { class: "setup-body" },
+      h(
+        "div",
+        { class: "row-inline", style: "justify-content:space-between;" },
+        h("div", { class: "meta-line" }, "Scanne deine BLE-LED-Streifen. Nur passende Treiber landen auf dem ESP32."),
+        h(
+          "div",
+          { class: "row-inline" },
+          h("button", { type: "button", class: "sm primary", disabled: bleScanLoading, onclick: runBleScan }, bleScanLoading ? "Scanne..." : "BLE-LEDs scannen"),
+          h(
+            "button",
+            {
+              type: "button",
+              class: "sm",
+              onclick: () =>
+                scanWebBluetoothDevice((dev) => {
+                  d.direct_targets.push({
+                    id: `led_${Date.now().toString(36)}`,
+                    name: dev.name,
+                    transport: "ble_gatt",
+                    ble_mac: dev.address,
+                    ble_protocol: dev.ble_protocol,
+                  });
+                  renderModal();
+                }),
+            },
+            "Browser-Bluetooth",
+          ),
+        ),
+      ),
+      bleScanError ? h("div", { class: "meta-line" }, bleScanError) : null,
+      bleScanResults.length
+        ? h(
+            "div",
+            { class: "ble-scan-list" },
+            bleScanResults.map((item) => {
+              const exists = d.direct_targets.some((t) => (t.ble_mac || "").toUpperCase() === item.address.toUpperCase());
+              return h(
+                "div",
+                { class: `ble-scan-item${exists ? " selected" : ""}` },
+                h("div", {}, h("strong", {}, item.name), h("div", { class: "meta-line mono" }, `${item.address} · ${item.plugin_label}`)),
+                h(
+                  "button",
+                  {
+                    type: "button",
+                    class: exists ? "sm" : "sm primary",
+                    onclick: () => {
+                      if (!exists) {
+                        d.direct_targets.push({
+                          id: `led_${Date.now().toString(36)}`,
+                          name: item.name,
+                          transport: "ble_gatt",
+                          ble_mac: item.address,
+                          ble_protocol: item.ble_protocol,
+                          ble_service_uuid: item.ble_service_uuid,
+                          ble_char_uuid: item.ble_char_uuid,
+                        });
+                      }
+                      renderModal();
+                    },
+                  },
+                  exists ? "✓ Ausgewählt" : "Auswählen",
+                ),
+              );
+            }),
+          )
+        : null,
+      h(
+        "div",
+        { class: "card-box" },
+        h(
+          "div",
+          { class: "row-inline", style: "justify-content:space-between;" },
+          h("strong", {}, `Ausgewählte LEDs (${d.direct_targets.length})`),
+          h(
+            "button",
+            {
+              type: "button",
+              class: "sm",
+              onclick: () => {
+                d.direct_targets.push({
+                  id: `led_${Date.now().toString(36)}`,
+                  name: "Govee H617A",
+                  transport: "ble_gatt",
+                  ble_mac: "",
+                  ble_protocol: "govee_h617a",
+                });
+                renderModal();
+              },
+            },
+            "+ Manuell hinzufügen",
+          ),
+        ),
+        d.direct_targets.map((t, idx) =>
+          h(
+            "div",
+            { class: "grid-2" },
+            h("input", {
+              type: "text",
+              value: t.name,
+              oninput: (e) => {
+                t.name = e.target.value;
+              },
+            }),
+            h(
+              "div",
+              { class: "row-inline" },
+              h(
+                "select",
+                {
+                  onchange: (e) => {
+                    t.ble_protocol = e.target.value;
+                  },
+                },
+                [
+                  ["govee_h617a", "Govee H617A / H167"],
+                  ["duoco_strip", "ELK-BLEDOM / duoCo"],
+                  ["switchbot_relay", "SwitchBot"],
+                  ["generic_gatt", "Generisch"],
+                ].map(([v, l]) => h("option", { value: v, selected: t.ble_protocol === v }, l)),
+              ),
+              h("input", {
+                type: "text",
+                class: "mono",
+                placeholder: "MAC A4:C1:38:...",
+                value: t.ble_mac || "",
+                oninput: (e) => {
+                  t.ble_mac = e.target.value;
+                },
+              }),
+              h(
+                "button",
+                {
+                  type: "button",
+                  class: "sm danger",
+                  onclick: () => {
+                    d.direct_targets.splice(idx, 1);
+                    renderModal();
+                  },
+                },
+                "×",
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  } else if (w.step === 4) {
+    bodyEl = h(
+      "div",
+      { class: "setup-body" },
+      h(
+        "div",
+        { class: "grid-2" },
+        h(
+          "div",
+          { class: "card-box" },
+          h("strong", {}, "Profil 1 · LED & Geräte"),
+          h("p", { class: "meta-line" }, "Steuert deine ausgewählten LEDs direkt über den ESP32."),
+          h(
+            "label",
+            { class: "field" },
+            "Drehgeber in Profil 1",
+            h(
+              "select",
+              {
+                onchange: (e) => {
+                  w.encoderLedPreset = e.target.value;
+                },
+              },
+              [
+                ["bright_color_toggle", "Drücken: Helligkeit ↔ Farbe wechseln · Drehen: Ändern"],
+                ["bright_toggle", "Drücken: LED An/Aus · Drehen: Helligkeit"],
+              ].map(([v, l]) => h("option", { value: v, selected: w.encoderLedPreset === v }, l)),
+            ),
+          ),
+        ),
+        h(
+          "div",
+          { class: "card-box" },
+          h("strong", {}, "Profil 2 · Normales Macropad"),
+          h("p", { class: "meta-line" }, "Sendet klassische USB-Hotkeys & Medien-Steuerung an den PC."),
+          h(
+            "label",
+            { class: "field" },
+            "Drehgeber in Profil 2",
+            h(
+              "select",
+              {
+                onchange: (e) => {
+                  w.encoderMacroPreset = e.target.value;
+                },
+              },
+              [
+                ["volume", "Lautstärke (+ / − / Stumm)"],
+                ["media", "Medien (Nächster / Zurück / Play-Pause)"],
+              ].map(([v, l]) => h("option", { value: v, selected: w.encoderMacroPreset === v }, l)),
+            ),
+          ),
+        ),
+      ),
+    );
+  } else {
+    let wizPortSel = null;
+    bodyEl = h(
+      "div",
+      { class: "setup-body" },
+      h(
+        "div",
+        { class: "status-banner ok" },
+        `Bereit! ${d.name} (${b?.name || d.board_id}) · 2 Standard-Profile · ${d.direct_targets.length} LED-Ziel(e).`,
+      ),
+      h(
+        "div",
+        { class: "card-box" },
+        h(
+          "div",
+          { class: "row-inline", style: "justify-content:space-between;" },
+          h("strong", {}, "Optional: Gleich auf den ESP32 flashen"),
+          h("button", { type: "button", class: "sm", onclick: refreshSerialPorts }, "USB-Ports suchen"),
+        ),
+        (() => {
+          wizPortSel = h(
+            "select",
+            {},
+            serialPorts.length
+              ? serialPorts.map((p) => h("option", { value: p.address }, `${p.address} – ${p.name}`))
+              : [h("option", { value: "" }, "Kein USB-Port gewählt")],
+          );
+          return wizPortSel;
+        })(),
+        h(
+          "div",
+          { class: "row-inline" },
+          h(
+            "button",
+            {
+              type: "button",
+              class: "sm primary",
+              disabled: flashRunning,
+              onclick: async () => {
+                const chosen = wizPortSel?.value || "";
+                if (!chosen) {
+                  toast("Bitte USB-Port auswählen.");
+                  return;
+                }
+                applyWizardDefaultsToDraft();
+                flashRunning = true;
+                flashErrorText = "";
+                flashLogText = "Richte ESP32-Flasher ein & übertrage Firmware...";
+                renderModal();
+                try {
+                  const res = await api(`/api/macropads/${encodeURIComponent(d.id)}/upload`, "POST", {
+                    controller: d,
+                    port: chosen,
+                    auto_install: true,
+                  });
+                  flashLogText = res.log || "ESP32 erfolgreich geflasht!";
+                  toast("ESP32 erfolgreich geflasht!");
+                } catch (err) {
+                  flashErrorText = err.message;
+                  flashLogText = err.data?.raw_log || err.message;
+                } finally {
+                  flashRunning = false;
+                  renderModal();
+                }
+              },
+            },
+            flashRunning ? "Flashe..." : "Jetzt auf ESP32 flashen",
+          ),
+        ),
+        flashErrorText ? h("div", { class: "status-banner err" }, flashErrorText) : null,
+        flashLogText ? h("pre", { class: "flash-log" }, flashLogText) : null,
+      ),
+    );
   }
-  const ctrl = (p.controls || []).find((c) => c.id === selectedControlId) || null;
-  if (activeTab === "hardware") renderInspectorHardware(pane, p, ctrl);
-  else if (activeTab === "macros") renderInspectorMacros(pane, p, ctrl);
-  else if (activeTab === "direct") renderInspectorDirectLed(pane, p, ctrl);
-  else if (activeTab === "plugin") renderInspectorPlugin(pane, p, ctrl);
-  else if (activeTab === "firmware") renderInspectorFirmware(pane, p);
+
+  const footEl = h(
+    "div",
+    { class: "setup-foot" },
+    h(
+      "button",
+      {
+        type: "button",
+        class: "sm",
+        disabled: w.step === 1,
+        onclick: () => {
+          w.step = Math.max(1, w.step - 1);
+          renderModal();
+        },
+      },
+      "Zurück",
+    ),
+    w.step < 5
+      ? h(
+          "button",
+          {
+            type: "button",
+            class: "sm primary",
+            disabled: w.step === 2 && !w.validation.valid,
+            onclick: () => {
+              if (w.step === 4) applyWizardDefaultsToDraft();
+              w.step += 1;
+              renderModal();
+            },
+          },
+          "Weiter",
+        )
+      : h(
+          "button",
+          {
+            type: "button",
+            class: "primary",
+            onclick: async () => {
+              applyWizardDefaultsToDraft();
+              const replaced = await api("/api/macropads/replace", "POST", w.draft);
+              project = replaced;
+              ensureDefaultProfiles(project);
+              selectedControlId = project.controls?.[0]?.id || null;
+              dirty = false;
+              $("#dirtyHint").hidden = true;
+              closeModal();
+              await refreshValidation();
+              renderAll();
+              toast("Neues Macropad übernommen (altes Setup ersetzt).");
+            },
+          },
+          "Fertigstellen & altes Setup ersetzen",
+        ),
+  );
+
+  setChildren(
+    root,
+    h(
+      "div",
+      { class: "setup-backdrop" },
+      h(
+        "div",
+        { class: "setup-dialog", role: "dialog", "aria-modal": "true" },
+        h(
+          "div",
+          { class: "setup-head" },
+          h("h2", {}, "Neues Macropad einrichten (ESP32)"),
+          h("button", { type: "button", class: "sm ghost", onclick: closeModal }, "Abbrechen"),
+        ),
+        h(
+          "div",
+          { class: "setup-steps" },
+          stepNames.map(([num, lbl]) =>
+            h(
+              "span",
+              { class: `setup-step-pill${w.step === num ? " active" : w.step > num ? " done" : ""}` },
+              lbl,
+            ),
+          ),
+        ),
+        bodyEl,
+        footEl,
+      ),
+    ),
+  );
 }
 
 function renderAll() {
-  renderMacropadTabs();
-  renderSidebar();
   renderTopbar();
-  renderCanvas();
+  renderStatusLedBezel();
+  renderPadGrid();
+  renderValidationStrip();
   renderInspector();
 }
 
-// Event Listeners
+// --- Static Wireups ---
 $("#projNameInput").addEventListener("input", (e) => {
-  const p = currentProj();
-  if (!p) return;
-  p.name = e.target.value;
+  if (!project) return;
+  project.name = e.target.value;
   markDirty();
-  renderMacropadTabs();
-  renderSidebar();
 });
-
-$("#boardSelect").addEventListener("change", (e) => {
-  const p = currentProj();
-  if (!p) return;
-  p.board_id = e.target.value;
-  const brd = currentBoard();
-  p.variant = brd?.variants?.[0]?.id || "a";
-  markDirty();
-  renderAll();
+$("#hardwareBtn").addEventListener("click", () => openHardwareModal("pins"));
+$("#openWizardBtn").addEventListener("click", () => openSetupWizard());
+$("#flashBtn").addEventListener("click", () => openFlashModal());
+$("#saveProjectBtn").addEventListener("click", () => saveProject(false));
+$("#themeToggleBtn").addEventListener("click", () => {
+  applyTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark");
 });
-
-$("#variantSelect").addEventListener("change", (e) => {
-  const p = currentProj();
-  if (!p) return;
-  p.variant = e.target.value;
-  markDirty();
-  renderCanvas();
-});
-
-$("#colsInput").addEventListener("change", (e) => {
-  const p = currentProj();
-  if (!p) return;
-  p.cols = Math.max(1, Math.min(8, +e.target.value || 1));
-  markDirty();
-  renderAll();
-});
-
-$("#rowsInput").addEventListener("change", (e) => {
-  const p = currentProj();
-  if (!p) return;
-  p.rows = Math.max(1, Math.min(6, +e.target.value || 1));
-  markDirty();
-  renderAll();
-});
-
-$("#wiringSelect").addEventListener("change", (e) => {
-  const p = currentProj();
-  if (!p) return;
-  p.wiring_mode = e.target.value === "matrix" ? "matrix" : "direct";
-  markDirty();
-  renderAll();
-});
-
-$("#statusLedModeSelect").addEventListener("change", (e) => {
-  const p = currentProj();
-  if (!p) return;
-  const sled = ensureStatusLeds(p);
-  sled.mode = e.target.value;
-  if (sled.mode === "triple_ws2812") p.status_led_pin = sled.ws2812_pin;
-  else if (sled.mode === "triple_gpio" || sled.mode === "single") p.status_led_pin = sled.pins[0];
-  else p.status_led_pin = null;
-  markDirty();
-  renderCanvas();
-});
-
-for (const btn of document.querySelectorAll(".mode-tabs button")) {
-  btn.addEventListener("click", () => {
-    activeTab = btn.dataset.tab;
-    renderTopbar();
-    renderInspector();
-  });
-}
-
-$("#newProjectBtn").addEventListener("click", () => {
-  void openSetupWizard();
-});
-
-$("#openWizardBtn")?.addEventListener("click", () => {
-  const p = currentProj();
-  void openSetupWizard(p);
-});
-
-$("#saveProjectBtn").addEventListener("click", async () => {
-  const p = currentProj();
-  if (!p) return;
+$("#exitAppBtn").addEventListener("click", async () => {
   try {
-    const updated = await api(`/api/macropads/${encodeURIComponent(p.id)}`, "PUT", p);
-    const idx = projects.findIndex((x) => x.id === p.id);
-    if (idx >= 0) projects[idx] = updated;
-    markDirty(false);
-    renderAll();
-    toast("Macropad gespeichert.");
-  } catch (err) {
-    toast(err.message);
+    await api("/api/app/shutdown", "POST");
+  } catch {
+    // closing
   }
-});
-
-$("#deleteProjectBtn").addEventListener("click", () => {
-  const p = currentProj();
-  if (p) void deleteProjectById(p.id);
+  setChildren(
+    document.body,
+    h(
+      "main",
+      { class: "app-closed-screen" },
+      h("div", {}, h("h2", {}, "Macropad Studio beendet"), h("p", {}, "Du kannst dieses Fenster jetzt schließen.")),
+    ),
+  );
 });
 
 async function init() {
-  syncThemeBtn();
-  const [health, loadedBoards, loadedProjects] = await Promise.all([
+  const [health, boards, list] = await Promise.all([
     api("/api/health").catch(() => ({ desktop: false })),
     api("/api/boards"),
     api("/api/macropads"),
   ]);
-  const exitBtn = $("#exitAppBtn");
-  if (exitBtn && health?.desktop) {
-    exitBtn.hidden = false;
-    exitBtn.addEventListener("click", async () => {
-      try {
-        await api("/api/app/shutdown", "POST");
-      } catch {
-        // server may close immediately
-      }
-      setChildren(
-        document.body,
-        h(
-          "div",
-          { class: "app-closed-screen" },
-          h(
-            "div",
-            {},
-            h("h2", {}, "Macropad Studio wurde beendet"),
-            h("p", {}, "Dieses Fenster kann jetzt geschlossen werden."),
-          ),
-        ),
-      );
-      window.close();
+  isDesktopMode = Boolean(health.desktop);
+  $("#exitAppBtn").hidden = !isDesktopMode;
+
+  allBoards = boards;
+  espBoards = boards.filter((b) => String(b.chip || "").toLowerCase().startsWith("esp32"));
+  if (!espBoards.length) espBoards = boards;
+
+  if (!list.length) {
+    project = await api("/api/macropads", "POST", {
+      name: "Mein ESP32 Macropad",
+      board_id: espBoards[0]?.id || "esp32-devkit-30",
+      cols: 3,
+      rows: 2,
     });
+  } else {
+    project = list[0];
   }
-  boards = loadedBoards;
-  projects = loadedProjects;
-  activeId = projects[0]?.id || null;
-  selectedControlId = projects[0]?.controls?.[0]?.id || null;
-  activeLayer = String(projects[0]?.active_profile || 0);
+  ensureDefaultProfiles(project);
+  if (!espBoards.some((b) => b.id === project.board_id)) {
+    project.board_id = espBoards[0]?.id || project.board_id;
+  }
+  selectedControlId = project.controls?.[0]?.id || null;
+  await refreshValidation();
   renderAll();
 }
 

@@ -87,10 +87,19 @@ async function probeExistingInstance(port: number): Promise<boolean> {
 async function boot() {
   const paths = resolveMacropadPaths();
   let httpServer: http.Server | null = null;
+  const writeLog = (line: string) => {
+    try {
+      fs.mkdirSync(paths.dataDir, { recursive: true });
+      fs.appendFileSync(path.join(paths.dataDir, "macropad-studio.log"), `[${new Date().toISOString()}] ${line}\n`, "utf8");
+    } catch {
+      // ignore logging error
+    }
+  };
 
   const app = createMacropadApp({
     desktop: true,
     onShutdown: () => {
+      writeLog("Macropad Studio wird beendet.");
       if (httpServer) {
         httpServer.close(() => process.exit(0));
       }
@@ -119,7 +128,7 @@ async function boot() {
       const running = await probeExistingInstance(DESIRED_PORT);
       if (running) {
         const existingUrl = `http://127.0.0.1:${DESIRED_PORT}`;
-        console.log(`Macropad Studio läuft bereits auf ${existingUrl}`);
+        writeLog(`Bestehende Instanz geöffnet: ${existingUrl}`);
         openAppWindow(existingUrl);
         setTimeout(() => process.exit(0), 300);
         return;
@@ -131,12 +140,20 @@ async function boot() {
   }
 
   const appUrl = `http://127.0.0.1:${activePort}`;
+  writeLog(`Macropad Studio gestartet: ${appUrl} (Daten: ${paths.dataDir})`);
   console.log(`Macropad Studio gestartet: ${appUrl}`);
   console.log(`Datenverzeichnis: ${paths.dataDir}`);
   openAppWindow(appUrl);
 }
 
 boot().catch((err) => {
+  try {
+    const p = resolveMacropadPaths();
+    fs.mkdirSync(p.dataDir, { recursive: true });
+    fs.appendFileSync(path.join(p.dataDir, "macropad-studio.log"), `[${new Date().toISOString()}] Startfehler: ${String(err)}\n`, "utf8");
+  } catch {
+    // ignore
+  }
   console.error("Macropad Studio Startfehler:", err);
   process.exit(1);
 });
