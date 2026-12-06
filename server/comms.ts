@@ -768,11 +768,11 @@ export class DeviceCommsManager {
   public async executeBundleCommand(params: {
     bundle: Bundle;
     value: unknown;
-    userId: number;
+    userId?: number | null;
     reqId?: string | number | null;
     idempotencyKey?: string;
   }): Promise<CommandExecutionResult> {
-    const { bundle, value, userId, reqId = null } = params;
+    const { bundle, value, userId = 0, reqId = null } = params;
     const dedupKey = params.idempotencyKey
       ? `${userId}:${bundle.id}:${params.idempotencyKey}`
       : reqId !== null && reqId !== undefined

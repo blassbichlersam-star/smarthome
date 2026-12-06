@@ -1,98 +1,47 @@
-export interface TestInstanceHealth {
-  ok: boolean;
-  mode: string;
-  port: number;
-  users: number;
-  groups: number;
-  devices: number;
-  virtualBle: number;
-  virtualMcu: number;
-}
-
 export class TestBridgeClient {
-  public targetUrl: string;
-  public apiKey: string;
-  public verified = false;
-  public lastHealth: TestInstanceHealth | null = null;
+  readonly baseUrl: string;
+  readonly apiKey: string;
+  verified = false;
 
-  constructor(targetUrl = "http://127.0.0.1:3001", apiKey = "smarthome-local-test-key") {
-    this.targetUrl = targetUrl.replace(/\/+$/, "");
+  constructor(baseUrl: string, apiKey: string) {
+    this.baseUrl = baseUrl.replace(/\/+$/, "");
     this.apiKey = apiKey;
   }
 
-  setTarget(targetUrl: string, apiKey: string) {
-    this.targetUrl = targetUrl.replace(/\/+$/, "");
-    this.apiKey = apiKey;
-    this.verified = false;
-    this.lastHealth = null;
+  wsDeviceUrl(): string {
+    return this.baseUrl.replace(/^http/i, "ws") + "/ws/device";
   }
 
-  async verifyTestTarget(): Promise<TestInstanceHealth> {
-    const parsed = new URL(this.targetUrl);
-    if (!["http:", "https:"].includes(parsed.protocol)) {
-      throw new Error("Ungültiges Protokoll. Nur http:// oder https:// ist erlaubt.");
-    }
-    const res = await fetch(`${this.targetUrl}/api/test-bridge/health`, {
-      headers: { "X-Test-Api-Key": this.apiKey },
-      signal: AbortSignal.timeout(4000),
-    });
-    if (!res.ok) {
-      let detail = `HTTP ${res.status}`;
-      try {
-        const j = await res.json();
-        detail = j?.detail || detail;
-      } catch {
-        // ignore
+  async verifyTestTarget(): Promise<{ ok: boolean; mode: string }> {
+    let data: { ok: boolean; mode: string };
+    try {
+      data = await this.request<{ ok: boolean; mode: string }>("/api/test-bridge/health");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes("404")) {
+        throw new Error("Sicherheitsblockade: Zielserver läuft im Produktivbetrieb (keine Test-Bridge aktiv).");
       }
-      if (res.status === 404) {
-        throw new Error(
-          "Sicherheitsblockade: Ziel-URL ist eine Produktiv-Instanz ohne Test-Bridge (/api/test-bridge/health -> 404). Produktivsystem darf nicht verbunden werden.",
-        );
-      }
-      throw new Error(`Test-Instanz nicht erreichbar oder Schlüssel abgelehnt: ${detail}`);
+      throw err;
     }
-    const data = (await res.json()) as TestInstanceHealth;
-    if (data.mode !== "test") {
-      throw new Error("Sicherheitsblockade: Ziel-Instanz meldet nicht mode='test'.");
+    if (!data?.ok || data.mode !== "test") {
+      throw new Error("Sicherheitsblockade: Zielserver ist keine SmartHome Test-Instanz.");
     }
     this.verified = true;
-    this.lastHealth = data;
     return data;
   }
 
-  async request<T = unknown>(path: string, init: RequestInit = {}): Promise<T> {
-    if (!this.verified) {
-      await this.verifyTestTarget();
-    }
+  async request<T = unknown>(endpoint: string, init: RequestInit = {}): Promise<T> {
+    const url = endpoint.startsWith("http") ? endpoint : `${this.baseUrl}${endpoint}`;
     const headers = new Headers(init.headers || {});
     headers.set("X-Test-Api-Key", this.apiKey);
     if (init.body && !headers.has("Content-Type")) {
       headers.set("Content-Type", "application/json");
     }
-    const res = await fetch(`${this.targetUrl}${path}`, {
-      ...init,
-      headers,
-      signal: AbortSignal.timeout(5000),
-    });
-    const text = await res.text();
-    let data: unknown = null;
-    try {
-      data = text ? JSON.parse(text) : null;
-    } catch {
-      data = text;
-    }
+    const res = await fetch(url, { ...init, headers });
+    const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      const msg = (data as { detail?: string } | null)?.detail || `HTTP ${res.status}`;
-      throw new Error(msg);
+      throw new Error(typeof data?.detail === "string" ? data.detail : `Bridge-Fehler ${res.status}`);
     }
     return data as T;
-  }
-
-  wsDeviceUrl(): string {
-    const u = new URL(this.targetUrl);
-    u.protocol = u.protocol === "https:" ? "wss:" : "ws:";
-    u.pathname = "/ws/device";
-    u.search = "";
-    return u.toString();
   }
 }

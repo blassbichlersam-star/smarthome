@@ -39,6 +39,16 @@ import {
 } from "./devices.js";
 import { bus, FIRMWARE_VARIANTS, flashJobs } from "./flasher.js";
 import {
+  MacropadBinding,
+  MacropadController,
+  MacropadEncoderMode,
+  normalizeMacropadController,
+  stepBrightness,
+  stepHueHex,
+  switchMacropadProfile,
+  validateMacropadConfig,
+} from "./macropad.js";
+import {
   Bundle,
   Device,
   getInstanceMode,
@@ -143,7 +153,8 @@ function clearSessionCookie(req: Request, res: Response) {
 app.use((req: Request, res: Response, next: NextFunction) => {
   if (req.method !== "GET" && req.method !== "HEAD" && req.method !== "OPTIONS") {
     const isTestBridgeRoute = IS_TEST_INSTANCE && req.path.startsWith("/api/test-bridge/");
-    if (!isTestBridgeRoute && !isAllowedOrigin(req)) {
+    const hasPluginKeyHeader = req.path.startsWith("/api/plugins/macropad/") && Boolean(req.headers["x-macropad-plugin-key"]);
+    if (!isTestBridgeRoute && !hasPluginKeyHeader && !isAllowedOrigin(req)) {
       res.status(403).json({ detail: "Ungültiger Ursprung." });
       return;
     }
@@ -474,6 +485,9 @@ app.get("/api/auth/config", (_req: Request, res: Response) => {
   res.json({
     setupRequired: store.users.size === 0,
     instanceMode: INSTANCE_MODE,
+    features: {
+      macropad_plugin: store.isMacropadPluginEnabled(),
+    },
   });
 });
 
@@ -542,6 +556,9 @@ app.get("/api/me", (req: Request, res: Response) => {
     role: user.role,
     groups: store.groupsForUser(user),
     instanceMode: INSTANCE_MODE,
+    features: {
+      macropad_plugin: store.isMacropadPluginEnabled(),
+    },
   });
 });
 
@@ -713,8 +730,11 @@ app.get("/api/admin/overview", (req: Request, res: Response) => {
     groups,
     devices,
     bundles,
+    macropad_app_downloads: getMacropadAppDownloads(),
     settings: {
       buffer_offline: store.settings.get("buffer_offline") === "1",
+      macropad_plugin_enabled: store.isMacropadPluginEnabled(),
+      macropad_plugin_key: store.isMacropadPluginEnabled() ? store.ensureMacropadPluginKey() : null,
       ...store.getHealthSettings(),
       ble_max_connections: store.bleConfig.max_connections,
       ble_hold_ms: store.bleConfig.hold_ms,
@@ -1136,6 +1156,8 @@ app.get("/api/admin/settings", (req: Request, res: Response) => {
   if (!requireAdmin(req, res)) return;
   res.json({
     buffer_offline: store.settings.get("buffer_offline") === "1",
+    macropad_plugin_enabled: store.isMacropadPluginEnabled(),
+    macropad_plugin_key: store.isMacropadPluginEnabled() ? store.ensureMacropadPluginKey() : null,
     ...store.getHealthSettings(),
     ble_max_connections: store.bleConfig.max_connections,
     ble_hold_ms: store.bleConfig.hold_ms,
@@ -1147,6 +1169,14 @@ app.put("/api/admin/settings", (req: Request, res: Response) => {
   if (!requireAdmin(req, res)) return;
   if (req.body?.buffer_offline !== undefined) {
     store.settings.set("buffer_offline", req.body.buffer_offline ? "1" : "0");
+  }
+  let pluginToggled = false;
+  if (req.body?.macropad_plugin_enabled !== undefined) {
+    const enabled = Boolean(req.body.macropad_plugin_enabled);
+    const prev = store.isMacropadPluginEnabled();
+    store.settings.set("macropad_plugin_enabled", enabled ? "1" : "0");
+    if (enabled) store.ensureMacropadPluginKey();
+    pluginToggled = prev !== enabled;
   }
   const numericBounds: Record<string, [number, number]> = {
     health_check_interval_ms: [1000, 300000],
@@ -1198,14 +1228,90 @@ app.put("/api/admin/settings", (req: Request, res: Response) => {
   store.save();
   if (healthChanged) comms.startHealthMonitor();
   if (blePoolChanged) comms.enforceBlePoolLimit();
+  if (pluginToggled) hub.refresh();
   res.json({
     ok: true,
     buffer_offline: store.settings.get("buffer_offline") === "1",
+    macropad_plugin_enabled: store.isMacropadPluginEnabled(),
+    macropad_plugin_key: store.isMacropadPluginEnabled() ? store.ensureMacropadPluginKey() : null,
     ...store.getHealthSettings(),
     ble_max_connections: store.bleConfig.max_connections,
     ble_hold_ms: store.bleConfig.hold_ms,
     ble_scan_duration_s: store.bleConfig.duration_s,
   });
+});
+
+function getMacropadAppDownloads() {
+  const dir = path.resolve(process.cwd(), "dist-macropad");
+  const defs = [
+    {
+      id: "win",
+      file: "Macropad-Studio-win.exe",
+      label: "Windows App (.exe)",
+      platform: "Windows 64-Bit",
+    },
+    {
+      id: "linux",
+      file: "Macropad-Studio-linux",
+      label: "Linux App (x64)",
+      platform: "Linux 64-Bit",
+    },
+  ];
+  return defs.map((item) => {
+    const fullPath = path.join(dir, item.file);
+    let available = false;
+    let sizeBytes: number | null = null;
+    try {
+      if (fs.existsSync(fullPath)) {
+        const st = fs.statSync(fullPath);
+        if (st.isFile() && st.size > 0) {
+          available = true;
+          sizeBytes = st.size;
+        }
+      }
+    } catch {
+      // ignore missing executable
+    }
+    return {
+      ...item,
+      available,
+      size_bytes: sizeBytes,
+      url: `/api/admin/macropad-app/download/${encodeURIComponent(item.file)}`,
+    };
+  });
+}
+
+app.post("/api/admin/plugins/macropad/key", (req: Request, res: Response) => {
+  if (!requireAdmin(req, res)) return;
+  if (!store.isMacropadPluginEnabled()) {
+    res.status(403).json({
+      detail: "Das Macropad-Plugin ist deaktiviert. Bitte zuerst aktivieren.",
+      code: "MACROPAD_PLUGIN_DISABLED",
+    });
+    return;
+  }
+  const key = store.rotateMacropadPluginKey();
+  res.json({ ok: true, macropad_plugin_key: key });
+});
+
+app.get("/api/admin/macropad-app/downloads", (req: Request, res: Response) => {
+  if (!requireAdmin(req, res)) return;
+  res.json({ downloads: getMacropadAppDownloads() });
+});
+
+app.get("/api/admin/macropad-app/download/:filename", (req: Request, res: Response) => {
+  if (!requireAdmin(req, res)) return;
+  const filename = String(req.params.filename || "");
+  if (filename !== "Macropad-Studio-win.exe" && filename !== "Macropad-Studio-linux") {
+    res.status(404).json({ detail: "Unbekannte Macropad-App-Datei." });
+    return;
+  }
+  const fullPath = path.resolve(process.cwd(), "dist-macropad", filename);
+  if (!fs.existsSync(fullPath)) {
+    res.status(404).json({ detail: "Ausführbare App ist noch nicht gebaut (npm run build:macropad-exe)." });
+    return;
+  }
+  res.download(fullPath, filename);
 });
 
 // --- Board-Editor & Hardware API ---
@@ -2547,6 +2653,480 @@ app.post("/api/ble/discovered/:address/ignore", (req: Request, res: Response) =>
   res.json({ ok: true });
 });
 
+// --- Optionales Macropad-Plugin (deaktiviert bis Administrator es aktiviert) ---
+interface MacropadLogEntry {
+  at: string;
+  controller_id: string;
+  control_id: string;
+  trigger: string;
+  source: "ws" | "http";
+  summary: string;
+  ok: boolean;
+}
+
+const macropadLogs: MacropadLogEntry[] = [];
+
+function addMacropadLog(entry: MacropadLogEntry) {
+  macropadLogs.unshift(entry);
+  if (macropadLogs.length > 100) macropadLogs.pop();
+}
+
+function requireMacropadPlugin(req: Request, res: Response): boolean {
+  if (!store.isMacropadPluginEnabled()) {
+    res.status(403).json({
+      detail:
+        "Das Macropad-Plugin ist auf diesem SmartHome-Server deaktiviert. Bitte aktiviere es zuerst unter Verwaltung → Einstellungen.",
+      code: "MACROPAD_PLUGIN_DISABLED",
+    });
+    return false;
+  }
+
+  const presentedKey = String(req.headers["x-macropad-plugin-key"] || "").trim();
+  const configuredKey = store.settings.get("macropad_plugin_key") || "";
+  if (presentedKey && configuredKey) {
+    const a = Buffer.from(sha256(presentedKey));
+    const b = Buffer.from(sha256(configuredKey));
+    if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
+      return true;
+    }
+  }
+
+  const user = getAuthUser(req);
+  if (user && user.role === "admin") {
+    return true;
+  }
+
+  res.status(401).json({
+    detail: "Ungültiger Macropad-Plugin-Schlüssel oder fehlende Administrator-Anmeldung.",
+    code: "MACROPAD_PLUGIN_UNAUTHORIZED",
+  });
+  return false;
+}
+
+function controllerView(ctrl: MacropadController) {
+  const dev = ctrl.smarthome_device_id ? store.devices.get(ctrl.smarthome_device_id) : undefined;
+  return {
+    ...ctrl,
+    device_token: undefined,
+    has_device_token: Boolean(dev?.token_hash && !dev.token_revoked),
+    device_online: Boolean(dev?.online),
+    device_status: dev?.status || (ctrl.smarthome_device_id ? "unknown" : "unlinked"),
+    last_seen: dev?.last_seen || null,
+  };
+}
+
+async function applyBindingAction(
+  ctrl: MacropadController,
+  binding: MacropadBinding,
+  steps: number,
+): Promise<Array<{ bundle_id: number; ok: boolean; message: string }>> {
+  const results: Array<{ bundle_id: number; ok: boolean; message: string }> = [];
+  const stepCount = Number.isFinite(steps) && steps !== 0 ? Math.trunc(steps) : 1;
+
+  const execBundle = async (bundleId: number, value: Record<string, unknown>) => {
+    const b = store.bundles.get(bundleId);
+    if (!b) {
+      results.push({ bundle_id: bundleId, ok: false, message: `Bündel #${bundleId} nicht gefunden.` });
+      return;
+    }
+    if (!CONTROL.has(b.type)) {
+      results.push({ bundle_id: bundleId, ok: false, message: `Bündel #${bundleId} (${b.type}) ist nicht steuerbar.` });
+      return;
+    }
+    const r = await comms.executeBundleCommand({
+      bundle: b,
+      value,
+      userId: 0,
+      reqId: `mp_${Date.now()}`,
+    });
+    results.push({ bundle_id: b.id, ok: r.ok, message: r.message });
+  };
+
+  let effectiveAction = binding.action;
+  if (effectiveAction === "mode_step") {
+    const mode = ctrl.active_encoder_mode || "brightness";
+    effectiveAction = mode === "hue" ? "step_hue" : mode === "white" ? "step_white" : "step_brightness";
+  }
+
+  if (effectiveAction === "next_profile" || effectiveAction === "set_profile") {
+    const nextIdx = switchMacropadProfile(
+      ctrl,
+      effectiveAction === "set_profile" ? binding.target_profile_index : undefined,
+    );
+    ctrl.updated_at = new Date().toISOString();
+    store.save();
+    const profName = ctrl.profiles?.[nextIdx]?.name || `Profil ${nextIdx + 1}`;
+    return [{ bundle_id: 0, ok: true, message: `Profil gewechselt auf „${profName}“.` }];
+  }
+
+  if (binding.target_kind === "direct_led" && !binding.bundle_id) {
+    return [{ bundle_id: 0, ok: true, message: "Direkt-LED-Befehl wird lokal vom ESP32 ausgeführt." }];
+  }
+
+  if (effectiveAction === "cycle_mode") {
+    const list: MacropadEncoderMode[] =
+      binding.modes && binding.modes.length > 0 ? binding.modes : ["brightness", "hue", "white"];
+    const curIdx = list.indexOf(ctrl.active_encoder_mode || "brightness");
+    ctrl.active_encoder_mode = list[(curIdx + 1) % list.length];
+    ctrl.updated_at = new Date().toISOString();
+    store.save();
+    return [{ bundle_id: 0, ok: true, message: `Modus gewechselt auf „${ctrl.active_encoder_mode}“.` }];
+  }
+
+  if (effectiveAction === "scene") {
+    for (const s of binding.steps || []) {
+      if (s && Number.isInteger(Number(s.bundle_id))) {
+        await execBundle(Number(s.bundle_id), s.value || {});
+      }
+    }
+    return results;
+  }
+
+  if (effectiveAction === "group_toggle" || effectiveAction === "group_brightness") {
+    const gid = Number(binding.group_id);
+    if (!Number.isInteger(gid) || !store.groups.has(gid)) {
+      return [{ bundle_id: 0, ok: false, message: "Zielgruppe nicht gefunden." }];
+    }
+    const groupBundles = store.bundlesForGroup(gid).filter((b) => CONTROL.has(b.type));
+    if (effectiveAction === "group_toggle") {
+      const anyOn = groupBundles.some((b) => Boolean(b.state.on));
+      for (const b of groupBundles) {
+        await execBundle(b.id, { on: !anyOn });
+      }
+    } else {
+      const delta = Number(binding.step ?? 10) * stepCount;
+      for (const b of groupBundles) {
+        if (b.type === "switch") continue;
+        const nextBr = stepBrightness(b.state.brightness, delta);
+        await execBundle(b.id, { on: nextBr > 0 ? true : Boolean(b.state.on), brightness: nextBr });
+      }
+    }
+    return results;
+  }
+
+  const bid = Number(binding.bundle_id);
+  const b = Number.isInteger(bid) ? store.bundles.get(bid) : undefined;
+  if (!b) {
+    return [{ bundle_id: bid || 0, ok: false, message: "Ziel-Bündel nicht gefunden oder nicht zugewiesen." }];
+  }
+
+  switch (effectiveAction) {
+    case "toggle":
+      await execBundle(b.id, { on: !Boolean(b.state.on) });
+      break;
+    case "turn_on":
+      await execBundle(b.id, { on: true });
+      break;
+    case "turn_off":
+      await execBundle(b.id, { on: false });
+      break;
+    case "step_brightness": {
+      const delta = Number(binding.step ?? 10) * stepCount;
+      const nextBr = stepBrightness(b.state.brightness, delta);
+      await execBundle(b.id, { on: nextBr > 0 ? true : false, brightness: nextBr });
+      break;
+    }
+    case "step_white": {
+      const delta = Number(binding.step ?? 10) * stepCount;
+      const nextWh = stepBrightness(b.state.white ?? 0, delta);
+      await execBundle(b.id, { on: true, white: nextWh });
+      break;
+    }
+    case "step_hue": {
+      const delta = Number(binding.step ?? 24) * stepCount;
+      const nextColor = stepHueHex(b.state.color, delta);
+      await execBundle(b.id, { on: true, color: nextColor });
+      break;
+    }
+    case "set_color":
+      await execBundle(b.id, { on: true, color: binding.color || "#ffffff" });
+      break;
+    case "set_bundle":
+      await execBundle(b.id, binding.value || { on: true });
+      break;
+    default:
+      break;
+  }
+  return results;
+}
+
+async function executeMacropadEvent(params: {
+  controllerId?: string;
+  deviceId?: number;
+  controlId: string;
+  trigger: string;
+  steps?: number;
+  profileIndex?: number;
+  source: "ws" | "http";
+}): Promise<{
+  ok: boolean;
+  message: string;
+  controller_id?: string;
+  active_profile?: number;
+  active_encoder_mode?: MacropadEncoderMode;
+  executed: Array<{ bundle_id: number; ok: boolean; message: string }>;
+}> {
+  if (!store.isMacropadPluginEnabled()) {
+    return {
+      ok: false,
+      message: "Macropad-Plugin ist auf dem SmartHome-Server deaktiviert.",
+      executed: [],
+    };
+  }
+
+  let ctrl: MacropadController | undefined;
+  if (params.controllerId && store.macropads.has(params.controllerId)) {
+    ctrl = store.macropads.get(params.controllerId);
+  } else if (params.deviceId) {
+    ctrl = Array.from(store.macropads.values()).find((m) => m.smarthome_device_id === params.deviceId);
+  }
+
+  if (!ctrl) {
+    return { ok: false, message: "Macropad-Controller nicht registriert oder nicht synchronisiert.", executed: [] };
+  }
+
+  const control = ctrl.controls.find((c) => c.id === params.controlId);
+  if (!control) {
+    return { ok: false, controller_id: ctrl.id, message: `Steuerelement '${params.controlId}' nicht gefunden.`, executed: [] };
+  }
+
+  if (params.profileIndex !== undefined && Number.isFinite(Number(params.profileIndex))) {
+    switchMacropadProfile(ctrl, Number(params.profileIndex));
+  }
+  const curProfIdx = ctrl.active_profile ?? 0;
+
+  const matching = (control.bindings || []).filter((b) => {
+    if (b.trigger !== params.trigger || b.action === "none") return false;
+    if (b.action === "next_profile" || b.action === "set_profile") return true;
+    return b.profile_index === null || b.profile_index === undefined || b.profile_index === curProfIdx;
+  });
+  if (matching.length === 0) {
+    const msg = `Keine SmartHome-Aktion für „${control.label}“ (${params.trigger}) konfiguriert.`;
+    addMacropadLog({
+      at: new Date().toISOString(),
+      controller_id: ctrl.id,
+      control_id: control.id,
+      trigger: params.trigger,
+      source: params.source,
+      summary: msg,
+      ok: true,
+    });
+    return {
+      ok: true,
+      controller_id: ctrl.id,
+      active_profile: ctrl.active_profile,
+      active_encoder_mode: ctrl.active_encoder_mode,
+      message: msg,
+      executed: [],
+    };
+  }
+
+  const allExecuted: Array<{ bundle_id: number; ok: boolean; message: string }> = [];
+  for (const b of matching) {
+    const res = await applyBindingAction(ctrl, b, params.steps ?? 1);
+    allExecuted.push(...res);
+  }
+  const allOk = allExecuted.every((e) => e.ok);
+  const summary =
+    allExecuted.map((e) => e.message).filter(Boolean).join(" | ") || `${matching.length} Aktion(en) ausgeführt.`;
+
+  addMacropadLog({
+    at: new Date().toISOString(),
+    controller_id: ctrl.id,
+    control_id: control.id,
+    trigger: params.trigger,
+    source: params.source,
+    summary,
+    ok: allOk,
+  });
+
+  return {
+    ok: allOk,
+    controller_id: ctrl.id,
+    active_profile: ctrl.active_profile,
+    active_encoder_mode: ctrl.active_encoder_mode,
+    message: summary,
+    executed: allExecuted,
+  };
+}
+
+app.get("/api/plugins/macropad/status", (req: Request, res: Response) => {
+  if (!requireMacropadPlugin(req, res)) return;
+  res.json({
+    ok: true,
+    enabled: true,
+    instanceMode: INSTANCE_MODE,
+    controllers_count: store.macropads.size,
+  });
+});
+
+app.get("/api/plugins/macropad/targets", (req: Request, res: Response) => {
+  if (!requireMacropadPlugin(req, res)) return;
+  const groups = Array.from(store.groups.values()).map((g) => ({ id: g.id, name: g.name }));
+  const bundles = Array.from(store.bundles.values())
+    .filter((b) => CONTROL.has(b.type))
+    .map((b) => {
+      const dev = store.devices.get(b.device_id);
+      const grp = store.groups.get(b.group_id);
+      const writeSvc = dev?.ble?.services?.find((s) =>
+        s.characteristics?.some((c) => c.properties?.includes("write") || c.properties?.includes("writeWithoutResponse")),
+      );
+      const writeChar = writeSvc?.characteristics?.find(
+        (c) => c.properties?.includes("write") || c.properties?.includes("writeWithoutResponse"),
+      );
+      return {
+        id: b.id,
+        name: b.name,
+        type: b.type,
+        group_id: b.group_id,
+        group_name: grp?.name || "Unzugeordnet",
+        device_id: b.device_id,
+        device_name: dev?.name || "",
+        device_kind: dev?.kind || "microcontroller",
+        device_connection_type: dev?.connection_type || null,
+        address: dev?.address || dev?.ble_address || "",
+        ble_plugin: dev?.ble?.plugin_id || dev?.ble_plugin || null,
+        ble_service_uuid: writeSvc?.uuid || null,
+        ble_char_uuid: writeChar?.uuid || null,
+        online: Boolean(dev?.online),
+        state: b.state,
+        options: b.options,
+      };
+    });
+  res.json({ groups, bundles });
+});
+
+app.get("/api/plugins/macropad/controllers", (req: Request, res: Response) => {
+  if (!requireMacropadPlugin(req, res)) return;
+  res.json({
+    controllers: Array.from(store.macropads.values()).map(controllerView),
+    logs: macropadLogs.slice(0, 40),
+  });
+});
+
+app.post("/api/plugins/macropad/controllers/sync", (req: Request, res: Response) => {
+  if (!requireMacropadPlugin(req, res)) return;
+  const rawCtrl = req.body?.controller ?? req.body;
+  const existing = rawCtrl?.id ? store.macropads.get(String(rawCtrl.id)) : undefined;
+  const normalized = normalizeMacropadController({
+    ...existing,
+    ...rawCtrl,
+    plugin_connected: true,
+    last_sync_at: new Date().toISOString(),
+  });
+
+  const board = boards[normalized.board_id] || boards["esp32-devkit-30"];
+  if (board) {
+    const val = validateMacropadConfig(board, normalized.variant, normalized);
+    if (!val.valid && req.body?.skip_pin_validation !== true) {
+      res.status(422).json({
+        detail: val.errors[0] || "Ungültige Pin-Konfiguration für Macropad.",
+        errors: val.errors,
+        warnings: val.warnings,
+      });
+      return;
+    }
+  }
+
+  let targetDev =
+    (normalized.smarthome_device_id ? store.devices.get(normalized.smarthome_device_id) : undefined) ||
+    (existing?.smarthome_device_id ? store.devices.get(existing.smarthome_device_id) : undefined);
+
+  const requestedGroupId = Number(req.body?.group_id);
+  const groupId = Number.isInteger(requestedGroupId) && store.groups.has(requestedGroupId) ? requestedGroupId : UNASSIGNED_GROUP_ID;
+
+  let issuedToken: string | undefined;
+  if (!targetDev) {
+    const macVal = normalized.smarthome_mac ? normalizeMac(normalized.smarthome_mac) || normalized.smarthome_mac : undefined;
+    const addrVal = `macropad:${normalized.id}`;
+    const dup = store.findDuplicateDevice({
+      kind: "microcontroller",
+      connection_type: "websocket",
+      address: addrVal,
+      mac: macVal,
+    });
+    if (dup) {
+      targetDev = dup;
+    } else if (board) {
+      const createdRec = createMicrocontrollerRecord({
+        name: normalized.name,
+        board_id: board.id,
+        variant: board.variants.some((v) => v.id === normalized.variant) ? normalized.variant : board.variants[0]?.id || "a",
+        group_id: groupId,
+        secondary_group_id: null,
+        connection_type: "websocket",
+        address: addrVal,
+        mac: macVal,
+        capabilities: ["macropad", "button", "encoder", "gpio"],
+        online: false,
+      });
+      targetDev = createdRec.device;
+      issuedToken = createdRec.token;
+    }
+  }
+
+  if (targetDev) {
+    targetDev.name = normalized.name;
+    if (!targetDev.capabilities.includes("macropad")) targetDev.capabilities.push("macropad");
+    normalized.smarthome_device_id = targetDev.id;
+    if (!issuedToken && (req.body?.rotate_token || !targetDev.token_hash || targetDev.token_revoked)) {
+      issuedToken = store.issueDeviceToken(targetDev.id);
+    }
+  }
+
+  store.macropads.set(normalized.id, normalized);
+  store.save();
+  hub.refresh();
+
+  res.json({
+    ok: true,
+    controller: controllerView(normalized),
+    device: targetDev ? deviceFullView(targetDev) : null,
+    device_token: issuedToken || null,
+    ws_path: "/ws/device",
+  });
+});
+
+app.delete("/api/plugins/macropad/controllers/:id", (req: Request, res: Response) => {
+  if (!requireMacropadPlugin(req, res)) return;
+  const id = String(req.params.id);
+  const existing = store.macropads.get(id);
+  if (!existing) {
+    res.status(404).json({ detail: "Macropad-Controller nicht gefunden." });
+    return;
+  }
+  store.macropads.delete(id);
+  store.save();
+  res.json({ ok: true });
+});
+
+app.post("/api/plugins/macropad/controllers/:id/trigger", async (req: Request, res: Response) => {
+  if (!requireMacropadPlugin(req, res)) return;
+  const id = String(req.params.id);
+  const controlId = String(req.body?.control_id || "").trim();
+  const trigger = String(req.body?.trigger || "click").trim();
+  const steps = req.body?.steps !== undefined ? Number(req.body.steps) : 1;
+  if (!controlId) {
+    res.status(400).json({ detail: "control_id ist erforderlich." });
+    return;
+  }
+  const profileIndex = req.body?.profile_index !== undefined ? Number(req.body.profile_index) : undefined;
+  const result = await executeMacropadEvent({
+    controllerId: id,
+    controlId,
+    trigger,
+    steps,
+    profileIndex,
+    source: "http",
+  });
+  res.status(result.ok ? 200 : 400).json(result);
+});
+
+app.get("/api/plugins/macropad/logs", (req: Request, res: Response) => {
+  if (!requireMacropadPlugin(req, res)) return;
+  res.json({ logs: macropadLogs.slice(0, 60) });
+});
+
 // --- Isolated Test-Bridge API (ONLY mounted when SMARTHOME_INSTANCE === "test") ---
 if (IS_TEST_INSTANCE) {
   const requireTestKey = (req: Request, res: Response): boolean => {
@@ -2969,6 +3549,47 @@ wssDev.on("connection", (ws: WebSocket, deviceId: number) => {
             hub.publish(b.id);
           }
         }
+      } else if (msg?.t === "macropad_event" && dev) {
+        comms.recordDeviceHeartbeat(deviceId);
+        const cmdId = msg.cmd_id ? String(msg.cmd_id) : undefined;
+        if (!store.isMacropadPluginEnabled()) {
+          ws.send(
+            JSON.stringify({
+              t: "macropad_ack",
+              cmd_id: cmdId,
+              ok: false,
+              code: "MACROPAD_PLUGIN_DISABLED",
+              message: "Macropad-Plugin ist auf dem Server deaktiviert.",
+            }),
+          );
+          return;
+        }
+        void executeMacropadEvent({
+          controllerId: msg.controller_id ? String(msg.controller_id) : undefined,
+          deviceId,
+          controlId: String(msg.control_id || ""),
+          trigger: String(msg.trigger || "click"),
+          steps: msg.steps !== undefined ? Number(msg.steps) : 1,
+          profileIndex: msg.profile_index !== undefined ? Number(msg.profile_index) : undefined,
+          source: "ws",
+        }).then((r) => {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(
+              JSON.stringify({
+                t: "macropad_ack",
+                cmd_id: cmdId,
+                ok: r.ok,
+                controller_id: r.controller_id,
+                control_id: String(msg.control_id || ""),
+                trigger: String(msg.trigger || "click"),
+                active_profile: r.active_profile,
+                active_encoder_mode: r.active_encoder_mode,
+                executed: r.executed,
+                message: r.message,
+              }),
+            );
+          }
+        });
       }
     } catch {
       // ignore invalid device packet

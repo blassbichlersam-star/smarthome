@@ -10,6 +10,8 @@
     "test": "tsx --test tests/*.test.ts",
     "start": "tsx server/index.ts",
     "start:test-instance": "SMARTHOME_INSTANCE=test PORT=3001 SMARTHOME_DATA_DIR=data/test SMARTHOME_TEST_API_KEY=smarthome-local-test-key SMARTHOME_ADMIN_PASSWORD=TestAdminPass!2026 tsx server/index.ts",
+    "macropad-app": "tsx macropad-app/main.ts",
+    "build:macropad-exe": "tsx macropad-app/build-exe.ts",
     "test-suite": "tsx test-suite/server.ts"
   },
   "dependencies": {
@@ -23,5 +25,8 @@
     "typescript": "^7.0.2",
     "ws": "^8.23.1"
   },
-  "devDependencies": {}
+  "devDependencies": {
+    "@yao-pkg/pkg": "^6.26.3",
+    "esbuild": "^0.28.2"
+  }
 }

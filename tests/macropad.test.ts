@@ -1,0 +1,627 @@
+import assert from "node:assert/strict";
+import { ChildProcess, spawn } from "node:child_process";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import WebSocket from "ws";
+import { loadBoards } from "../server/boards.js";
+import {
+  buildMacropadFirmwareFiles,
+  computeStatusLedPreview,
+  normalizeMacropadController,
+  stepBrightness,
+  stepHueHex,
+  switchMacropadProfile,
+  validateMacropadConfig,
+} from "../server/macropad.js";
+import { createMacropadApp, resolveMacropadPaths } from "../macropad-app/server.js";
+import { TestBridgeClient } from "../test-suite/bridge-client.js";
+import { BleSimulatorManager } from "../test-suite/simulators/ble-sim.js";
+
+async function startSmartHomeTestServer(envOverrides: Record<string, string> = {}) {
+  const port = 34000 + Math.floor(Math.random() * 10000);
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "sh-mp-test-"));
+  const tsxBin = path.resolve(process.cwd(), "node_modules", ".bin", "tsx");
+  const proc: ChildProcess = spawn(tsxBin, ["server/index.ts"], {
+    cwd: process.cwd(),
+    env: {
+      ...process.env,
+      PORT: String(port),
+      HOST: "127.0.0.1",
+      SMARTHOME_DATA_DIR: dataDir,
+      SMARTHOME_ADMIN_PASSWORD: "MacropadAdmin!2026",
+      ...envOverrides,
+    },
+    stdio: "ignore",
+  });
+
+  const baseUrl = `http://127.0.0.1:${port}`;
+  let ready = false;
+  for (let i = 0; i < 30; i++) {
+    await new Promise((r) => setTimeout(r, 200));
+    try {
+      const r = await fetch(`${baseUrl}/api/auth/config`);
+      if (r.ok) {
+        ready = true;
+        break;
+      }
+    } catch {
+      // retry
+    }
+  }
+  assert.equal(ready, true, `SmartHome test server failed to start on ${baseUrl}`);
+
+  return {
+    baseUrl,
+    port,
+    stop: async () => {
+      try {
+        proc.kill("SIGTERM");
+        await Promise.race([
+          new Promise<void>((resolve) => proc.once("exit", () => resolve())),
+          new Promise<void>((resolve) => setTimeout(resolve, 1000)),
+        ]);
+        if (proc.exitCode === null) proc.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    },
+  };
+}
+
+async function loginAdmin(baseUrl: string, password = "MacropadAdmin!2026") {
+  const res = await fetch(`${baseUrl}/api/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name: "admin", password }),
+  });
+  assert.equal(res.status, 200);
+  const setCookie = res.headers.get("set-cookie") || "";
+  const sidMatch = setCookie.match(/sid=([^;]+)/);
+  assert.ok(sidMatch);
+  return { Cookie: `sid=${sidMatch[1]}`, "Content-Type": "application/json" };
+}
+
+test("macropad validation, stepping math, and standalone/plugin firmware generation", () => {
+  const boards = loadBoards();
+  const esp32 = boards["esp32-devkit-30"];
+  assert.ok(esp32);
+
+  // Valid direct wiring + rotary encoder
+  const goodCtrl = normalizeMacropadController({
+    id: "mp_test_1",
+    name: "Testpad",
+    board_id: "esp32-devkit-30",
+    variant: "a",
+    cols: 2,
+    rows: 2,
+    wiring_mode: "direct",
+    status_led_pin: 2,
+    controls: [
+      { id: "k1", label: "K1", kind: "button", row: 0, col: 0, pin: 13, layers: {}, bindings: [] },
+      { id: "k2", label: "K2", kind: "button", row: 0, col: 1, pin: 14, layers: {}, bindings: [] },
+      { id: "e1", label: "E1", kind: "encoder", row: 1, col: 0, pin_a: 25, pin_b: 26, pin_sw: 27, layers: {}, bindings: [] },
+    ],
+  });
+  const okRes = validateMacropadConfig(esp32, "a", goodCtrl);
+  assert.equal(okRes.valid, true, `Unexpected validation errors: ${okRes.errors.join("; ")}`);
+
+  // Duplicate GPIO + input-only matrix row must fail
+  const badMatrix = normalizeMacropadController({
+    id: "mp_bad",
+    name: "BadMatrix",
+    board_id: "esp32-devkit-30",
+    variant: "a",
+    cols: 2,
+    rows: 1,
+    wiring_mode: "matrix",
+    matrix_row_pins: [34], // GPIO 34 is input-only -> cannot drive matrix row output
+    matrix_col_pins: [18, 18], // duplicate GPIO 18
+    controls: [
+      { id: "m1", label: "M1", kind: "button", row: 0, col: 0, matrix_row: 0, matrix_col: 0, layers: {}, bindings: [] },
+    ],
+  });
+  const badRes = validateMacropadConfig(esp32, "a", badMatrix);
+  assert.equal(badRes.valid, false);
+  assert.ok(badRes.errors.some((e) => e.includes("34")));
+  assert.ok(badRes.errors.some((e) => e.includes("18")));
+
+  // Brightness & hue math
+  assert.equal(stepBrightness(85, 30), 100);
+  assert.equal(stepBrightness(10, -25), 0);
+  const rotated = stepHueHex("#ff0000", 120);
+  assert.equal(rotated, "#00ff00");
+  const fromWhite = stepHueHex("#ffffff", 40);
+  assert.notEqual(fromWhite, "#ffffff");
+
+  // Stand-alone firmware excludes Wi-Fi / WebSocketsClient
+  const standaloneFw = buildMacropadFirmwareFiles({ ...goodCtrl, plugin_connected: false }, { board: esp32 });
+  assert.equal(standaloneFw.pluginEnabled, false);
+  assert.equal(standaloneFw.sketchIno.includes("#define SMARTHOME_PLUGIN_ENABLED 0"), true);
+  assert.equal(standaloneFw.sketchIno.includes("WebSocketsClient"), false);
+
+  // Plugin-connected firmware enables /ws/device & macropad_event
+  const pluginFw = buildMacropadFirmwareFiles(
+    { ...goodCtrl, plugin_connected: true },
+    { board: esp32, wifiSsid: "HomeNet", serverHost: "192.168.1.20", serverPort: 3000, deviceToken: "5.secret123" },
+  );
+  assert.equal(pluginFw.pluginEnabled, true);
+  assert.equal(pluginFw.sketchIno.includes("#define SMARTHOME_PLUGIN_ENABLED 1"), true);
+  assert.equal(pluginFw.sketchIno.includes("/ws/device"), true);
+  assert.equal(pluginFw.sketchIno.includes("macropad_event"), true);
+  assert.equal(pluginFw.configLine.startsWith("SMARTHOME_CFG:"), true);
+});
+
+test("profiles, 3-status LED states (incl. red error), pin conflicts, and direct ESP32 BLE LED firmware generation", () => {
+  const boards = loadBoards();
+  const esp32 = boards["esp32-devkit-30"];
+  assert.ok(esp32);
+
+  // 1) Multi-profile switching + 3 Status-LEDs
+  const mp = normalizeMacropadController({
+    id: "mp_prof_led",
+    name: "Dual-Profile BLE Pad",
+    board_id: "esp32-devkit-30",
+    variant: "a",
+    cols: 2,
+    rows: 2,
+    wiring_mode: "direct",
+    status_leds: {
+      mode: "triple_ws2812",
+      ws2812_pin: 4,
+      pins: [4, 22, 23],
+      error_behavior: "all_red",
+      error_color: "#ef4444",
+      connecting_color: "#f59e0b",
+      ok_flash_color: "#22c55e",
+    },
+    profiles: [
+      { id: "p1", index: 0, name: "LED-Steuerung", mode: "led", color: "#0284c7", led_slot: 0 },
+      { id: "p2", index: 1, name: "Makros", mode: "macro", color: "#10b981", led_slot: 1 },
+    ],
+    active_profile: 0,
+    direct_targets: [
+      {
+        id: "dt_govee",
+        name: "Govee Schreibtisch",
+        transport: "ble_gatt",
+        ble_mac: "A4:C1:38:AA:BB:CC",
+        ble_protocol: "govee_h617a",
+      },
+      {
+        id: "dt_pwm",
+        name: "Lokaler Streifen",
+        transport: "gpio_pwm",
+        gpio_r: 19,
+        gpio_g: 21,
+        gpio_b: 22,
+      },
+    ],
+    controls: [
+      {
+        id: "btn_led",
+        label: "Licht",
+        kind: "button",
+        row: 0,
+        col: 0,
+        pin: 13,
+        layers: { "0": { macro: { kind: "none" } }, "1": { macro: { kind: "hotkey", keys: ["Ctrl", "Alt", "1"] } } },
+        bindings: [
+          {
+            id: "b1",
+            trigger: "click",
+            action: "toggle",
+            target_kind: "direct_led",
+            direct_target_id: "dt_govee",
+            profile_index: 0,
+          },
+        ],
+      },
+      {
+        id: "btn_prof",
+        label: "Profil 1/2",
+        kind: "button",
+        row: 0,
+        col: 1,
+        pin: 14,
+        layers: { "0": { macro: { kind: "none" } } },
+        bindings: [{ id: "bp", trigger: "click", action: "next_profile", target_kind: "profile" }],
+      },
+    ],
+  });
+
+  const valOk = validateMacropadConfig(esp32, "a", mp);
+  assert.equal(valOk.valid, true, `Unexpected validation errors: ${valOk.errors.join("; ")}`);
+
+  // Initial LED state: LED 1 active (Profil 1), LED 2 inactive, LED 3 ready
+  const ledOk0 = computeStatusLedPreview(mp, "ok");
+  assert.equal(ledOk0.length, 3);
+  assert.equal(ledOk0[0].active, true);
+  assert.equal(ledOk0[0].color, "#0284c7");
+  assert.equal(ledOk0[1].active, false);
+
+  // Switch profile -> Profile 1 (Makros): LED 2 active in green
+  const pNext = switchMacropadProfile(mp);
+  assert.equal(pNext, 1);
+  assert.equal(mp.active_layer, 1);
+  const ledOk1 = computeStatusLedPreview(mp, "ok");
+  assert.equal(ledOk1[0].active, false);
+  assert.equal(ledOk1[1].active, true);
+  assert.equal(ledOk1[1].color, "#10b981");
+
+  // Error signaling -> all_red lights all 3 red & blinking; led3_red_blink sets LED 3 red & preserves active profile LED
+  const ledErrAll = computeStatusLedPreview(mp, "error", "BLE Timeout");
+  assert.equal(ledErrAll.every((l) => l.active && l.color === "#ef4444" && l.blink), true);
+
+  mp.status_leds.error_behavior = "led3_red_blink";
+  const ledErr3 = computeStatusLedPreview(mp, "error", "BLE Timeout");
+  assert.equal(ledErr3[1].active, true);
+  assert.equal(ledErr3[2].active, true);
+  assert.equal(ledErr3[2].color, "#ef4444");
+
+  // 2) Pin collision on 3x GPIO Status LEDs & Direct PWM GPIO must be caught
+  const clashCtrl = normalizeMacropadController({
+    ...mp,
+    status_leds: { ...mp.status_leds, mode: "triple_gpio", pins: [4, 22, 23] },
+    // Direct target dt_pwm also uses GPIO 22 -> collision!
+  });
+  const valClash = validateMacropadConfig(esp32, "a", clashCtrl);
+  assert.equal(valClash.valid, false);
+  assert.ok(valClash.errors.some((e) => e.includes("22")));
+
+  // 3) Direct BLE + WS2812 + Profile firmware code generation
+  const fw = buildMacropadFirmwareFiles({ ...mp, plugin_connected: false }, { board: esp32 });
+  assert.equal(fw.platformioIni.includes("Adafruit NeoPixel"), true);
+  assert.equal(fw.sketchIno.includes("#include <BLEDevice.h>"), true);
+  assert.equal(fw.sketchIno.includes("A4:C1:38:AA:BB:CC"), true);
+  assert.equal(fw.sketchIno.includes("Adafruit_NeoPixel"), true);
+  assert.equal(fw.sketchIno.includes("switchProfile"), true);
+  assert.equal(fw.sketchIno.includes("LED_ERROR"), true);
+  assert.equal(fw.sketchIno.includes("applyDirectTarget"), true);
+  assert.equal(fw.sketchIno.includes("0x33, 0x01"), true);
+});
+
+test("macropad plugin is disabled by default, gates endpoints, and enables end-to-end ESP32 WS + standalone app LED control", async () => {
+  const testKey = "mp-test-bridge-key";
+  const srv = await startSmartHomeTestServer({
+    SMARTHOME_INSTANCE: "test",
+    SMARTHOME_TEST_API_KEY: testKey,
+  });
+  const mpApp = createMacropadApp();
+  const mpServer = await new Promise<http.Server>((resolve) => {
+    const s = mpApp.listen(0, "127.0.0.1", () => resolve(s));
+  });
+  const mpAddr = mpServer.address() as { port: number };
+  const mpUrl = `http://127.0.0.1:${mpAddr.port}`;
+  const bleSim = new BleSimulatorManager();
+
+  try {
+    // 1) Disabled by default
+    const cfg0 = (await (await fetch(`${srv.baseUrl}/api/auth/config`)).json()) as {
+      features: { macropad_plugin: boolean };
+    };
+    assert.equal(cfg0.features.macropad_plugin, false);
+
+    const hdrs = await loginAdmin(srv.baseUrl);
+    const blockedStatus = await fetch(`${srv.baseUrl}/api/plugins/macropad/status`, { headers: hdrs });
+    assert.equal(blockedStatus.status, 403);
+
+    // Standalone app proxy cleanly reports disabled gate
+    const appBlocked = await fetch(`${mpUrl}/api/smarthome/connect`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url: srv.baseUrl, pluginKey: "" }),
+    });
+    assert.equal(appBlocked.status, 403);
+
+    // 2) Add a real simulated BLE LED strip in SmartHome test instance
+    const bridge = new TestBridgeClient(srv.baseUrl, testKey);
+    await bridge.verifyTestTarget();
+    const govee = bleSim.createFromInput({
+      template_id: "govee_h617a",
+      name: "Govee_Schreibtisch",
+      address: "A4:C1:38:44:55:66",
+    });
+    await bleSim.syncToBridge(bridge, govee.address);
+    const addLed = await fetch(`${srv.baseUrl}/api/devices/ble`, {
+      method: "POST",
+      headers: hdrs,
+      body: JSON.stringify({
+        name: "Schreibtisch-LED",
+        address: govee.address,
+        plugin_id: "govee_h617a",
+        group_id: 1,
+      }),
+    });
+    assert.equal(addLed.status, 201);
+    const ledJson = (await addLed.json()) as { bundle_id: number };
+
+    // 3) Admin enables optional Macropad-Plugin feature
+    const enableRes = await fetch(`${srv.baseUrl}/api/admin/settings`, {
+      method: "PUT",
+      headers: hdrs,
+      body: JSON.stringify({ macropad_plugin_enabled: true }),
+    });
+    assert.equal(enableRes.status, 200);
+    const enableJson = (await enableRes.json()) as {
+      macropad_plugin_enabled: boolean;
+      macropad_plugin_key: string;
+    };
+    assert.equal(enableJson.macropad_plugin_enabled, true);
+    assert.ok(enableJson.macropad_plugin_key);
+
+    // Wrong key rejected even when enabled
+    const badKeyRes = await fetch(`${srv.baseUrl}/api/plugins/macropad/targets`, {
+      headers: { "X-Macropad-Plugin-Key": "wrong-key" },
+    });
+    assert.equal(badKeyRes.status, 401);
+
+    // 4) Standalone Macropad App connects via Plugin Key and reads target LED bundle
+    const connectRes = await fetch(`${mpUrl}/api/smarthome/connect`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url: srv.baseUrl, pluginKey: enableJson.macropad_plugin_key }),
+    });
+    assert.equal(connectRes.status, 200);
+    const connectJson = (await connectRes.json()) as {
+      ok: boolean;
+      targets: {
+        bundles: Array<{
+          id: number;
+          name: string;
+          address?: string;
+          ble_plugin?: string | null;
+          ble_service_uuid?: string | null;
+          ble_char_uuid?: string | null;
+        }>;
+      };
+    };
+    assert.equal(connectJson.ok, true);
+    const importedTarget = connectJson.targets.bundles.find((b) => b.id === ledJson.bundle_id);
+    assert.ok(importedTarget);
+    assert.equal(importedTarget.address, "A4:C1:38:44:55:66");
+    assert.equal(importedTarget.ble_plugin, "govee_h617a");
+
+    // 5) Configure Macropad controller with 2 Profiles, Profile-Switch button, Button toggle (Profile 0), + Encoder
+    const controller = normalizeMacropadController({
+      id: "mp_desk_e2e",
+      name: "Studio Macropad",
+      board_id: "esp32-devkit-30",
+      variant: "a",
+      cols: 3,
+      rows: 1,
+      wiring_mode: "direct",
+      status_leds: {
+        mode: "triple_ws2812",
+        ws2812_pin: 4,
+        pins: [4, 22, 23],
+        error_behavior: "all_red",
+        error_color: "#ef4444",
+        connecting_color: "#f59e0b",
+        ok_flash_color: "#22c55e",
+      },
+      profiles: [
+        { id: "p_led", index: 0, name: "Profil 1 · LED-Steuerung", mode: "led", color: "#0284c7", led_slot: 0 },
+        { id: "p_macro", index: 1, name: "Profil 2 · Makros", mode: "macro", color: "#10b981", led_slot: 1 },
+      ],
+      active_profile: 0,
+      plugin_connected: true,
+      controls: [
+        {
+          id: "btn_led",
+          label: "LED An/Aus",
+          kind: "button",
+          row: 0,
+          col: 0,
+          pin: 13,
+          layers: { "0": { macro: { kind: "none" } } },
+          bindings: [{ id: "b1", trigger: "click", action: "toggle", bundle_id: ledJson.bundle_id, profile_index: 0 }],
+        },
+        {
+          id: "enc_led",
+          label: "Dimmer/Farbe",
+          kind: "encoder",
+          row: 0,
+          col: 1,
+          pin_a: 25,
+          pin_b: 26,
+          pin_sw: 27,
+          layers: { "0": { macro: { kind: "none" } } },
+          bindings: [
+            { id: "b2", trigger: "enc_press", action: "cycle_mode", modes: ["brightness", "hue"] },
+            { id: "b3", trigger: "cw", action: "mode_step", bundle_id: ledJson.bundle_id, step: 20 },
+          ],
+        },
+        {
+          id: "btn_prof",
+          label: "Profil 1 / 2",
+          kind: "button",
+          row: 0,
+          col: 2,
+          pin: 18,
+          layers: { "0": { macro: { kind: "none" } } },
+          bindings: [{ id: "b4", trigger: "click", action: "next_profile", target_kind: "profile" }],
+        },
+      ],
+    });
+
+    const syncRes = await fetch(`${mpUrl}/api/smarthome/sync`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        url: srv.baseUrl,
+        pluginKey: enableJson.macropad_plugin_key,
+        controller,
+      }),
+    });
+    assert.equal(syncRes.status, 200);
+    const syncJson = (await syncRes.json()) as { ok: boolean; device_token: string };
+    assert.equal(syncJson.ok, true);
+    assert.ok(syncJson.device_token);
+
+    // 6) Physical ESP32 Macropad connects over /ws/device and sends macropad_event directly!
+    const ws = new WebSocket(srv.baseUrl.replace("http://", "ws://") + "/ws/device", {
+      headers: { Authorization: `Bearer ${syncJson.device_token}` },
+    });
+    await new Promise<void>((resolve, reject) => {
+      ws.once("open", () => resolve());
+      ws.once("error", reject);
+    });
+    ws.send(JSON.stringify({ t: "hello", proto: 1, chip: "esp32", fw: "macropad-1.0.0" }));
+    await new Promise((r) => setTimeout(r, 100));
+
+    const waitAck = (cmdId: string) =>
+      new Promise<Record<string, unknown>>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("macropad_ack timeout")), 4000);
+        const handler = (raw: WebSocket.RawData) => {
+          const msg = JSON.parse(raw.toString()) as Record<string, unknown>;
+          if (msg.t === "macropad_ack" && msg.cmd_id === cmdId) {
+            clearTimeout(timer);
+            ws.off("message", handler);
+            resolve(msg);
+          }
+        };
+        ws.on("message", handler);
+      });
+
+    // Click button -> turns LED ON
+    const ack1P = waitAck("c1");
+    ws.send(JSON.stringify({ t: "macropad_event", cmd_id: "c1", control_id: "btn_led", trigger: "click" }));
+    const ack1 = await ack1P;
+    assert.equal(ack1.ok, true);
+
+    const targetsAfterClick = (await (
+      await fetch(`${srv.baseUrl}/api/plugins/macropad/targets`, { headers: hdrs })
+    ).json()) as { bundles: Array<{ id: number; state: { on: boolean; color: string } }> };
+    const ledAfterClick = targetsAfterClick.bundles.find((b) => b.id === ledJson.bundle_id);
+    assert.equal(ledAfterClick?.state.on, true);
+
+    // Switch encoder mode from brightness -> hue, then rotate CW -> updates LED color!
+    const ack2P = waitAck("c2");
+    ws.send(JSON.stringify({ t: "macropad_event", cmd_id: "c2", control_id: "enc_led", trigger: "enc_press" }));
+    const ack2 = await ack2P;
+    assert.equal(ack2.active_encoder_mode, "hue");
+
+    const colorBefore = ledAfterClick?.state.color;
+    const ack3P = waitAck("c3");
+    ws.send(JSON.stringify({ t: "macropad_event", cmd_id: "c3", control_id: "enc_led", trigger: "cw", steps: 2 }));
+    const ack3 = await ack3P;
+    assert.equal(ack3.ok, true);
+
+    const targetsAfterRotate = (await (
+      await fetch(`${srv.baseUrl}/api/plugins/macropad/targets`, { headers: hdrs })
+    ).json()) as { bundles: Array<{ id: number; state: { on: boolean; color: string } }> };
+    const colorAfter = targetsAfterRotate.bundles.find((b) => b.id === ledJson.bundle_id)?.state.color;
+    assert.notEqual(colorAfter, colorBefore);
+
+    // Trigger profile switch button -> cycles from Profile 0 (LED) to Profile 1 (Makros)
+    const ackProf1P = waitAck("c_prof1");
+    ws.send(JSON.stringify({ t: "macropad_event", cmd_id: "c_prof1", control_id: "btn_prof", trigger: "click" }));
+    const ackProf1 = await ackProf1P;
+    assert.equal(ackProf1.ok, true);
+    assert.equal(ackProf1.active_profile, 1);
+
+    // In Profile 1, Profile-0-only SmartHome LED toggle does NOT toggle LED state
+    const ackSkipP = waitAck("c_skip");
+    ws.send(JSON.stringify({ t: "macropad_event", cmd_id: "c_skip", control_id: "btn_led", trigger: "click" }));
+    const ackSkip = await ackSkipP;
+    assert.equal(ackSkip.active_profile, 1);
+    const targetsStillOn = (await (
+      await fetch(`${srv.baseUrl}/api/plugins/macropad/targets`, { headers: hdrs })
+    ).json()) as { bundles: Array<{ id: number; state: { on: boolean } }> };
+    assert.equal(targetsStillOn.bundles.find((b) => b.id === ledJson.bundle_id)?.state.on, true);
+
+    // Switch back to Profile 0 -> active_profile wraps back to 0
+    const ackProf2P = waitAck("c_prof2");
+    ws.send(JSON.stringify({ t: "macropad_event", cmd_id: "c_prof2", control_id: "btn_prof", trigger: "click" }));
+    const ackProf2 = await ackProf2P;
+    assert.equal(ackProf2.active_profile, 0);
+
+    // 7) Turning off the SmartHome feature gate immediately rejects subsequent WS & HTTP macropad events
+    await fetch(`${srv.baseUrl}/api/admin/settings`, {
+      method: "PUT",
+      headers: hdrs,
+      body: JSON.stringify({ macropad_plugin_enabled: false }),
+    });
+    const ack4P = waitAck("c4");
+    ws.send(JSON.stringify({ t: "macropad_event", cmd_id: "c4", control_id: "btn_led", trigger: "click" }));
+    const ack4 = await ack4P;
+    assert.equal(ack4.ok, false);
+    assert.equal(ack4.code, "MACROPAD_PLUGIN_DISABLED");
+
+    ws.close();
+  } finally {
+    for (const b of bleSim.list()) bleSim.stopAutoStream(b.address);
+    await new Promise<void>((resolve) => mpServer.close(() => resolve()));
+    await srv.stop();
+  }
+});
+
+test("macropad standalone desktop mode, PE binary check, and SmartHome download API", async () => {
+  const paths = resolveMacropadPaths();
+  assert.equal(paths.isPackaged, false);
+  assert.equal(fs.existsSync(paths.boardsDir), true);
+  assert.equal(fs.existsSync(paths.publicDir), true);
+
+  let shutdownCalled = false;
+  const desktopApp = createMacropadApp({
+    desktop: true,
+    onShutdown: () => {
+      shutdownCalled = true;
+    },
+  });
+  const mpServer = desktopApp.listen(0, "127.0.0.1");
+  await new Promise<void>((resolve) => mpServer.once("listening", () => resolve()));
+  const mpPort = (mpServer.address() as { port: number }).port;
+  const mpBase = `http://127.0.0.1:${mpPort}`;
+
+  const srv = await startSmartHomeTestServer();
+  try {
+    const health = (await (await fetch(`${mpBase}/api/health`)).json()) as {
+      ok: boolean;
+      desktop: boolean;
+      projects: number;
+    };
+    assert.equal(health.ok, true);
+    assert.equal(health.desktop, true);
+    assert.ok(health.projects >= 1);
+
+    const sdRes = await fetch(`${mpBase}/api/app/shutdown`, { method: "POST" });
+    assert.equal(sdRes.status, 200);
+    assert.equal(shutdownCalled, true);
+
+    // Unauthenticated download request must be rejected
+    const unauth = await fetch(`${srv.baseUrl}/api/admin/macropad-app/downloads`);
+    assert.equal(unauth.status, 401);
+
+    const hdrs = await loginAdmin(srv.baseUrl);
+    const dlListRes = await fetch(`${srv.baseUrl}/api/admin/macropad-app/downloads`, { headers: hdrs });
+    assert.equal(dlListRes.status, 200);
+    const dlList = (await dlListRes.json()) as {
+      downloads: Array<{ id: string; file: string; available: boolean; size_bytes: number | null; url: string }>;
+    };
+    const winItem = dlList.downloads.find((d) => d.id === "win");
+    const linuxItem = dlList.downloads.find((d) => d.id === "linux");
+    assert.ok(winItem?.available, "Macropad-Studio-win.exe should be built and available");
+    assert.ok(linuxItem?.available, "Macropad-Studio-linux should be built and available");
+
+    // Path traversal / unknown file must fail with 404
+    const badDl = await fetch(`${srv.baseUrl}/api/admin/macropad-app/download/package.json`, { headers: hdrs });
+    assert.equal(badDl.status, 404);
+
+    // Downloading the .exe serves a real Windows PE executable ("MZ")
+    const winRes = await fetch(`${srv.baseUrl}${winItem!.url}`, { headers: hdrs });
+    assert.equal(winRes.status, 200);
+    const winBytes = new Uint8Array(await winRes.arrayBuffer());
+    assert.equal(winBytes[0], 0x4d); // 'M'
+    assert.equal(winBytes[1], 0x5a); // 'Z'
+    assert.ok(winBytes.byteLength > 10_000_000);
+  } finally {
+    await new Promise<void>((resolve) => mpServer.close(() => resolve()));
+    await srv.stop();
+  }
+});
+

@@ -105,6 +105,19 @@
       ["path", { d: "M21 12a9 9 0 1 1-2.64-6.36" }],
       ["path", { d: "M21 3v6h-6" }],
     ],
+    keypad: [
+      ["rect", { x: 3, y: 4, width: 18, height: 16, rx: 3 }],
+      ["rect", { x: 6.5, y: 7.5, width: 3, height: 3, rx: 0.5 }],
+      ["rect", { x: 10.5, y: 7.5, width: 3, height: 3, rx: 0.5 }],
+      ["rect", { x: 14.5, y: 7.5, width: 3, height: 3, rx: 0.5 }],
+      ["rect", { x: 6.5, y: 12.5, width: 3, height: 3, rx: 0.5 }],
+      ["rect", { x: 10.5, y: 12.5, width: 3, height: 3, rx: 0.5 }],
+      ["circle", { cx: 16, cy: 14, r: 1.7 }],
+    ],
+    copy: [
+      ["rect", { x: 9, y: 9, width: 11, height: 11, rx: 2 }],
+      ["path", { d: "M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" }],
+    ],
   };
 
   function svgIcon(name, size = 18, extraClass = "") {

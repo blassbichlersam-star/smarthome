@@ -1,0 +1,1664 @@
+import { BoardDef, effectivePins, RISKY } from "./boards.js";
+
+export type MacropadWiringMode = "direct" | "matrix";
+export type MacropadControlKind = "button" | "encoder";
+export type MacropadTrigger =
+  | "click"
+  | "double_click"
+  | "long_press"
+  | "release"
+  | "cw"
+  | "ccw"
+  | "enc_press"
+  | "enc_double"
+  | "enc_long";
+
+export type MacropadEncoderMode = "brightness" | "hue" | "white";
+export type MacropadProfileMode = "led" | "macro" | "mixed";
+export type StatusLedHardwareMode = "none" | "single" | "triple_gpio" | "triple_ws2812";
+export type StatusLedErrorBehavior = "all_red" | "led3_red_blink" | "led3_steady";
+export type MacropadLedHealthState = "ok" | "connecting" | "tx" | "error";
+
+export type DirectLedTransport = "ble_gatt" | "http_json" | "gpio_pwm" | "neopixel";
+export type DirectBleLedProtocol = "govee_h617a" | "duoco_strip" | "switchbot_relay" | "generic_gatt";
+
+export interface MacropadProfile {
+  id: string;
+  index: number;
+  name: string;
+  mode: MacropadProfileMode;
+  color: string;
+  led_slot: number;
+}
+
+export interface MacropadStatusLedConfig {
+  mode: StatusLedHardwareMode;
+  ws2812_pin: number | null;
+  pins: [number | null, number | null, number | null];
+  error_behavior: StatusLedErrorBehavior;
+  error_color: string;
+  connecting_color: string;
+  ok_flash_color: string;
+}
+
+export interface MacropadDirectLedTarget {
+  id: string;
+  name: string;
+  transport: DirectLedTransport;
+  ble_mac?: string;
+  ble_protocol?: DirectBleLedProtocol;
+  ble_service_uuid?: string;
+  ble_char_uuid?: string;
+  http_url?: string;
+  gpio_r?: number | null;
+  gpio_g?: number | null;
+  gpio_b?: number | null;
+  gpio_w?: number | null;
+  neopixel_pin?: number | null;
+  neopixel_count?: number;
+  source_bundle_id?: number | null;
+}
+
+export type MacropadActionType =
+  | "none"
+  | "toggle"
+  | "turn_on"
+  | "turn_off"
+  | "step_brightness"
+  | "step_hue"
+  | "set_color"
+  | "step_white"
+  | "set_bundle"
+  | "group_toggle"
+  | "group_brightness"
+  | "cycle_mode"
+  | "mode_step"
+  | "scene"
+  | "next_profile"
+  | "set_profile";
+
+export interface MacropadSceneStep {
+  bundle_id: number;
+  value: Record<string, unknown>;
+}
+
+export interface MacropadBinding {
+  id: string;
+  trigger: MacropadTrigger;
+  action: MacropadActionType;
+  target_kind?: "smarthome" | "direct_led" | "profile";
+  profile_index?: number | null;
+  target_profile_index?: number | null;
+  direct_target_id?: string | null;
+  bundle_id?: number | null;
+  group_id?: number | null;
+  step?: number;
+  color?: string;
+  value?: Record<string, unknown>;
+  modes?: MacropadEncoderMode[];
+  steps?: MacropadSceneStep[];
+  label?: string;
+}
+
+export interface MacropadLocalMacro {
+  kind: "none" | "hotkey" | "text" | "media" | "serial_msg";
+  keys?: string[];
+  text?: string;
+  media?: "play_pause" | "next" | "prev" | "vol_up" | "vol_down" | "mute";
+  serial_msg?: string;
+}
+
+export interface MacropadControl {
+  id: string;
+  label: string;
+  kind: MacropadControlKind;
+  row: number;
+  col: number;
+  w?: number;
+  h?: number;
+  pin?: number | null;
+  matrix_row?: number | null;
+  matrix_col?: number | null;
+  pin_a?: number | null;
+  pin_b?: number | null;
+  pin_sw?: number | null;
+  active_low?: boolean;
+  debounce_ms?: number;
+  layers: Record<string, { label?: string; macro: MacropadLocalMacro }>;
+  bindings: MacropadBinding[];
+}
+
+export interface MacropadController {
+  id: string;
+  name: string;
+  board_id: string;
+  variant: string;
+  cols: number;
+  rows: number;
+  wiring_mode: MacropadWiringMode;
+  matrix_row_pins: number[];
+  matrix_col_pins: number[];
+  status_led_pin?: number | null;
+  status_leds: MacropadStatusLedConfig;
+  profiles: MacropadProfile[];
+  active_profile: number;
+  direct_targets: MacropadDirectLedTarget[];
+  plugin_connected: boolean;
+  smarthome_url?: string;
+  smarthome_device_id?: number | null;
+  smarthome_mac?: string | null;
+  device_token?: string | null;
+  active_layer: number;
+  active_encoder_mode: MacropadEncoderMode;
+  controls: MacropadControl[];
+  updated_at: string;
+  last_sync_at?: string | null;
+}
+
+export interface MacropadValidationResult {
+  valid: boolean;
+  errors: string[];
+  warnings: string[];
+  usedPins: number[];
+}
+
+export interface StatusLedPreviewItem {
+  index: number; // 0, 1, 2
+  active: boolean;
+  color: string;
+  blink: boolean;
+  roleLabel: string;
+  stateLabel: string;
+}
+
+export function defaultProfiles(): MacropadProfile[] {
+  return [
+    { id: "prof_led", index: 0, name: "Profil 1 · LED-Steuerung", mode: "led", color: "#0284c7", led_slot: 0 },
+    { id: "prof_macro", index: 1, name: "Profil 2 · Makros", mode: "macro", color: "#10b981", led_slot: 1 },
+  ];
+}
+
+export function defaultStatusLedConfig(legacySinglePin?: number | null): MacropadStatusLedConfig {
+  if (legacySinglePin !== null && legacySinglePin !== undefined && Number.isInteger(legacySinglePin)) {
+    return {
+      mode: "triple_ws2812",
+      ws2812_pin: legacySinglePin,
+      pins: [legacySinglePin, 22, 23],
+      error_behavior: "all_red",
+      error_color: "#ef4444",
+      connecting_color: "#f59e0b",
+      ok_flash_color: "#22c55e",
+    };
+  }
+  return {
+    mode: "triple_ws2812",
+    ws2812_pin: 4,
+    pins: [4, 22, 23],
+    error_behavior: "all_red",
+    error_color: "#ef4444",
+    connecting_color: "#f59e0b",
+    ok_flash_color: "#22c55e",
+  };
+}
+
+export function switchMacropadProfile(
+  ctrl: Pick<MacropadController, "profiles" | "active_profile" | "active_layer">,
+  targetIndex?: number | null,
+): number {
+  const count = Math.max(1, ctrl.profiles?.length || 1);
+  let next: number;
+  if (targetIndex !== null && targetIndex !== undefined && Number.isFinite(Number(targetIndex))) {
+    const raw = Math.trunc(Number(targetIndex));
+    next = ((raw % count) + count) % count;
+  } else {
+    next = (Math.max(0, Math.trunc(Number(ctrl.active_profile) || 0)) + 1) % count;
+  }
+  ctrl.active_profile = next;
+  ctrl.active_layer = next;
+  return next;
+}
+
+export function computeStatusLedPreview(
+  ctrl: Pick<MacropadController, "profiles" | "active_profile" | "status_leds">,
+  health: MacropadLedHealthState = "ok",
+  errorReason = "Kommunikations-/Hardwarefehler",
+): StatusLedPreviewItem[] {
+  const cfg = ctrl.status_leds || defaultStatusLedConfig();
+  const profiles = ctrl.profiles?.length ? ctrl.profiles : defaultProfiles();
+  const activeIdx = Math.max(0, Math.min(profiles.length - 1, Math.trunc(Number(ctrl.active_profile) || 0)));
+  const activeProfile = profiles[activeIdx] || profiles[0];
+  const activeSlot = Math.max(0, Math.min(2, Math.trunc(Number(activeProfile?.led_slot ?? activeIdx) || 0)));
+
+  if (health === "error") {
+    if (cfg.mode === "triple_gpio" || cfg.error_behavior === "led3_red_blink" || cfg.error_behavior === "led3_steady") {
+      return [0, 1, 2].map((i) => {
+        const isErrLed = i === 2;
+        const prof = profiles.find((p) => p.led_slot === i);
+        const isProfActive = i === activeSlot;
+        if (isErrLed) {
+          return {
+            index: i,
+            active: true,
+            color: cfg.error_color || "#ef4444",
+            blink: cfg.error_behavior !== "led3_steady",
+            roleLabel: "LED 3 · Fehler (Rot)",
+            stateLabel: errorReason,
+          };
+        }
+        return {
+          index: i,
+          active: isProfActive,
+          color: prof?.color || "#0284c7",
+          blink: false,
+          roleLabel: `LED ${i + 1} · ${prof?.name || `Profil ${i + 1}`}`,
+          stateLabel: isProfActive ? "Aktiv (Profil)" : "Aus",
+        };
+      });
+    }
+
+    return [0, 1, 2].map((i) => ({
+      index: i,
+      active: true,
+      color: cfg.error_color || "#ef4444",
+      blink: true,
+      roleLabel: `LED ${i + 1}`,
+      stateLabel: `Fehler: ${errorReason}`,
+    }));
+  }
+
+  if (health === "connecting") {
+    return [0, 1, 2].map((i) => ({
+      index: i,
+      active: i === activeSlot || i === 2,
+      color: cfg.connecting_color || "#f59e0b",
+      blink: true,
+      roleLabel: `LED ${i + 1}`,
+      stateLabel: "Verbindungsaufbau…",
+    }));
+  }
+
+  if (health === "tx") {
+    return [0, 1, 2].map((i) => {
+      const prof = profiles.find((p) => p.led_slot === i);
+      const isSlot = i === activeSlot;
+      return {
+        index: i,
+        active: isSlot || i === 2,
+        color: i === 2 ? cfg.ok_flash_color || "#22c55e" : prof?.color || "#0284c7",
+        blink: false,
+        roleLabel: i === 2 && !prof ? "LED 3 · Rückmeldung" : `LED ${i + 1} · ${prof?.name || `Profil ${i + 1}`}`,
+        stateLabel: i === 2 ? "Befehl bestätigt" : isSlot ? "Aktiv" : "Bereit",
+      };
+    });
+  }
+
+  return [0, 1, 2].map((i) => {
+    const prof = profiles.find((p) => p.led_slot === i);
+    const isSlot = i === activeSlot;
+    return {
+      index: i,
+      active: isSlot,
+      color: isSlot ? activeProfile?.color || "#0284c7" : "#475569",
+      blink: false,
+      roleLabel: prof ? `LED ${i + 1} · ${prof.name}` : `LED ${i + 1} · Fehler / Status`,
+      stateLabel: isSlot ? `Aktiv (${activeProfile?.name})` : prof ? "Inaktiv" : "Bereit (Rot bei Fehler)",
+    };
+  });
+}
+
+export function stepBrightness(current: unknown, delta: number): number {
+  const num = Number(current);
+  const base = Number.isFinite(num) ? num : 100;
+  return Math.max(0, Math.min(100, Math.round(base + delta)));
+}
+
+export function hexToHsl(hex: string): { h: number; s: number; l: number } {
+  const clean = /^#?([0-9a-f]{6})$/i.exec(String(hex || "").trim());
+  const raw = clean ? clean[1] : "ff9933";
+  const r = Number.parseInt(raw.slice(0, 2), 16) / 255;
+  const g = Number.parseInt(raw.slice(2, 4), 16) / 255;
+  const b = Number.parseInt(raw.slice(4, 6), 16) / 255;
+
+  const max = Math.max(r, g, b);
+  const min = Math.min(r, g, b);
+  const l = (max + min) / 2;
+  let h = 0;
+  let s = 0;
+  if (max !== min) {
+    const d = max - min;
+    s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+    switch (max) {
+      case r:
+        h = (g - b) / d + (g < b ? 6 : 0);
+        break;
+      case g:
+        h = (b - r) / d + 2;
+        break;
+      case b:
+        h = (r - g) / d + 4;
+        break;
+    }
+    h *= 60;
+  }
+  return {
+    h: Math.round(h) % 360,
+    s: Math.round(s * 100),
+    l: Math.round(l * 100),
+  };
+}
+
+export function hslToHex(h: number, s: number, l: number): string {
+  const hh = ((h % 360) + 360) % 360;
+  const ss = Math.max(0, Math.min(100, s)) / 100;
+  const ll = Math.max(0, Math.min(100, l)) / 100;
+
+  const c = (1 - Math.abs(2 * ll - 1)) * ss;
+  const x = c * (1 - Math.abs(((hh / 60) % 2) - 1));
+  const m = ll - c / 2;
+  let r = 0;
+  let g = 0;
+  let b = 0;
+
+  if (hh < 60) {
+    r = c;
+    g = x;
+  } else if (hh < 120) {
+    r = x;
+    g = c;
+  } else if (hh < 180) {
+    g = c;
+    b = x;
+  } else if (hh < 240) {
+    g = x;
+    b = c;
+  } else if (hh < 300) {
+    r = x;
+    b = c;
+  } else {
+    r = c;
+    b = x;
+  }
+
+  const toByte = (v: number) => Math.round((v + m) * 255).toString(16).padStart(2, "0");
+  return `#${toByte(r)}${toByte(g)}${toByte(b)}`;
+}
+
+export function stepHueHex(currentHex: string | undefined, deltaDeg: number): string {
+  const hsl = hexToHsl(currentHex || "#ff7700");
+  const sat = hsl.s < 20 ? 90 : hsl.s;
+  const light = hsl.l < 15 || hsl.l > 85 ? 50 : hsl.l;
+  return hslToHex(hsl.h + deltaDeg, sat, light);
+}
+
+export function validateMacropadConfig(
+  board: BoardDef,
+  variant: string,
+  cfg: Pick<
+    MacropadController,
+    | "cols"
+    | "rows"
+    | "wiring_mode"
+    | "matrix_row_pins"
+    | "matrix_col_pins"
+    | "status_led_pin"
+    | "status_leds"
+    | "direct_targets"
+    | "controls"
+  >,
+): MacropadValidationResult {
+  const errors: string[] = [];
+  const warnings: string[] = [];
+  if (!board.variants.some((v) => v.id === variant)) {
+    return {
+      valid: false,
+      errors: [`Variante '${variant}' existiert auf ${board.name} nicht.`],
+      warnings: [],
+      usedPins: [],
+    };
+  }
+
+  const cols = Math.max(1, Math.min(8, Math.round(cfg.cols || 1)));
+  const rows = Math.max(1, Math.min(6, Math.round(cfg.rows || 1)));
+  const pinsMap = effectivePins(board, variant);
+  const usedPins = new Map<number, string>();
+
+  const claimPin = (gpio: number | null | undefined, owner: string, needCap: "digital_in" | "digital_out" | "pwm") => {
+    if (gpio === null || gpio === undefined || !Number.isInteger(gpio)) {
+      errors.push(`${owner}: Kein gültiger GPIO-Pin zugewiesen.`);
+      return;
+    }
+    const def = pinsMap[gpio];
+    if (!def) {
+      errors.push(`${owner}: GPIO ${gpio} ist auf ${board.name} (Variante ${variant}) nicht verfügbar.`);
+      return;
+    }
+    if (usedPins.has(gpio)) {
+      errors.push(`GPIO ${gpio} ist doppelt belegt (${usedPins.get(gpio)} und ${owner}).`);
+      return;
+    }
+    usedPins.set(gpio, owner);
+
+    if (!def.capabilities.includes(needCap)) {
+      const reason = def.flags.includes("input_only")
+        ? "ist ein reiner Eingang (Input-Only)"
+        : `unterstützt '${needCap}' nicht`;
+      errors.push(`${owner}: GPIO ${gpio} ${reason}.`);
+    }
+    const risky = RISKY.filter((f) => def.flags.includes(f));
+    if (risky.length > 0) {
+      warnings.push(`${owner}: GPIO ${gpio} hat Hardware-Hinweis (${risky.join(", ")}).`);
+    }
+  };
+
+  const sled = cfg.status_leds;
+  if (sled && sled.mode !== "none") {
+    if (sled.mode === "triple_ws2812") {
+      claimPin(sled.ws2812_pin, "3× RGB Status-LEDs (WS2812 Data)", "digital_out");
+    } else if (sled.mode === "triple_gpio") {
+      const labels = ["Status-LED 1 (Profil 1)", "Status-LED 2 (Profil 2)", "Status-LED 3 (Fehler Rot / Profil 3)"];
+      (sled.pins || []).forEach((pin, idx) => {
+        claimPin(pin, labels[idx] || `Status-LED ${idx + 1}`, "digital_out");
+      });
+    } else if (sled.mode === "single") {
+      const singlePin = sled.pins?.[0] ?? cfg.status_led_pin;
+      if (singlePin !== null && singlePin !== undefined) {
+        claimPin(singlePin, "Status-LED", "digital_out");
+      }
+    }
+  } else if (!sled && cfg.status_led_pin !== null && cfg.status_led_pin !== undefined) {
+    claimPin(cfg.status_led_pin, "Status-LED", "digital_out");
+  }
+
+  for (const target of cfg.direct_targets || []) {
+    const tLabel = `Direkt-LED „${target.name || target.id}“`;
+    if (target.transport === "gpio_pwm") {
+      if (target.gpio_r != null) claimPin(target.gpio_r, `${tLabel} (Rot PWM)`, "pwm");
+      if (target.gpio_g != null) claimPin(target.gpio_g, `${tLabel} (Grün PWM)`, "pwm");
+      if (target.gpio_b != null) claimPin(target.gpio_b, `${tLabel} (Blau PWM)`, "pwm");
+      if (target.gpio_w != null) claimPin(target.gpio_w, `${tLabel} (Weiß PWM)`, "pwm");
+      if (target.gpio_r == null && target.gpio_g == null && target.gpio_b == null && target.gpio_w == null) {
+        errors.push(`${tLabel}: Mindestens ein PWM-GPIO-Pin erforderlich.`);
+      }
+    } else if (target.transport === "neopixel") {
+      claimPin(target.neopixel_pin, `${tLabel} (NeoPixel Data)`, "digital_out");
+    }
+  }
+
+  if (cfg.wiring_mode === "matrix") {
+    const rPins = Array.isArray(cfg.matrix_row_pins) ? cfg.matrix_row_pins : [];
+    const cPins = Array.isArray(cfg.matrix_col_pins) ? cfg.matrix_col_pins : [];
+    if (rPins.length === 0) errors.push("Matrix-Modus benötigt mindestens einen Zeilen-Pin (Row).");
+    if (cPins.length === 0) errors.push("Matrix-Modus benötigt mindestens einen Spalten-Pin (Column).");
+    rPins.forEach((p, idx) => claimPin(p, `Matrix-Zeile R${idx}`, "digital_out"));
+    cPins.forEach((p, idx) => claimPin(p, `Matrix-Spalte C${idx}`, "digital_in"));
+  }
+
+  const seenCell = new Set<string>();
+  const seenMatrixPos = new Set<string>();
+
+  for (const ctrl of cfg.controls || []) {
+    const label = ctrl.label || ctrl.id;
+    const w = Math.max(1, ctrl.w || 1);
+    const h = Math.max(1, ctrl.h || 1);
+    if (ctrl.col < 0 || ctrl.row < 0 || ctrl.col + w > cols || ctrl.row + h > rows) {
+      errors.push(`${label}: Position (${ctrl.col + 1}/${ctrl.row + 1}) liegt außerhalb des ${cols}×${rows}-Rasters.`);
+    }
+    for (let r = ctrl.row; r < ctrl.row + h; r++) {
+      for (let c = ctrl.col; c < ctrl.col + w; c++) {
+        const key = `${r}:${c}`;
+        if (seenCell.has(key)) {
+          errors.push(`${label}: Überlappung auf Rasterfeld Spalte ${c + 1}, Zeile ${r + 1}.`);
+        } else {
+          seenCell.add(key);
+        }
+      }
+    }
+
+    if (ctrl.kind === "button") {
+      if (cfg.wiring_mode === "matrix") {
+        const mr = ctrl.matrix_row;
+        const mc = ctrl.matrix_col;
+        if (mr === null || mr === undefined || mc === null || mc === undefined || !Number.isInteger(mr) || !Number.isInteger(mc)) {
+          errors.push(`${label}: Im Matrix-Modus fehlen Matrix-Zeile/Spalte.`);
+        } else {
+          if (mr < 0 || mr >= (cfg.matrix_row_pins?.length || 0)) {
+            errors.push(`${label}: Matrix-Zeile R${mr} ist nicht definiert.`);
+          }
+          if (mc < 0 || mc >= (cfg.matrix_col_pins?.length || 0)) {
+            errors.push(`${label}: Matrix-Spalte C${mc} ist nicht definiert.`);
+          }
+          const mKey = `${mr}:${mc}`;
+          if (seenMatrixPos.has(mKey)) {
+            errors.push(`${label}: Matrix-Position R${mr}/C${mc} ist doppelt vergeben.`);
+          } else {
+            seenMatrixPos.add(mKey);
+          }
+        }
+      } else {
+        claimPin(ctrl.pin, `Taster „${label}“`, "digital_in");
+      }
+    } else if (ctrl.kind === "encoder") {
+      claimPin(ctrl.pin_a, `Drehgeber „${label}“ (CLK / A)`, "digital_in");
+      claimPin(ctrl.pin_b, `Drehgeber „${label}“ (DT / B)`, "digital_in");
+      if (ctrl.pin_sw !== null && ctrl.pin_sw !== undefined) {
+        claimPin(ctrl.pin_sw, `Drehgeber „${label}“ (Taster SW)`, "digital_in");
+      }
+    }
+  }
+
+  return {
+    valid: errors.length === 0,
+    errors,
+    warnings,
+    usedPins: Array.from(usedPins.keys()).sort((a, b) => a - b),
+  };
+}
+
+function normalizeStatusLeds(input: Partial<MacropadController>): MacropadStatusLedConfig {
+  const base = defaultStatusLedConfig(
+    input.status_led_pin !== null && input.status_led_pin !== undefined && Number.isFinite(Number(input.status_led_pin))
+      ? Number(input.status_led_pin)
+      : undefined,
+  );
+  const s = input.status_leds;
+  if (!s || typeof s !== "object") return base;
+  const mode: StatusLedHardwareMode =
+    s.mode === "none" || s.mode === "single" || s.mode === "triple_gpio" || s.mode === "triple_ws2812"
+      ? s.mode
+      : base.mode;
+  const rawPins = Array.isArray(s.pins) ? s.pins : base.pins;
+  const pinAt = (i: number, fb: number | null) =>
+    rawPins[i] !== null && rawPins[i] !== undefined && Number.isFinite(Number(rawPins[i])) ? Number(rawPins[i]) : fb;
+  const errorBehavior: StatusLedErrorBehavior =
+    s.error_behavior === "led3_red_blink" || s.error_behavior === "led3_steady" ? s.error_behavior : "all_red";
+  return {
+    mode,
+    ws2812_pin:
+      s.ws2812_pin !== null && s.ws2812_pin !== undefined && Number.isFinite(Number(s.ws2812_pin))
+        ? Number(s.ws2812_pin)
+        : base.ws2812_pin,
+    pins: [pinAt(0, base.pins[0]), pinAt(1, base.pins[1]), pinAt(2, base.pins[2])],
+    error_behavior: errorBehavior,
+    error_color: s.error_color ? String(s.error_color) : "#ef4444",
+    connecting_color: s.connecting_color ? String(s.connecting_color) : "#f59e0b",
+    ok_flash_color: s.ok_flash_color ? String(s.ok_flash_color) : "#22c55e",
+  };
+}
+
+export function normalizeMacropadController(input: Partial<MacropadController>, fallbackId?: string): MacropadController {
+  const cols = Math.max(1, Math.min(8, Math.round(Number(input.cols) || 3)));
+  const rows = Math.max(1, Math.min(6, Math.round(Number(input.rows) || 2)));
+  const now = new Date().toISOString();
+
+  const profiles: MacropadProfile[] =
+    Array.isArray(input.profiles) && input.profiles.length > 0
+      ? input.profiles.slice(0, 4).map((p, idx) => ({
+          id: String(p.id || `prof_${idx + 1}`),
+          index: idx,
+          name: String(p.name || `Profil ${idx + 1}`).trim().slice(0, 48) || `Profil ${idx + 1}`,
+          mode: p.mode === "macro" || p.mode === "mixed" ? p.mode : "led",
+          color: String(p.color || (idx === 0 ? "#0284c7" : idx === 1 ? "#10b981" : "#7c3aed")),
+          led_slot: Math.max(0, Math.min(2, Math.trunc(Number(p.led_slot ?? idx) || 0))),
+        }))
+      : defaultProfiles();
+
+  const status_leds = normalizeStatusLeds(input);
+
+  const direct_targets: MacropadDirectLedTarget[] = Array.isArray(input.direct_targets)
+    ? input.direct_targets.map((t, idx) => ({
+        id: String(t.id || `d_led_${idx + 1}`),
+        name: String(t.name || `Direkt-LED ${idx + 1}`).trim().slice(0, 48),
+        transport:
+          t.transport === "http_json" || t.transport === "gpio_pwm" || t.transport === "neopixel"
+            ? t.transport
+            : "ble_gatt",
+        ble_mac: t.ble_mac ? String(t.ble_mac).trim().toUpperCase() : undefined,
+        ble_protocol:
+          t.ble_protocol === "duoco_strip" || t.ble_protocol === "switchbot_relay" || t.ble_protocol === "generic_gatt"
+            ? t.ble_protocol
+            : "govee_h617a",
+        ble_service_uuid: t.ble_service_uuid ? String(t.ble_service_uuid).trim() : undefined,
+        ble_char_uuid: t.ble_char_uuid ? String(t.ble_char_uuid).trim() : undefined,
+        http_url: t.http_url ? String(t.http_url).trim() : undefined,
+        gpio_r: t.gpio_r !== null && t.gpio_r !== undefined && Number.isFinite(Number(t.gpio_r)) ? Number(t.gpio_r) : null,
+        gpio_g: t.gpio_g !== null && t.gpio_g !== undefined && Number.isFinite(Number(t.gpio_g)) ? Number(t.gpio_g) : null,
+        gpio_b: t.gpio_b !== null && t.gpio_b !== undefined && Number.isFinite(Number(t.gpio_b)) ? Number(t.gpio_b) : null,
+        gpio_w: t.gpio_w !== null && t.gpio_w !== undefined && Number.isFinite(Number(t.gpio_w)) ? Number(t.gpio_w) : null,
+        neopixel_pin:
+          t.neopixel_pin !== null && t.neopixel_pin !== undefined && Number.isFinite(Number(t.neopixel_pin))
+            ? Number(t.neopixel_pin)
+            : null,
+        neopixel_count:
+          t.neopixel_count !== null && t.neopixel_count !== undefined && Number.isFinite(Number(t.neopixel_count))
+            ? Math.max(1, Math.min(300, Math.round(Number(t.neopixel_count))))
+            : 12,
+        source_bundle_id:
+          t.source_bundle_id !== null && t.source_bundle_id !== undefined && Number.isFinite(Number(t.source_bundle_id))
+            ? Number(t.source_bundle_id)
+            : null,
+      }))
+    : [];
+
+  const controls: MacropadControl[] = Array.isArray(input.controls)
+    ? input.controls.map((c, idx) => ({
+        id: String(c.id || `ctrl_${idx + 1}`),
+        label: String(c.label || `Taste ${idx + 1}`).slice(0, 48),
+        kind: c.kind === "encoder" ? "encoder" : "button",
+        row: Math.max(0, Math.round(Number(c.row) || 0)),
+        col: Math.max(0, Math.round(Number(c.col) || 0)),
+        w: Math.max(1, Math.round(Number(c.w) || 1)),
+        h: Math.max(1, Math.round(Number(c.h) || 1)),
+        pin: c.pin !== null && c.pin !== undefined && Number.isFinite(Number(c.pin)) ? Number(c.pin) : null,
+        matrix_row:
+          c.matrix_row !== null && c.matrix_row !== undefined && Number.isFinite(Number(c.matrix_row))
+            ? Number(c.matrix_row)
+            : null,
+        matrix_col:
+          c.matrix_col !== null && c.matrix_col !== undefined && Number.isFinite(Number(c.matrix_col))
+            ? Number(c.matrix_col)
+            : null,
+        pin_a: c.pin_a !== null && c.pin_a !== undefined && Number.isFinite(Number(c.pin_a)) ? Number(c.pin_a) : null,
+        pin_b: c.pin_b !== null && c.pin_b !== undefined && Number.isFinite(Number(c.pin_b)) ? Number(c.pin_b) : null,
+        pin_sw:
+          c.pin_sw !== null && c.pin_sw !== undefined && Number.isFinite(Number(c.pin_sw)) ? Number(c.pin_sw) : null,
+        active_low: c.active_low !== false,
+        debounce_ms: Math.max(5, Math.min(200, Math.round(Number(c.debounce_ms) || 25))),
+        layers: c.layers && typeof c.layers === "object" ? c.layers : { "0": { macro: { kind: "none" } } },
+        bindings: Array.isArray(c.bindings)
+          ? c.bindings.map((b, bIdx) => ({
+              id: String(b.id || `bind_${idx}_${bIdx}`),
+              trigger: b.trigger,
+              action: b.action,
+              target_kind:
+                b.target_kind === "direct_led" || b.target_kind === "profile"
+                  ? b.target_kind
+                  : b.action === "next_profile" || b.action === "set_profile"
+                    ? "profile"
+                    : "smarthome",
+              profile_index:
+                b.profile_index !== null && b.profile_index !== undefined && Number.isFinite(Number(b.profile_index))
+                  ? Math.max(0, Math.trunc(Number(b.profile_index)))
+                  : null,
+              target_profile_index:
+                b.target_profile_index !== null &&
+                b.target_profile_index !== undefined &&
+                Number.isFinite(Number(b.target_profile_index))
+                  ? Math.max(0, Math.trunc(Number(b.target_profile_index)))
+                  : null,
+              direct_target_id: b.direct_target_id ? String(b.direct_target_id) : null,
+              bundle_id: b.bundle_id !== null && b.bundle_id !== undefined ? Number(b.bundle_id) : null,
+              group_id: b.group_id !== null && b.group_id !== undefined ? Number(b.group_id) : null,
+              step: b.step !== undefined ? Number(b.step) : undefined,
+              color: b.color ? String(b.color) : undefined,
+              value: b.value && typeof b.value === "object" ? b.value : undefined,
+              modes: Array.isArray(b.modes) ? b.modes : undefined,
+              steps: Array.isArray(b.steps) ? b.steps : undefined,
+              label: b.label ? String(b.label) : undefined,
+            }))
+          : [],
+      }))
+    : [];
+
+  const activeProfile = Math.max(0, Math.min(profiles.length - 1, Math.round(Number(input.active_profile ?? input.active_layer) || 0)));
+
+  return {
+    id: String(input.id || fallbackId || `mp_${Date.now()}`),
+    name: String(input.name || "Mein Macropad").trim().slice(0, 60) || "Mein Macropad",
+    board_id: String(input.board_id || "esp32-devkit-30"),
+    variant: String(input.variant || "a"),
+    cols,
+    rows,
+    wiring_mode: input.wiring_mode === "matrix" ? "matrix" : "direct",
+    matrix_row_pins: Array.isArray(input.matrix_row_pins)
+      ? input.matrix_row_pins.map((n) => Number(n)).filter(Number.isInteger)
+      : [],
+    matrix_col_pins: Array.isArray(input.matrix_col_pins)
+      ? input.matrix_col_pins.map((n) => Number(n)).filter(Number.isInteger)
+      : [],
+    status_led_pin:
+      status_leds.mode === "triple_ws2812"
+        ? status_leds.ws2812_pin
+        : status_leds.mode === "triple_gpio" || status_leds.mode === "single"
+          ? status_leds.pins[0]
+          : null,
+    status_leds,
+    profiles,
+    active_profile: activeProfile,
+    direct_targets,
+    plugin_connected: Boolean(input.plugin_connected),
+    smarthome_url: input.smarthome_url ? String(input.smarthome_url).trim() : "",
+    smarthome_device_id:
+      input.smarthome_device_id !== null && input.smarthome_device_id !== undefined
+        ? Number(input.smarthome_device_id)
+        : null,
+    smarthome_mac: input.smarthome_mac ? String(input.smarthome_mac).trim() : null,
+    device_token: input.device_token ? String(input.device_token).trim() : null,
+    active_layer: activeProfile,
+    active_encoder_mode:
+      input.active_encoder_mode === "hue" || input.active_encoder_mode === "white"
+        ? input.active_encoder_mode
+        : "brightness",
+    controls,
+    updated_at: input.updated_at || now,
+    last_sync_at: input.last_sync_at || null,
+  };
+}
+
+function cEscape(val: string): string {
+  return String(val || "")
+    .replace(/\\/g, "\\\\")
+    .replace(/"/g, '\\"')
+    .replace(/\r/g, "")
+    .replace(/\n/g, "\\n");
+}
+
+function hexToRgbTuple(hex: string): [number, number, number] {
+  const clean = /^#?([0-9a-f]{6})$/i.exec(String(hex || "").trim());
+  const raw = clean ? clean[1] : "0284c7";
+  return [
+    Number.parseInt(raw.slice(0, 2), 16),
+    Number.parseInt(raw.slice(2, 4), 16),
+    Number.parseInt(raw.slice(4, 6), 16),
+  ];
+}
+
+function resolveBleTargetDefaults(t: MacropadDirectLedTarget): {
+  svc: string;
+  chr: string;
+  protoCode: number;
+} {
+  if (t.ble_protocol === "duoco_strip") {
+    return {
+      svc: t.ble_service_uuid || "0000fff0-0000-1000-8000-00805f9b34fb",
+      chr: t.ble_char_uuid || "0000fff3-0000-1000-8000-00805f9b34fb",
+      protoCode: 2,
+    };
+  }
+  if (t.ble_protocol === "switchbot_relay") {
+    return {
+      svc: t.ble_service_uuid || "00001815-0000-1000-8000-00805f9b34fb",
+      chr: t.ble_char_uuid || "00002a56-0000-1000-8000-00805f9b34fb",
+      protoCode: 3,
+    };
+  }
+  if (t.ble_protocol === "generic_gatt") {
+    return {
+      svc: t.ble_service_uuid || "0000ffe0-0000-1000-8000-00805f9b34fb",
+      chr: t.ble_char_uuid || "0000ffe1-0000-1000-8000-00805f9b34fb",
+      protoCode: 4,
+    };
+  }
+  return {
+    svc: t.ble_service_uuid || "00010203-0405-0607-0809-0a0b0c0d1910",
+    chr: t.ble_char_uuid || "00010203-0405-0607-0809-0a0b0c0d2b11",
+    protoCode: 1,
+  };
+}
+
+export function buildMacropadFirmwareFiles(
+  controller: MacropadController,
+  opts: {
+    board?: BoardDef;
+    wifiSsid?: string;
+    wifiPass?: string;
+    serverHost?: string;
+    serverPort?: number;
+    useTls?: boolean;
+    deviceToken?: string;
+  } = {},
+) {
+  const chip = String(opts.board?.chip || "esp32").toLowerCase();
+  const supportsUsbHid = chip === "esp32s2" || chip === "esp32s3";
+  const isNetworked = chip.startsWith("esp") || chip === "rp2040w";
+  const supportsBle = chip.startsWith("esp32");
+
+  const buttons = controller.controls.filter((c) => c.kind === "button");
+  const encoders = controller.controls.filter((c) => c.kind === "encoder");
+
+  const directBtnDefs =
+    controller.wiring_mode === "direct"
+      ? buttons.map((b) => `{ "${cEscape(b.id)}", "${cEscape(b.label)}", ${b.pin ?? -1}, ${b.debounce_ms ?? 25} }`)
+      : [];
+
+  const matrixBtnDefs =
+    controller.wiring_mode === "matrix"
+      ? buttons.map(
+          (b) =>
+            `{ "${cEscape(b.id)}", "${cEscape(b.label)}", ${b.matrix_row ?? 0}, ${b.matrix_col ?? 0}, ${b.debounce_ms ?? 25} }`,
+        )
+      : [];
+
+  const encoderDefs = encoders.map(
+    (e) => `{ "${cEscape(e.id)}", "${cEscape(e.label)}", ${e.pin_a ?? -1}, ${e.pin_b ?? -1}, ${e.pin_sw ?? -1} }`,
+  );
+
+  const serverHost = opts.serverHost || "192.168.178.10";
+  const serverPort = opts.serverPort || 3000;
+  const deviceToken = opts.deviceToken || controller.device_token || "DEVICE_ID.SECRET_HIER_EINSETZEN";
+  const pluginEnabled = Boolean(controller.plugin_connected && isNetworked);
+
+  const directTargets = controller.direct_targets || [];
+  const bleTargets = directTargets.filter((t) => t.transport === "ble_gatt");
+  const httpTargets = directTargets.filter((t) => t.transport === "http_json");
+  const pwmTargets = directTargets.filter((t) => t.transport === "gpio_pwm");
+  const neoTargets = directTargets.filter((t) => t.transport === "neopixel");
+
+  const useDirectBle = Boolean(bleTargets.length > 0 && supportsBle);
+  const useDirectHttp = Boolean(httpTargets.length > 0 && isNetworked);
+  const useWifi = pluginEnabled || useDirectHttp;
+
+  const sled = controller.status_leds || defaultStatusLedConfig(controller.status_led_pin);
+  const useWs2812Status = sled.mode === "triple_ws2812";
+  const useNeoPixel = useWs2812Status || neoTargets.length > 0;
+  const profiles = controller.profiles?.length ? controller.profiles : defaultProfiles();
+
+  const errRgb = hexToRgbTuple(sled.error_color || "#ef4444");
+  const connRgb = hexToRgbTuple(sled.connecting_color || "#f59e0b");
+  const okRgb = hexToRgbTuple(sled.ok_flash_color || "#22c55e");
+
+  const profileStructs = profiles.map((p) => {
+    const [r, g, b] = hexToRgbTuple(p.color || "#0284c7");
+    const modeCode = p.mode === "macro" ? "PMODE_MACRO" : p.mode === "mixed" ? "PMODE_MIXED" : "PMODE_LED";
+    return `{ "${cEscape(p.id)}", "${cEscape(p.name)}", ${modeCode}, ${p.led_slot}, ${r}, ${g}, ${b} }`;
+  });
+
+  // Collect direct action rules & profile switch rules from controls
+  const profileSwitchRules: string[] = [];
+  const directActionRules: string[] = [];
+  const localMacroRules: string[] = [];
+
+  for (const ctrl of controller.controls) {
+    for (const bind of ctrl.bindings || []) {
+      if (bind.action === "next_profile" || bind.action === "set_profile") {
+        const tgt = bind.action === "set_profile" ? Math.max(0, Math.trunc(Number(bind.target_profile_index) || 0)) : -1;
+        profileSwitchRules.push(`{ "${cEscape(ctrl.id)}", "${cEscape(bind.trigger)}", ${tgt} }`);
+      } else if (bind.target_kind === "direct_led" && bind.direct_target_id) {
+        const tIdx = directTargets.findIndex((t) => t.id === bind.direct_target_id);
+        if (tIdx >= 0) {
+          const pFilter = bind.profile_index !== null && bind.profile_index !== undefined ? bind.profile_index : -1;
+          const actCode =
+            bind.action === "turn_on"
+              ? "DACT_ON"
+              : bind.action === "turn_off"
+                ? "DACT_OFF"
+                : bind.action === "step_brightness"
+                  ? "DACT_STEP_BRIGHT"
+                  : bind.action === "step_hue"
+                    ? "DACT_STEP_HUE"
+                    : bind.action === "set_color"
+                      ? "DACT_SET_COLOR"
+                      : "DACT_TOGGLE";
+          const [cr, cg, cb] = hexToRgbTuple(bind.color || "#3b82f6");
+          directActionRules.push(
+            `{ "${cEscape(ctrl.id)}", "${cEscape(bind.trigger)}", ${pFilter}, ${tIdx}, ${actCode}, ${Math.trunc(Number(bind.step) || 10)}, ${cr}, ${cg}, ${cb} }`,
+          );
+        }
+      }
+    }
+
+    for (const [layerKey, layerVal] of Object.entries(ctrl.layers || {})) {
+      const m = layerVal?.macro;
+      if (!m || m.kind === "none") continue;
+      const pIdx = Number.parseInt(layerKey, 10) || 0;
+      const payload =
+        m.kind === "hotkey"
+          ? (m.keys || []).join("+")
+          : m.kind === "text"
+            ? m.text || ""
+            : m.kind === "media"
+              ? m.media || "play_pause"
+              : m.serial_msg || "";
+      localMacroRules.push(`{ "${cEscape(ctrl.id)}", ${pIdx}, "${cEscape(m.kind)}", "${cEscape(payload)}" }`);
+    }
+  }
+
+  const directTargetStructs = directTargets.map((t) => {
+    const bleDef = resolveBleTargetDefaults(t);
+    const transportCode =
+      t.transport === "http_json"
+        ? "DTRANS_HTTP"
+        : t.transport === "gpio_pwm"
+          ? "DTRANS_PWM"
+          : t.transport === "neopixel"
+            ? "DTRANS_NEOPIXEL"
+            : "DTRANS_BLE";
+    return `{ "${cEscape(t.id)}", "${cEscape(t.name)}", ${transportCode}, "${cEscape(t.ble_mac || "")}", ${bleDef.protoCode}, "${cEscape(bleDef.svc)}", "${cEscape(bleDef.chr)}", "${cEscape(t.http_url || "")}", ${t.gpio_r ?? -1}, ${t.gpio_g ?? -1}, ${t.gpio_b ?? -1}, ${t.gpio_w ?? -1}, ${t.neopixel_pin ?? -1}, ${t.neopixel_count ?? 12}, false, 100, 255, 180, 90, 30 }`;
+  });
+
+  const sketchIno = `/*
+ * SmartHome Macropad Firmware (Generiert durch Macropad Studio)
+ * Controller: ${cEscape(controller.name)} (${cEscape(controller.id)})
+ * Board: ${cEscape(opts.board?.name || controller.board_id)} (${chip.toUpperCase()})
+ * Verdrahtung: ${controller.wiring_mode === "matrix" ? "Schalter-Matrix" : "Direkte GPIO-Pins"}
+ * Profile: ${profiles.map((p) => p.name).join(" | ")}
+ * Status-LEDs: ${sled.mode} | SmartHome-Plugin: ${pluginEnabled ? "AKTIV" : "Aus"} | Direkt-LEDs: ${directTargets.length}
+ */
+#include <Arduino.h>
+${useWifi ? "#include <WiFi.h>" : ""}
+${pluginEnabled ? "#include <WebSocketsClient.h>\n#include <ArduinoJson.h>" : ""}
+${useDirectHttp ? "#include <HTTPClient.h>" : ""}
+${useDirectBle ? "#include <BLEDevice.h>\n#include <BLEUtils.h>\n#include <BLEClient.h>" : ""}
+${useNeoPixel ? "#include <Adafruit_NeoPixel.h>" : ""}
+${supportsUsbHid ? "#include \"USB.h\"\n#include \"USBHIDKeyboard.h\"\nUSBHIDKeyboard Keyboard;" : ""}
+
+#define CONTROLLER_ID "${cEscape(controller.id)}"
+#define CONTROLLER_NAME "${cEscape(controller.name)}"
+#define SMARTHOME_PLUGIN_ENABLED ${pluginEnabled ? "1" : "0"}
+#define DIRECT_BLE_ENABLED ${useDirectBle ? "1" : "0"}
+#define DIRECT_HTTP_ENABLED ${useDirectHttp ? "1" : "0"}
+#define STATUS_LED_MODE_${sled.mode.toUpperCase()} 1
+#define STATUS_WS2812_PIN ${sled.ws2812_pin ?? -1}
+#define DOUBLE_CLICK_MS 320
+#define LONG_PRESS_MS 650
+
+const int8_t STATUS_GPIO_PINS[3] = { ${sled.pins[0] ?? -1}, ${sled.pins[1] ?? -1}, ${sled.pins[2] ?? -1} };
+${useWs2812Status ? "Adafruit_NeoPixel statusStrip(3, STATUS_WS2812_PIN, NEO_GRB + NEO_KHZ800);" : ""}
+
+enum LedHealthState { LED_OK, LED_CONNECTING, LED_TX_OK, LED_ERROR };
+LedHealthState currentHealth = LED_OK;
+uint32_t txFlashUntilMs = 0;
+uint32_t lastLedBlinkMs = 0;
+bool ledBlinkPhase = false;
+String lastErrorMsg = "";
+
+enum ProfileMode { PMODE_LED, PMODE_MACRO, PMODE_MIXED };
+struct MacropadProfileCfg {
+  const char* id;
+  const char* name;
+  ProfileMode mode;
+  uint8_t ledSlot;
+  uint8_t r;
+  uint8_t g;
+  uint8_t b;
+};
+
+MacropadProfileCfg profiles[] = {
+  ${profileStructs.join(",\n  ")}
+};
+const size_t PROFILE_COUNT = sizeof(profiles) / sizeof(profiles[0]);
+uint8_t activeProfile = ${Math.min(profiles.length - 1, controller.active_profile || 0)};
+
+${
+  pluginEnabled
+    ? `const char* WIFI_SSID = "${cEscape(opts.wifiSsid || "DEIN_WLAN")}";
+const char* WIFI_PASS = "${cEscape(opts.wifiPass || "DEIN_WLAN_PASSWORT")}";
+const char* SH_HOST = "${cEscape(serverHost)}";
+const uint16_t SH_PORT = ${serverPort};
+const char* DEVICE_TOKEN = "${cEscape(deviceToken)}";
+WebSocketsClient ws;
+bool wsReady = false;
+`
+    : useDirectHttp
+      ? `const char* WIFI_SSID = "${cEscape(opts.wifiSsid || "DEIN_WLAN")}";
+const char* WIFI_PASS = "${cEscape(opts.wifiPass || "DEIN_WLAN_PASSWORT")}";
+`
+      : ""
+}
+enum WiringMode { WIRING_DIRECT, WIRING_MATRIX };
+static const WiringMode ACTIVE_WIRING = ${controller.wiring_mode === "matrix" ? "WIRING_MATRIX" : "WIRING_DIRECT"};
+
+struct DirectBtn {
+  const char* id;
+  const char* label;
+  int8_t pin;
+  uint16_t debounceMs;
+  bool lastRaw;
+  bool stable;
+  uint32_t lastChangeMs;
+  uint32_t pressStartMs;
+  bool longFired;
+  uint8_t clickCount;
+  uint32_t lastReleaseMs;
+};
+
+DirectBtn directBtns[] = {
+  ${directBtnDefs.map((d) => d.replace(/\}$/, ", HIGH, HIGH, 0, 0, false, 0, 0 }")).join(",\n  ")}
+};
+const size_t DIRECT_BTN_COUNT = sizeof(directBtns) / sizeof(directBtns[0]);
+
+const int8_t MATRIX_ROW_PINS[] = { ${controller.matrix_row_pins.join(", ")} };
+const int8_t MATRIX_COL_PINS[] = { ${controller.matrix_col_pins.join(", ")} };
+const size_t MATRIX_ROWS = sizeof(MATRIX_ROW_PINS) / sizeof(MATRIX_ROW_PINS[0]);
+const size_t MATRIX_COLS = sizeof(MATRIX_COL_PINS) / sizeof(MATRIX_COL_PINS[0]);
+
+struct MatrixBtn {
+  const char* id;
+  const char* label;
+  uint8_t row;
+  uint8_t col;
+  uint16_t debounceMs;
+  bool lastRaw;
+  bool stable;
+  uint32_t lastChangeMs;
+  uint32_t pressStartMs;
+  bool longFired;
+  uint8_t clickCount;
+  uint32_t lastReleaseMs;
+};
+
+MatrixBtn matrixBtns[] = {
+  ${matrixBtnDefs.map((d) => d.replace(/\}$/, ", false, false, 0, 0, false, 0, 0 }")).join(",\n  ")}
+};
+const size_t MATRIX_BTN_COUNT = sizeof(matrixBtns) / sizeof(matrixBtns[0]);
+
+struct EncoderCfg {
+  const char* id;
+  const char* label;
+  int8_t pinA;
+  int8_t pinB;
+  int8_t pinSw;
+  uint8_t prevAb;
+  int8_t accum;
+  bool swLastRaw;
+  bool swStable;
+  uint32_t swChangeMs;
+  uint32_t swPressMs;
+  bool swLongFired;
+  uint8_t swClicks;
+  uint32_t swReleaseMs;
+};
+
+EncoderCfg encoders[] = {
+  ${encoderDefs.map((e) => e.replace(/\}$/, ", 0, 0, HIGH, HIGH, 0, 0, false, 0, 0 }")).join(",\n  ")}
+};
+const size_t ENCODER_COUNT = sizeof(encoders) / sizeof(encoders[0]);
+
+// --- 3 Status-LED Engine (Aktives Profil + Fehler Rot + Verbinden + Bestätigung) ---
+void refreshStatusLeds(uint32_t now) {
+  if (currentHealth == LED_TX_OK && now > txFlashUntilMs) {
+    currentHealth = LED_OK;
+  }
+  if (now - lastLedBlinkMs >= 320) {
+    lastLedBlinkMs = now;
+    ledBlinkPhase = !ledBlinkPhase;
+  }
+  uint8_t activeSlot = profiles[activeProfile].ledSlot % 3;
+
+#if defined(STATUS_LED_MODE_TRIPLE_WS2812)
+  if (STATUS_WS2812_PIN >= 0) {
+    for (uint8_t i = 0; i < 3; i++) {
+      if (currentHealth == LED_ERROR) {
+        if (ledBlinkPhase) statusStrip.setPixelColor(i, statusStrip.Color(${errRgb[0]}, ${errRgb[1]}, ${errRgb[2]}));
+        else statusStrip.setPixelColor(i, statusStrip.Color(55, 0, 0));
+      } else if (currentHealth == LED_CONNECTING) {
+        bool lit = (i == activeSlot || i == 2) && ledBlinkPhase;
+        statusStrip.setPixelColor(i, lit ? statusStrip.Color(${connRgb[0]}, ${connRgb[1]}, ${connRgb[2]}) : 0);
+      } else if (currentHealth == LED_TX_OK && i == 2) {
+        statusStrip.setPixelColor(i, statusStrip.Color(${okRgb[0]}, ${okRgb[1]}, ${okRgb[2]}));
+      } else if (i == activeSlot) {
+        statusStrip.setPixelColor(i, statusStrip.Color(profiles[activeProfile].r, profiles[activeProfile].g, profiles[activeProfile].b));
+      } else {
+        statusStrip.setPixelColor(i, 0);
+      }
+    }
+    statusStrip.show();
+  }
+#elif defined(STATUS_LED_MODE_TRIPLE_GPIO)
+  for (uint8_t i = 0; i < 3; i++) {
+    if (STATUS_GPIO_PINS[i] < 0) continue;
+    bool on = false;
+    if (currentHealth == LED_ERROR) {
+      on = (i == 2) ? ledBlinkPhase : (i == activeSlot);
+    } else if (currentHealth == LED_CONNECTING) {
+      on = (i == activeSlot) && ledBlinkPhase;
+    } else {
+      on = (i == activeSlot) || (currentHealth == LED_TX_OK && i == 2);
+    }
+    digitalWrite(STATUS_GPIO_PINS[i], on ? HIGH : LOW);
+  }
+#elif defined(STATUS_LED_MODE_SINGLE)
+  if (STATUS_GPIO_PINS[0] >= 0) {
+    bool on = (currentHealth == LED_ERROR) ? ledBlinkPhase : (currentHealth != LED_CONNECTING);
+    digitalWrite(STATUS_GPIO_PINS[0], on ? HIGH : LOW);
+  }
+#endif
+}
+
+void setLedHealth(LedHealthState st, const char* msg = "") {
+  currentHealth = st;
+  if (st == LED_TX_OK) txFlashUntilMs = millis() + 450;
+  if (st == LED_ERROR && msg && strlen(msg) > 0) {
+    lastErrorMsg = msg;
+    Serial.printf("[LED-FEHLER ROT] %s\\n", msg);
+  }
+  refreshStatusLeds(millis());
+}
+
+void switchProfile(int targetIdx) {
+  if (targetIdx < 0) activeProfile = (activeProfile + 1) % PROFILE_COUNT;
+  else activeProfile = (uint8_t)(targetIdx % PROFILE_COUNT);
+  Serial.printf("{\\"t\\":\\"profile_changed\\",\\"profile\\":%u,\\"name\\":\\"%s\\"}\\n",
+                activeProfile, profiles[activeProfile].name);
+  if (currentHealth == LED_ERROR) currentHealth = LED_OK;
+  setLedHealth(LED_TX_OK);
+}
+
+// --- Direkte LED-Steuerung durch den Microcontroller (ohne Server-Umweg) ---
+enum DirectTransport { DTRANS_BLE, DTRANS_HTTP, DTRANS_PWM, DTRANS_NEOPIXEL };
+enum DirectActionCode { DACT_TOGGLE, DACT_ON, DACT_OFF, DACT_STEP_BRIGHT, DACT_STEP_HUE, DACT_SET_COLOR };
+
+struct DirectLedTargetCfg {
+  const char* id;
+  const char* name;
+  DirectTransport transport;
+  const char* bleMac;
+  uint8_t bleProto; // 1=Govee H617A, 2=ELK-BLEDOM, 3=SwitchBot, 4=Generic
+  const char* bleSvc;
+  const char* bleChr;
+  const char* httpUrl;
+  int8_t pinR;
+  int8_t pinG;
+  int8_t pinB;
+  int8_t pinW;
+  int8_t neoPin;
+  uint16_t neoCount;
+  bool on;
+  uint8_t brightness;
+  uint16_t hue;
+  uint8_t r;
+  uint8_t g;
+  uint8_t b;
+};
+
+DirectLedTargetCfg directTargets[] = {
+  ${directTargetStructs.join(",\n  ")}
+};
+const size_t DIRECT_TARGET_COUNT = sizeof(directTargets) / sizeof(directTargets[0]);
+
+struct ProfileSwitchRule {
+  const char* controlId;
+  const char* trigger;
+  int8_t targetProfile; // -1 = next_profile
+};
+
+ProfileSwitchRule profileSwitchRules[] = {
+  ${profileSwitchRules.join(",\n  ")}
+};
+const size_t PROFILE_SWITCH_COUNT = sizeof(profileSwitchRules) / sizeof(profileSwitchRules[0]);
+
+struct DirectActionRule {
+  const char* controlId;
+  const char* trigger;
+  int8_t profileFilter; // -1 = jedes LED/Mixed-Profil
+  uint8_t targetIdx;
+  DirectActionCode action;
+  int16_t step;
+  uint8_t r;
+  uint8_t g;
+  uint8_t b;
+};
+
+DirectActionRule directActionRules[] = {
+  ${directActionRules.join(",\n  ")}
+};
+const size_t DIRECT_ACTION_COUNT = sizeof(directActionRules) / sizeof(directActionRules[0]);
+
+struct LocalMacroRule {
+  const char* controlId;
+  uint8_t profileIdx;
+  const char* kind;
+  const char* payload;
+};
+
+LocalMacroRule localMacroRules[] = {
+  ${localMacroRules.join(",\n  ")}
+};
+const size_t LOCAL_MACRO_COUNT = sizeof(localMacroRules) / sizeof(localMacroRules[0]);
+
+void hueToRgb(uint16_t hue, uint8_t& r, uint8_t& g, uint8_t& b) {
+  uint16_t h = hue % 360;
+  uint8_t x = (uint8_t)(255 - abs((int)((h % 120) - 60)) * 255 / 60);
+  if (h < 60) { r = 255; g = x; b = 0; }
+  else if (h < 120) { r = x; g = 255; b = 0; }
+  else if (h < 180) { r = 0; g = 255; b = x; }
+  else if (h < 240) { r = 0; g = x; b = 255; }
+  else if (h < 300) { r = x; g = 0; b = 255; }
+  else { r = 255; g = 0; b = x; }
+}
+
+bool applyDirectTarget(DirectLedTargetCfg& t) {
+  uint8_t outR = t.on ? (uint8_t)((uint16_t)t.r * t.brightness / 100) : 0;
+  uint8_t outG = t.on ? (uint8_t)((uint16_t)t.g * t.brightness / 100) : 0;
+  uint8_t outB = t.on ? (uint8_t)((uint16_t)t.b * t.brightness / 100) : 0;
+
+  if (t.transport == DTRANS_PWM) {
+    if (t.pinR >= 0) analogWrite(t.pinR, outR);
+    if (t.pinG >= 0) analogWrite(t.pinG, outG);
+    if (t.pinB >= 0) analogWrite(t.pinB, outB);
+    if (t.pinW >= 0) analogWrite(t.pinW, t.on ? (uint8_t)(t.brightness * 255 / 100) : 0);
+    setLedHealth(LED_TX_OK);
+    return true;
+  }
+
+#if ${neoTargets.length > 0 ? "1" : "0"}
+  if (t.transport == DTRANS_NEOPIXEL && t.neoPin >= 0) {
+    Adafruit_NeoPixel strip(t.neoCount, t.neoPin, NEO_GRB + NEO_KHZ800);
+    strip.begin();
+    for (uint16_t p = 0; p < t.neoCount; p++) strip.setPixelColor(p, strip.Color(outR, outG, outB));
+    strip.show();
+    setLedHealth(LED_TX_OK);
+    return true;
+  }
+#endif
+
+#if DIRECT_BLE_ENABLED
+  if (t.transport == DTRANS_BLE && strlen(t.bleMac) >= 11) {
+    setLedHealth(LED_CONNECTING);
+    BLEClient* client = BLEDevice::createClient();
+    BLEAddress addr(t.bleMac);
+    if (!client->connect(addr)) {
+      delete client;
+      setLedHealth(LED_ERROR, "BLE Direktverbindung fehlgeschlagen");
+      return false;
+    }
+    BLERemoteService* svc = client->getService(t.bleSvc);
+    BLERemoteCharacteristic* chr = svc ? svc->getCharacteristic(t.bleChr) : nullptr;
+    if (!chr) {
+      client->disconnect();
+      delete client;
+      setLedHealth(LED_ERROR, "BLE GATT Service/Characteristic nicht gefunden");
+      return false;
+    }
+
+    if (t.bleProto == 1) { // Govee H617A
+      uint8_t pwr[20] = { 0x33, 0x01, (uint8_t)(t.on ? 0x01 : 0x00) };
+      uint8_t x = 0; for (int i = 0; i < 19; i++) x ^= pwr[i]; pwr[19] = x;
+      chr->writeValue(pwr, 20, false);
+      if (t.on) {
+        delay(20);
+        uint8_t bri[20] = { 0x33, 0x04, t.brightness };
+        x = 0; for (int i = 0; i < 19; i++) x ^= bri[i]; bri[19] = x;
+        chr->writeValue(bri, 20, false);
+        delay(20);
+        uint8_t col[20] = { 0x33, 0x05, 0x15, 0x01, t.r, t.g, t.b, 0,0,0,0,0, 0xFF, 0x7F };
+        x = 0; for (int i = 0; i < 19; i++) x ^= col[i]; col[19] = x;
+        chr->writeValue(col, 20, false);
+      }
+    } else if (t.bleProto == 2) { // ELK-BLEDOM / duoCo
+      uint8_t pwr[9] = { 0x7E, 0x04, 0x04, (uint8_t)(t.on ? 1 : 0), 0x00, (uint8_t)(t.on ? 1 : 0), 0xFF, 0x00, 0xEF };
+      chr->writeValue(pwr, 9, false);
+      if (t.on) {
+        delay(20);
+        uint8_t col[9] = { 0x7E, 0x00, 0x05, 0x03, outR, outG, outB, 0x00, 0xEF };
+        chr->writeValue(col, 9, false);
+      }
+    } else {
+      uint8_t val[1] = { (uint8_t)(t.on ? 1 : 0) };
+      chr->writeValue(val, 1, false);
+    }
+    client->disconnect();
+    delete client;
+    setLedHealth(LED_TX_OK);
+    return true;
+  }
+#endif
+
+#if DIRECT_HTTP_ENABLED
+  if (t.transport == DTRANS_HTTP && strlen(t.httpUrl) > 0) {
+    if (WiFi.status() != WL_CONNECTED) {
+      setLedHealth(LED_ERROR, "WLAN getrennt für Direkt-HTTP");
+      return false;
+    }
+    HTTPClient http;
+    http.begin(t.httpUrl);
+    http.addHeader("Content-Type", "application/json");
+    char jsonBody[160];
+    snprintf(jsonBody, sizeof(jsonBody), "{\\"on\\":%s,\\"bri\\":%u,\\"seg\\":[{\\"col\\":[[%u,%u,%u]]}]}",
+             t.on ? "true" : "false", (uint8_t)(t.brightness * 255 / 100), t.r, t.g, t.b);
+    int code = http.POST(jsonBody);
+    http.end();
+    if (code < 200 || code >= 300) {
+      setLedHealth(LED_ERROR, "HTTP Direkt-LED Fehler");
+      return false;
+    }
+    setLedHealth(LED_TX_OK);
+    return true;
+  }
+#endif
+
+  setLedHealth(LED_ERROR, "Direkt-LED Transport auf diesem Board nicht unterstützt");
+  return false;
+}
+
+void executeLocalMacro(const char* controlId) {
+  for (size_t i = 0; i < LOCAL_MACRO_COUNT; i++) {
+    if (localMacroRules[i].profileIdx == activeProfile && strcmp(localMacroRules[i].controlId, controlId) == 0) {
+      Serial.printf("{\\"t\\":\\"macro\\",\\"profile\\":%u,\\"kind\\":\\"%s\\",\\"payload\\":\\"%s\\"}\\n",
+                    activeProfile, localMacroRules[i].kind, localMacroRules[i].payload);
+${supportsUsbHid ? `      if (strcmp(localMacroRules[i].kind, "text") == 0) Keyboard.print(localMacroRules[i].payload);` : ""}
+      setLedHealth(LED_TX_OK);
+    }
+  }
+}
+
+void emitMacropadTrigger(const char* controlId, const char* trigger, int steps = 1) {
+  Serial.printf("{\\"t\\":\\"macropad_event\\",\\"controller_id\\":\\"%s\\",\\"profile\\":%u,\\"control_id\\":\\"%s\\",\\"trigger\\":\\"%s\\",\\"steps\\":%d}\\n",
+                CONTROLLER_ID, activeProfile, controlId, trigger, steps);
+
+  // 1) Profil-Umschalt-Tasten funktionieren in JEDEM Profil
+  for (size_t i = 0; i < PROFILE_SWITCH_COUNT; i++) {
+    if (strcmp(profileSwitchRules[i].controlId, controlId) == 0 && strcmp(profileSwitchRules[i].trigger, trigger) == 0) {
+      switchProfile(profileSwitchRules[i].targetProfile);
+      return;
+    }
+  }
+
+  // 2) Im reinen Makro-Profil werden lokale Makros statt LED-Befehle ausgeführt
+  if (profiles[activeProfile].mode == PMODE_MACRO) {
+    if (strcmp(trigger, "click") == 0 || strcmp(trigger, "enc_press") == 0 || strcmp(trigger, "cw") == 0 || strcmp(trigger, "ccw") == 0) {
+      executeLocalMacro(controlId);
+    }
+    return;
+  }
+
+  // 3) Direkte LED-Befehle (ESP32 spricht direkt mit LEDs über BLE / WLAN-HTTP / PWM)
+  for (size_t i = 0; i < DIRECT_ACTION_COUNT; i++) {
+    DirectActionRule& rule = directActionRules[i];
+    if (strcmp(rule.controlId, controlId) != 0 || strcmp(rule.trigger, trigger) != 0) continue;
+    if (rule.profileFilter >= 0 && rule.profileFilter != (int8_t)activeProfile) continue;
+    if (rule.targetIdx >= DIRECT_TARGET_COUNT) continue;
+    DirectLedTargetCfg& t = directTargets[rule.targetIdx];
+    if (rule.action == DACT_TOGGLE) t.on = !t.on;
+    else if (rule.action == DACT_ON) t.on = true;
+    else if (rule.action == DACT_OFF) t.on = false;
+    else if (rule.action == DACT_STEP_BRIGHT) {
+      int nb = (int)t.brightness + (int)rule.step * steps;
+      t.brightness = (uint8_t)max(0, min(100, nb));
+      if (t.brightness > 0) t.on = true;
+    } else if (rule.action == DACT_STEP_HUE) {
+      int nh = ((int)t.hue + (int)rule.step * steps) % 360;
+      if (nh < 0) nh += 360;
+      t.hue = (uint16_t)nh;
+      hueToRgb(t.hue, t.r, t.g, t.b);
+      t.on = true;
+    } else if (rule.action == DACT_SET_COLOR) {
+      t.r = rule.r; t.g = rule.g; t.b = rule.b; t.on = true;
+    }
+    applyDirectTarget(t);
+  }
+
+  // 4) Optionales SmartHome-Server-Plugin über /ws/device WebSocket
+#if SMARTHOME_PLUGIN_ENABLED
+  if (wsReady) {
+    JsonDocument doc;
+    doc["t"] = "macropad_event";
+    doc["controller_id"] = CONTROLLER_ID;
+    doc["control_id"] = controlId;
+    doc["trigger"] = trigger;
+    doc["steps"] = steps;
+    doc["profile_index"] = activeProfile;
+    String out;
+    serializeJson(doc, out);
+    ws.sendTXT(out);
+  } else {
+    setLedHealth(LED_ERROR, "SmartHome-WebSocket nicht verbunden");
+  }
+#endif
+}
+
+${
+  pluginEnabled
+    ? `void onWsEvent(WStype_t type, uint8_t* payload, size_t len) {
+  if (type == WStype_CONNECTED) {
+    wsReady = true;
+    JsonDocument hello;
+    hello["t"] = "hello";
+    hello["proto"] = 1;
+    hello["chip"] = "${chip}";
+    hello["fw"] = "macropad-2.0.0";
+    hello["mac"] = WiFi.macAddress();
+    String out;
+    serializeJson(hello, out);
+    ws.sendTXT(out);
+    setLedHealth(LED_TX_OK);
+  } else if (type == WStype_DISCONNECTED) {
+    wsReady = false;
+    setLedHealth(LED_ERROR, "Verbindung zum SmartHome-Server verloren");
+  } else if (type == WStype_TEXT) {
+    JsonDocument doc;
+    if (deserializeJson(doc, payload, len) == DeserializationError::Ok) {
+      const char* t = doc["t"] | "";
+      if (strcmp(t, "ping") == 0) {
+        JsonDocument pong;
+        pong["t"] = "pong";
+        pong["ts"] = doc["ts"];
+        String out;
+        serializeJson(pong, out);
+        ws.sendTXT(out);
+      } else if (strcmp(t, "macropad_ack") == 0) {
+        bool ok = doc["ok"] | false;
+        if (doc["active_profile"].is<int>()) {
+          activeProfile = (uint8_t)(doc["active_profile"].as<int>() % PROFILE_COUNT);
+        }
+        setLedHealth(ok ? LED_TX_OK : LED_ERROR, doc["message"] | "Befehlsfehler");
+      }
+    }
+  }
+}`
+    : ""
+}
+
+template <typename T>
+void updateButtonState(T& b, bool pressedNow, uint32_t now) {
+  if (pressedNow != b.lastRaw) {
+    b.lastRaw = pressedNow;
+    b.lastChangeMs = now;
+  }
+  if ((now - b.lastChangeMs) >= b.debounceMs && pressedNow != b.stable) {
+    b.stable = pressedNow;
+    if (b.stable) {
+      b.pressStartMs = now;
+      b.longFired = false;
+    } else {
+      emitMacropadTrigger(b.id, "release", 1);
+      if (!b.longFired) {
+        b.clickCount++;
+        b.lastReleaseMs = now;
+      }
+    }
+  }
+  if (b.stable && !b.longFired && (now - b.pressStartMs) >= LONG_PRESS_MS) {
+    b.longFired = true;
+    b.clickCount = 0;
+    emitMacropadTrigger(b.id, "long_press", 1);
+  }
+  if (!b.stable && b.clickCount > 0 && (now - b.lastReleaseMs) >= DOUBLE_CLICK_MS) {
+    emitMacropadTrigger(b.id, b.clickCount >= 2 ? "double_click" : "click", b.clickCount);
+    b.clickCount = 0;
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+#if defined(STATUS_LED_MODE_TRIPLE_WS2812)
+  if (STATUS_WS2812_PIN >= 0) {
+    statusStrip.begin();
+    statusStrip.setBrightness(90);
+    statusStrip.show();
+  }
+#else
+  for (uint8_t i = 0; i < 3; i++) {
+    if (STATUS_GPIO_PINS[i] >= 0) {
+      pinMode(STATUS_GPIO_PINS[i], OUTPUT);
+      digitalWrite(STATUS_GPIO_PINS[i], LOW);
+    }
+  }
+#endif
+  for (size_t i = 0; i < DIRECT_TARGET_COUNT; i++) {
+    if (directTargets[i].transport == DTRANS_PWM) {
+      if (directTargets[i].pinR >= 0) pinMode(directTargets[i].pinR, OUTPUT);
+      if (directTargets[i].pinG >= 0) pinMode(directTargets[i].pinG, OUTPUT);
+      if (directTargets[i].pinB >= 0) pinMode(directTargets[i].pinB, OUTPUT);
+      if (directTargets[i].pinW >= 0) pinMode(directTargets[i].pinW, OUTPUT);
+    }
+  }
+${supportsUsbHid ? "  USB.begin();\n  Keyboard.begin();" : ""}
+${useDirectBle ? "  BLEDevice::init(CONTROLLER_NAME);" : ""}
+
+  if (ACTIVE_WIRING == WIRING_DIRECT) {
+    for (size_t i = 0; i < DIRECT_BTN_COUNT; i++) {
+      if (directBtns[i].pin >= 0) {
+        pinMode(directBtns[i].pin, INPUT_PULLUP);
+        directBtns[i].stable = false;
+        directBtns[i].lastRaw = false;
+      }
+    }
+  } else {
+    for (size_t r = 0; r < MATRIX_ROWS; r++) {
+      pinMode(MATRIX_ROW_PINS[r], OUTPUT);
+      digitalWrite(MATRIX_ROW_PINS[r], HIGH);
+    }
+    for (size_t c = 0; c < MATRIX_COLS; c++) {
+      pinMode(MATRIX_COL_PINS[c], INPUT_PULLUP);
+    }
+  }
+
+  for (size_t i = 0; i < ENCODER_COUNT; i++) {
+    if (encoders[i].pinA >= 0) pinMode(encoders[i].pinA, INPUT_PULLUP);
+    if (encoders[i].pinB >= 0) pinMode(encoders[i].pinB, INPUT_PULLUP);
+    if (encoders[i].pinSw >= 0) pinMode(encoders[i].pinSw, INPUT_PULLUP);
+    uint8_t a = encoders[i].pinA >= 0 ? digitalRead(encoders[i].pinA) : 1;
+    uint8_t b = encoders[i].pinB >= 0 ? digitalRead(encoders[i].pinB) : 1;
+    encoders[i].prevAb = (a << 1) | b;
+  }
+
+${
+  useWifi
+    ? `  setLedHealth(LED_CONNECTING);
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  uint32_t waitStart = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - waitStart < 15000) {
+    refreshStatusLeds(millis());
+    delay(150);
+  }
+  if (WiFi.status() != WL_CONNECTED) {
+    setLedHealth(LED_ERROR, "WLAN-Verbindung fehlgeschlagen");
+  } else {
+    setLedHealth(LED_OK);
+  }`
+    : "  setLedHealth(LED_OK);"
+}
+#if SMARTHOME_PLUGIN_ENABLED
+  String authHeader = String("Authorization: Bearer ") + DEVICE_TOKEN;
+  ws.setExtraHeaders(authHeader.c_str());
+  ws.begin(SH_HOST, SH_PORT, "/ws/device");
+  ws.onEvent(onWsEvent);
+  ws.setReconnectInterval(3000);
+#endif
+}
+
+void loop() {
+#if SMARTHOME_PLUGIN_ENABLED
+  ws.loop();
+#endif
+  uint32_t now = millis();
+  refreshStatusLeds(now);
+
+  if (ACTIVE_WIRING == WIRING_DIRECT) {
+    for (size_t i = 0; i < DIRECT_BTN_COUNT; i++) {
+      if (directBtns[i].pin < 0) continue;
+      bool pressed = digitalRead(directBtns[i].pin) == LOW;
+      updateButtonState(directBtns[i], pressed, now);
+    }
+  } else {
+    for (size_t r = 0; r < MATRIX_ROWS; r++) {
+      digitalWrite(MATRIX_ROW_PINS[r], LOW);
+      delayMicroseconds(30);
+      for (size_t i = 0; i < MATRIX_BTN_COUNT; i++) {
+        if (matrixBtns[i].row == r && matrixBtns[i].col < MATRIX_COLS) {
+          bool pressed = digitalRead(MATRIX_COL_PINS[matrixBtns[i].col]) == LOW;
+          updateButtonState(matrixBtns[i], pressed, now);
+        }
+      }
+      digitalWrite(MATRIX_ROW_PINS[r], HIGH);
+    }
+  }
+
+  static const int8_t QDEC_TABLE[16] = { 0, -1, 1, 0, 1, 0, 0, -1, -1, 0, 0, 1, 0, 1, -1, 0 };
+  for (size_t i = 0; i < ENCODER_COUNT; i++) {
+    EncoderCfg& enc = encoders[i];
+    if (enc.pinA >= 0 && enc.pinB >= 0) {
+      uint8_t curAb = ((digitalRead(enc.pinA) ? 1 : 0) << 1) | (digitalRead(enc.pinB) ? 1 : 0);
+      if (curAb != enc.prevAb) {
+        enc.accum += QDEC_TABLE[(enc.prevAb << 2) | curAb];
+        enc.prevAb = curAb;
+        if (enc.accum >= 4) {
+          enc.accum = 0;
+          emitMacropadTrigger(enc.id, "cw", 1);
+        } else if (enc.accum <= -4) {
+          enc.accum = 0;
+          emitMacropadTrigger(enc.id, "ccw", 1);
+        }
+      }
+    }
+    if (enc.pinSw >= 0) {
+      bool swPressed = digitalRead(enc.pinSw) == LOW;
+      if (swPressed != enc.swLastRaw) {
+        enc.swLastRaw = swPressed;
+        enc.swChangeMs = now;
+      }
+      if ((now - enc.swChangeMs) >= 25 && swPressed != enc.swStable) {
+        enc.swStable = swPressed;
+        if (enc.swStable) {
+          enc.swPressMs = now;
+          enc.swLongFired = false;
+        } else if (!enc.swLongFired) {
+          enc.swClicks++;
+          enc.swReleaseMs = now;
+        }
+      }
+      if (enc.swStable && !enc.swLongFired && (now - enc.swPressMs) >= LONG_PRESS_MS) {
+        enc.swLongFired = true;
+        enc.swClicks = 0;
+        emitMacropadTrigger(enc.id, "enc_long", 1);
+      }
+      if (!enc.swStable && enc.swClicks > 0 && (now - enc.swReleaseMs) >= DOUBLE_CLICK_MS) {
+        emitMacropadTrigger(enc.id, enc.swClicks >= 2 ? "enc_double" : "enc_press", enc.swClicks);
+        enc.swClicks = 0;
+      }
+    }
+  }
+}
+`;
+
+  const libs: string[] = [];
+  if (pluginEnabled) {
+    libs.push("  bblanchon/ArduinoJson@^7.0.0", "  links2004/WebSockets@^2.6.1");
+  }
+  if (useNeoPixel) {
+    libs.push("  adafruit/Adafruit NeoPixel@^1.12.3");
+  }
+
+  const envName = chip === "esp32s3" ? "esp32-s3-devkitc-1" : chip === "esp32c3" ? "esp32-c3-devkitm-1" : "esp32dev";
+  const platformioIni = `[env:${envName}]
+platform = espressif32
+board = ${envName}
+framework = arduino
+monitor_speed = 115200
+${libs.length ? `lib_deps =\n${libs.join("\n")}\n` : ""}`;
+
+  const configLine = `SMARTHOME_CFG:${JSON.stringify({
+    ssid: opts.wifiSsid || "",
+    pass: opts.wifiPass || "",
+    host: serverHost,
+    port: serverPort,
+    token: deviceToken,
+    macropad_id: controller.id,
+    active_profile: controller.active_profile,
+  })}`;
+
+  return {
+    sketchIno,
+    platformioIni,
+    configLine,
+    supportsUsbHid,
+    isNetworked,
+    supportsBle,
+    pluginEnabled,
+    useDirectBle,
+    useDirectHttp,
+    useWs2812Status,
+    pwmTargetsCount: pwmTargets.length,
+  };
+}

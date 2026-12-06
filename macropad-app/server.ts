@@ -1,0 +1,579 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import express, { Request, Response } from "express";
+import { effectivePins, loadBoards } from "../server/boards.js";
+import {
+  buildMacropadFirmwareFiles,
+  computeStatusLedPreview,
+  MacropadController,
+  MacropadLedHealthState,
+  normalizeMacropadController,
+  validateMacropadConfig,
+} from "../server/macropad.js";
+
+export interface MacropadAppPaths {
+  isPackaged: boolean;
+  boardsDir: string;
+  publicDir: string;
+  dataDir: string;
+}
+
+export function resolveMacropadPaths(): MacropadAppPaths {
+  const isPackaged = Boolean((process as { pkg?: unknown }).pkg);
+  const baseDir = typeof __dirname !== "undefined" ? __dirname : process.cwd();
+  const boardsDir = isPackaged
+    ? path.join(baseDir, "boards")
+    : path.resolve(process.cwd(), "boards");
+  const publicDir = isPackaged
+    ? path.join(baseDir, "public")
+    : path.resolve(process.cwd(), "macropad-app", "public");
+
+  let dataDir: string;
+  if (process.env.MACROPAD_DATA_DIR) {
+    dataDir = path.resolve(process.env.MACROPAD_DATA_DIR);
+  } else if (isPackaged) {
+    if (process.platform === "win32") {
+      const appData = process.env.APPDATA || path.join(os.homedir(), "AppData", "Roaming");
+      dataDir = path.join(appData, "MacropadStudio");
+    } else if (process.platform === "darwin") {
+      dataDir = path.join(os.homedir(), "Library", "Application Support", "MacropadStudio");
+    } else {
+      const cfgHome = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config");
+      dataDir = path.join(cfgHome, "MacropadStudio");
+    }
+  } else {
+    dataDir = path.resolve(process.cwd(), "data", "macropad");
+  }
+
+  return { isPackaged, boardsDir, publicDir, dataDir };
+}
+
+const APP_PATHS = resolveMacropadPaths();
+const MEMORY_ONLY = process.env.MACROPAD_MEMORY_ONLY === "1";
+const DB_PATH = MEMORY_ONLY ? null : path.join(APP_PATHS.dataDir, "projects.json");
+
+const boards = loadBoards(APP_PATHS.boardsDir);
+const projects = new Map<string, MacropadController>();
+
+function createStarterProject(): MacropadController {
+  return normalizeMacropadController(
+    {
+      id: "mp_studio_1",
+      name: "Schreibtisch-Macropad 3×2 + Encoder",
+      board_id: boards["esp32-devkit-30"] ? "esp32-devkit-30" : Object.keys(boards)[0] || "esp32-devkit-30",
+      variant: "a",
+      cols: 3,
+      rows: 2,
+      wiring_mode: "direct",
+      matrix_row_pins: [16, 17],
+      matrix_col_pins: [18, 19, 21],
+      status_led_pin: 4,
+      status_leds: {
+        mode: "triple_ws2812",
+        ws2812_pin: 4,
+        pins: [4, 22, 23],
+        error_behavior: "all_red",
+        error_color: "#ef4444",
+        connecting_color: "#f59e0b",
+        ok_flash_color: "#22c55e",
+      },
+      profiles: [
+        { id: "prof_led", index: 0, name: "Profil 1 · LED-Steuerung", mode: "led", color: "#0284c7", led_slot: 0 },
+        { id: "prof_macro", index: 1, name: "Profil 2 · Makros", mode: "macro", color: "#10b981", led_slot: 1 },
+      ],
+      active_profile: 0,
+      direct_targets: [
+        {
+          id: "d_led_desk",
+          name: "Schreibtisch-LED (Direkt BLE)",
+          transport: "ble_gatt",
+          ble_mac: "A4:C1:38:00:11:22",
+          ble_protocol: "govee_h617a",
+        },
+      ],
+      plugin_connected: false,
+      smarthome_url: "http://127.0.0.1:3000",
+      active_layer: 0,
+      active_encoder_mode: "brightness",
+      controls: [
+        {
+          id: "btn_1",
+          label: "LED An/Aus",
+          kind: "button",
+          row: 0,
+          col: 0,
+          pin: 13,
+          layers: {
+            "0": { macro: { kind: "none" } },
+            "1": { macro: { kind: "hotkey", keys: ["Ctrl", "Alt", "1"] } },
+          },
+          bindings: [
+            {
+              id: "b_btn1_led",
+              trigger: "click",
+              action: "toggle",
+              target_kind: "direct_led",
+              direct_target_id: "d_led_desk",
+              profile_index: 0,
+            },
+          ],
+        },
+        {
+          id: "btn_2",
+          label: "Warmweiß / Media",
+          kind: "button",
+          row: 0,
+          col: 1,
+          pin: 14,
+          layers: {
+            "0": { macro: { kind: "none" } },
+            "1": { macro: { kind: "media", media: "play_pause" } },
+          },
+          bindings: [
+            {
+              id: "b_btn2_led",
+              trigger: "click",
+              action: "set_color",
+              color: "#ff9b3d",
+              target_kind: "direct_led",
+              direct_target_id: "d_led_desk",
+              profile_index: 0,
+            },
+          ],
+        },
+        {
+          id: "enc_1",
+          label: "Dimmer / Lautstärke",
+          kind: "encoder",
+          row: 0,
+          col: 2,
+          pin_a: 25,
+          pin_b: 26,
+          pin_sw: 27,
+          layers: {
+            "0": { macro: { kind: "none" } },
+            "1": { macro: { kind: "media", media: "vol_up" } },
+          },
+          bindings: [
+            {
+              id: "b_enc_cw",
+              trigger: "cw",
+              action: "step_brightness",
+              step: 15,
+              target_kind: "direct_led",
+              direct_target_id: "d_led_desk",
+              profile_index: 0,
+            },
+            {
+              id: "b_enc_ccw",
+              trigger: "ccw",
+              action: "step_brightness",
+              step: -15,
+              target_kind: "direct_led",
+              direct_target_id: "d_led_desk",
+              profile_index: 0,
+            },
+            {
+              id: "b_enc_press",
+              trigger: "enc_press",
+              action: "toggle",
+              target_kind: "direct_led",
+              direct_target_id: "d_led_desk",
+              profile_index: 0,
+            },
+          ],
+        },
+        {
+          id: "btn_3",
+          label: "Szene Abend",
+          kind: "button",
+          row: 1,
+          col: 0,
+          pin: 32,
+          layers: {
+            "0": { macro: { kind: "none" } },
+            "1": { macro: { kind: "text", text: "Guten Abend" } },
+          },
+          bindings: [
+            {
+              id: "b_btn3_led",
+              trigger: "click",
+              action: "set_color",
+              color: "#3b82f6",
+              target_kind: "direct_led",
+              direct_target_id: "d_led_desk",
+              profile_index: 0,
+            },
+          ],
+        },
+        {
+          id: "btn_4",
+          label: "Alles Aus / Mute",
+          kind: "button",
+          row: 1,
+          col: 1,
+          pin: 33,
+          layers: {
+            "0": { macro: { kind: "none" } },
+            "1": { macro: { kind: "hotkey", keys: ["Ctrl", "Shift", "M"] } },
+          },
+          bindings: [
+            {
+              id: "b_btn4_led",
+              trigger: "click",
+              action: "turn_off",
+              target_kind: "direct_led",
+              direct_target_id: "d_led_desk",
+              profile_index: 0,
+            },
+          ],
+        },
+        {
+          id: "btn_profile",
+          label: "Profil 1 / 2",
+          kind: "button",
+          row: 1,
+          col: 2,
+          pin: 18,
+          layers: { "0": { macro: { kind: "none" } } },
+          bindings: [
+            {
+              id: "b_prof_switch",
+              trigger: "click",
+              action: "next_profile",
+              target_kind: "profile",
+            },
+          ],
+        },
+      ],
+    },
+    "mp_studio_1",
+  );
+}
+
+function loadProjects() {
+  if (!DB_PATH || !fs.existsSync(DB_PATH)) {
+    const starter = createStarterProject();
+    projects.set(starter.id, starter);
+    saveProjects();
+    return;
+  }
+  try {
+    const raw = JSON.parse(fs.readFileSync(DB_PATH, "utf8")) as MacropadController[];
+    if (Array.isArray(raw)) {
+      for (const item of raw) {
+        const norm = normalizeMacropadController(item);
+        projects.set(norm.id, norm);
+      }
+    }
+  } catch {
+    // ignore corrupt local file
+  }
+  if (projects.size === 0) {
+    const starter = createStarterProject();
+    projects.set(starter.id, starter);
+    saveProjects();
+  }
+}
+
+function saveProjects() {
+  if (!DB_PATH) return;
+  fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
+  const tmp = `${DB_PATH}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(Array.from(projects.values()), null, 2), "utf8");
+  fs.renameSync(tmp, DB_PATH);
+}
+
+loadProjects();
+
+export interface CreateMacropadAppOptions {
+  desktop?: boolean;
+  onShutdown?: () => void;
+}
+
+export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
+  const isDesktop = Boolean(options.desktop ?? (APP_PATHS.isPackaged || process.env.MACROPAD_DESKTOP === "1"));
+  const app = express();
+  app.disable("x-powered-by");
+  app.use(express.json({ limit: "2mb" }));
+
+  app.get("/api/health", (_req: Request, res: Response) => {
+    res.json({
+      ok: true,
+      app: "macropad-studio",
+      projects: projects.size,
+      desktop: isDesktop,
+      packaged: APP_PATHS.isPackaged,
+      data_dir: APP_PATHS.dataDir,
+    });
+  });
+
+  if (isDesktop) {
+    app.post("/api/app/shutdown", (_req: Request, res: Response) => {
+      res.json({ ok: true });
+      if (options.onShutdown) {
+        options.onShutdown();
+      } else {
+        setTimeout(() => process.exit(0), 150).unref();
+      }
+    });
+  }
+
+  app.get("/api/boards", (_req: Request, res: Response) => {
+    const list = Object.values(boards).map((b) => ({
+      id: b.id,
+      name: b.name,
+      chip: b.chip,
+      manufacturer: b.manufacturer || "Generisch",
+      architecture: b.architecture || b.chip,
+      supported_protocols: b.supported_protocols || [],
+      verified: b.verified,
+      variants: b.variants,
+      pins_by_variant: Object.fromEntries(
+        b.variants.map((v) => [
+          v.id,
+          Object.values(effectivePins(b, v.id)).sort((a, c) => (a.gpio ?? 0) - (c.gpio ?? 0)),
+        ]),
+      ),
+    }));
+    res.json(list);
+  });
+
+  app.get("/api/macropads", (_req: Request, res: Response) => {
+    res.json(Array.from(projects.values()));
+  });
+
+  app.post("/api/macropads", (req: Request, res: Response) => {
+    const id = String(req.body?.id || `mp_${Date.now()}`).trim();
+    const ctrl = normalizeMacropadController({ ...req.body, id, updated_at: new Date().toISOString() }, id);
+    projects.set(ctrl.id, ctrl);
+    saveProjects();
+    res.status(201).json(ctrl);
+  });
+
+  app.put("/api/macropads/:id", (req: Request, res: Response) => {
+    const id = String(req.params.id);
+    const existing = projects.get(id);
+    if (!existing) {
+      res.status(404).json({ detail: "Macropad-Projekt nicht gefunden." });
+      return;
+    }
+    const updated = normalizeMacropadController({
+      ...existing,
+      ...req.body,
+      id,
+      updated_at: new Date().toISOString(),
+    });
+    projects.set(id, updated);
+    saveProjects();
+    res.json(updated);
+  });
+
+  app.delete("/api/macropads/:id", (req: Request, res: Response) => {
+    const id = String(req.params.id);
+    if (!projects.has(id)) {
+      res.status(404).json({ detail: "Macropad-Projekt nicht gefunden." });
+      return;
+    }
+    projects.delete(id);
+    saveProjects();
+    res.json({ ok: true });
+  });
+
+  app.post("/api/macropads/:id/validate", (req: Request, res: Response) => {
+    const id = String(req.params.id);
+    const base = projects.get(id);
+    const ctrl = normalizeMacropadController(req.body?.controller || req.body || base || {}, id);
+    const board = boards[ctrl.board_id];
+    if (!board) {
+      res.status(404).json({ detail: `Board '${ctrl.board_id}' nicht gefunden.` });
+      return;
+    }
+    res.json(validateMacropadConfig(board, ctrl.variant, ctrl));
+  });
+
+  app.post("/api/macropads/:id/led-preview", (req: Request, res: Response) => {
+    const id = String(req.params.id);
+    const base = projects.get(id);
+    const ctrl = normalizeMacropadController(req.body?.controller || base || {}, id);
+    const rawHealth = String(req.body?.health || "ok");
+    const health: MacropadLedHealthState =
+      rawHealth === "error" || rawHealth === "connecting" || rawHealth === "tx" ? rawHealth : "ok";
+    const reason = String(req.body?.reason || "Kommunikations-/Hardwarefehler");
+    res.json({
+      active_profile: ctrl.active_profile,
+      leds: computeStatusLedPreview(ctrl, health, reason),
+    });
+  });
+
+  app.post("/api/macropads/:id/firmware", (req: Request, res: Response) => {
+    const id = String(req.params.id);
+    const saved = projects.get(id);
+    const ctrl = normalizeMacropadController(req.body?.controller || saved || {}, id);
+    const board = boards[ctrl.board_id];
+    if (!board) {
+      res.status(404).json({ detail: `Board '${ctrl.board_id}' nicht gefunden.` });
+      return;
+    }
+    const validation = validateMacropadConfig(board, ctrl.variant, ctrl);
+    let serverHost = String(req.body?.server_host || "").trim();
+    let serverPort = Number(req.body?.server_port || 0);
+    if ((!serverHost || !serverPort) && ctrl.smarthome_url) {
+      try {
+        const parsed = new URL(ctrl.smarthome_url);
+        serverHost = serverHost || parsed.hostname;
+        serverPort = serverPort || Number(parsed.port || (parsed.protocol === "https:" ? 443 : 80));
+      } catch {
+        // fallback below
+      }
+    }
+    const files = buildMacropadFirmwareFiles(ctrl, {
+      board,
+      wifiSsid: req.body?.wifi_ssid ? String(req.body.wifi_ssid) : "",
+      wifiPass: req.body?.wifi_pass ? String(req.body.wifi_pass) : "",
+      serverHost: serverHost || "192.168.178.10",
+      serverPort: serverPort || 3000,
+      deviceToken: req.body?.device_token ? String(req.body.device_token) : ctrl.device_token || undefined,
+    });
+    res.json({ ...files, validation });
+  });
+
+  // --- Server-Side Proxy for SmartHome Plugin Communication (avoids browser CORS issues) ---
+  function normalizeBaseUrl(raw: unknown): string {
+    const s = String(raw || "").trim().replace(/\/+$/, "");
+    if (!s) throw new Error("Bitte eine gültige SmartHome-Server-URL eingeben (z. B. http://127.0.0.1:3000).");
+    const u = new URL(s);
+    if (u.protocol !== "http:" && u.protocol !== "https:") {
+      throw new Error("Nur http:// oder https:// URLs werden unterstützt.");
+    }
+    return u.origin;
+  }
+
+  app.post("/api/smarthome/connect", async (req: Request, res: Response) => {
+    try {
+      const baseUrl = normalizeBaseUrl(req.body?.url);
+      const pluginKey = String(req.body?.pluginKey || "").trim();
+
+      const authRes = await fetch(`${baseUrl}/api/auth/config`);
+      if (!authRes.ok) {
+        res.status(502).json({ detail: `SmartHome-Server antwortet nicht (${authRes.status}).` });
+        return;
+      }
+      const authJson = (await authRes.json()) as {
+        instanceMode?: string;
+        features?: { macropad_plugin?: boolean };
+      };
+      if (!authJson.features?.macropad_plugin) {
+        res.status(403).json({
+          code: "MACROPAD_PLUGIN_DISABLED",
+          detail:
+            "Das Macropad-Plugin ist auf diesem SmartHome-Server aktuell deaktiviert. Aktiviere es in SmartHome unter Verwaltung → Bündel & Geräte → Optionale Erweiterungen.",
+        });
+        return;
+      }
+
+      const headers: Record<string, string> = {};
+      if (pluginKey) headers["X-Macropad-Plugin-Key"] = pluginKey;
+      const statusRes = await fetch(`${baseUrl}/api/plugins/macropad/status`, { headers });
+      const statusData = (await statusRes.json().catch(() => ({}))) as Record<string, unknown>;
+      if (!statusRes.ok) {
+        res.status(statusRes.status).json({
+          code: statusData.code || "PLUGIN_ERROR",
+          detail: statusData.detail || `Verbindung abgelehnt (${statusRes.status}).`,
+        });
+        return;
+      }
+
+      const targetsRes = await fetch(`${baseUrl}/api/plugins/macropad/targets`, { headers });
+      const targetsData = (await targetsRes.json().catch(() => ({}))) as Record<string, unknown>;
+      res.json({
+        ok: true,
+        url: baseUrl,
+        status: statusData,
+        targets: targetsData,
+      });
+    } catch (err) {
+      res.status(502).json({ detail: err instanceof Error ? err.message : "SmartHome-Server nicht erreichbar." });
+    }
+  });
+
+  app.post("/api/smarthome/sync", async (req: Request, res: Response) => {
+    try {
+      const baseUrl = normalizeBaseUrl(req.body?.url);
+      const pluginKey = String(req.body?.pluginKey || "").trim();
+      const ctrlInput = req.body?.controller;
+      if (!ctrlInput?.id) {
+        res.status(400).json({ detail: "Controller-Daten fehlen." });
+        return;
+      }
+      const norm = normalizeMacropadController({ ...projects.get(String(ctrlInput.id)), ...ctrlInput, smarthome_url: baseUrl });
+      const syncRes = await fetch(`${baseUrl}/api/plugins/macropad/controllers/sync`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(pluginKey ? { "X-Macropad-Plugin-Key": pluginKey } : {}),
+        },
+        body: JSON.stringify({
+          controller: { ...norm, device_token: undefined },
+          group_id: req.body?.group_id,
+          rotate_token: Boolean(req.body?.rotate_token),
+        }),
+      });
+      const data = (await syncRes.json().catch(() => ({}))) as {
+        detail?: string;
+        controller?: MacropadController;
+        device?: { id: number };
+        device_token?: string | null;
+      };
+      if (!syncRes.ok) {
+        res.status(syncRes.status).json(data);
+        return;
+      }
+      if (data.controller?.smarthome_device_id) {
+        norm.smarthome_device_id = data.controller.smarthome_device_id;
+      }
+      if (data.device_token) {
+        norm.device_token = data.device_token;
+      }
+      norm.plugin_connected = true;
+      norm.last_sync_at = new Date().toISOString();
+      projects.set(norm.id, norm);
+      saveProjects();
+      res.json({ ...data, local_controller: norm });
+    } catch (err) {
+      res.status(502).json({ detail: err instanceof Error ? err.message : "Synchronisierung fehlgeschlagen." });
+    }
+  });
+
+  app.post("/api/smarthome/trigger", async (req: Request, res: Response) => {
+    try {
+      const baseUrl = normalizeBaseUrl(req.body?.url);
+      const pluginKey = String(req.body?.pluginKey || "").trim();
+      const controllerId = String(req.body?.controller_id || "");
+      const trigRes = await fetch(
+        `${baseUrl}/api/plugins/macropad/controllers/${encodeURIComponent(controllerId)}/trigger`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...(pluginKey ? { "X-Macropad-Plugin-Key": pluginKey } : {}),
+          },
+          body: JSON.stringify({
+            control_id: req.body?.control_id,
+            trigger: req.body?.trigger,
+            steps: req.body?.steps ?? 1,
+          }),
+        },
+      );
+      const data = await trigRes.json().catch(() => ({}));
+      res.status(trigRes.status).json(data);
+    } catch (err) {
+      res.status(502).json({ detail: err instanceof Error ? err.message : "Live-Test fehlgeschlagen." });
+    }
+  });
+
+  app.use("/", express.static(APP_PATHS.publicDir));
+
+  return app;
+}
