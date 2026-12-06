@@ -2789,8 +2789,24 @@ function evaluateBindingCondition(
     return cond.kind === "flag_on" ? val : !val;
   }
   if (cond.kind === "target_on" || cond.kind === "target_off") {
-    const bid = Number(cond.target_id && /^\d+$/.test(cond.target_id) ? cond.target_id : binding.bundle_id);
-    if (!Number.isInteger(bid) || !store.bundles.has(bid)) return true;
+    let bid: number | undefined;
+    if (cond.target_id === "__all__") bid = -1;
+    else if (cond.target_id === "__selected__") bid = -2;
+    else if (cond.target_id && /^-?\d+$/.test(cond.target_id)) bid = Number(cond.target_id);
+    else if (binding.bundle_id !== undefined && binding.bundle_id !== null) bid = Number(binding.bundle_id);
+
+    if (bid === -2) {
+      const firstControl = Array.from(store.bundles.values()).find((x) => CONTROL.has(x.type));
+      bid =
+        ctrl.active_smarthome_bundle_id !== null && ctrl.active_smarthome_bundle_id !== undefined
+          ? Number(ctrl.active_smarthome_bundle_id)
+          : firstControl?.id;
+    }
+    if (bid === -1) {
+      const anyOn = Array.from(store.bundles.values()).some((x) => CONTROL.has(x.type) && Boolean(x.state?.on));
+      return cond.kind === "target_on" ? anyOn : !anyOn;
+    }
+    if (bid === undefined || !Number.isInteger(bid) || !store.bundles.has(bid)) return true;
     const isOn = Boolean(store.bundles.get(bid)?.state?.on);
     return cond.kind === "target_on" ? isOn : !isOn;
   }
@@ -2875,6 +2891,56 @@ async function applyBindingAction(
       return;
     }
 
+    if (eff === "cycle_target" || eff === "select_target") {
+      if (st.target_kind === "direct_led" && !st.bundle_id) {
+        const list = (ctrl.direct_targets || []).map((t) => t.id);
+        if (eff === "select_target") {
+          ctrl.active_direct_target_id = st.direct_target_id || list[0] || null;
+        } else if (list.length > 0) {
+          const includeAll = (st as { include_all_target?: boolean }).include_all_target !== false && list.length > 1;
+          const opts = includeAll ? [...list, "__all__"] : list;
+          const rawIdx = opts.indexOf(ctrl.active_direct_target_id || list[0]);
+          const curIdx = rawIdx >= 0 ? rawIdx : 0;
+          const dir = Number(st.step ?? 1) < 0 ? -1 : 1;
+          ctrl.active_direct_target_id = opts[(curIdx + dir + opts.length) % opts.length];
+        }
+        ctrl.updated_at = new Date().toISOString();
+        store.save();
+        results.push({
+          bundle_id: 0,
+          ok: true,
+          message: `Direkt-LED-Auswahl: ${ctrl.active_direct_target_id === "__all__" ? "Alle LEDs" : ctrl.active_direct_target_id || "–"}`,
+        });
+        return;
+      }
+
+      const controllableIds = Array.from(store.bundles.values())
+        .filter((b) => CONTROL.has(b.type))
+        .map((b) => b.id);
+      if (eff === "select_target") {
+        const picked = Number(st.bundle_id);
+        ctrl.active_smarthome_bundle_id = Number.isInteger(picked) ? picked : controllableIds[0] ?? null;
+      } else if (controllableIds.length > 0) {
+        const includeAll = (st as { include_all_target?: boolean }).include_all_target !== false && controllableIds.length > 1;
+        const opts: number[] = includeAll ? [...controllableIds, -1] : controllableIds;
+        const hasCur =
+          ctrl.active_smarthome_bundle_id !== null && ctrl.active_smarthome_bundle_id !== undefined;
+        const cur = hasCur ? Number(ctrl.active_smarthome_bundle_id) : controllableIds[0];
+        const rawIdx = opts.indexOf(cur);
+        const curIdx = rawIdx >= 0 ? rawIdx : 0;
+        const dir = Number(st.step ?? 1) < 0 ? -1 : 1;
+        ctrl.active_smarthome_bundle_id = opts[(curIdx + dir + opts.length) % opts.length];
+      }
+      ctrl.updated_at = new Date().toISOString();
+      store.save();
+      const selName =
+        ctrl.active_smarthome_bundle_id === -1
+          ? "Alle Lichter"
+          : store.bundles.get(Number(ctrl.active_smarthome_bundle_id))?.name || `#${ctrl.active_smarthome_bundle_id}`;
+      results.push({ bundle_id: 0, ok: true, message: `SmartHome-Auswahl: ${selName}` });
+      return;
+    }
+
     if (st.target_kind === "direct_led" && !st.bundle_id && eff !== "cycle_mode" && eff !== "group_toggle" && eff !== "group_brightness" && eff !== "scene") {
       results.push({ bundle_id: 0, ok: true, message: "Direkt-LED-Befehl wird lokal vom ESP32 ausgeführt." });
       return;
@@ -2914,54 +2980,78 @@ async function applyBindingAction(
       return;
     }
 
-    const bid = Number(st.bundle_id);
-    const b = Number.isInteger(bid) ? store.bundles.get(bid) : undefined;
-    if (!b) {
+    let bid = Number(st.bundle_id);
+    if (bid === -2) {
+      const firstControl = Array.from(store.bundles.values()).find((x) => CONTROL.has(x.type));
+      bid =
+        ctrl.active_smarthome_bundle_id !== null && ctrl.active_smarthome_bundle_id !== undefined
+          ? Number(ctrl.active_smarthome_bundle_id)
+          : firstControl?.id ?? 0;
+    }
+
+    const targetsToRun =
+      bid === -1
+        ? Array.from(store.bundles.values()).filter((x) => CONTROL.has(x.type))
+        : Number.isInteger(bid) && store.bundles.has(bid)
+          ? [store.bundles.get(bid)!]
+          : [];
+
+    if (targetsToRun.length === 0) {
       results.push({ bundle_id: bid || 0, ok: false, message: "Ziel-Bündel nicht gefunden oder nicht zugewiesen." });
       return;
     }
 
-    switch (eff) {
-      case "toggle":
-        await execBundle(b.id, { on: !Boolean(b.state.on) });
-        break;
-      case "turn_on":
-        await execBundle(b.id, st.brightness !== undefined ? { on: true, brightness: st.brightness } : { on: true });
-        break;
-      case "turn_off":
-        await execBundle(b.id, { on: false });
-        break;
-      case "step_brightness": {
-        const delta = Number(st.step ?? 10) * stepCount;
-        const nextBr = stepBrightness(b.state.brightness, delta);
-        await execBundle(b.id, { on: nextBr > 0 ? true : false, brightness: nextBr });
-        break;
+    if (eff === "toggle" && targetsToRun.length > 1) {
+      const anyOn = targetsToRun.some((x) => Boolean(x.state.on));
+      for (const x of targetsToRun) {
+        await execBundle(x.id, { on: !anyOn });
       }
-      case "step_white": {
-        const delta = Number(st.step ?? 10) * stepCount;
-        const nextWh = stepBrightness(b.state.white ?? 0, delta);
-        await execBundle(b.id, { on: true, white: nextWh });
-        break;
+      return;
+    }
+
+    for (const b of targetsToRun) {
+      switch (eff) {
+        case "toggle":
+          await execBundle(b.id, { on: !Boolean(b.state.on) });
+          break;
+        case "turn_on":
+          await execBundle(b.id, st.brightness !== undefined ? { on: true, brightness: st.brightness } : { on: true });
+          break;
+        case "turn_off":
+          await execBundle(b.id, { on: false });
+          break;
+        case "step_brightness": {
+          const delta = Number(st.step ?? 10) * stepCount;
+          const nextBr = stepBrightness(b.state.brightness, delta);
+          await execBundle(b.id, { on: nextBr > 0 ? true : false, brightness: nextBr });
+          break;
+        }
+        case "step_white": {
+          const delta = Number(st.step ?? 10) * stepCount;
+          const nextWh = stepBrightness(b.state.white ?? 0, delta);
+          await execBundle(b.id, { on: true, white: nextWh });
+          break;
+        }
+        case "step_hue": {
+          const delta = Number(st.step ?? 24) * stepCount;
+          const nextColor = stepHueHex(b.state.color, delta);
+          await execBundle(b.id, { on: true, color: nextColor });
+          break;
+        }
+        case "set_color":
+          await execBundle(
+            b.id,
+            st.brightness !== undefined
+              ? { on: true, color: st.color || "#ffffff", brightness: st.brightness }
+              : { on: true, color: st.color || "#ffffff" },
+          );
+          break;
+        case "set_bundle":
+          await execBundle(b.id, (st as { value?: Record<string, unknown> }).value || { on: true });
+          break;
+        default:
+          break;
       }
-      case "step_hue": {
-        const delta = Number(st.step ?? 24) * stepCount;
-        const nextColor = stepHueHex(b.state.color, delta);
-        await execBundle(b.id, { on: true, color: nextColor });
-        break;
-      }
-      case "set_color":
-        await execBundle(
-          b.id,
-          st.brightness !== undefined
-            ? { on: true, color: st.color || "#ffffff", brightness: st.brightness }
-            : { on: true, color: st.color || "#ffffff" },
-        );
-        break;
-      case "set_bundle":
-        await execBundle(b.id, (st as { value?: Record<string, unknown> }).value || { on: true });
-        break;
-      default:
-        break;
     }
   };
 
@@ -3014,6 +3104,8 @@ async function executeMacropadEvent(params: {
   controller_id?: string;
   active_profile?: number;
   active_encoder_mode?: MacropadEncoderMode;
+  active_direct_target_id?: string | null;
+  active_smarthome_bundle_id?: number | null;
   executed: Array<{ bundle_id: number; ok: boolean; message: string }>;
 }> {
   if (!store.isMacropadPluginEnabled()) {
@@ -3101,6 +3193,8 @@ async function executeMacropadEvent(params: {
     controller_id: ctrl.id,
     active_profile: ctrl.active_profile,
     active_encoder_mode: ctrl.active_encoder_mode,
+    active_direct_target_id: ctrl.active_direct_target_id ?? null,
+    active_smarthome_bundle_id: ctrl.active_smarthome_bundle_id ?? null,
     message: summary,
     executed: allExecuted,
   };
@@ -3740,6 +3834,8 @@ wssDev.on("connection", (ws: WebSocket, deviceId: number) => {
                 trigger: String(msg.trigger || "click"),
                 active_profile: r.active_profile,
                 active_encoder_mode: r.active_encoder_mode,
+                active_direct_target_id: r.active_direct_target_id,
+                active_smarthome_bundle_id: r.active_smarthome_bundle_id,
                 executed: r.executed,
                 message: r.message,
               }),

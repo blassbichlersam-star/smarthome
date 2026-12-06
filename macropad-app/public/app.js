@@ -189,6 +189,8 @@ const ACTION_GROUPS = [
       ["direct_led:step_white", "Weiß-Anteil anpassen (± %)"],
       ["direct_led:cycle_mode", "Drehgeber-Modus wechseln (Hell ↔ Farbe ↔ Weiß)"],
       ["direct_led:mode_step", "Drehgeber-Modus-Schritt ausführen"],
+      ["direct_led:cycle_target", "Aktive LED wechseln (LED 1 / LED 2 / Alle)"],
+      ["direct_led:select_target", "Bestimmte LED / Alle LEDs auswählen"],
       ["ble:ble_command", "Benutzerdefinierter BLE-GATT Hex-Befehl"],
     ],
   },
@@ -202,6 +204,8 @@ const ACTION_GROUPS = [
       ["smarthome:step_brightness", "SmartHome-Gerät Helligkeit ±"],
       ["smarthome:step_hue", "SmartHome-Gerät Farbton ±"],
       ["smarthome:set_bundle", "SmartHome-Gerät Wert (JSON) setzen"],
+      ["smarthome:cycle_target", "Aktives SmartHome-Licht wechseln (+ Alle)"],
+      ["smarthome:select_target", "Bestimmtes SmartHome-Licht / Alle wählen"],
       ["smarthome:group_toggle", "SmartHome-Gruppe Ein / Aus"],
       ["smarthome:group_brightness", "SmartHome-Gruppe Helligkeit ±"],
       ["smarthome:scene", "SmartHome-Szene (mehrere Geräte)"],
@@ -302,6 +306,32 @@ const BUILTIN_TEMPLATES = [
       { trigger: "enc_press", action: "cycle_mode", modes: ["brightness", "hue", "white"], target_kind: "direct_led", direct_target_id: tgtId },
       { trigger: "enc_double", action: "toggle", target_kind: "direct_led", direct_target_id: tgtId },
     ],
+  },
+  {
+    id: "tpl_enc_selected_led",
+    kind: "encoder",
+    name: "Drehgeber: Steuert „Aktive LED-Auswahl“ (Drehen = Hell/Farbe · Druck = Modus · Doppel = LED wechseln)",
+    rules: () => [
+      { trigger: "cw", action: "mode_step", step: 15, target_kind: "direct_led", direct_target_id: "__selected__" },
+      { trigger: "ccw", action: "mode_step", step: -15, target_kind: "direct_led", direct_target_id: "__selected__" },
+      { trigger: "enc_press", action: "cycle_mode", modes: ["brightness", "hue", "white"], target_kind: "direct_led" },
+      { trigger: "enc_double", action: "cycle_target", target_kind: "direct_led", include_all_target: true },
+    ],
+  },
+  {
+    id: "tpl_cycle_target",
+    kind: "button",
+    name: "Taste: Aktive LED wechseln (LED 1 → LED 2 → Alle LEDs)",
+    rules: () => [
+      { trigger: "click", action: "cycle_target", target_kind: "direct_led", include_all_target: true, step: 1 },
+      { trigger: "double_click", action: "select_target", target_kind: "direct_led", direct_target_id: "__all__" },
+    ],
+  },
+  {
+    id: "tpl_all_leds_toggle",
+    kind: "button",
+    name: "Taste: Alle LEDs gleichzeitig Ein / Aus",
+    rules: () => [{ trigger: "click", action: "toggle", target_kind: "direct_led", direct_target_id: "__all__" }],
   },
 ];
 
@@ -543,23 +573,27 @@ function formatRuleActionSummary(b) {
     case "toggle":
       return b.target_kind === "smarthome" ? "SmartHome Ein/Aus" : "LED Ein/Aus";
     case "turn_on":
-      return `Einschalten${b.brightness !== undefined ? ` (${b.brightness}%)` : ""}`;
+      return `Einschalten${b.brightness !== undefined ? ` (${b.brightness}%)` : ""}${targetSuffix(b)}`;
     case "turn_off":
-      return "Ausschalten";
+      return `Ausschalten${targetSuffix(b)}`;
     case "set_color":
-      return `Farbe ${b.color || "#ffffff"}${b.brightness !== undefined ? ` (${b.brightness}%)` : ""}`;
+      return `Farbe ${b.color || "#ffffff"}${b.brightness !== undefined ? ` (${b.brightness}%)` : ""}${targetSuffix(b)}`;
     case "step_brightness":
-      return `Helligkeit ${(b.step ?? 15) >= 0 ? "+" : ""}${b.step ?? 15}%`;
+      return `Helligkeit ${(b.step ?? 15) >= 0 ? "+" : ""}${b.step ?? 15}%${targetSuffix(b)}`;
     case "step_hue":
-      return `Farbton ${(b.step ?? 24) >= 0 ? "+" : ""}${b.step ?? 24}°`;
+      return `Farbton ${(b.step ?? 24) >= 0 ? "+" : ""}${b.step ?? 24}°${targetSuffix(b)}`;
     case "step_white":
-      return `Weiß ${(b.step ?? 15) >= 0 ? "+" : ""}${b.step ?? 15}%`;
+      return `Weiß ${(b.step ?? 15) >= 0 ? "+" : ""}${b.step ?? 15}%${targetSuffix(b)}`;
     case "cycle_mode":
       return "Modus: Helligkeit ↔ Farbe";
     case "mode_step":
-      return `Modus-Schritt (${(b.step ?? 15) >= 0 ? "+" : ""}${b.step ?? 15})`;
+      return `Modus-Schritt (${(b.step ?? 15) >= 0 ? "+" : ""}${b.step ?? 15})${targetSuffix(b)}`;
+    case "cycle_target":
+      return `${b.target_kind === "smarthome" ? "SmartHome-Licht" : "LED"} wechseln${b.include_all_target !== false ? " (+ Alle)" : ""}`;
+    case "select_target":
+      return `Ziel wählen: ${formatRuleTargetName(b)}`;
     case "set_bundle":
-      return "SmartHome-Wert setzen";
+      return `SmartHome-Wert setzen${targetSuffix(b)}`;
     case "group_toggle":
       return "Gruppe Ein/Aus";
     case "group_brightness":
@@ -595,6 +629,30 @@ function formatRuleActionSummary(b) {
     default:
       return b.action;
   }
+}
+
+function formatRuleTargetName(b) {
+  if (b.target_kind === "smarthome") {
+    if (Number(b.bundle_id) === -1) return "Alle Lichter";
+    if (Number(b.bundle_id) === -2) return "Aktives Licht";
+    const found = (smarthomeTargets.bundles || []).find((x) => x.id === Number(b.bundle_id));
+    return found ? found.name : b.bundle_id ? `Bündel #${b.bundle_id}` : "–";
+  }
+  if (b.direct_target_id === "__all__") return "Alle LEDs";
+  if (b.direct_target_id === "__selected__") return "Aktive LED";
+  const dt = (project?.direct_targets || []).find((x) => x.id === b.direct_target_id);
+  return dt ? dt.name : "LED 1";
+}
+
+function targetSuffix(b) {
+  if (b.target_kind === "smarthome") {
+    if (Number(b.bundle_id) === -1) return " · Alle";
+    if (Number(b.bundle_id) === -2) return " · Aktive";
+    return "";
+  }
+  if (b.direct_target_id === "__all__") return " · Alle LEDs";
+  if (b.direct_target_id === "__selected__") return " · Aktive LED";
+  return "";
 }
 
 function formatConditionShort(cond) {
@@ -652,6 +710,7 @@ function controlSymbolInfo(ctrl) {
     const first = rules[0];
     if (ctrl.kind !== "encoder") {
       if (first.target_kind === "smarthome") icon = "home";
+      else if (first.action === "cycle_target" || first.action === "select_target") icon = "mode";
       else if (first.action === "sequence" || first.action === "multi_toggle") icon = "macro";
       else if (first.action === "hotkey" || first.action === "text") icon = "keyboard";
       else if (first.action === "media") icon = "media";
@@ -1161,24 +1220,82 @@ function renderDynamicStepFields(stepObj, onMutate, isSubStep = false) {
 
   const fields = [];
 
-  if (["toggle", "turn_on", "turn_off", "set_color", "step_brightness", "step_hue", "step_white", "mode_step", "cycle_mode", "ble_command"].includes(act)) {
+  if (act === "cycle_target") {
+    const names = isSmartHome
+      ? shBundles.map((b) => b.name)
+      : targets.map((t) => t.name || t.id);
+    const previewList = stepObj.include_all_target !== false && names.length > 1 ? [...names, "Alle LEDs"] : names;
+    fields.push(
+      h(
+        "div",
+        { class: "grid-2" },
+        h(
+          "label",
+          { class: "field" },
+          "Richtung",
+          h(
+            "select",
+            {
+              onchange: (e) => {
+                stepObj.step = Number(e.target.value) || 1;
+                onMutate();
+              },
+            },
+            [
+              h("option", { value: "1", selected: Number(stepObj.step ?? 1) >= 0 }, "Nächste LED (+1)"),
+              h("option", { value: "-1", selected: Number(stepObj.step ?? 1) < 0 }, "Vorherige LED (−1)"),
+            ],
+          ),
+        ),
+        h(
+          "label",
+          { class: "row-inline", style: "align-self:end; min-height:40px; cursor:pointer; font-size:13px;" },
+          h("input", {
+            type: "checkbox",
+            checked: stepObj.include_all_target !== false,
+            onchange: (e) => {
+              stepObj.include_all_target = e.target.checked;
+              onMutate();
+            },
+          }),
+          "„Alle LEDs“ im Wechsel einschließen",
+        ),
+      ),
+      h(
+        "div",
+        { class: "status-banner info" },
+        previewList.length
+          ? `Wechsel-Reihenfolge: ${previewList.join(" → ")}`
+          : isSmartHome
+            ? "SmartHome-Geräte verbinden, um zwischen ihnen zu wechseln."
+            : "Mindestens 2 Direkt-LEDs unter „Pins & LEDs → BLE-LEDs“ anlegen.",
+      ),
+    );
+  }
+
+  if (["toggle", "turn_on", "turn_off", "set_color", "step_brightness", "step_hue", "step_white", "mode_step", "ble_command", "select_target"].includes(act)) {
+    const allowSelectedOpt = act !== "select_target";
     if (isSmartHome && !isSubStep) {
       fields.push(
         shBundles.length
           ? h(
               "label",
               { class: "field" },
-              "SmartHome-Bündel / Gerät",
+              act === "select_target" ? "SmartHome-Licht auswählen" : "SmartHome-Bündel / Gerät",
               h(
                 "select",
                 {
                   onchange: (e) => {
-                    stepObj.bundle_id = e.target.value ? Number(e.target.value) : null;
+                    stepObj.bundle_id = e.target.value !== "" ? Number(e.target.value) : null;
                     onMutate();
                   },
                 },
                 [
-                  h("option", { value: "", selected: !stepObj.bundle_id }, "– SmartHome-Gerät wählen –"),
+                  h("option", { value: "", selected: stepObj.bundle_id === null || stepObj.bundle_id === undefined }, "– SmartHome-Gerät wählen –"),
+                  allowSelectedOpt
+                    ? h("option", { value: "-2", selected: Number(stepObj.bundle_id) === -2 }, "★ Aktive Auswahl (über Auswahl-Taste)")
+                    : null,
+                  h("option", { value: "-1", selected: Number(stepObj.bundle_id) === -1 }, `✦ Alle steuerbaren Lichter (${shBundles.length})`),
                   ...shBundles.map((b) => h("option", { value: String(b.id), selected: Number(stepObj.bundle_id) === b.id }, b.name)),
                 ],
               ),
@@ -1201,32 +1318,38 @@ function renderDynamicStepFields(stepObj, onMutate, isSubStep = false) {
                 "select",
                 {
                   onchange: (e) => {
-                    stepObj.bundle_id = e.target.value ? Number(e.target.value) : null;
+                    stepObj.bundle_id = e.target.value !== "" ? Number(e.target.value) : null;
                     onMutate();
                   },
                 },
                 [
-                  h("option", { value: "", selected: !stepObj.bundle_id }, "– Gerät wählen –"),
+                  h("option", { value: "", selected: stepObj.bundle_id === null || stepObj.bundle_id === undefined }, "– Gerät wählen –"),
+                  allowSelectedOpt
+                    ? h("option", { value: "-2", selected: Number(stepObj.bundle_id) === -2 }, "★ Aktive Auswahl")
+                    : null,
+                  h("option", { value: "-1", selected: Number(stepObj.bundle_id) === -1 }, `✦ Alle Lichter (${shBundles.length})`),
                   ...shBundles.map((b) => h("option", { value: String(b.id), selected: Number(stepObj.bundle_id) === b.id }, b.name)),
                 ],
               )
             : h("input", {
                 type: "number",
-                placeholder: "Bündel-ID",
-                value: stepObj.bundle_id ? String(stepObj.bundle_id) : "",
+                placeholder: "Bündel-ID (-1 = Alle)",
+                value: stepObj.bundle_id !== null && stepObj.bundle_id !== undefined ? String(stepObj.bundle_id) : "",
                 onchange: (e) => {
-                  stepObj.bundle_id = e.target.value ? Number(e.target.value) : null;
+                  stepObj.bundle_id = e.target.value !== "" ? Number(e.target.value) : null;
                   onMutate();
                 },
               }),
         ),
       );
     } else if (targets.length) {
+      const selectedTargetVal =
+        stepObj.direct_target_id || (act === "select_target" ? "__all__" : targets[0]?.id || "");
       fields.push(
         h(
           "label",
           { class: "field" },
-          "Ziel-LED / BLE-Gerät",
+          act === "select_target" ? "Zu wählende LED (oder Alle)" : "Ziel-LED / BLE-Gerät",
           h(
             "select",
             {
@@ -1235,9 +1358,23 @@ function renderDynamicStepFields(stepObj, onMutate, isSubStep = false) {
                 onMutate();
               },
             },
-            targets.map((t) =>
-              h("option", { value: t.id, selected: (stepObj.direct_target_id || targets[0]?.id) === t.id }, `${t.name} (${t.transport})`),
-            ),
+            [
+              allowSelectedOpt
+                ? h(
+                    "option",
+                    { value: "__selected__", selected: selectedTargetVal === "__selected__" },
+                    "★ Aktive Auswahl (folgt Auswahl-Taste)",
+                  )
+                : null,
+              h(
+                "option",
+                { value: "__all__", selected: selectedTargetVal === "__all__" },
+                `✦ Alle LEDs gleichzeitig (${targets.length})`,
+              ),
+              ...targets.map((t) =>
+                h("option", { value: t.id, selected: selectedTargetVal === t.id }, `${t.name} (${t.transport})`),
+              ),
+            ],
           ),
         ),
       );
@@ -1787,6 +1924,8 @@ function renderSequenceOrToggleBuilder(rule, onMutate) {
                     ["direct_led:toggle", "LED Ein/Aus"],
                     ["direct_led:set_color", "LED Farbe setzen"],
                     ["direct_led:step_brightness", "LED Helligkeit ±"],
+                    ["direct_led:cycle_target", "Aktive LED wechseln"],
+                    ["direct_led:select_target", "Bestimmte LED / Alle wählen"],
                     ["smarthome:toggle", "SmartHome Ein/Aus"],
                     ["smarthome:turn_on", "SmartHome Einschalten"],
                     ["smarthome:turn_off", "SmartHome Ausschalten"],
@@ -2273,9 +2412,13 @@ function renderRuleEditorCard(ctrl, rule, idxInVisible, totalVisible) {
                         onMutate(true);
                       },
                     },
-                    (project.direct_targets || []).map((t) =>
-                      h("option", { value: t.id, selected: rule.condition?.target_id === t.id }, t.name),
-                    ),
+                    [
+                      h("option", { value: "__selected__", selected: rule.condition?.target_id === "__selected__" }, "★ Aktive LED-Auswahl"),
+                      h("option", { value: "__all__", selected: rule.condition?.target_id === "__all__" }, "✦ Alle LEDs (mind. eine)"),
+                      ...(project.direct_targets || []).map((t) =>
+                        h("option", { value: t.id, selected: rule.condition?.target_id === t.id }, t.name),
+                      ),
+                    ],
                   ),
                 )
               : rule.condition?.kind === "encoder_mode_is"
@@ -2830,7 +2973,8 @@ function rebuildWizardGrid(cols, rows) {
 function applyWizardDefaultsToDraft() {
   const d = wizardState.draft;
   const targets = d.direct_targets || [];
-  const mainTgtId = targets[0]?.id || "";
+  const multiTargets = targets.length > 1;
+  const mainTgtId = multiTargets ? "__selected__" : (targets[0]?.id || "");
   let ledActionIdx = 0;
 
   for (const c of d.controls) {
@@ -2846,6 +2990,17 @@ function applyWizardDefaultsToDraft() {
             { id: `b_${c.id}_ccw`, trigger: "ccw", action: "step_brightness", step: -15, target_kind: "direct_led", direct_target_id: mainTgtId, profile_index: 0 },
             { id: `b_${c.id}_pr`, trigger: "enc_press", action: "toggle", target_kind: "direct_led", direct_target_id: mainTgtId, profile_index: 0 },
           ];
+      if (multiTargets) {
+        p0.push({
+          id: `b_${c.id}_dbl`,
+          trigger: "enc_double",
+          action: "cycle_target",
+          target_kind: "direct_led",
+          include_all_target: true,
+          step: 1,
+          profile_index: 0,
+        });
+      }
       const p1 = wizardState.encoderMacroPreset === "media"
         ? [
             { id: `b_${c.id}_m_cw`, trigger: "cw", action: "media", media: "next", target_kind: "hid", profile_index: 1 },
@@ -2858,10 +3013,8 @@ function applyWizardDefaultsToDraft() {
             { id: `b_${c.id}_m_pr`, trigger: "enc_press", action: "media", media: "mute", target_kind: "hid", profile_index: 1 },
           ];
       c.bindings = [...p0, ...p1];
-    } else if (c.bindings?.some((b) => b.action === "next_profile")) {
-      // keep profile switch key
-    } else if (c.bindings?.some((b) => b.action === "cycle_mode")) {
-      // keep dedicated mode switch key
+    } else if (c.bindings?.some((b) => b.action === "next_profile" || b.action === "cycle_mode" || b.action === "cycle_target" || b.action === "select_target")) {
+      // keep dedicated profile / mode / LED-target switch key
     } else if (mainTgtId) {
       const actions = [
         { action: "toggle" },

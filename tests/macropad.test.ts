@@ -1279,5 +1279,287 @@ test("SmartHome WS executes multi_toggle, sequence, toggle_flag, and flag condit
   }
 });
 
+test("LED target selection (cycle_target, select_target, __selected__, __all__) works in firmware and SmartHome WS across multiple LEDs", async () => {
+  const boards = loadBoards();
+  const esp32 = boards["esp32-devkit-30"];
+  assert.ok(esp32);
+
+  // 1) Firmware codegen with 2 direct LEDs + cycle_target + select_target + __selected__ + __all__
+  const directCtrl = normalizeMacropadController({
+    id: "mp_tgt_fw",
+    name: "Multi-LED Pad",
+    board_id: "esp32-devkit-30",
+    variant: "a",
+    cols: 3,
+    rows: 1,
+    wiring_mode: "direct",
+    active_direct_target_id: "dt_1",
+    direct_targets: [
+      { id: "dt_1", name: "Schreibtisch", transport: "ble_gatt", ble_mac: "A4:C1:38:10:00:01", ble_protocol: "govee_h617a" },
+      { id: "dt_2", name: "Regal", transport: "ble_gatt", ble_mac: "A4:C1:38:10:00:02", ble_protocol: "govee_h617a" },
+    ],
+    controls: [
+      {
+        id: "btn_cyc",
+        label: "LED wählen",
+        kind: "button",
+        row: 0,
+        col: 0,
+        pin: 13,
+        layers: {},
+        bindings: [
+          { id: "b_cyc", trigger: "click", action: "cycle_target", target_kind: "direct_led", include_all_target: true, step: 1 },
+          { id: "b_all", trigger: "double_click", action: "select_target", target_kind: "direct_led", direct_target_id: "__all__" },
+        ],
+      },
+      {
+        id: "btn_all_tog",
+        label: "Alle An/Aus",
+        kind: "button",
+        row: 0,
+        col: 1,
+        pin: 14,
+        layers: {},
+        bindings: [
+          {
+            id: "b_all_t",
+            trigger: "click",
+            action: "toggle",
+            target_kind: "direct_led",
+            direct_target_id: "__all__",
+            condition: { kind: "target_off", target_id: "__selected__" },
+          },
+        ],
+      },
+      {
+        id: "enc_sel",
+        label: "Regler",
+        kind: "encoder",
+        row: 0,
+        col: 2,
+        pin_a: 25,
+        pin_b: 26,
+        pin_sw: 27,
+        layers: {},
+        bindings: [
+          { id: "e_cw", trigger: "cw", action: "mode_step", target_kind: "direct_led", direct_target_id: "__selected__", step: 15 },
+          { id: "e_pr", trigger: "enc_press", action: "cycle_mode", target_kind: "direct_led", modes: ["brightness", "hue"] },
+        ],
+      },
+    ],
+  });
+  const fw = buildMacropadFirmwareFiles({ ...directCtrl, plugin_connected: false }, { board: esp32 });
+  assert.equal(fw.sketchIno.includes("DACT_CYCLE_TARGET"), true);
+  assert.equal(fw.sketchIno.includes("DACT_SELECT_TARGET"), true);
+  assert.equal(fw.sketchIno.includes("int8_t activeDirectTargetIdx = 0;"), true);
+  assert.equal(fw.sketchIno.includes("void applyDirectStepToIndex("), true);
+  assert.equal(fw.sketchIno.includes("int8_t resolved = (st.targetIdx == -3) ? activeDirectTargetIdx : st.targetIdx;"), true);
+  assert.equal(fw.sketchIno.includes("if (resolved == -2)"), true);
+  assert.equal(fw.sketchIno.includes("target_selected"), true);
+  assert.equal(fw.sketchIno.includes("-3"), true);
+  assert.equal(fw.sketchIno.includes("-2"), true);
+
+  // 2) SmartHome WS end-to-end across 2 BLE strips
+  const testKey = "mp-target-sel-ws-key";
+  const srv = await startSmartHomeTestServer({
+    SMARTHOME_INSTANCE: "test",
+    SMARTHOME_TEST_API_KEY: testKey,
+  });
+  const mpApp = createMacropadApp();
+  const mpServer = await new Promise<http.Server>((resolve) => {
+    const s = mpApp.listen(0, "127.0.0.1", () => resolve(s));
+  });
+  const mpPort = (mpServer.address() as { port: number }).port;
+  const mpUrl = `http://127.0.0.1:${mpPort}`;
+  const bleSim = new BleSimulatorManager();
+
+  try {
+    const hdrs = await loginAdmin(srv.baseUrl);
+    const bridge = new TestBridgeClient(srv.baseUrl, testKey);
+    await bridge.verifyTestTarget();
+
+    const strip1 = bleSim.createFromInput({ template_id: "govee_h617a", name: "LED_1", address: "A4:C1:38:20:00:01" });
+    const strip2 = bleSim.createFromInput({ template_id: "govee_h617a", name: "LED_2", address: "A4:C1:38:20:00:02" });
+    await bleSim.syncToBridge(bridge, strip1.address);
+    await bleSim.syncToBridge(bridge, strip2.address);
+
+    const r1 = await fetch(`${srv.baseUrl}/api/devices/ble`, {
+      method: "POST",
+      headers: hdrs,
+      body: JSON.stringify({ name: "Strip 1", address: strip1.address, plugin_id: "govee_h617a", group_id: 1 }),
+    });
+    const r2 = await fetch(`${srv.baseUrl}/api/devices/ble`, {
+      method: "POST",
+      headers: hdrs,
+      body: JSON.stringify({ name: "Strip 2", address: strip2.address, plugin_id: "govee_h617a", group_id: 1 }),
+    });
+    assert.equal(r1.status, 201);
+    assert.equal(r2.status, 201);
+    const b1 = ((await r1.json()) as { bundle_id: number }).bundle_id;
+    const b2 = ((await r2.json()) as { bundle_id: number }).bundle_id;
+
+    const enableRes = await fetch(`${srv.baseUrl}/api/admin/settings`, {
+      method: "PUT",
+      headers: hdrs,
+      body: JSON.stringify({ macropad_plugin_enabled: true }),
+    });
+    const enableJson = (await enableRes.json()) as { macropad_plugin_key: string };
+
+    const wsCtrl = normalizeMacropadController({
+      id: "mp_ws_targets",
+      name: "Target Sel Pad",
+      board_id: "esp32-devkit-30",
+      variant: "a",
+      cols: 3,
+      rows: 1,
+      wiring_mode: "direct",
+      plugin_connected: true,
+      active_smarthome_bundle_id: b1,
+      controls: [
+        {
+          id: "btn_sel",
+          label: "LED Wechsel",
+          kind: "button",
+          row: 0,
+          col: 0,
+          pin: 13,
+          layers: {},
+          bindings: [
+            { id: "c_cyc", trigger: "click", action: "cycle_target", target_kind: "smarthome", include_all_target: true, step: 1 },
+            { id: "c_pick_all", trigger: "double_click", action: "select_target", target_kind: "smarthome", bundle_id: -1 },
+          ],
+        },
+        {
+          id: "btn_tog_all",
+          label: "Alle Toggle",
+          kind: "button",
+          row: 0,
+          col: 1,
+          pin: 14,
+          layers: {},
+          bindings: [{ id: "c_all_tog", trigger: "click", action: "toggle", target_kind: "smarthome", bundle_id: -1 }],
+        },
+        {
+          id: "enc_act",
+          label: "Encoder",
+          kind: "encoder",
+          row: 0,
+          col: 2,
+          pin_a: 25,
+          pin_b: 26,
+          pin_sw: 27,
+          layers: {},
+          bindings: [
+            { id: "e_p", trigger: "enc_press", action: "cycle_mode", target_kind: "smarthome", modes: ["brightness", "hue"] },
+            { id: "e_cw", trigger: "cw", action: "mode_step", target_kind: "smarthome", bundle_id: -2, step: 30 },
+          ],
+        },
+      ],
+    });
+
+    const syncRes = await fetch(`${mpUrl}/api/smarthome/sync`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url: srv.baseUrl, pluginKey: enableJson.macropad_plugin_key, controller: wsCtrl }),
+    });
+    const syncJson = (await syncRes.json()) as { device_token: string };
+
+    const ws = new WebSocket(srv.baseUrl.replace("http://", "ws://") + "/ws/device", {
+      headers: { Authorization: `Bearer ${syncJson.device_token}` },
+    });
+    await new Promise<void>((resolve, reject) => {
+      ws.once("open", () => resolve());
+      ws.once("error", reject);
+    });
+    ws.send(JSON.stringify({ t: "hello", proto: 1, chip: "esp32", fw: "macropad-2.1.0" }));
+    await new Promise((r) => setTimeout(r, 100));
+
+    const waitAck = (cmdId: string) =>
+      new Promise<Record<string, unknown>>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`macropad_ack timeout: ${cmdId}`)), 4000);
+        const handler = (raw: WebSocket.RawData) => {
+          const msg = JSON.parse(raw.toString()) as Record<string, unknown>;
+          if (msg.t === "macropad_ack" && msg.cmd_id === cmdId) {
+            clearTimeout(timer);
+            ws.off("message", handler);
+            resolve(msg);
+          }
+        };
+        ws.on("message", handler);
+      });
+
+    const getBundleStates = async () => {
+      const t = (await (await fetch(`${srv.baseUrl}/api/plugins/macropad/targets`, { headers: hdrs })).json()) as {
+        bundles: Array<{ id: number; state: { on: boolean; brightness?: number; color?: string } }>;
+      };
+      return {
+        s1: t.bundles.find((x) => x.id === b1)!.state,
+        s2: t.bundles.find((x) => x.id === b2)!.state,
+      };
+    };
+
+    // Encoder switches to hue mode, then CW changes ONLY Strip 1 (currently selected)
+    const pMode = waitAck("t1");
+    ws.send(JSON.stringify({ t: "macropad_event", cmd_id: "t1", control_id: "enc_act", trigger: "enc_press" }));
+    assert.equal((await pMode).active_encoder_mode, "hue");
+
+    const color2Before = (await getBundleStates()).s2.color;
+    const pRot1 = waitAck("t2");
+    ws.send(JSON.stringify({ t: "macropad_event", cmd_id: "t2", control_id: "enc_act", trigger: "cw", steps: 1 }));
+    assert.equal((await pRot1).ok, true);
+    let states = await getBundleStates();
+    assert.equal(states.s1.on, true);
+    assert.equal(states.s2.on, false);
+    assert.equal(states.s2.color, color2Before);
+
+    // Cycle active LED -> switches from Strip 1 (b1) to Strip 2 (b2)
+    const pCyc1 = waitAck("t3");
+    ws.send(JSON.stringify({ t: "macropad_event", cmd_id: "t3", control_id: "btn_sel", trigger: "click" }));
+    const cyc1Ack = await pCyc1;
+    assert.equal(cyc1Ack.active_smarthome_bundle_id, b2);
+
+    // Now CW on encoder controls Strip 2!
+    const pRot2 = waitAck("t4");
+    ws.send(JSON.stringify({ t: "macropad_event", cmd_id: "t4", control_id: "enc_act", trigger: "cw", steps: 2 }));
+    assert.equal((await pRot2).ok, true);
+    states = await getBundleStates();
+    assert.equal(states.s2.on, true);
+    assert.notEqual(states.s2.color, color2Before);
+
+    // Cycle active LED once more -> selects "Alle Lichter" (-1)
+    const pCyc2 = waitAck("t5");
+    ws.send(JSON.stringify({ t: "macropad_event", cmd_id: "t5", control_id: "btn_sel", trigger: "click" }));
+    assert.equal((await pCyc2).active_smarthome_bundle_id, -1);
+
+    // Turning encoder back to brightness and rotating updates BOTH Strip 1 & Strip 2 simultaneously!
+    const pMode2 = waitAck("t6");
+    ws.send(JSON.stringify({ t: "macropad_event", cmd_id: "t6", control_id: "enc_act", trigger: "enc_press" }));
+    assert.equal((await pMode2).active_encoder_mode, "brightness");
+
+    // First toggle all off (synchronized -> since at least one is on, turns both OFF)
+    const pTogOff = waitAck("t7");
+    ws.send(JSON.stringify({ t: "macropad_event", cmd_id: "t7", control_id: "btn_tog_all", trigger: "click" }));
+    assert.equal((await pTogOff).ok, true);
+    states = await getBundleStates();
+    assert.equal(states.s1.on, false);
+    assert.equal(states.s2.on, false);
+
+    // Toggle all on -> both turn ON together
+    const pTogOn = waitAck("t8");
+    ws.send(JSON.stringify({ t: "macropad_event", cmd_id: "t8", control_id: "btn_tog_all", trigger: "click" }));
+    assert.equal((await pTogOn).ok, true);
+    states = await getBundleStates();
+    assert.equal(states.s1.on, true);
+    assert.equal(states.s2.on, true);
+
+    ws.close();
+  } finally {
+    for (const b of bleSim.list()) bleSim.stopAutoStream(b.address);
+    await new Promise<void>((resolve) => mpServer.close(() => resolve()));
+    await srv.stop();
+  }
+});
+
+
 
 

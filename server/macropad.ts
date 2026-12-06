@@ -90,7 +90,9 @@ export type MacropadActionType =
   | "stop_repeat"
   | "toggle_flag"
   | "led_feedback"
-  | "esp_restart";
+  | "esp_restart"
+  | "cycle_target"
+  | "select_target";
 
 export type MacropadConditionKind =
   | "always"
@@ -131,6 +133,7 @@ export interface MacropadSequenceStep {
   flag_index?: number;
   flag_value?: boolean | null;
   delay_ms?: number;
+  include_all_target?: boolean;
   label?: string;
 }
 
@@ -161,6 +164,7 @@ export interface MacropadBinding {
   condition?: MacropadCondition;
   flag_index?: number;
   flag_value?: boolean | null;
+  include_all_target?: boolean;
   order?: number;
   disabled?: boolean;
   label?: string;
@@ -230,6 +234,8 @@ export interface MacropadController {
   device_token?: string | null;
   active_layer: number;
   active_encoder_mode: MacropadEncoderMode;
+  active_direct_target_id?: string | null;
+  active_smarthome_bundle_id?: number | null;
   runtime_flags?: boolean[];
   saved_macros?: MacropadSavedMacro[];
   controls: MacropadControl[];
@@ -987,6 +993,7 @@ export function normalizeMacropadController(input: Partial<MacropadController>, 
                         st.delay_ms !== undefined && Number.isFinite(Number(st.delay_ms))
                           ? Math.max(0, Math.min(60000, Math.round(Number(st.delay_ms))))
                           : 0,
+                      include_all_target: st.include_all_target !== false,
                       label: st.label ? String(st.label) : undefined,
                     }))
                   : undefined;
@@ -1041,6 +1048,7 @@ export function normalizeMacropadController(input: Partial<MacropadController>, 
                       ? Math.max(0, Math.min(7, Math.trunc(Number(b.flag_index))))
                       : undefined,
                   flag_value: b.flag_value === true ? true : b.flag_value === false ? false : null,
+                  include_all_target: b.include_all_target !== false,
                   order: b.order !== undefined && Number.isFinite(Number(b.order)) ? Math.round(Number(b.order)) : bIdx,
                   disabled: Boolean(b.disabled),
                   label: b.label ? String(b.label) : undefined,
@@ -1102,6 +1110,13 @@ export function normalizeMacropadController(input: Partial<MacropadController>, 
       input.active_encoder_mode === "hue" || input.active_encoder_mode === "white"
         ? input.active_encoder_mode
         : "brightness",
+    active_direct_target_id: input.active_direct_target_id ? String(input.active_direct_target_id) : direct_targets[0]?.id || null,
+    active_smarthome_bundle_id:
+      input.active_smarthome_bundle_id !== null &&
+      input.active_smarthome_bundle_id !== undefined &&
+      Number.isFinite(Number(input.active_smarthome_bundle_id))
+        ? Math.trunc(Number(input.active_smarthome_bundle_id))
+        : null,
     runtime_flags: runtimeFlags,
     saved_macros: savedMacros,
     controls,
@@ -1324,6 +1339,10 @@ export function buildMacropadFirmwareFiles(
         return "DACT_LED_FEEDBACK";
       case "esp_restart":
         return "DACT_ESP_RESTART";
+      case "cycle_target":
+        return "DACT_CYCLE_TARGET";
+      case "select_target":
+        return "DACT_SELECT_TARGET";
       case "set_bundle":
       case "group_toggle":
       case "group_brightness":
@@ -1335,9 +1354,26 @@ export function buildMacropadFirmwareFiles(
     }
   };
 
+  const resolveDirectTargetIndex = (id?: string | null, tk?: string): number => {
+    if (id === "__all__") return -2;
+    if (id === "__selected__") return -3;
+    if (id) {
+      const idx = directTargets.findIndex((t) => t.id === id);
+      return idx >= 0 ? idx : -1;
+    }
+    return directTargets.length > 0 && (tk === "direct_led" || tk === "ble") ? 0 : -1;
+  };
+
   const mapCondCode = (cond?: MacropadCondition): { code: string; targetIdx: number; param: number } => {
     if (!cond || cond.kind === "always") return { code: "COND_ALWAYS", targetIdx: -1, param: 0 };
-    const tIdx = cond.target_id ? directTargets.findIndex((t) => t.id === cond.target_id) : 0;
+    const tIdx =
+      cond.target_id === "__all__"
+        ? -2
+        : cond.target_id === "__selected__"
+          ? -3
+          : cond.target_id
+            ? directTargets.findIndex((t) => t.id === cond.target_id)
+            : 0;
     if (cond.kind === "target_on") return { code: "COND_TARGET_ON", targetIdx: tIdx, param: 0 };
     if (cond.kind === "target_off") return { code: "COND_TARGET_OFF", targetIdx: tIdx, param: 0 };
     if (cond.kind === "encoder_mode_is") {
@@ -1364,6 +1400,7 @@ export function buildMacropadFirmwareFiles(
     ble_hex?: string;
     flag_index?: number;
     flag_value?: boolean | null;
+    include_all_target?: boolean;
     delay_ms?: number;
   }) => {
     if (stepLike.action === "hotkey" || stepLike.action === "text") hasHidKeyboardMacros = true;
@@ -1379,12 +1416,12 @@ export function buildMacropadFirmwareFiles(
       hasSmartHomeBindings = true;
     }
 
-    const actCode = mapStepActionCode(stepLike.action);
-    const tIdx = stepLike.direct_target_id
-      ? directTargets.findIndex((t) => t.id === stepLike.direct_target_id)
-      : directTargets.length > 0 && (stepLike.target_kind === "direct_led" || stepLike.target_kind === "ble")
-        ? 0
-        : -1;
+    const isSmCycleOrSelect =
+      stepLike.target_kind === "smarthome" && (stepLike.action === "cycle_target" || stepLike.action === "select_target");
+    if (isSmCycleOrSelect) hasSmartHomeBindings = true;
+
+    const actCode = isSmCycleOrSelect ? "DACT_SMARTHOME" : mapStepActionCode(stepLike.action);
+    const tIdx = resolveDirectTargetIndex(stepLike.direct_target_id, stepLike.target_kind);
     const [cr, cg, cb] = hexToRgbTuple(stepLike.color || "#3b82f6");
     const briVal =
       stepLike.brightness !== undefined && Number.isFinite(Number(stepLike.brightness))
@@ -1405,13 +1442,26 @@ export function buildMacropadFirmwareFiles(
         ? Math.max(0, Math.trunc(Number(stepLike.target_profile_index) || 0))
         : -1;
     const flagIdx = Math.max(0, Math.min(7, Math.trunc(Number(stepLike.flag_index) || 0)));
-    const flagVal = stepLike.flag_value === true ? 1 : stepLike.flag_value === false ? 0 : -1;
+    const flagVal =
+      stepLike.action === "cycle_target"
+        ? stepLike.include_all_target === false
+          ? 0
+          : 1
+        : stepLike.flag_value === true
+          ? 1
+          : stepLike.flag_value === false
+            ? 0
+            : -1;
     const stepVal =
       stepLike.action === "set_profile"
         ? profTgt
         : stepLike.action === "toggle_flag"
           ? flagIdx
-          : Math.trunc(Number(stepLike.step) || 15);
+          : stepLike.action === "cycle_target"
+            ? Number(stepLike.step) < 0
+              ? -1
+              : 1
+            : Math.trunc(Number(stepLike.step) || 15);
     const delayMs = Math.max(0, Math.min(60000, Math.round(Number(stepLike.delay_ms) || 0)));
 
     unifiedSteps.push(
@@ -1436,10 +1486,12 @@ export function buildMacropadFirmwareFiles(
       } else if (
         bind.action !== "sequence" &&
         bind.action !== "multi_toggle" &&
+        bind.action !== "cycle_target" &&
+        bind.action !== "select_target" &&
         bind.target_kind === "direct_led" &&
         (bind.direct_target_id || directTargets.length > 0 || bind.action === "cycle_mode")
       ) {
-        const tIdx = bind.direct_target_id ? directTargets.findIndex((t) => t.id === bind.direct_target_id) : directTargets.length > 0 ? 0 : -1;
+        const tIdx = resolveDirectTargetIndex(bind.direct_target_id, bind.target_kind);
         if (bind.action === "cycle_mode" || tIdx >= 0) {
           const actCode = mapStepActionCode(bind.action);
           if (
@@ -1583,6 +1635,13 @@ uint32_t lastLedBlinkMs = 0;
 bool ledBlinkPhase = false;
 String lastErrorMsg = "";
 uint8_t directEncoderMode = 0; // 0 = Helligkeit, 1 = Farbe (Hue), 2 = Weiß
+int8_t activeDirectTargetIdx = ${
+    controller.active_direct_target_id === "__all__"
+      ? -2
+      : controller.active_direct_target_id && directTargets.findIndex((t) => t.id === controller.active_direct_target_id) >= 0
+        ? directTargets.findIndex((t) => t.id === controller.active_direct_target_id)
+        : 0
+  }; // 0..N-1 = einzelne LED, -2 = alle LEDs
 bool userFlags[8] = { ${controller.runtime_flags?.slice(0, 8).map((v) => (v ? "true" : "false")).join(", ") || "false, false, false, false, false, false, false, false"} };
 
 enum ProfileMode { PMODE_LED, PMODE_MACRO, PMODE_MIXED };
@@ -1796,6 +1855,8 @@ enum DirectActionCode {
   DACT_STOP_REPEAT,
   DACT_LED_FEEDBACK,
   DACT_ESP_RESTART,
+  DACT_CYCLE_TARGET,
+  DACT_SELECT_TARGET,
   DACT_SMARTHOME
 };
 
@@ -2205,11 +2266,17 @@ bool evalRuleCondition(size_t ruleIdx) {
   if (ruleIdx >= UNIFIED_RULE_COUNT) return false;
   UnifiedRule& r = unifiedRules[ruleIdx];
   if (r.cond == COND_ALWAYS) return true;
-  if (r.cond == COND_TARGET_ON) {
-    return r.condTargetIdx >= 0 && (size_t)r.condTargetIdx < DIRECT_TARGET_COUNT && directTargets[r.condTargetIdx].on;
-  }
-  if (r.cond == COND_TARGET_OFF) {
-    return r.condTargetIdx >= 0 && (size_t)r.condTargetIdx < DIRECT_TARGET_COUNT && !directTargets[r.condTargetIdx].on;
+  if (r.cond == COND_TARGET_ON || r.cond == COND_TARGET_OFF) {
+    int8_t tIdx = r.condTargetIdx == -3 ? activeDirectTargetIdx : r.condTargetIdx;
+    bool isOn = false;
+    if (tIdx == -2) {
+      for (size_t k = 0; k < DIRECT_TARGET_COUNT; k++) {
+        if (directTargets[k].on) { isOn = true; break; }
+      }
+    } else if (tIdx >= 0 && (size_t)tIdx < DIRECT_TARGET_COUNT) {
+      isOn = directTargets[tIdx].on;
+    }
+    return r.cond == COND_TARGET_ON ? isOn : !isOn;
   }
   if (r.cond == COND_ENC_MODE) {
     return directEncoderMode == r.condParam;
@@ -2230,6 +2297,36 @@ bool evalRuleCondition(size_t ruleIdx) {
   return true;
 }
 
+void applyDirectStepToIndex(size_t targetIdx, uint8_t actionCode, int16_t steps, int16_t stepVal, uint8_t r, uint8_t g, uint8_t b, int8_t brightness) {
+  if (targetIdx >= DIRECT_TARGET_COUNT) return;
+  DirectLedTargetCfg& t = directTargets[targetIdx];
+  if (actionCode == DACT_TOGGLE) t.on = !t.on;
+  else if (actionCode == DACT_ON) {
+    t.on = true;
+    if (brightness >= 0) t.brightness = (uint8_t)brightness;
+  } else if (actionCode == DACT_OFF) t.on = false;
+  else if (actionCode == DACT_STEP_BRIGHT || (actionCode == DACT_MODE_STEP && directEncoderMode == 0)) {
+    int nb = (int)t.brightness + (int)stepVal * steps;
+    t.brightness = (uint8_t)max(0, min(100, nb));
+    if (t.brightness > 0) t.on = true;
+  } else if (actionCode == DACT_STEP_HUE || (actionCode == DACT_MODE_STEP && directEncoderMode == 1)) {
+    int hStep = (actionCode == DACT_MODE_STEP) ? (stepVal >= 0 ? 24 : -24) : (int)stepVal;
+    int nh = ((int)t.hue + hStep * steps) % 360;
+    if (nh < 0) nh += 360;
+    t.hue = (uint16_t)nh;
+    hueToRgb(t.hue, t.r, t.g, t.b);
+    t.on = true;
+  } else if (actionCode == DACT_STEP_WHITE || (actionCode == DACT_MODE_STEP && directEncoderMode == 2)) {
+    int nw = (int)t.white + (int)stepVal * steps;
+    t.white = (uint8_t)max(0, min(100, nw));
+    if (t.white > 0) t.on = true;
+  } else if (actionCode == DACT_SET_COLOR) {
+    t.r = r; t.g = g; t.b = b; t.on = true;
+    if (brightness >= 0) t.brightness = (uint8_t)brightness;
+  }
+  applyDirectTarget(targetIdx);
+}
+
 void executeUnifiedStep(size_t stepIdx, int16_t steps, const char* controlId) {
   if (stepIdx >= UNIFIED_STEP_COUNT) return;
   UnifiedStep& st = unifiedSteps[stepIdx];
@@ -2247,6 +2344,35 @@ void executeUnifiedStep(size_t stepIdx, int16_t steps, const char* controlId) {
     Serial.printf("{\\"t\\":\\"encoder_mode\\",\\"mode\\":\\"%s\\"}\\n",
                   directEncoderMode == 0 ? "brightness" : directEncoderMode == 1 ? "hue" : "white");
     setLedHealth(LED_TX_OK);
+    return;
+  }
+  if (st.action == DACT_CYCLE_TARGET) {
+    if (DIRECT_TARGET_COUNT == 0) return;
+    bool includeAll = (st.flagVal != 0) && (DIRECT_TARGET_COUNT > 1);
+    int dir = st.step < 0 ? -1 : 1;
+    if (dir > 0) {
+      if (activeDirectTargetIdx == -2) activeDirectTargetIdx = 0;
+      else if (activeDirectTargetIdx + 1 < (int)DIRECT_TARGET_COUNT) activeDirectTargetIdx++;
+      else activeDirectTargetIdx = includeAll ? -2 : 0;
+    } else {
+      if (activeDirectTargetIdx == -2) activeDirectTargetIdx = (int8_t)(DIRECT_TARGET_COUNT - 1);
+      else if (activeDirectTargetIdx > 0) activeDirectTargetIdx--;
+      else activeDirectTargetIdx = includeAll ? -2 : (int8_t)(DIRECT_TARGET_COUNT - 1);
+    }
+    const char* tName = activeDirectTargetIdx == -2 ? "Alle LEDs" : directTargets[activeDirectTargetIdx].name;
+    Serial.printf("{\\"t\\":\\"target_selected\\",\\"target_index\\":%d,\\"all\\":%s,\\"name\\":\\"%s\\"}\\n",
+                  activeDirectTargetIdx, activeDirectTargetIdx == -2 ? "true" : "false", tName);
+    setLedHealth(LED_TX_OK);
+    return;
+  }
+  if (st.action == DACT_SELECT_TARGET) {
+    if (st.targetIdx == -2 || (st.targetIdx >= 0 && (size_t)st.targetIdx < DIRECT_TARGET_COUNT)) {
+      activeDirectTargetIdx = st.targetIdx;
+      const char* tName = activeDirectTargetIdx == -2 ? "Alle LEDs" : directTargets[activeDirectTargetIdx].name;
+      Serial.printf("{\\"t\\":\\"target_selected\\",\\"target_index\\":%d,\\"all\\":%s,\\"name\\":\\"%s\\"}\\n",
+                    activeDirectTargetIdx, activeDirectTargetIdx == -2 ? "true" : "false", tName);
+      setLedHealth(LED_TX_OK);
+    }
     return;
   }
   if (st.action == DACT_TOGGLE_FLAG) {
@@ -2291,8 +2417,11 @@ ${useUsbConsumer ? `    triggerHidMedia(st.payload);` : ""}
     return;
   }
   if (st.action == DACT_BLE_HEX) {
-    if (st.targetIdx >= 0 && (size_t)st.targetIdx < DIRECT_TARGET_COUNT) {
-      writeRawBleHex((size_t)st.targetIdx, st.payload);
+    int8_t resolved = (st.targetIdx == -3) ? activeDirectTargetIdx : st.targetIdx;
+    if (resolved == -2) {
+      for (size_t k = 0; k < DIRECT_TARGET_COUNT; k++) writeRawBleHex(k, st.payload);
+    } else if (resolved >= 0 && (size_t)resolved < DIRECT_TARGET_COUNT) {
+      writeRawBleHex((size_t)resolved, st.payload);
     }
     return;
   }
@@ -2300,33 +2429,25 @@ ${useUsbConsumer ? `    triggerHidMedia(st.payload);` : ""}
     // Wird über /ws/device SmartHome-Server ausgeführt
     return;
   }
-  if (st.targetIdx < 0 || (size_t)st.targetIdx >= DIRECT_TARGET_COUNT) return;
-  DirectLedTargetCfg& t = directTargets[st.targetIdx];
-  if (st.action == DACT_TOGGLE) t.on = !t.on;
-  else if (st.action == DACT_ON) {
-    t.on = true;
-    if (st.brightness >= 0) t.brightness = (uint8_t)st.brightness;
-  } else if (st.action == DACT_OFF) t.on = false;
-  else if (st.action == DACT_STEP_BRIGHT || (st.action == DACT_MODE_STEP && directEncoderMode == 0)) {
-    int nb = (int)t.brightness + (int)st.step * steps;
-    t.brightness = (uint8_t)max(0, min(100, nb));
-    if (t.brightness > 0) t.on = true;
-  } else if (st.action == DACT_STEP_HUE || (st.action == DACT_MODE_STEP && directEncoderMode == 1)) {
-    int hStep = (st.action == DACT_MODE_STEP) ? (st.step >= 0 ? 24 : -24) : (int)st.step;
-    int nh = ((int)t.hue + hStep * steps) % 360;
-    if (nh < 0) nh += 360;
-    t.hue = (uint16_t)nh;
-    hueToRgb(t.hue, t.r, t.g, t.b);
-    t.on = true;
-  } else if (st.action == DACT_STEP_WHITE || (st.action == DACT_MODE_STEP && directEncoderMode == 2)) {
-    int nw = (int)t.white + (int)st.step * steps;
-    t.white = (uint8_t)max(0, min(100, nw));
-    if (t.white > 0) t.on = true;
-  } else if (st.action == DACT_SET_COLOR) {
-    t.r = st.r; t.g = st.g; t.b = st.b; t.on = true;
-    if (st.brightness >= 0) t.brightness = (uint8_t)st.brightness;
+  int8_t resolved = (st.targetIdx == -3) ? activeDirectTargetIdx : st.targetIdx;
+  if (resolved == -2) {
+    if (DIRECT_TARGET_COUNT == 0) return;
+    uint8_t effAct = (uint8_t)st.action;
+    if (st.action == DACT_TOGGLE) {
+      bool anyOn = false;
+      for (size_t k = 0; k < DIRECT_TARGET_COUNT; k++) {
+        if (directTargets[k].on) { anyOn = true; break; }
+      }
+      effAct = anyOn ? DACT_OFF : DACT_ON;
+    }
+    for (size_t k = 0; k < DIRECT_TARGET_COUNT; k++) {
+      applyDirectStepToIndex(k, effAct, steps, st.step, st.r, st.g, st.b, st.brightness);
+    }
+    return;
   }
-  applyDirectTarget((size_t)st.targetIdx);
+  if (resolved >= 0 && (size_t)resolved < DIRECT_TARGET_COUNT) {
+    applyDirectStepToIndex((size_t)resolved, (uint8_t)st.action, steps, st.step, st.r, st.g, st.b, st.brightness);
+  }
 }
 
 void processScheduledTasks(uint32_t now) {
