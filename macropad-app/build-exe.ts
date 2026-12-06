@@ -59,17 +59,21 @@ async function build() {
 
   const winOut = path.join(OUT_DIR, "Macropad-Studio-win.exe");
   const linuxOut = path.join(OUT_DIR, "Macropad-Studio-linux");
+  const crossArchFlags =
+    process.arch === "x64"
+      ? []
+      : ["--no-bytecode", "--public", "--public-packages", "*"];
 
   console.log("3/3 Erzeuge ausführbare Dateien (.exe + Linux)...");
   execFileSync(
     pkgBin,
-    [STAGE_DIR, "--targets", "node22-win-x64", "--compress", "GZip", "--output", winOut],
+    [STAGE_DIR, "--targets", "node22-win-x64", "--compress", "GZip", ...crossArchFlags, "--output", winOut],
     { cwd: ROOT, stdio: "inherit" },
   );
 
   execFileSync(
     pkgBin,
-    [STAGE_DIR, "--targets", "node22-linux-x64", "--compress", "GZip", "--output", linuxOut],
+    [STAGE_DIR, "--targets", "node22-linux-x64", "--compress", "GZip", ...crossArchFlags, "--output", linuxOut],
     { cwd: ROOT, stdio: "inherit" },
   );
 

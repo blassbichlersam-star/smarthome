@@ -2064,7 +2064,7 @@ async function renderAdminBundles(body) {
           { class: "small muted" },
           "Direkt per Doppelklick starten – alle Boards & die Programmier-Oberfläche sind bereits eingebaut.",
         ),
-        renderMacropadDownloadsButtons(d.macropad_app_downloads || []),
+        renderMacropadDownloadsButtons(d.macropad_app_downloads || [], d.server_dir, () => loadAdmin()),
       ),
       h(
         "label",
@@ -3460,15 +3460,44 @@ const loadDevicesView = act(async () => {
   renderOptionsDock();
 });
 
-function renderMacropadDownloadsButtons(downloads) {
+function renderMacropadDownloadsButtons(downloads, serverDir, onBuilt) {
   const available = (downloads || []).filter((item) => item.available);
   if (!available.length) {
+    const dirLabel = serverDir || "/opt/smarthome";
     return h(
       "div",
-      { class: "small muted" },
-      "Noch keine ausführbare Datei gebaut. Auf dem Server mit ",
-      h("code", { class: "mono" }, "npm run build:macropad-exe"),
-      " erzeugen.",
+      { class: "dl-missing-box" },
+      h(
+        "div",
+        { class: "small muted" },
+        "Auf diesem Server sind die App-Dateien noch nicht gebaut. Im Server-Ordner ",
+        h("code", { class: "mono" }, `cd ${dirLabel} && npm run build:macropad-exe`),
+        " ausführen oder direkt hier bauen:",
+      ),
+      onBuilt
+        ? h(
+            "button",
+            {
+              type: "button",
+              class: "sm primary",
+              onclick: act(async (e) => {
+                const btn = e.currentTarget;
+                const origText = btn.textContent;
+                btn.disabled = true;
+                btn.textContent = "Erstelle App-Dateien (.exe & Linux)...";
+                try {
+                  await api("/api/admin/macropad-app/build", "POST");
+                  toast("Windows .exe & Linux-App erfolgreich erstellt.");
+                  await onBuilt();
+                } finally {
+                  btn.disabled = false;
+                  btn.textContent = origText;
+                }
+              }),
+            },
+            "Jetzt auf Server erstellen (.exe & Linux)",
+          )
+        : null,
     );
   }
   return h(
@@ -3578,7 +3607,7 @@ const loadMacropadPluginView = act(async () => {
       h(
         "div",
         { class: "bar-actions" },
-        renderMacropadDownloadsButtons(dlData?.downloads || []),
+        renderMacropadDownloadsButtons(dlData?.downloads || [], dlData?.server_dir, () => loadMacropadPluginView()),
         h("button", { type: "button", onclick: () => loadMacropadPluginView() }, "Aktualisieren"),
         h(
           "button",

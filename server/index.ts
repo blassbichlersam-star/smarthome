@@ -1,8 +1,12 @@
+import { execFile } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
+import { promisify } from "node:util";
 import cookieParser from "cookie-parser";
+
+const execFileAsync = promisify(execFile);
 import express, { Request, Response, NextFunction } from "express";
 import { WebSocketServer, WebSocket } from "ws";
 import {
@@ -730,6 +734,7 @@ app.get("/api/admin/overview", (req: Request, res: Response) => {
     groups,
     devices,
     bundles,
+    server_dir: process.cwd(),
     macropad_app_downloads: getMacropadAppDownloads(),
     settings: {
       buffer_offline: store.settings.get("buffer_offline") === "1",
@@ -1294,9 +1299,58 @@ app.post("/api/admin/plugins/macropad/key", (req: Request, res: Response) => {
   res.json({ ok: true, macropad_plugin_key: key });
 });
 
+let macropadBuildPromise: Promise<void> | null = null;
+
 app.get("/api/admin/macropad-app/downloads", (req: Request, res: Response) => {
   if (!requireAdmin(req, res)) return;
-  res.json({ downloads: getMacropadAppDownloads() });
+  res.json({
+    server_dir: process.cwd(),
+    downloads: getMacropadAppDownloads(),
+  });
+});
+
+app.post("/api/admin/macropad-app/build", async (req: Request, res: Response) => {
+  if (!requireAdmin(req, res)) return;
+  const root = process.cwd();
+  const scriptPath = path.resolve(root, "macropad-app", "build-exe.ts");
+  if (!fs.existsSync(scriptPath)) {
+    res.status(404).json({
+      detail: `macropad-app/build-exe.ts wurde in ${root} nicht gefunden. Bitte Server-Dateien aktualisieren (git pull oder install.sh).`,
+    });
+    return;
+  }
+  try {
+    if (!macropadBuildPromise) {
+      macropadBuildPromise = (async () => {
+        const npmBin = process.platform === "win32" ? "npm.cmd" : "npm";
+        const pkgBin = path.resolve(root, "node_modules", ".bin", process.platform === "win32" ? "pkg.cmd" : "pkg");
+        const esbuildDir = path.resolve(root, "node_modules", "esbuild");
+        if (!fs.existsSync(pkgBin) || !fs.existsSync(esbuildDir)) {
+          await execFileAsync(
+            npmBin,
+            ["install", "--no-save", "--no-audit", "--no-fund", "esbuild", "@yao-pkg/pkg"],
+            { cwd: root, timeout: 180000, maxBuffer: 8 * 1024 * 1024 },
+          );
+        }
+        await execFileAsync(npmBin, ["run", "build:macropad-exe"], {
+          cwd: root,
+          timeout: 300000,
+          maxBuffer: 8 * 1024 * 1024,
+        });
+      })().finally(() => {
+        macropadBuildPromise = null;
+      });
+    }
+    await macropadBuildPromise;
+    res.json({
+      ok: true,
+      server_dir: root,
+      downloads: getMacropadAppDownloads(),
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "Build fehlgeschlagen.";
+    res.status(500).json({ detail: `Erstellen auf dem Server fehlgeschlagen: ${msg}` });
+  }
 });
 
 app.get("/api/admin/macropad-app/download/:filename", (req: Request, res: Response) => {
@@ -1308,7 +1362,7 @@ app.get("/api/admin/macropad-app/download/:filename", (req: Request, res: Respon
   }
   const fullPath = path.resolve(process.cwd(), "dist-macropad", filename);
   if (!fs.existsSync(fullPath)) {
-    res.status(404).json({ detail: "Ausführbare App ist noch nicht gebaut (npm run build:macropad-exe)." });
+    res.status(404).json({ detail: `Ausführbare App ist noch nicht gebaut (cd ${process.cwd()} && npm run build:macropad-exe).` });
     return;
   }
   res.download(fullPath, filename);

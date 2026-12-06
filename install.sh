@@ -283,7 +283,7 @@ fi
 log "Installiere Programmdateien nach $INSTALL_DIR ..."
 run_root mkdir -p "$INSTALL_DIR" "$DATA_DIR" "$(dirname "$ENV_FILE")"
 
-for item in boards public server package.json tsconfig.json .env.example metadata.json install.sh; do
+for item in boards public server macropad-app dist-macropad package.json tsconfig.json .env.example metadata.json install.sh; do
   if [ -e "$SRC_DIR/$item" ]; then
     run_root rm -rf "${INSTALL_DIR:?}/$item"
     run_root cp -R "$SRC_DIR/$item" "$INSTALL_DIR/$item"
@@ -316,6 +316,15 @@ fi
 log "Installiere Node-Abhängigkeiten & prüfe TypeScript-Build..."
 run_root npm --prefix "$INSTALL_DIR" install --omit=dev --no-audit --no-fund
 run_root npm --prefix "$INSTALL_DIR" run build
+
+if run_root test -f "$INSTALL_DIR/macropad-app/build-exe.ts" && ! run_root test -f "$INSTALL_DIR/dist-macropad/Macropad-Studio-win.exe"; then
+  log "Erstelle ausführbare Macropad Studio App (.exe / Linux)..."
+  if run_root npm --prefix "$INSTALL_DIR" install --no-save --no-audit --no-fund esbuild @yao-pkg/pkg >/dev/null 2>&1; then
+    run_root npm --prefix "$INSTALL_DIR" run build:macropad-exe || warn "Macropad-App Build übersprungen (später mit: cd $INSTALL_DIR && npm run build:macropad-exe)."
+  else
+    warn "Build-Tools für Macropad Studio konnten nicht geladen werden (später mit: cd $INSTALL_DIR && npm run build:macropad-exe)."
+  fi
+fi
 
 if [ "$HAS_SYSTEMD" -eq 1 ]; then
   run_root chown -R "${SERVICE_USER}:${SERVICE_USER}" "$INSTALL_DIR" "$DATA_DIR"
