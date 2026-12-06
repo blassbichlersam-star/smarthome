@@ -3461,6 +3461,32 @@ const loadDevicesView = act(async () => {
 });
 
 function renderMacropadDownloadsButtons(downloads, serverDir, onBuilt) {
+  const makeBuildBtn = (label, primary) =>
+    onBuilt
+      ? h(
+          "button",
+          {
+            type: "button",
+            class: primary ? "sm primary" : "sm",
+            onclick: act(async (e) => {
+              const btn = e.currentTarget;
+              const origText = btn.textContent;
+              btn.disabled = true;
+              btn.textContent = "Erstelle App-Dateien (.exe & Linux)...";
+              try {
+                await api("/api/admin/macropad-app/build", "POST");
+                toast("Windows .exe & Linux-App erfolgreich erstellt.");
+                await onBuilt();
+              } finally {
+                btn.disabled = false;
+                btn.textContent = origText;
+              }
+            }),
+          },
+          label,
+        )
+      : null;
+
   const available = (downloads || []).filter((item) => item.available);
   if (!available.length) {
     const dirLabel = serverDir || "/opt/smarthome";
@@ -3474,30 +3500,7 @@ function renderMacropadDownloadsButtons(downloads, serverDir, onBuilt) {
         h("code", { class: "mono" }, `cd ${dirLabel} && npm run build:macropad-exe`),
         " ausführen oder direkt hier bauen:",
       ),
-      onBuilt
-        ? h(
-            "button",
-            {
-              type: "button",
-              class: "sm primary",
-              onclick: act(async (e) => {
-                const btn = e.currentTarget;
-                const origText = btn.textContent;
-                btn.disabled = true;
-                btn.textContent = "Erstelle App-Dateien (.exe & Linux)...";
-                try {
-                  await api("/api/admin/macropad-app/build", "POST");
-                  toast("Windows .exe & Linux-App erfolgreich erstellt.");
-                  await onBuilt();
-                } finally {
-                  btn.disabled = false;
-                  btn.textContent = origText;
-                }
-              }),
-            },
-            "Jetzt auf Server erstellen (.exe & Linux)",
-          )
-        : null,
+      makeBuildBtn("Jetzt auf Server erstellen (.exe & Linux)", true),
     );
   }
   return h(
@@ -3515,6 +3518,7 @@ function renderMacropadDownloadsButtons(downloads, serverDir, onBuilt) {
         `${item.label} herunterladen${mb}`,
       );
     }),
+    makeBuildBtn("Neu erstellen (.exe & Linux)", false),
   );
 }
 

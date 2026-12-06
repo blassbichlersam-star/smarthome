@@ -23,6 +23,8 @@ PORT="${SMARTHOME_PORT:-3000}"
 HOST="${SMARTHOME_HOST:-0.0.0.0}"
 ADMIN_PASSWORD="${SMARTHOME_ADMIN_PASSWORD:-}"
 NO_SERVICE="${SMARTHOME_NO_SERVICE:-0}"
+REBUILD_APPS="${SMARTHOME_REBUILD_APPS:-0}"
+SKIP_APP_BUILD="${SMARTHOME_SKIP_APP_BUILD:-0}"
 DO_UNINSTALL=0
 DO_PURGE=0
 
@@ -45,6 +47,8 @@ Optionen:
   --repo <git-url>           Git-Repository (Standard: blassbichlersam-star/smarthome)
   --branch <branch>          Git-Branch (Standard: main)
   --no-service               Keinen systemd-Dienst einrichten
+  --rebuild-apps             Macropad-Studio (.exe & Linux) immer neu bauen
+  --skip-app-build           Keinen Macropad-Studio Build ausführen
   --uninstall                Smarthome-Dienst und Programmdateien entfernen
   --purge                    Bei --uninstall auch Daten und Konfiguration löschen
   -h, --help                 Diese Hilfe anzeigen
@@ -62,6 +66,8 @@ while [ "$#" -gt 0 ]; do
     --repo) REPO_URL="${2:?Wert für --repo fehlt}"; BUNDLE_URL=""; shift 2 ;;
     --branch) BRANCH="${2:?Wert für --branch fehlt}"; shift 2 ;;
     --no-service) NO_SERVICE=1; shift ;;
+    --rebuild-apps) REBUILD_APPS=1; shift ;;
+    --skip-app-build) SKIP_APP_BUILD=1; shift ;;
     --uninstall) DO_UNINSTALL=1; shift ;;
     --purge) DO_PURGE=1; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -317,12 +323,14 @@ log "Installiere Node-Abhängigkeiten & prüfe TypeScript-Build..."
 run_root npm --prefix "$INSTALL_DIR" install --omit=dev --no-audit --no-fund
 run_root npm --prefix "$INSTALL_DIR" run build
 
-if run_root test -f "$INSTALL_DIR/macropad-app/build-exe.ts" && ! run_root test -f "$INSTALL_DIR/dist-macropad/Macropad-Studio-win.exe"; then
-  log "Erstelle ausführbare Macropad Studio App (.exe / Linux)..."
-  if run_root npm --prefix "$INSTALL_DIR" install --no-save --no-audit --no-fund esbuild @yao-pkg/pkg >/dev/null 2>&1; then
-    run_root npm --prefix "$INSTALL_DIR" run build:macropad-exe || warn "Macropad-App Build übersprungen (später mit: cd $INSTALL_DIR && npm run build:macropad-exe)."
-  else
-    warn "Build-Tools für Macropad Studio konnten nicht geladen werden (später mit: cd $INSTALL_DIR && npm run build:macropad-exe)."
+if [ "$SKIP_APP_BUILD" -eq 0 ] && run_root test -f "$INSTALL_DIR/macropad-app/build-exe.ts"; then
+  if [ "$REBUILD_APPS" -eq 1 ] || [ ! -f "$SRC_DIR/dist-macropad/Macropad-Studio-win.exe" ] || ! run_root test -f "$INSTALL_DIR/dist-macropad/Macropad-Studio-win.exe"; then
+    log "Erstelle ausführbare Macropad Studio App (.exe / Linux)..."
+    if run_root npm --prefix "$INSTALL_DIR" install --no-save --no-audit --no-fund esbuild @yao-pkg/pkg >/dev/null 2>&1; then
+      run_root npm --prefix "$INSTALL_DIR" run build:macropad-exe || warn "Macropad-App Build übersprungen (später mit: cd $INSTALL_DIR && npm run build:macropad-exe)."
+    else
+      warn "Build-Tools für Macropad Studio konnten nicht geladen werden (später mit: cd $INSTALL_DIR && npm run build:macropad-exe)."
+    fi
   fi
 fi
 
