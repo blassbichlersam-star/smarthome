@@ -1,11 +1,16 @@
+import { execFile, execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import express, { Request, Response } from "express";
+import { scanRealBluetoothAsync, scanRealSerialPorts } from "../server/adapters.js";
+import { matchPlugin } from "../server/ble.js";
 import { effectivePins, loadBoards } from "../server/boards.js";
 import {
+  autoAssignMacropadPins,
   buildMacropadFirmwareFiles,
   computeStatusLedPreview,
+  DirectBleLedProtocol,
   MacropadController,
   MacropadLedHealthState,
   normalizeMacropadController,
@@ -79,8 +84,8 @@ function createStarterProject(): MacropadController {
         ok_flash_color: "#22c55e",
       },
       profiles: [
-        { id: "prof_led", index: 0, name: "Profil 1 · LED-Steuerung", mode: "led", color: "#0284c7", led_slot: 0 },
-        { id: "prof_macro", index: 1, name: "Profil 2 · Makros", mode: "macro", color: "#10b981", led_slot: 1 },
+        { id: "prof_led", index: 0, name: "Profil 1 · LED & Geräte", mode: "led", color: "#0284c7", led_slot: 0 },
+        { id: "prof_macro", index: 1, name: "Profil 2 · Normales Macropad", mode: "macro", color: "#10b981", led_slot: 1 },
       ],
       active_profile: 0,
       direct_targets: [
@@ -153,7 +158,14 @@ function createStarterProject(): MacropadController {
           pin_sw: 27,
           layers: {
             "0": { macro: { kind: "none" } },
-            "1": { macro: { kind: "media", media: "vol_up" } },
+            "1": {
+              macro: { kind: "media", media: "mute" },
+              triggers: {
+                cw: { kind: "media", media: "vol_up" },
+                ccw: { kind: "media", media: "vol_down" },
+                enc_press: { kind: "media", media: "mute" },
+              },
+            },
           },
           bindings: [
             {
@@ -407,6 +419,19 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
     });
   });
 
+  app.post("/api/macropads/:id/auto-pins", (req: Request, res: Response) => {
+    const id = String(req.params.id);
+    const base = projects.get(id);
+    const ctrl = normalizeMacropadController(req.body?.controller || req.body || base || {}, id);
+    const board = boards[ctrl.board_id] || boards["esp32-devkit-30"];
+    if (!board) {
+      res.status(404).json({ detail: `Board '${ctrl.board_id}' nicht gefunden.` });
+      return;
+    }
+    const result = autoAssignMacropadPins(board, ctrl.variant, ctrl);
+    res.json(result);
+  });
+
   app.post("/api/macropads/:id/firmware", (req: Request, res: Response) => {
     const id = String(req.params.id);
     const saved = projects.get(id);
@@ -437,6 +462,179 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
       deviceToken: req.body?.device_token ? String(req.body.device_token) : ctrl.device_token || undefined,
     });
     res.json({ ...files, validation });
+  });
+
+  function detectFlashToolchain(): { arduino_cli: boolean; platformio: boolean } {
+    const hasBin = (bin: string) => {
+      try {
+        const cmd = process.platform === "win32" ? "where" : "which";
+        execFileSync(cmd, [bin], { stdio: "ignore", timeout: 1500 });
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    return {
+      arduino_cli: hasBin("arduino-cli"),
+      platformio: hasBin("pio"),
+    };
+  }
+
+  function mapBleProto(pluginId: string): DirectBleLedProtocol {
+    if (pluginId === "govee_h617a" || pluginId === "duoco_strip" || pluginId === "switchbot_relay") {
+      return pluginId;
+    }
+    return "generic_gatt";
+  }
+
+  app.post("/api/ble/scan", async (req: Request, res: Response) => {
+    const adapter = String(req.body?.adapter || "hci0");
+    const duration = Math.max(2, Math.min(20, Math.round(Number(req.body?.duration_s) || 5)));
+    const hw = await scanRealBluetoothAsync(adapter, duration);
+    const items = hw.items.map((adv) => {
+      const plugin = matchPlugin(adv);
+      const writeSvc = plugin.default_services.find((s) =>
+        s.characteristics?.some((c) => c.properties?.includes("write") || c.properties?.includes("writeWithoutResponse")),
+      );
+      const writeChar = writeSvc?.characteristics?.find(
+        (c) => c.properties?.includes("write") || c.properties?.includes("writeWithoutResponse"),
+      );
+      return {
+        address: adv.address,
+        name: adv.name || adv.address,
+        rssi: adv.rssi,
+        plugin_id: plugin.id,
+        plugin_label: plugin.label,
+        manufacturer: plugin.manufacturer,
+        device_type: plugin.device_type,
+        ble_protocol: mapBleProto(plugin.id),
+        ble_service_uuid: writeSvc?.uuid || null,
+        ble_char_uuid: writeChar?.uuid || null,
+        service_uuids: adv.service_uuids || [],
+      };
+    });
+    res.json({
+      available: hw.available,
+      adapter: hw.adapter,
+      reason: hw.reason || null,
+      count: items.length,
+      items,
+    });
+  });
+
+  app.get("/api/serial/ports", (_req: Request, res: Response) => {
+    const serial = scanRealSerialPorts();
+    res.json({
+      available: serial.available,
+      reason: serial.reason || null,
+      ports: serial.items,
+      toolchain: detectFlashToolchain(),
+    });
+  });
+
+  app.post("/api/macropads/:id/upload", async (req: Request, res: Response) => {
+    const id = String(req.params.id);
+    const saved = projects.get(id);
+    const ctrl = normalizeMacropadController(req.body?.controller || saved || {}, id);
+    const board = boards[ctrl.board_id];
+    if (!board) {
+      res.status(404).json({ detail: `Board '${ctrl.board_id}' nicht gefunden.` });
+      return;
+    }
+    const validation = validateMacropadConfig(board, ctrl.variant, ctrl);
+    if (!validation.valid) {
+      res.status(400).json({ detail: validation.errors[0] || "Ungültige Pin-Konfiguration.", validation });
+      return;
+    }
+
+    let serverHost = String(req.body?.server_host || "").trim();
+    let serverPort = Number(req.body?.server_port || 0);
+    if ((!serverHost || !serverPort) && ctrl.smarthome_url) {
+      try {
+        const parsed = new URL(ctrl.smarthome_url);
+        serverHost = serverHost || parsed.hostname;
+        serverPort = serverPort || Number(parsed.port || (parsed.protocol === "https:" ? 443 : 80));
+      } catch {
+        // ignore
+      }
+    }
+
+    const files = buildMacropadFirmwareFiles(ctrl, {
+      board,
+      wifiSsid: req.body?.wifi_ssid ? String(req.body.wifi_ssid) : "",
+      wifiPass: req.body?.wifi_pass ? String(req.body.wifi_pass) : "",
+      serverHost: serverHost || "192.168.178.10",
+      serverPort: serverPort || 3000,
+      deviceToken: req.body?.device_token ? String(req.body.device_token) : ctrl.device_token || undefined,
+    });
+
+    const port = String(req.body?.port || "").trim();
+    const toolchain = detectFlashToolchain();
+    if (!toolchain.platformio && !toolchain.arduino_cli) {
+      res.status(501).json({
+        code: "NO_FLASH_TOOLCHAIN",
+        detail:
+          "Auf diesem Rechner ist weder PlatformIO (pio) noch arduino-cli installiert. Bitte Sketch (.ino) / platformio.ini herunterladen oder WLAN/Profil per WebSerial senden.",
+        includedModules: files.includedModules,
+        sketchIno: files.sketchIno,
+        platformioIni: files.platformioIni,
+        configLine: files.configLine,
+      });
+      return;
+    }
+
+    if (!port) {
+      res.status(400).json({ detail: "Bitte einen seriellen USB-Port für den ESP32 auswählen." });
+      return;
+    }
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mp-flash-"));
+    try {
+      const tool = toolchain.platformio ? "platformio" : "arduino-cli";
+      let cmd = "";
+      let args: string[] = [];
+      let cwd = tmpDir;
+      if (toolchain.platformio) {
+        fs.mkdirSync(path.join(tmpDir, "src"), { recursive: true });
+        fs.writeFileSync(path.join(tmpDir, "platformio.ini"), files.platformioIni, "utf8");
+        fs.writeFileSync(path.join(tmpDir, "src", "main.cpp"), files.sketchIno, "utf8");
+        cmd = "pio";
+        args = ["run", "-t", "upload", "--upload-port", port];
+      } else {
+        const sketchDir = path.join(tmpDir, "macropad_fw");
+        fs.mkdirSync(sketchDir, { recursive: true });
+        fs.writeFileSync(path.join(sketchDir, "macropad_fw.ino"), files.sketchIno, "utf8");
+        const chip = String(board.chip || "esp32").toLowerCase();
+        const fqbn =
+          chip === "esp32s3"
+            ? "esp32:esp32:esp32s3"
+            : chip === "esp32s2"
+              ? "esp32:esp32:esp32s2"
+              : chip === "esp32c3"
+                ? "esp32:esp32:esp32c3"
+                : chip === "esp32c6"
+                  ? "esp32:esp32:esp32c6"
+                  : "esp32:esp32:esp32";
+        cmd = "arduino-cli";
+        args = ["compile", "--fqbn", fqbn, "--upload", "-p", port, sketchDir];
+        cwd = sketchDir;
+      }
+
+      const log = await new Promise<string>((resolve, reject) => {
+        execFile(cmd, args, { cwd, timeout: 120_000 }, (err, stdout, stderr) => {
+          const combined = `${stdout || ""}\n${stderr || ""}`.trim();
+          if (err) reject(new Error(combined || err.message));
+          else resolve(combined);
+        });
+      });
+      res.json({ ok: true, tool, port, log, includedModules: files.includedModules });
+    } catch (err) {
+      res.status(500).json({
+        detail: err instanceof Error ? err.message : "Upload auf ESP32 fehlgeschlagen.",
+      });
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 
   // --- Server-Side Proxy for SmartHome Plugin Communication (avoids browser CORS issues) ---

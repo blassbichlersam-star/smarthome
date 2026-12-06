@@ -8,6 +8,7 @@ import test from "node:test";
 import WebSocket from "ws";
 import { loadBoards } from "../server/boards.js";
 import {
+  autoAssignMacropadPins,
   buildMacropadFirmwareFiles,
   computeStatusLedPreview,
   normalizeMacropadController,
@@ -624,4 +625,185 @@ test("macropad standalone desktop mode, PE binary check, and SmartHome download 
     await srv.stop();
   }
 });
+
+test("autoAssignMacropadPins, protocol-selective BLE drivers, encoder trigger HID, and Macropad Studio setup APIs", async () => {
+  const boards = loadBoards();
+  const esp32 = boards["esp32-devkit-30"];
+  const esp32s3 = boards["esp32s3-devkitc-1"];
+  assert.ok(esp32);
+  assert.ok(esp32s3);
+
+  // 1) Auto-assign pins resolves missing & colliding pins into a conflict-free layout
+  const unpinned = normalizeMacropadController({
+    id: "mp_auto",
+    name: "Auto Pad",
+    board_id: "esp32-devkit-30",
+    variant: "a",
+    cols: 3,
+    rows: 2,
+    wiring_mode: "direct",
+    status_leds: {
+      mode: "triple_ws2812",
+      ws2812_pin: null,
+      pins: [null, null, null],
+      error_behavior: "all_red",
+      error_color: "#ef4444",
+      connecting_color: "#f59e0b",
+      ok_flash_color: "#22c55e",
+    },
+    controls: [
+      { id: "b1", label: "K1", kind: "button", row: 0, col: 0, pin: 13, layers: {}, bindings: [] },
+      { id: "b2", label: "K2", kind: "button", row: 0, col: 1, pin: 13, layers: {}, bindings: [] }, // collision with b1
+      { id: "b3", label: "K3", kind: "button", row: 0, col: 2, pin: null, layers: {}, bindings: [] },
+      { id: "e1", label: "Drehgeber", kind: "encoder", row: 1, col: 0, pin_a: null, pin_b: null, pin_sw: null, layers: {}, bindings: [] },
+    ],
+  });
+  const assigned = autoAssignMacropadPins(esp32, "a", unpinned);
+  assert.equal(assigned.validation.valid, true, `Auto-assigned config invalid: ${assigned.validation.errors.join("; ")}`);
+  assert.notEqual(assigned.controller.status_leds.ws2812_pin, null);
+  const encAssigned = assigned.controller.controls.find((c) => c.id === "e1");
+  assert.ok(encAssigned && encAssigned.pin_a !== null && encAssigned.pin_b !== null && encAssigned.pin_sw !== null);
+
+  // 2) Protocol-selective BLE bundling: Govee-only vs duoCo-only
+  const goveeOnly = normalizeMacropadController({
+    ...assigned.controller,
+    direct_targets: [
+      { id: "t_gov", name: "Govee Desk", transport: "ble_gatt", ble_mac: "A4:C1:38:11:22:33", ble_protocol: "govee_h617a" },
+    ],
+  });
+  const goveeFw = buildMacropadFirmwareFiles({ ...goveeOnly, plugin_connected: false }, { board: esp32 });
+  assert.equal(goveeFw.sketchIno.includes("#define DIRECT_BLE_PROTO_GOVEE 1"), true);
+  assert.equal(goveeFw.sketchIno.includes("#define DIRECT_BLE_PROTO_DUOCO 0"), true);
+  assert.deepEqual(goveeFw.bleProtocols, ["govee_h617a"]);
+  assert.equal(goveeFw.includedModules.some((m) => m.includes("Govee")), true);
+  assert.equal(goveeFw.includedModules.some((m) => m.includes("duoCo")), false);
+
+  const duocoOnly = normalizeMacropadController({
+    ...assigned.controller,
+    direct_targets: [
+      { id: "t_duo", name: "ELK-BLEDOM", transport: "ble_gatt", ble_mac: "BE:FF:10:00:11:22", ble_protocol: "duoco_strip" },
+    ],
+  });
+  const duocoFw = buildMacropadFirmwareFiles({ ...duocoOnly, plugin_connected: false }, { board: esp32 });
+  assert.equal(duocoFw.sketchIno.includes("#define DIRECT_BLE_PROTO_DUOCO 1"), true);
+  assert.equal(duocoFw.sketchIno.includes("#define DIRECT_BLE_PROTO_GOVEE 0"), true);
+  assert.deepEqual(duocoFw.bleProtocols, ["duoco_strip"]);
+
+  // 3) Per-trigger rotary encoder local macros compile into USBHIDConsumerControl on ESP32-S3
+  const s3Auto = autoAssignMacropadPins(
+    esp32s3,
+    "a",
+    normalizeMacropadController({
+      id: "mp_s3_enc",
+      name: "S3 Media Pad",
+      board_id: "esp32s3-devkitc-1",
+      variant: "a",
+      cols: 2,
+      rows: 1,
+      wiring_mode: "direct",
+      controls: [
+        {
+          id: "enc_media",
+          label: "Medien-Rad",
+          kind: "encoder",
+          row: 0,
+          col: 0,
+          layers: {
+            "1": {
+              macro: { kind: "none" },
+              triggers: {
+                cw: { kind: "media", media: "vol_up" },
+                ccw: { kind: "media", media: "vol_down" },
+                enc_press: { kind: "media", media: "mute" },
+              },
+            },
+          },
+          bindings: [],
+        },
+      ],
+    }),
+  );
+  assert.equal(s3Auto.validation.valid, true);
+  const s3Fw = buildMacropadFirmwareFiles({ ...s3Auto.controller, plugin_connected: false }, { board: esp32s3 });
+  assert.equal(s3Fw.sketchIno.includes('#include "USBHIDConsumerControl.h"'), true);
+  assert.equal(s3Fw.sketchIno.includes("CONSUMER_CONTROL_VOLUME_INCREMENT"), true);
+  assert.equal(s3Fw.sketchIno.includes("CONSUMER_CONTROL_VOLUME_DECREMENT"), true);
+  assert.equal(s3Fw.sketchIno.includes("CONSUMER_CONTROL_MUTE"), true);
+  assert.equal(s3Fw.sketchIno.includes('{ "enc_media", "cw", 1, "media", "vol_up" }'), true);
+  assert.equal(s3Fw.sketchIno.includes('{ "enc_media", "ccw", 1, "media", "vol_down" }'), true);
+  assert.equal(s3Fw.includedModules.some((m) => m.includes("Medien-Steuerung")), true);
+
+  // 4) Macropad Studio HTTP routes: default 2 profiles, /auto-pins, /api/ble/scan, /api/serial/ports, /upload
+  const mpApp = createMacropadApp();
+  const mpServer = mpApp.listen(0, "127.0.0.1");
+  await new Promise<void>((resolve) => mpServer.once("listening", () => resolve()));
+  const mpPort = (mpServer.address() as { port: number }).port;
+  const mpBase = `http://127.0.0.1:${mpPort}`;
+
+  try {
+    const listRes = await fetch(`${mpBase}/api/macropads`);
+    assert.equal(listRes.status, 200);
+    const listJson = (await listRes.json()) as Array<{ id: string; profiles: Array<{ name: string; mode: string }> }>;
+    assert.ok(listJson.length >= 1);
+    const starter = listJson[0];
+    assert.equal(starter.profiles.length, 2);
+    assert.equal(starter.profiles[0].mode, "led");
+    assert.equal(starter.profiles[1].mode, "macro");
+
+    const autoRes = await fetch(`${mpBase}/api/macropads/${starter.id}/auto-pins`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ controller: unpinned }),
+    });
+    assert.equal(autoRes.status, 200);
+    const autoJson = (await autoRes.json()) as { validation: { valid: boolean } };
+    assert.equal(autoJson.validation.valid, true);
+
+    const bleRes = await fetch(`${mpBase}/api/ble/scan`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ duration_s: 2 }),
+    });
+    assert.equal(bleRes.status, 200);
+    const bleJson = (await bleRes.json()) as { available: boolean; items: unknown[] };
+    assert.equal(typeof bleJson.available, "boolean");
+    assert.equal(Array.isArray(bleJson.items), true);
+
+    const portsRes = await fetch(`${mpBase}/api/serial/ports`);
+    assert.equal(portsRes.status, 200);
+    const portsJson = (await portsRes.json()) as {
+      ports: unknown[];
+      toolchain: { arduino_cli: boolean; platformio: boolean };
+    };
+    assert.equal(Array.isArray(portsJson.ports), true);
+    assert.equal(typeof portsJson.toolchain.platformio, "boolean");
+
+    // Upload rejects invalid pins with 400
+    const badUpload = await fetch(`${mpBase}/api/macropads/${starter.id}/upload`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ controller: unpinned }),
+    });
+    assert.equal(badUpload.status, 400);
+
+    // Upload with valid config either compiles (200) or honestly reports NO_FLASH_TOOLCHAIN (501) or missing port (400)
+    const uploadRes = await fetch(`${mpBase}/api/macropads/${starter.id}/upload`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ controller: assigned.controller }),
+    });
+    if (!portsJson.toolchain.platformio && !portsJson.toolchain.arduino_cli) {
+      assert.equal(uploadRes.status, 501);
+      const uJson = (await uploadRes.json()) as { code: string; includedModules: string[]; sketchIno: string };
+      assert.equal(uJson.code, "NO_FLASH_TOOLCHAIN");
+      assert.equal(Array.isArray(uJson.includedModules), true);
+      assert.ok(uJson.sketchIno.includes("#define DIRECT_BLE_PROTO_GOVEE"));
+    } else {
+      assert.equal(uploadRes.status, 400); // port missing when toolchain present
+    }
+  } finally {
+    await new Promise<void>((resolve) => mpServer.close(() => resolve()));
+  }
+});
+
 

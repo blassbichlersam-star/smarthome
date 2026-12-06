@@ -51,6 +51,8 @@
       </aside>
 
       <div class="main-col">
+        <nav id="macropadTabsBar" class="macropad-tabs-bar" role="tablist" aria-label="Eigene Macropads"></nav>
+
         <header class="topbar">
           <div class="topbar-left">
             <input id="projNameInput" class="title-input" type="text" maxlength="60" aria-label="Macropad-Name" />
@@ -59,6 +61,7 @@
           </div>
           <div class="topbar-right">
             <span id="dirtyHint" class="dirty-hint" hidden>Ungespeichert</span>
+            <button type="button" id="openWizardBtn" class="sm">Setup-Assistent</button>
             <button type="button" id="deleteProjectBtn" class="danger sm">Löschen</button>
             <button type="button" id="saveProjectBtn" class="primary">Speichern</button>
           </div>
@@ -117,6 +120,7 @@
       </div>
     </div>
 
+    <div id="setupModalRoot" hidden></div>
     <div id="toast" role="status" aria-live="polite"></div>
     <script src="/app.js"></script>
   </body>

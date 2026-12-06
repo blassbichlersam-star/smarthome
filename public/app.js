@@ -3519,6 +3519,8 @@ function renderMacropadDownloadsButtons(downloads, serverDir, onBuilt) {
 }
 
 // --- Optionales Macropad-Plugin Übersicht & Live-Test ---
+let activeMacropadPluginId = "";
+
 const loadMacropadPluginView = act(async () => {
   if (me.role !== "admin") {
     setChildren($("#view"), h("p", { class: "empty" }, "Nur für Administratoren verfügbar."));
@@ -3568,6 +3570,11 @@ const loadMacropadPluginView = act(async () => {
   const controllers = data.controllers || [];
   const logs = data.logs || [];
 
+  if (controllers.length && !controllers.some((c) => c.id === activeMacropadPluginId)) {
+    activeMacropadPluginId = controllers[0].id;
+  }
+  const activeCtrl = controllers.find((c) => c.id === activeMacropadPluginId) || controllers[0] || null;
+
   const actionSummary = (ctrl, bind) => {
     const profTag =
       bind.profile_index !== null && bind.profile_index !== undefined
@@ -3593,6 +3600,136 @@ const loadMacropadPluginView = act(async () => {
     return `${profTag}${bind.trigger} → ${bind.action} (${target})`;
   };
 
+  const renderControllerPanel = (ctrl) => {
+    const activeProf = ctrl.profiles?.[ctrl.active_profile ?? 0];
+    const sledMode =
+      ctrl.status_leds?.mode === "triple_ws2812"
+        ? `3× WS2812 (GPIO ${ctrl.status_leds.ws2812_pin ?? 4})`
+        : ctrl.status_leds?.mode === "triple_gpio"
+          ? `3× Status-LED (${(ctrl.status_leds.pins || []).join("/")})`
+          : ctrl.status_leds?.mode || "Standard";
+    const directTargets = ctrl.direct_targets || [];
+    const profiles = ctrl.profiles || [];
+
+    return h(
+      "section",
+      { class: "panel", role: "tabpanel" },
+      h(
+        "div",
+        { class: "devices-outer-head" },
+        h(
+          "div",
+          {},
+          h("h2", {}, ctrl.name),
+          h(
+            "div",
+            { class: "small muted mono" },
+            `${ctrl.board_id} · ${ctrl.cols}×${ctrl.rows} · ${ctrl.wiring_mode === "matrix" ? "Matrix" : "Direkte GPIOs"} · Profil: ${activeProf?.name || `#${(ctrl.active_profile ?? 0) + 1}`} (${profiles.length || 1} Profile) · LEDs: ${sledMode} · Status: ${ctrl.device_online ? "Online" : ctrl.device_status}`,
+          ),
+        ),
+        h(
+          "div",
+          { class: "btns" },
+          ctrl.smarthome_device_id
+            ? h(
+                "button",
+                {
+                  type: "button",
+                  class: "sm",
+                  onclick: () => go({ type: "boards", deviceId: ctrl.smarthome_device_id }),
+                },
+                "Platinen-Editor",
+              )
+            : null,
+          h(
+            "button",
+            {
+              type: "button",
+              class: "sm danger",
+              onclick: act(async () => {
+                await api(`/api/plugins/macropad/controllers/${encodeURIComponent(ctrl.id)}`, "DELETE");
+                if (activeMacropadPluginId === ctrl.id) activeMacropadPluginId = "";
+                toast("Macropad entfernt.");
+                loadMacropadPluginView();
+              }),
+            },
+            "Entfernen",
+          ),
+        ),
+      ),
+      profiles.length || directTargets.length
+        ? h(
+            "div",
+            { class: "mp-summary-row" },
+            profiles.map((p, idx) =>
+              h(
+                "span",
+                {
+                  class: `mp-summary-tag${idx === (ctrl.active_profile ?? 0) ? " is-active" : ""}`,
+                },
+                `${p.name} (${p.mode === "macro" ? "Makro/HID" : "LED & Geräte"})`,
+              ),
+            ),
+            directTargets.map((dt) =>
+              h(
+                "span",
+                { class: "mp-summary-tag mono" },
+                `Direkt-LED: ${dt.name} (${dt.ble_protocol || dt.transport})`,
+              ),
+            ),
+          )
+        : null,
+      h(
+        "div",
+        { class: "mp-controls-grid" },
+        (ctrl.controls || []).map((c) =>
+          h(
+            "div",
+            { class: "mp-ctrl-card" },
+            h(
+              "div",
+              { class: "mp-ctrl-head" },
+              h("strong", {}, c.label),
+              h("span", { class: "small mono muted" }, c.kind === "encoder" ? "Drehgeber" : "Taster"),
+            ),
+            h(
+              "div",
+              { class: "mp-ctrl-binds" },
+              (c.bindings || []).length
+                ? c.bindings.map((b) => h("div", { class: "small" }, actionSummary(ctrl, b)))
+                : h("span", { class: "small muted" }, "Nur lokal / keine SmartHome-Aktion"),
+            ),
+            (c.bindings || []).length
+              ? h(
+                  "div",
+                  { class: "btns" },
+                  c.bindings.map((b) =>
+                    h(
+                      "button",
+                      {
+                        type: "button",
+                        class: "sm",
+                        onclick: act(async () => {
+                          const res = await api(
+                            `/api/plugins/macropad/controllers/${encodeURIComponent(ctrl.id)}/trigger`,
+                            "POST",
+                            { control_id: c.id, trigger: b.trigger, steps: 1 },
+                          );
+                          toast(res.message || "Ausgeführt.");
+                          loadMacropadPluginView();
+                        }),
+                      },
+                      `Test: ${b.trigger}`,
+                    ),
+                  ),
+                )
+              : null,
+          ),
+        ),
+      ),
+    );
+  };
+
   setChildren(
     $("#view"),
     h(
@@ -3602,7 +3739,7 @@ const loadMacropadPluginView = act(async () => {
         "div",
         { class: "bar-title" },
         h("h1", {}, "Macropad-Plugin"),
-        h("span", { class: "bar-meta" }, "Synchronisierte Macropads aus der Macropad-App & ESP32-Steuerung"),
+        h("span", { class: "bar-meta" }, "Synchronisierte Macropads als Tabs aus der Macropad-App & ESP32-Steuerung"),
       ),
       h(
         "div",
@@ -3622,113 +3759,33 @@ const loadMacropadPluginView = act(async () => {
         ),
       ),
     ),
-    controllers.length
+    activeCtrl
       ? h(
           "div",
           { class: "mp-list" },
-          controllers.map((ctrl) => {
-            const activeProf = ctrl.profiles?.[ctrl.active_profile ?? 0];
-            const sledMode =
-              ctrl.status_leds?.mode === "triple_ws2812"
-                ? `3× WS2812 (GPIO ${ctrl.status_leds.ws2812_pin ?? 4})`
-                : ctrl.status_leds?.mode === "triple_gpio"
-                  ? `3× Status-LED (${(ctrl.status_leds.pins || []).join("/")})`
-                  : ctrl.status_leds?.mode || "Standard";
-            return h(
-              "section",
-              { class: "panel" },
+          h(
+            "nav",
+            { class: "mp-tabs", role: "tablist", "aria-label": "Synchronisierte Macropads" },
+            controllers.map((ctrl) =>
               h(
-                "div",
-                { class: "devices-outer-head" },
-                h(
-                  "div",
-                  {},
-                  h("h2", {}, ctrl.name),
-                  h(
-                    "div",
-                    { class: "small muted mono" },
-                    `${ctrl.board_id} · ${ctrl.cols}×${ctrl.rows} · ${ctrl.wiring_mode === "matrix" ? "Matrix" : "Direkte GPIOs"} · Profil: ${activeProf?.name || `#${(ctrl.active_profile ?? 0) + 1}`} (${(ctrl.profiles || []).length || 1} Profile) · LEDs: ${sledMode} · Status: ${ctrl.device_online ? "Online" : ctrl.device_status}`,
-                  ),
-                ),
-                h(
-                  "div",
-                  { class: "btns" },
-                  ctrl.smarthome_device_id
-                    ? h(
-                        "button",
-                        {
-                          type: "button",
-                          class: "sm",
-                          onclick: () => go({ type: "boards", deviceId: ctrl.smarthome_device_id }),
-                        },
-                        "Platinen-Editor",
-                      )
-                    : null,
-                  h(
-                    "button",
-                    {
-                      type: "button",
-                      class: "sm danger",
-                      onclick: act(async () => {
-                        await api(`/api/plugins/macropad/controllers/${encodeURIComponent(ctrl.id)}`, "DELETE");
-                        toast("Macropad entfernt.");
-                        loadMacropadPluginView();
-                      }),
-                    },
-                    "Entfernen",
-                  ),
-                ),
+                "button",
+                {
+                  type: "button",
+                  role: "tab",
+                  "aria-selected": ctrl.id === activeCtrl.id ? "true" : "false",
+                  class: `mp-tab${ctrl.id === activeCtrl.id ? " active" : ""}`,
+                  onclick: () => {
+                    activeMacropadPluginId = ctrl.id;
+                    loadMacropadPluginView();
+                  },
+                },
+                h("span", { class: `mp-tab-dot${ctrl.device_online ? " online" : ""}` }),
+                h("span", {}, ctrl.name),
+                h("span", { class: "small mono muted" }, `${ctrl.cols}×${ctrl.rows}`),
               ),
-              h(
-                "div",
-                { class: "mp-controls-grid" },
-                (ctrl.controls || []).map((c) =>
-                  h(
-                    "div",
-                    { class: "mp-ctrl-card" },
-                    h(
-                      "div",
-                      { class: "mp-ctrl-head" },
-                      h("strong", {}, c.label),
-                      h("span", { class: "small mono muted" }, c.kind === "encoder" ? "Drehgeber" : "Taster"),
-                    ),
-                    h(
-                      "div",
-                      { class: "mp-ctrl-binds" },
-                      (c.bindings || []).length
-                        ? c.bindings.map((b) => h("div", { class: "small" }, actionSummary(ctrl, b)))
-                        : h("span", { class: "small muted" }, "Nur lokal / keine SmartHome-Aktion"),
-                    ),
-                    (c.bindings || []).length
-                      ? h(
-                          "div",
-                          { class: "btns" },
-                          c.bindings.map((b) =>
-                            h(
-                              "button",
-                              {
-                                type: "button",
-                                class: "sm",
-                                onclick: act(async () => {
-                                  const res = await api(
-                                    `/api/plugins/macropad/controllers/${encodeURIComponent(ctrl.id)}/trigger`,
-                                    "POST",
-                                    { control_id: c.id, trigger: b.trigger, steps: 1 },
-                                  );
-                                  toast(res.message || "Ausgeführt.");
-                                  loadMacropadPluginView();
-                                }),
-                              },
-                              `Test: ${b.trigger}`,
-                            ),
-                          ),
-                        )
-                      : null,
-                  ),
-                ),
-              ),
-            );
-          }),
+            ),
+          ),
+          renderControllerPanel(activeCtrl),
         )
       : h(
           "section",
