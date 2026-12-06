@@ -334,22 +334,30 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
   }
 
   app.get("/api/boards", (_req: Request, res: Response) => {
-    const list = Object.values(boards).map((b) => ({
-      id: b.id,
-      name: b.name,
-      chip: b.chip,
-      manufacturer: b.manufacturer || "Generisch",
-      architecture: b.architecture || b.chip,
-      supported_protocols: b.supported_protocols || [],
-      verified: b.verified,
-      variants: b.variants,
-      pins_by_variant: Object.fromEntries(
-        b.variants.map((v) => [
-          v.id,
-          Object.values(effectivePins(b, v.id)).sort((a, c) => (a.gpio ?? 0) - (c.gpio ?? 0)),
-        ]),
-      ),
-    }));
+    const list = Object.values(boards).map((b) => {
+      const chip = String(b.chip || "").toLowerCase();
+      return {
+        id: b.id,
+        name: b.name,
+        chip: b.chip,
+        manufacturer: b.manufacturer || "Generisch",
+        architecture: b.architecture || b.chip,
+        supported_protocols: b.supported_protocols || [],
+        capabilities_summary: {
+          supports_usb_hid: chip === "esp32s2" || chip === "esp32s3",
+          supports_ble: chip.startsWith("esp32"),
+          supports_wifi: chip.startsWith("esp") || chip === "rp2040w",
+        },
+        verified: b.verified,
+        variants: b.variants,
+        pins_by_variant: Object.fromEntries(
+          b.variants.map((v) => [
+            v.id,
+            Object.values(effectivePins(b, v.id)).sort((a, c) => (a.gpio ?? 0) - (c.gpio ?? 0)),
+          ]),
+        ),
+      };
+    });
     res.json(list);
   });
 

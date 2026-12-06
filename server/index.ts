@@ -44,8 +44,10 @@ import {
 import { bus, FIRMWARE_VARIANTS, flashJobs } from "./flasher.js";
 import {
   MacropadBinding,
+  MacropadCondition,
   MacropadController,
   MacropadEncoderMode,
+  MacropadSequenceStep,
   normalizeMacropadController,
   stepBrightness,
   stepHueHex,
@@ -2769,6 +2771,32 @@ function controllerView(ctrl: MacropadController) {
   };
 }
 
+const multiToggleCursors = new Map<string, number>();
+
+function evaluateBindingCondition(
+  ctrl: MacropadController,
+  cond: MacropadCondition | undefined,
+  binding: MacropadBinding,
+): boolean {
+  if (!cond || cond.kind === "always") return true;
+  if (cond.kind === "smarthome_connected") return true;
+  if (cond.kind === "encoder_mode_is") {
+    return (ctrl.active_encoder_mode || "brightness") === (cond.encoder_mode || "brightness");
+  }
+  if (cond.kind === "flag_on" || cond.kind === "flag_off") {
+    const idx = Math.max(0, Math.min(7, Math.trunc(Number(cond.flag_index) || 0)));
+    const val = Boolean(ctrl.runtime_flags?.[idx]);
+    return cond.kind === "flag_on" ? val : !val;
+  }
+  if (cond.kind === "target_on" || cond.kind === "target_off") {
+    const bid = Number(cond.target_id && /^\d+$/.test(cond.target_id) ? cond.target_id : binding.bundle_id);
+    if (!Number.isInteger(bid) || !store.bundles.has(bid)) return true;
+    const isOn = Boolean(store.bundles.get(bid)?.state?.on);
+    return cond.kind === "target_on" ? isOn : !isOn;
+  }
+  return true;
+}
+
 async function applyBindingAction(
   ctrl: MacropadController,
   binding: MacropadBinding,
@@ -2776,6 +2804,10 @@ async function applyBindingAction(
 ): Promise<Array<{ bundle_id: number; ok: boolean; message: string }>> {
   const results: Array<{ bundle_id: number; ok: boolean; message: string }> = [];
   const stepCount = Number.isFinite(steps) && steps !== 0 ? Math.trunc(steps) : 1;
+
+  if (binding.delay_ms && binding.delay_ms > 0) {
+    await new Promise((r) => setTimeout(r, Math.min(10_000, Math.round(binding.delay_ms!))));
+  }
 
   const execBundle = async (bundleId: number, value: Record<string, unknown>) => {
     const b = store.bundles.get(bundleId);
@@ -2796,38 +2828,166 @@ async function applyBindingAction(
     results.push({ bundle_id: b.id, ok: r.ok, message: r.message });
   };
 
-  let effectiveAction = binding.action;
-  if (effectiveAction === "mode_step") {
-    const mode = ctrl.active_encoder_mode || "brightness";
-    effectiveAction = mode === "hue" ? "step_hue" : mode === "white" ? "step_white" : "step_brightness";
+  const runStepLike = async (st: Partial<MacropadSequenceStep> & { action: string }) => {
+    let eff = st.action;
+    if (eff === "mode_step") {
+      const mode = ctrl.active_encoder_mode || "brightness";
+      eff = mode === "hue" ? "step_hue" : mode === "white" ? "step_white" : "step_brightness";
+    }
+
+    if (eff === "next_profile" || eff === "set_profile") {
+      const nextIdx = switchMacropadProfile(ctrl, eff === "set_profile" ? st.target_profile_index : undefined);
+      ctrl.updated_at = new Date().toISOString();
+      store.save();
+      const profName = ctrl.profiles?.[nextIdx]?.name || `Profil ${nextIdx + 1}`;
+      results.push({ bundle_id: 0, ok: true, message: `Profil gewechselt auf „${profName}“.` });
+      return;
+    }
+
+    if (eff === "toggle_flag") {
+      const fIdx = Math.max(0, Math.min(7, Math.trunc(Number(st.flag_index) || 0)));
+      if (!Array.isArray(ctrl.runtime_flags)) ctrl.runtime_flags = Array(8).fill(false);
+      const nextVal = st.flag_value === true ? true : st.flag_value === false ? false : !ctrl.runtime_flags[fIdx];
+      ctrl.runtime_flags[fIdx] = nextVal;
+      ctrl.updated_at = new Date().toISOString();
+      store.save();
+      results.push({ bundle_id: 0, ok: true, message: `Zustand/Merker #${fIdx + 1} → ${nextVal ? "EIN" : "AUS"}.` });
+      return;
+    }
+
+    if (eff === "stop_repeat" || eff === "led_feedback") {
+      results.push({ bundle_id: 0, ok: true, message: eff === "stop_repeat" ? "Wiederholung gestoppt." : "Status-LED bestätigt." });
+      return;
+    }
+
+    if (eff === "esp_restart") {
+      results.push({ bundle_id: 0, ok: true, message: "ESP32-Neustart wird lokal auf dem Gerät ausgeführt." });
+      return;
+    }
+
+    if (eff === "hotkey" || eff === "text" || eff === "media") {
+      results.push({ bundle_id: 0, ok: true, message: `Lokales HID-/Seriell-Makro (${eff}) wird auf dem ESP32 ausgeführt.` });
+      return;
+    }
+
+    if (eff === "ble_command") {
+      results.push({ bundle_id: 0, ok: true, message: "BLE-Direktbefehl wird lokal vom ESP32 gesendet." });
+      return;
+    }
+
+    if (st.target_kind === "direct_led" && !st.bundle_id && eff !== "cycle_mode" && eff !== "group_toggle" && eff !== "group_brightness" && eff !== "scene") {
+      results.push({ bundle_id: 0, ok: true, message: "Direkt-LED-Befehl wird lokal vom ESP32 ausgeführt." });
+      return;
+    }
+
+    if (eff === "cycle_mode") {
+      const list: MacropadEncoderMode[] =
+        binding.modes && binding.modes.length > 0 ? binding.modes : ["brightness", "hue", "white"];
+      const curIdx = list.indexOf(ctrl.active_encoder_mode || "brightness");
+      ctrl.active_encoder_mode = list[(curIdx + 1) % list.length];
+      ctrl.updated_at = new Date().toISOString();
+      store.save();
+      results.push({ bundle_id: 0, ok: true, message: `Modus gewechselt auf „${ctrl.active_encoder_mode}“.` });
+      return;
+    }
+
+    if (eff === "group_toggle" || eff === "group_brightness") {
+      const gid = Number(st.group_id);
+      if (!Number.isInteger(gid) || !store.groups.has(gid)) {
+        results.push({ bundle_id: 0, ok: false, message: "Zielgruppe nicht gefunden." });
+        return;
+      }
+      const groupBundles = store.bundlesForGroup(gid).filter((b) => CONTROL.has(b.type));
+      if (eff === "group_toggle") {
+        const anyOn = groupBundles.some((b) => Boolean(b.state.on));
+        for (const b of groupBundles) {
+          await execBundle(b.id, { on: !anyOn });
+        }
+      } else {
+        const delta = Number(st.step ?? 10) * stepCount;
+        for (const b of groupBundles) {
+          if (b.type === "switch") continue;
+          const nextBr = stepBrightness(b.state.brightness, delta);
+          await execBundle(b.id, { on: nextBr > 0 ? true : Boolean(b.state.on), brightness: nextBr });
+        }
+      }
+      return;
+    }
+
+    const bid = Number(st.bundle_id);
+    const b = Number.isInteger(bid) ? store.bundles.get(bid) : undefined;
+    if (!b) {
+      results.push({ bundle_id: bid || 0, ok: false, message: "Ziel-Bündel nicht gefunden oder nicht zugewiesen." });
+      return;
+    }
+
+    switch (eff) {
+      case "toggle":
+        await execBundle(b.id, { on: !Boolean(b.state.on) });
+        break;
+      case "turn_on":
+        await execBundle(b.id, st.brightness !== undefined ? { on: true, brightness: st.brightness } : { on: true });
+        break;
+      case "turn_off":
+        await execBundle(b.id, { on: false });
+        break;
+      case "step_brightness": {
+        const delta = Number(st.step ?? 10) * stepCount;
+        const nextBr = stepBrightness(b.state.brightness, delta);
+        await execBundle(b.id, { on: nextBr > 0 ? true : false, brightness: nextBr });
+        break;
+      }
+      case "step_white": {
+        const delta = Number(st.step ?? 10) * stepCount;
+        const nextWh = stepBrightness(b.state.white ?? 0, delta);
+        await execBundle(b.id, { on: true, white: nextWh });
+        break;
+      }
+      case "step_hue": {
+        const delta = Number(st.step ?? 24) * stepCount;
+        const nextColor = stepHueHex(b.state.color, delta);
+        await execBundle(b.id, { on: true, color: nextColor });
+        break;
+      }
+      case "set_color":
+        await execBundle(
+          b.id,
+          st.brightness !== undefined
+            ? { on: true, color: st.color || "#ffffff", brightness: st.brightness }
+            : { on: true, color: st.color || "#ffffff" },
+        );
+        break;
+      case "set_bundle":
+        await execBundle(b.id, (st as { value?: Record<string, unknown> }).value || { on: true });
+        break;
+      default:
+        break;
+    }
+  };
+
+  if (binding.action === "sequence") {
+    for (const st of binding.sequence_steps || []) {
+      if (st.delay_ms && st.delay_ms > 0) {
+        await new Promise((r) => setTimeout(r, Math.min(10_000, Math.round(st.delay_ms!))));
+      }
+      await runStepLike(st);
+    }
+    return results;
   }
 
-  if (effectiveAction === "next_profile" || effectiveAction === "set_profile") {
-    const nextIdx = switchMacropadProfile(
-      ctrl,
-      effectiveAction === "set_profile" ? binding.target_profile_index : undefined,
-    );
-    ctrl.updated_at = new Date().toISOString();
-    store.save();
-    const profName = ctrl.profiles?.[nextIdx]?.name || `Profil ${nextIdx + 1}`;
-    return [{ bundle_id: 0, ok: true, message: `Profil gewechselt auf „${profName}“.` }];
+  if (binding.action === "multi_toggle") {
+    const list = binding.sequence_steps || [];
+    if (list.length > 0) {
+      const key = `${ctrl.id}:${binding.id}`;
+      const cur = multiToggleCursors.get(key) ?? 0;
+      const picked = list[cur % list.length];
+      multiToggleCursors.set(key, (cur + 1) % list.length);
+      await runStepLike(picked);
+    }
+    return results;
   }
 
-  if (binding.target_kind === "direct_led" && !binding.bundle_id) {
-    return [{ bundle_id: 0, ok: true, message: "Direkt-LED-Befehl wird lokal vom ESP32 ausgeführt." }];
-  }
-
-  if (effectiveAction === "cycle_mode") {
-    const list: MacropadEncoderMode[] =
-      binding.modes && binding.modes.length > 0 ? binding.modes : ["brightness", "hue", "white"];
-    const curIdx = list.indexOf(ctrl.active_encoder_mode || "brightness");
-    ctrl.active_encoder_mode = list[(curIdx + 1) % list.length];
-    ctrl.updated_at = new Date().toISOString();
-    store.save();
-    return [{ bundle_id: 0, ok: true, message: `Modus gewechselt auf „${ctrl.active_encoder_mode}“.` }];
-  }
-
-  if (effectiveAction === "scene") {
+  if (binding.action === "scene") {
     for (const s of binding.steps || []) {
       if (s && Number.isInteger(Number(s.bundle_id))) {
         await execBundle(Number(s.bundle_id), s.value || {});
@@ -2836,71 +2996,7 @@ async function applyBindingAction(
     return results;
   }
 
-  if (effectiveAction === "group_toggle" || effectiveAction === "group_brightness") {
-    const gid = Number(binding.group_id);
-    if (!Number.isInteger(gid) || !store.groups.has(gid)) {
-      return [{ bundle_id: 0, ok: false, message: "Zielgruppe nicht gefunden." }];
-    }
-    const groupBundles = store.bundlesForGroup(gid).filter((b) => CONTROL.has(b.type));
-    if (effectiveAction === "group_toggle") {
-      const anyOn = groupBundles.some((b) => Boolean(b.state.on));
-      for (const b of groupBundles) {
-        await execBundle(b.id, { on: !anyOn });
-      }
-    } else {
-      const delta = Number(binding.step ?? 10) * stepCount;
-      for (const b of groupBundles) {
-        if (b.type === "switch") continue;
-        const nextBr = stepBrightness(b.state.brightness, delta);
-        await execBundle(b.id, { on: nextBr > 0 ? true : Boolean(b.state.on), brightness: nextBr });
-      }
-    }
-    return results;
-  }
-
-  const bid = Number(binding.bundle_id);
-  const b = Number.isInteger(bid) ? store.bundles.get(bid) : undefined;
-  if (!b) {
-    return [{ bundle_id: bid || 0, ok: false, message: "Ziel-Bündel nicht gefunden oder nicht zugewiesen." }];
-  }
-
-  switch (effectiveAction) {
-    case "toggle":
-      await execBundle(b.id, { on: !Boolean(b.state.on) });
-      break;
-    case "turn_on":
-      await execBundle(b.id, { on: true });
-      break;
-    case "turn_off":
-      await execBundle(b.id, { on: false });
-      break;
-    case "step_brightness": {
-      const delta = Number(binding.step ?? 10) * stepCount;
-      const nextBr = stepBrightness(b.state.brightness, delta);
-      await execBundle(b.id, { on: nextBr > 0 ? true : false, brightness: nextBr });
-      break;
-    }
-    case "step_white": {
-      const delta = Number(binding.step ?? 10) * stepCount;
-      const nextWh = stepBrightness(b.state.white ?? 0, delta);
-      await execBundle(b.id, { on: true, white: nextWh });
-      break;
-    }
-    case "step_hue": {
-      const delta = Number(binding.step ?? 24) * stepCount;
-      const nextColor = stepHueHex(b.state.color, delta);
-      await execBundle(b.id, { on: true, color: nextColor });
-      break;
-    }
-    case "set_color":
-      await execBundle(b.id, { on: true, color: binding.color || "#ffffff" });
-      break;
-    case "set_bundle":
-      await execBundle(b.id, binding.value || { on: true });
-      break;
-    default:
-      break;
-  }
+  await runStepLike(binding);
   return results;
 }
 
@@ -2949,13 +3045,19 @@ async function executeMacropadEvent(params: {
   }
   const curProfIdx = ctrl.active_profile ?? 0;
 
-  const matching = (control.bindings || []).filter((b) => {
-    if (b.trigger !== params.trigger || b.action === "none") return false;
-    if (b.action === "next_profile" || b.action === "set_profile") return true;
-    return b.profile_index === null || b.profile_index === undefined || b.profile_index === curProfIdx;
-  });
+  const matching = [...(control.bindings || [])]
+    .filter((b) => {
+      if (b.disabled || b.trigger !== params.trigger || b.action === "none") return false;
+      if (b.action !== "next_profile" && b.action !== "set_profile") {
+        const profOk = b.profile_index === null || b.profile_index === undefined || b.profile_index === curProfIdx;
+        if (!profOk) return false;
+      }
+      return evaluateBindingCondition(ctrl!, b.condition, b);
+    })
+    .sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+
   if (matching.length === 0) {
-    const msg = `Keine SmartHome-Aktion für „${control.label}“ (${params.trigger}) konfiguriert.`;
+    const msg = `Keine passende Aktion für „${control.label}“ (${params.trigger}) aktiv.`;
     addMacropadLog({
       at: new Date().toISOString(),
       controller_id: ctrl.id,

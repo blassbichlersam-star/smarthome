@@ -5,6 +5,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import vm from "node:vm";
 import WebSocket from "ws";
 import { loadBoards } from "../server/boards.js";
 import {
@@ -843,5 +844,440 @@ test("autoAssignMacropadPins, protocol-selective BLE drivers, encoder trigger HI
     await new Promise<void>((resolve) => mpServer.close(() => resolve()));
   }
 });
+
+test("extended action engine firmware (triple-click, hold_repeat, release, sequences, multi_toggle, conditions, BLE raw), flash-pin rejection, and UI invariants", async () => {
+  const boards = loadBoards();
+  const esp32 = boards["esp32-devkit-30"];
+  const esp32s3 = boards["esp32s3-devkitc-1"];
+  assert.ok(esp32 && esp32s3);
+
+  // 1) "flash"-flagged pin rejection & pinIssues population
+  const flashBlockedS3 = normalizeMacropadController({
+    id: "mp_flash_err",
+    name: "Flash Pin Check",
+    board_id: "esp32s3-devkitc-1",
+    variant: "c", // Octal-PSRAM: GPIO 35/36/37 are flagged "flash"
+    cols: 2,
+    rows: 1,
+    wiring_mode: "direct",
+    status_leds: {
+      mode: "none",
+      ws2812_pin: null,
+      pins: [null, null, null],
+      error_behavior: "all_red",
+      error_color: "#ef4444",
+      connecting_color: "#f59e0b",
+      ok_flash_color: "#22c55e",
+    },
+    controls: [
+      { id: "k_ok", label: "Taste 1", kind: "button", row: 0, col: 0, pin: 4, layers: {}, bindings: [] },
+      { id: "k_flash", label: "Taste 2", kind: "button", row: 0, col: 1, pin: 35, layers: {}, bindings: [] },
+    ],
+  });
+  const s3FlashVal = validateMacropadConfig(esp32s3, "c", flashBlockedS3);
+  assert.equal(s3FlashVal.valid, false);
+  assert.ok(s3FlashVal.pinIssues?.[35]?.some((i) => i.level === "error"));
+
+  const wroverFlash = normalizeMacropadController({
+    id: "mp_wrover_err",
+    name: "WROVER Check",
+    board_id: "esp32-devkit-30",
+    variant: "c", // WROVER: GPIO 16/17 are flagged "flash"
+    cols: 1,
+    rows: 1,
+    wiring_mode: "direct",
+    status_leds: {
+      mode: "none",
+      ws2812_pin: null,
+      pins: [null, null, null],
+      error_behavior: "all_red",
+      error_color: "#ef4444",
+      connecting_color: "#f59e0b",
+      ok_flash_color: "#22c55e",
+    },
+    controls: [{ id: "k1", label: "Taste 1", kind: "button", row: 0, col: 0, pin: 16, layers: {}, bindings: [] }],
+  });
+  const wroverVal = validateMacropadConfig(esp32, "c", wroverFlash);
+  assert.equal(wroverVal.valid, false);
+  assert.ok(wroverVal.pinIssues?.[16]?.some((i) => i.level === "error"));
+
+  // 2) Full extended firmware codegen: multi-trigger + zero-lag + sequences + multi_toggle + BLE hex + conditions + scheduled tasks
+  const advCtrl = normalizeMacropadController({
+    id: "mp_adv_fw",
+    name: "Pro Action Pad",
+    board_id: "esp32s3-devkitc-1",
+    variant: "a",
+    cols: 3,
+    rows: 1,
+    wiring_mode: "direct",
+    status_leds: {
+      mode: "triple_ws2812",
+      ws2812_pin: 48,
+      pins: [48, null, null],
+      error_behavior: "all_red",
+      error_color: "#ef4444",
+      connecting_color: "#f59e0b",
+      ok_flash_color: "#22c55e",
+    },
+    direct_targets: [
+      { id: "dt_gov", name: "Govee Desk", transport: "ble_gatt", ble_mac: "A4:C1:38:01:02:03", ble_protocol: "govee_h617a" },
+    ],
+    controls: [
+      {
+        // Zero-lag button: only click binding -> hasMultiClick=false && hasHoldOrLong=false
+        id: "k_fast",
+        label: "Schnelltaste",
+        kind: "button",
+        row: 0,
+        col: 0,
+        pin: 4,
+        layers: {},
+        bindings: [
+          {
+            id: "b_fast_mt",
+            trigger: "click",
+            action: "multi_toggle",
+            target_kind: "direct_led",
+            direct_target_id: "dt_gov",
+            profile_index: 0,
+            condition: { kind: "flag_off", flag_index: 0 },
+            sequence_steps: [
+              { action: "turn_on", target_kind: "direct_led", direct_target_id: "dt_gov", brightness: 90 },
+              { action: "set_color", target_kind: "direct_led", direct_target_id: "dt_gov", color: "#38bdf8" },
+              { action: "turn_off", target_kind: "direct_led", direct_target_id: "dt_gov" },
+            ],
+          },
+        ],
+      },
+      {
+        // Full multi-trigger button: click + double_click + triple_click + hold_repeat + release
+        id: "k_multi",
+        label: "Multi-Taste",
+        kind: "button",
+        row: 0,
+        col: 1,
+        pin: 5,
+        layers: {},
+        bindings: [
+          {
+            id: "b_c",
+            trigger: "click",
+            action: "ble_command",
+            target_kind: "ble",
+            direct_target_id: "dt_gov",
+            ble_hex: "33 01 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 33",
+          },
+          {
+            id: "b_dc",
+            trigger: "double_click",
+            action: "sequence",
+            target_kind: "hid",
+            sequence_steps: [
+              { action: "hotkey", keys: ["Ctrl", "Shift", "M"], delay_ms: 0 },
+              { action: "toggle_flag", flag_index: 2, delay_ms: 150 },
+              { action: "led_feedback", delay_ms: 250 },
+            ],
+          },
+          {
+            id: "b_tc",
+            trigger: "triple_click",
+            action: "text",
+            target_kind: "hid",
+            text: "Hallo Macropad",
+            delay_ms: 80,
+          },
+          {
+            id: "b_hr",
+            trigger: "hold_repeat",
+            action: "step_brightness",
+            target_kind: "direct_led",
+            direct_target_id: "dt_gov",
+            step: 8,
+            hold_ms: 450,
+            repeat_ms: 180,
+          },
+          {
+            id: "b_rel",
+            trigger: "release",
+            action: "stop_repeat",
+            target_kind: "system",
+          },
+        ],
+      },
+      {
+        id: "enc_1",
+        label: "Regler",
+        kind: "encoder",
+        row: 0,
+        col: 2,
+        pin_a: 6,
+        pin_b: 7,
+        pin_sw: 8,
+        layers: {},
+        bindings: [
+          { id: "e_cw", trigger: "cw", action: "mode_step", target_kind: "direct_led", direct_target_id: "dt_gov", step: 10 },
+          { id: "e_p", trigger: "enc_press", action: "cycle_mode", target_kind: "direct_led", modes: ["brightness", "hue"] },
+          { id: "e_3", trigger: "enc_triple", action: "esp_restart", target_kind: "system" },
+        ],
+      },
+    ],
+  });
+
+  const advVal = validateMacropadConfig(esp32s3, "a", advCtrl);
+  assert.equal(advVal.valid, true, `Unexpected errors: ${advVal.errors.join("; ")}`);
+
+  const advFw = buildMacropadFirmwareFiles({ ...advCtrl, plugin_connected: false }, { board: esp32s3 });
+  assert.equal(advFw.sketchIno.includes("URULE_MULTI_TOGGLE"), true);
+  assert.equal(advFw.sketchIno.includes("URULE_SEQUENCE"), true);
+  assert.equal(advFw.sketchIno.includes("DACT_STOP_REPEAT"), true);
+  assert.equal(advFw.sketchIno.includes("DACT_LED_FEEDBACK"), true);
+  assert.equal(advFw.sketchIno.includes("DACT_ESP_RESTART"), true);
+  assert.equal(advFw.sketchIno.includes("ScheduledActionTask"), true);
+  assert.equal(advFw.sketchIno.includes("processScheduledTasks(now)"), true);
+  assert.equal(advFw.sketchIno.includes("evalRuleCondition("), true);
+  assert.equal(advFw.sketchIno.includes("writeRawBleHex("), true);
+  assert.equal(advFw.sketchIno.includes('"triple_click"'), true);
+  assert.equal(advFw.sketchIno.includes('"hold_repeat"'), true);
+  assert.equal(advFw.sketchIno.includes('"release"'), true);
+  assert.equal(advFw.sketchIno.includes('"enc_triple"'), true);
+  // Zero-lag check present in control handlers
+  assert.equal(advFw.sketchIno.includes("!b.hasMultiClick && !b.hasHoldOrLong"), true);
+  assert.equal(advFw.sketchIno.includes("!enc.hasMultiClick && !enc.hasHoldOrLong"), true);
+
+  // 3) Check /api/boards capabilities_summary & offline UI invariants
+  const mpApp = createMacropadApp();
+  const mpServer = mpApp.listen(0, "127.0.0.1");
+  await new Promise<void>((resolve) => mpServer.once("listening", () => resolve()));
+  const mpPort = (mpServer.address() as { port: number }).port;
+  try {
+    const boardsRes = await fetch(`http://127.0.0.1:${mpPort}/api/boards`);
+    assert.equal(boardsRes.status, 200);
+    const boardsList = (await boardsRes.json()) as Array<{
+      id: string;
+      capabilities_summary?: { supports_usb_hid: boolean; supports_ble: boolean; supports_wifi: boolean };
+    }>;
+    const s3Meta = boardsList.find((b) => b.id === "esp32s3-devkitc-1");
+    const espMeta = boardsList.find((b) => b.id === "esp32-devkit-30");
+    assert.equal(s3Meta?.capabilities_summary?.supports_usb_hid, true);
+    assert.equal(espMeta?.capabilities_summary?.supports_usb_hid, false);
+    assert.equal(espMeta?.capabilities_summary?.supports_ble, true);
+  } finally {
+    await new Promise<void>((resolve) => mpServer.close(() => resolve()));
+  }
+
+  // Offline / Terminology / Layout invariants in static assets
+  const indexHtml = fs.readFileSync(path.resolve(process.cwd(), "macropad-app", "public", "index.html"), "utf8");
+  const styleCss = fs.readFileSync(path.resolve(process.cwd(), "macropad-app", "public", "style.css"), "utf8");
+  const appJs = fs.readFileSync(path.resolve(process.cwd(), "macropad-app", "public", "app.js"), "utf8");
+
+  assert.equal(/fonts\.googleapis|fonts\.gstatic|https?:\/\//i.test(indexHtml), false, "index.html must be 100% offline-safe");
+  assert.equal(/fonts\.googleapis|fonts\.gstatic/i.test(styleCss), false, "style.css must not import remote fonts");
+  assert.equal(/\bTaster\b/.test(indexHtml), false, "Unified terminology uses Taste, not Taster");
+  assert.equal(/\bTaster\b/.test(appJs), false, "Unified terminology uses Taste, not Taster");
+  assert.ok(/id="flashBtn"[\s\S]{0,80}class="primary cta-flash"/.test(indexHtml), "#flashBtn must be primary CTA");
+  const saveIdx = indexHtml.indexOf('id="saveProjectBtn"');
+  const exitIdx = indexHtml.indexOf('id="exitAppBtn"');
+  assert.ok(saveIdx > 0 && exitIdx > saveIdx, "#exitAppBtn must be placed after #saveProjectBtn");
+  assert.ok(indexHtml.slice(saveIdx, exitIdx).includes('id="flashBtn"'), "#exitAppBtn must be separated from Save by Flash & separator");
+
+  // Interactive hotkey recorder invariants & normalization helper
+  assert.equal(appJs.includes('data-hotkey-recorder": "1"'), true);
+  assert.equal(appJs.includes('e.target.dataset.hotkeyRecorder === "1"'), true);
+  const startFn = appJs.indexOf("const HOTKEY_MODIFIER_KEYS");
+  const endFn = appJs.indexOf("// --- Inline Crisp SVG Symbols ---");
+  assert.ok(startFn > 0 && endFn > startFn);
+  const ctx: Record<string, unknown> = {};
+  vm.runInNewContext(`${appJs.slice(startFn, endFn)}; this.normalizeHotkey = normalizeHotkeyFromKeyboardEvent;`, ctx);
+  const rawNormalize = ctx.normalizeHotkey as (ev: Record<string, unknown>) => string[] | null;
+  const normalizeHotkey = (ev: Record<string, unknown>) => {
+    const r = rawNormalize(ev);
+    return r ? Array.from(r) : null;
+  };
+
+  assert.equal(normalizeHotkey({ key: "Control", code: "ControlLeft", ctrlKey: true }), null);
+  assert.equal(normalizeHotkey({ key: "Shift", code: "ShiftLeft", shiftKey: true }), null);
+  assert.deepEqual(normalizeHotkey({ key: "m", code: "KeyM", ctrlKey: true, shiftKey: true }), ["Ctrl", "Shift", "M"]);
+  assert.deepEqual(normalizeHotkey({ key: "s", code: "KeyS", ctrlKey: true }), ["Ctrl", "S"]);
+  assert.deepEqual(normalizeHotkey({ key: "F4", code: "F4", altKey: true }), ["Alt", "F4"]);
+  assert.deepEqual(normalizeHotkey({ key: "Tab", code: "Tab", metaKey: true }), ["Win", "Tab"]);
+  assert.deepEqual(normalizeHotkey({ key: "!", code: "Digit1", shiftKey: true }), ["Shift", "1"]);
+  assert.deepEqual(normalizeHotkey({ key: "Home", code: "Home", ctrlKey: true }), ["Ctrl", "Home"]);
+  assert.deepEqual(normalizeHotkey({ key: " ", code: "Space", ctrlKey: true }), ["Ctrl", "Space"]);
+  assert.equal(advFw.sketchIno.includes("KEY_HOME"), true);
+  assert.equal(advFw.sketchIno.includes("KEY_PAGE_DOWN"), true);
+});
+
+test("SmartHome WS executes multi_toggle, sequence, toggle_flag, and flag conditions", async () => {
+  const testKey = "mp-adv-ws-key";
+  const srv = await startSmartHomeTestServer({
+    SMARTHOME_INSTANCE: "test",
+    SMARTHOME_TEST_API_KEY: testKey,
+  });
+  const mpApp = createMacropadApp();
+  const mpServer = await new Promise<http.Server>((resolve) => {
+    const s = mpApp.listen(0, "127.0.0.1", () => resolve(s));
+  });
+  const mpPort = (mpServer.address() as { port: number }).port;
+  const mpUrl = `http://127.0.0.1:${mpPort}`;
+  const bleSim = new BleSimulatorManager();
+
+  try {
+    const hdrs = await loginAdmin(srv.baseUrl);
+    const bridge = new TestBridgeClient(srv.baseUrl, testKey);
+    await bridge.verifyTestTarget();
+    const govee = bleSim.createFromInput({
+      template_id: "govee_h617a",
+      name: "Govee_Seq_Test",
+      address: "A4:C1:38:77:88:99",
+    });
+    await bleSim.syncToBridge(bridge, govee.address);
+    const addLed = await fetch(`${srv.baseUrl}/api/devices/ble`, {
+      method: "POST",
+      headers: hdrs,
+      body: JSON.stringify({ name: "Seq-LED", address: govee.address, plugin_id: "govee_h617a", group_id: 1 }),
+    });
+    assert.equal(addLed.status, 201);
+    const ledJson = (await addLed.json()) as { bundle_id: number };
+
+    const enableRes = await fetch(`${srv.baseUrl}/api/admin/settings`, {
+      method: "PUT",
+      headers: hdrs,
+      body: JSON.stringify({ macropad_plugin_enabled: true }),
+    });
+    const enableJson = (await enableRes.json()) as { macropad_plugin_key: string };
+
+    const controller = normalizeMacropadController({
+      id: "mp_ws_adv",
+      name: "WS Adv Pad",
+      board_id: "esp32-devkit-30",
+      variant: "a",
+      cols: 2,
+      rows: 1,
+      wiring_mode: "direct",
+      plugin_connected: true,
+      controls: [
+        {
+          id: "btn_mt",
+          label: "Multi",
+          kind: "button",
+          row: 0,
+          col: 0,
+          pin: 13,
+          layers: {},
+          bindings: [
+            {
+              id: "b_mt",
+              trigger: "click",
+              action: "multi_toggle",
+              bundle_id: ledJson.bundle_id,
+              sequence_steps: [
+                { action: "turn_on", bundle_id: ledJson.bundle_id, brightness: 60 },
+                { action: "set_color", bundle_id: ledJson.bundle_id, color: "#00ff88" },
+                { action: "turn_off", bundle_id: ledJson.bundle_id },
+              ],
+            },
+            {
+              id: "b_seq",
+              trigger: "double_click",
+              action: "sequence",
+              sequence_steps: [
+                { action: "toggle_flag", flag_index: 0, flag_value: true },
+                { action: "turn_on", bundle_id: ledJson.bundle_id, brightness: 42 },
+              ],
+            },
+            {
+              id: "b_cond",
+              trigger: "triple_click",
+              action: "turn_off",
+              bundle_id: ledJson.bundle_id,
+              condition: { kind: "flag_on", flag_index: 0 },
+            },
+          ],
+        },
+      ],
+    });
+
+    const syncRes = await fetch(`${mpUrl}/api/smarthome/sync`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url: srv.baseUrl, pluginKey: enableJson.macropad_plugin_key, controller }),
+    });
+    const syncJson = (await syncRes.json()) as { device_token: string };
+
+    const ws = new WebSocket(srv.baseUrl.replace("http://", "ws://") + "/ws/device", {
+      headers: { Authorization: `Bearer ${syncJson.device_token}` },
+    });
+    await new Promise<void>((resolve, reject) => {
+      ws.once("open", () => resolve());
+      ws.once("error", reject);
+    });
+    ws.send(JSON.stringify({ t: "hello", proto: 1, chip: "esp32", fw: "macropad-2.0.0" }));
+    await new Promise((r) => setTimeout(r, 100));
+
+    const waitAck = (cmdId: string) =>
+      new Promise<Record<string, unknown>>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("macropad_ack timeout")), 4000);
+        const handler = (raw: WebSocket.RawData) => {
+          const msg = JSON.parse(raw.toString()) as Record<string, unknown>;
+          if (msg.t === "macropad_ack" && msg.cmd_id === cmdId) {
+            clearTimeout(timer);
+            ws.off("message", handler);
+            resolve(msg);
+          }
+        };
+        ws.on("message", handler);
+      });
+
+    const getLedState = async () => {
+      const t = (await (await fetch(`${srv.baseUrl}/api/plugins/macropad/targets`, { headers: hdrs })).json()) as {
+        bundles: Array<{ id: number; state: { on: boolean; brightness?: number; color?: string } }>;
+      };
+      return t.bundles.find((b) => b.id === ledJson.bundle_id)!.state;
+    };
+
+    // multi_toggle step 0 -> turn_on 60%
+    const a1 = waitAck("m1");
+    ws.send(JSON.stringify({ t: "macropad_event", cmd_id: "m1", control_id: "btn_mt", trigger: "click" }));
+    assert.equal((await a1).ok, true);
+    let st = await getLedState();
+    assert.equal(st.on, true);
+    assert.equal(st.brightness, 60);
+
+    // multi_toggle step 1 -> set_color #00ff88
+    const a2 = waitAck("m2");
+    ws.send(JSON.stringify({ t: "macropad_event", cmd_id: "m2", control_id: "btn_mt", trigger: "click" }));
+    assert.equal((await a2).ok, true);
+    st = await getLedState();
+    assert.equal(st.color?.toLowerCase(), "#00ff88");
+
+    // triple_click while flag[0] is OFF -> condition prevents turn_off
+    const aSkip = waitAck("m_skip");
+    ws.send(JSON.stringify({ t: "macropad_event", cmd_id: "m_skip", control_id: "btn_mt", trigger: "triple_click" }));
+    await aSkip;
+    st = await getLedState();
+    assert.equal(st.on, true);
+
+    // double_click -> sequence sets flag[0]=true & brightness=42
+    const aSeq = waitAck("m_seq");
+    ws.send(JSON.stringify({ t: "macropad_event", cmd_id: "m_seq", control_id: "btn_mt", trigger: "double_click" }));
+    assert.equal((await aSeq).ok, true);
+    st = await getLedState();
+    assert.equal(st.brightness, 42);
+
+    // triple_click now that flag[0] is ON -> turns LED OFF
+    const aCond = waitAck("m_cond");
+    ws.send(JSON.stringify({ t: "macropad_event", cmd_id: "m_cond", control_id: "btn_mt", trigger: "triple_click" }));
+    assert.equal((await aCond).ok, true);
+    st = await getLedState();
+    assert.equal(st.on, false);
+
+    ws.close();
+  } finally {
+    for (const b of bleSim.list()) bleSim.stopAutoStream(b.address);
+    await new Promise<void>((resolve) => mpServer.close(() => resolve()));
+    await srv.stop();
+  }
+});
+
 
 

@@ -37,7 +37,7 @@ function toast(msg) {
   t.classList.add("show");
   $("#a11yLive").textContent = msg;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => t.classList.remove("show"), 3200);
+  toastTimer = setTimeout(() => t.classList.remove("show"), 3400);
 }
 
 async function api(url, method = "GET", body) {
@@ -55,6 +55,69 @@ async function api(url, method = "GET", body) {
     throw err;
   }
   return data;
+}
+
+const HOTKEY_MODIFIER_KEYS = new Set(["Control", "Shift", "Alt", "Meta", "AltGraph", "OS"]);
+
+const HOTKEY_SPECIAL_KEY_MAP = {
+  Enter: "Enter",
+  Tab: "Tab",
+  Escape: "Esc",
+  " ": "Space",
+  Spacebar: "Space",
+  ArrowUp: "Up",
+  ArrowDown: "Down",
+  ArrowLeft: "Left",
+  ArrowRight: "Right",
+  Backspace: "Backspace",
+  Delete: "Delete",
+  Home: "Home",
+  End: "End",
+  PageUp: "PageUp",
+  PageDown: "PageDown",
+  Insert: "Insert",
+};
+
+function formatHotkeyModifierPreview(e) {
+  const mods = [];
+  if (e.ctrlKey) mods.push("Ctrl");
+  if (e.shiftKey) mods.push("Shift");
+  if (e.altKey) mods.push("Alt");
+  if (e.metaKey) mods.push("Win");
+  return mods;
+}
+
+function normalizeHotkeyFromKeyboardEvent(e) {
+  const key = String(e.key || "");
+  if (!key || HOTKEY_MODIFIER_KEYS.has(key) || key === "Unidentified") return null;
+
+  const mods = formatHotkeyModifierPreview(e);
+  let main = "";
+  const code = String(e.code || "");
+
+  if (HOTKEY_SPECIAL_KEY_MAP[key]) {
+    main = HOTKEY_SPECIAL_KEY_MAP[key];
+  } else if (code === "Space") {
+    main = "Space";
+  } else if (/^F([1-9]|1[0-9]|2[0-4])$/i.test(key)) {
+    main = key.toUpperCase();
+  } else if (/^Digit[0-9]$/.test(code) && (mods.length > 0 || e.shiftKey)) {
+    main = code.slice(5);
+  } else if (/^Numpad[0-9]$/.test(code)) {
+    main = code.slice(6);
+  } else if (/^[a-zA-Z]$/.test(key)) {
+    main = key.toUpperCase();
+  } else if ((key === "Dead" || key.length > 1) && /^Key[A-Z]$/.test(code)) {
+    main = code.slice(3);
+  } else if ((key === "Dead" || key.length > 1) && /^Digit[0-9]$/.test(code)) {
+    main = code.slice(5);
+  } else if (key.length === 1) {
+    main = key.toUpperCase();
+  } else {
+    return null;
+  }
+
+  return [...mods, main];
 }
 
 // --- Inline Crisp SVG Symbols ---
@@ -84,24 +147,185 @@ function svgIcon(kind, size = 22) {
     keyboard:
       '<rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 9h.01"/><path d="M10 9h.01"/><path d="M14 9h.01"/><path d="M18 9h.01"/><path d="M7 15h10"/>',
     media: '<polygon points="5 3 19 12 5 21 5 3"/>',
+    macro: '<path d="M4 17l6-6-6-6"/><path d="M12 19h8"/>',
+    home: '<path d="M3 10l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/>',
     key: '<rect x="4" y="4" width="16" height="16" rx="3"/><rect x="8" y="8" width="8" height="8" rx="1"/>',
   };
   el.innerHTML = paths[kind] || paths.key;
   return el;
 }
 
+// --- Constants & Metadata ---
+const BUTTON_TRIGGERS = [
+  ["click", "Einzelklick"],
+  ["double_click", "Doppelklick"],
+  ["triple_click", "Dreifachklick"],
+  ["long_press", "Gedrückt halten"],
+  ["hold_repeat", "Wiederholen beim Halten"],
+  ["release", "Beim Loslassen"],
+];
+
+const ENCODER_TRIGGERS = [
+  ["cw", "Rechts drehen (CW)"],
+  ["ccw", "Links drehen (CCW)"],
+  ["enc_press", "Drücken · Einzelklick"],
+  ["enc_double", "Drücken · Doppelklick"],
+  ["enc_triple", "Drücken · Dreifachklick"],
+  ["enc_long", "Drücken · Gedrückt halten"],
+  ["enc_hold_repeat", "Drücken · Wiederholen beim Halten"],
+  ["enc_release", "Drücken · Loslassen"],
+];
+
+const ACTION_GROUPS = [
+  {
+    label: "Direkt-LED / BLE / PWM / WLAN",
+    items: [
+      ["direct_led:toggle", "LED Ein / Aus (Toggle)"],
+      ["direct_led:turn_on", "LED Einschalten (+ opt. Helligkeit)"],
+      ["direct_led:turn_off", "LED Ausschalten"],
+      ["direct_led:set_color", "Bestimmte Farbe setzen"],
+      ["direct_led:step_brightness", "Helligkeit erhöhen / verringern"],
+      ["direct_led:step_hue", "Farbton drehen (± Grad)"],
+      ["direct_led:step_white", "Weiß-Anteil anpassen (± %)"],
+      ["direct_led:cycle_mode", "Drehgeber-Modus wechseln (Hell ↔ Farbe ↔ Weiß)"],
+      ["direct_led:mode_step", "Drehgeber-Modus-Schritt ausführen"],
+      ["ble:ble_command", "Benutzerdefinierter BLE-GATT Hex-Befehl"],
+    ],
+  },
+  {
+    label: "SmartHome-Server (Plugin erforderlich)",
+    items: [
+      ["smarthome:toggle", "SmartHome-Gerät Ein / Aus"],
+      ["smarthome:turn_on", "SmartHome-Gerät Einschalten"],
+      ["smarthome:turn_off", "SmartHome-Gerät Ausschalten"],
+      ["smarthome:set_color", "SmartHome-Gerät Farbe setzen"],
+      ["smarthome:step_brightness", "SmartHome-Gerät Helligkeit ±"],
+      ["smarthome:step_hue", "SmartHome-Gerät Farbton ±"],
+      ["smarthome:set_bundle", "SmartHome-Gerät Wert (JSON) setzen"],
+      ["smarthome:group_toggle", "SmartHome-Gruppe Ein / Aus"],
+      ["smarthome:group_brightness", "SmartHome-Gruppe Helligkeit ±"],
+      ["smarthome:scene", "SmartHome-Szene (mehrere Geräte)"],
+    ],
+  },
+  {
+    label: "Tastatur & Medien (USB-HID)",
+    items: [
+      ["hid:hotkey", "Tastenkombination (Hotkey)"],
+      ["hid:text", "Textbaustein tippen"],
+      ["hid:media", "Medientaste (Play / Vol / Mute)"],
+    ],
+  },
+  {
+    label: "Makros, Sequenzen & Zustandslogik",
+    items: [
+      ["system:sequence", "Sequenz / Makro (mehrere Schritte + Pausen)"],
+      ["system:multi_toggle", "Mehrstufen-Toggle (Zustände durchschalten)"],
+      ["system:toggle_flag", "Zustands-Merker (Flag 1–8) umschalten/setzen"],
+      ["system:stop_repeat", "Wiederholungen/Timer stoppen (ideal bei Loslassen)"],
+    ],
+  },
+  {
+    label: "Geräte-Profil & ESP32-System",
+    items: [
+      ["profile:next_profile", "Nächstes Geräte-Profil auf ESP32"],
+      ["profile:set_profile", "Bestimmtes Geräte-Profil auf ESP32 wählen"],
+      ["system:led_feedback", "Status-LED Bestätigung (Grün)"],
+      ["system:esp_restart", "ESP32 neu starten"],
+    ],
+  },
+];
+
+const BUILTIN_TEMPLATES = [
+  {
+    id: "tpl_led_full",
+    kind: "button",
+    name: "Taste: Klick Ein · Doppel Aus · Halten Dimmen · Loslassen Stopp",
+    rules: (tgtId) => [
+      { trigger: "click", action: "turn_on", target_kind: "direct_led", direct_target_id: tgtId },
+      { trigger: "double_click", action: "turn_off", target_kind: "direct_led", direct_target_id: tgtId },
+      { trigger: "hold_repeat", action: "step_brightness", step: 10, hold_ms: 450, repeat_ms: 180, target_kind: "direct_led", direct_target_id: tgtId },
+      { trigger: "release", action: "stop_repeat", target_kind: "system" },
+    ],
+  },
+  {
+    id: "tpl_dimmer_levels",
+    kind: "button",
+    name: "Dimmer-Zyklus (25% → 65% → 100% → Aus)",
+    rules: (tgtId) => [
+      {
+        trigger: "click",
+        action: "multi_toggle",
+        target_kind: "system",
+        sequence_steps: [
+          { action: "turn_on", target_kind: "direct_led", direct_target_id: tgtId, brightness: 25, delay_ms: 0 },
+          { action: "turn_on", target_kind: "direct_led", direct_target_id: tgtId, brightness: 65, delay_ms: 0 },
+          { action: "turn_on", target_kind: "direct_led", direct_target_id: tgtId, brightness: 100, delay_ms: 0 },
+          { action: "turn_off", target_kind: "direct_led", direct_target_id: tgtId, delay_ms: 0 },
+        ],
+      },
+    ],
+  },
+  {
+    id: "tpl_color_cycle",
+    kind: "button",
+    name: "Farb-Wechsel (Warmweiß → Tageslicht → Blau → Aus)",
+    rules: (tgtId) => [
+      {
+        trigger: "click",
+        action: "multi_toggle",
+        target_kind: "system",
+        sequence_steps: [
+          { action: "set_color", target_kind: "direct_led", direct_target_id: tgtId, color: "#ff9b3d", brightness: 85, delay_ms: 0 },
+          { action: "set_color", target_kind: "direct_led", direct_target_id: tgtId, color: "#f8fafc", brightness: 100, delay_ms: 0 },
+          { action: "set_color", target_kind: "direct_led", direct_target_id: tgtId, color: "#3b82f6", brightness: 70, delay_ms: 0 },
+          { action: "turn_off", target_kind: "direct_led", direct_target_id: tgtId, delay_ms: 0 },
+        ],
+      },
+    ],
+  },
+  {
+    id: "tpl_conf_macro",
+    kind: "button",
+    name: "Konferenz-Makro (Klick: Mikro Stumm · Doppel: Kamera)",
+    rules: () => [
+      { trigger: "click", action: "hotkey", target_kind: "hid", keys: ["Ctrl", "Shift", "M"] },
+      { trigger: "double_click", action: "hotkey", target_kind: "hid", keys: ["Ctrl", "Shift", "O"] },
+    ],
+  },
+  {
+    id: "tpl_enc_led_mode",
+    kind: "encoder",
+    name: "Drehgeber: Drehen = Modus-Schritt · Druck = Helligkeit ↔ Farbe · Doppel = An/Aus",
+    rules: (tgtId) => [
+      { trigger: "cw", action: "mode_step", step: 15, target_kind: "direct_led", direct_target_id: tgtId },
+      { trigger: "ccw", action: "mode_step", step: -15, target_kind: "direct_led", direct_target_id: tgtId },
+      { trigger: "enc_press", action: "cycle_mode", modes: ["brightness", "hue", "white"], target_kind: "direct_led", direct_target_id: tgtId },
+      { trigger: "enc_double", action: "toggle", target_kind: "direct_led", direct_target_id: tgtId },
+    ],
+  },
+];
+
 // --- State ---
 let allBoards = [];
 let espBoards = [];
 let project = null;
 let selectedControlId = null;
-let validationState = { valid: true, errors: [], warnings: [], usedPins: [] };
+let validationState = { valid: true, errors: [], warnings: [], usedPins: [], pinIssues: {} };
 let smarthomeTargets = { bundles: [], groups: [] };
 let dirty = false;
+let lastSavedAtLabel = "";
 let isDesktopMode = false;
 
-let activeModal = null; // null | "flash" | "hardware" | "wizard"
+let editingRuleId = null;
+let clipboardRules = null;
+let clipboardSourceLabel = "";
+let dragRuleId = null;
+let inspectorShowAllProfiles = false;
+
+let activeModal = null; // null | "flash" | "hardware" | "wizard" | "confirm"
+let confirmDialogData = null;
 let hardwareTab = "pins"; // "pins" | "leds" | "smarthome"
+let hwFeedbackMsg = "";
 
 let bleScanResults = [];
 let bleScanLoading = false;
@@ -124,6 +348,13 @@ function currentBoard() {
   return espBoards.find((b) => b.id === project?.board_id) || espBoards[0] || allBoards[0];
 }
 
+function boardSupportsUsbHid() {
+  const b = currentBoard();
+  if (b?.capabilities_summary) return Boolean(b.capabilities_summary.supports_usb_hid);
+  const chip = String(b?.chip || "").toLowerCase();
+  return chip === "esp32s2" || chip === "esp32s3";
+}
+
 function getPinsForBoard(boardId, variantId) {
   const b = allBoards.find((x) => x.id === boardId) || espBoards[0];
   if (!b) return [];
@@ -131,9 +362,61 @@ function getPinsForBoard(boardId, variantId) {
   return (b.pins_by_variant?.[v] || Object.values(b.pins_by_variant || {})[0] || []).filter((p) => p.gpio !== null);
 }
 
+function formatPinLabel(p, requiredCap) {
+  const gpioStr = `GPIO ${p.gpio}`;
+  const rawLabel = String(p.label || "").trim();
+  const normalizedGpio = `gpio${p.gpio}`;
+  const isRedundant =
+    !rawLabel ||
+    rawLabel.toLowerCase().replace(/\s+/g, "") === normalizedGpio ||
+    rawLabel.toLowerCase() === `io${p.gpio}` ||
+    rawLabel === String(p.gpio);
+
+  const notes = [];
+  if (!isRedundant) notes.push(rawLabel);
+  const flags = Array.isArray(p.flags) ? p.flags : [];
+  if (flags.includes("flash")) notes.push("Flash/PSRAM – gesperrt");
+  else if (flags.includes("input_only") && requiredCap === "digital_in") notes.push("Nur Eingang – ext. Pull-Up nötig");
+  else if (flags.includes("strapping")) notes.push("Boot-Pin");
+  else if (flags.includes("usb")) notes.push("USB");
+
+  return notes.length ? `${gpioStr} (${notes.join(" · ")})` : gpioStr;
+}
+
+function getPinIssuesForPin(pinNum, validationObj = validationState) {
+  if (!Number.isInteger(pinNum)) return [];
+  return validationObj?.pinIssues?.[pinNum] || validationObj?.pinIssues?.[String(pinNum)] || [];
+}
+
+function pinFieldStatusClass(pinNum, validationObj = validationState) {
+  const list = getPinIssuesForPin(pinNum, validationObj);
+  if (list.some((x) => x.level === "error")) return "pin-error";
+  if (list.some((x) => x.level === "warning")) return "pin-warning";
+  return "";
+}
+
+function updateSaveStatusUi() {
+  const el = $("#saveStatus");
+  if (!el) return;
+  if (dirty) {
+    el.className = "save-status dirty";
+    el.textContent = "● Ungespeicherte Änderungen";
+  } else {
+    el.className = "save-status saved";
+    el.textContent = lastSavedAtLabel ? `✓ Gespeichert (${lastSavedAtLabel})` : "✓ Gespeichert";
+  }
+}
+
+function updateProjectNameWidth() {
+  const inp = $("#projNameInput");
+  if (!inp) return;
+  const len = Math.max(14, Math.min(34, (inp.value || "").length + 2));
+  inp.style.width = `${len}ch`;
+}
+
 function markDirty() {
   dirty = true;
-  $("#dirtyHint").hidden = false;
+  updateSaveStatusUi();
   refreshValidation();
 }
 
@@ -153,62 +436,195 @@ function ensureDefaultProfiles(ctrl) {
   ctrl.active_layer = ctrl.active_profile;
 }
 
-function getProfileBinding(ctrl, trigger, profIdx = activeProfileIndex()) {
-  return (ctrl.bindings || []).find(
-    (b) => b.trigger === trigger && (b.profile_index === null || b.profile_index === undefined || Number(b.profile_index) === profIdx),
+function uid(prefix = "r") {
+  return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+}
+
+// Promote legacy ctrl.layers[p] macros into unified ctrl.bindings[] cleanly without double-execution
+function promoteLegacyLayerMacros(ctrl) {
+  if (!ctrl || !ctrl.layers) return false;
+  let changed = false;
+  if (!Array.isArray(ctrl.bindings)) ctrl.bindings = [];
+
+  for (const [layerKey, layerVal] of Object.entries(ctrl.layers)) {
+    const pIdx = Number.parseInt(layerKey, 10);
+    if (!Number.isFinite(pIdx)) continue;
+    const trigMap = layerVal?.triggers;
+    if (trigMap && typeof trigMap === "object") {
+      for (const [trigName, tm] of Object.entries(trigMap)) {
+        if (!tm || tm.kind === "none") continue;
+        const already = ctrl.bindings.some(
+          (b) => b.trigger === trigName && Number(b.profile_index) === pIdx && b.action === tm.kind,
+        );
+        if (!already) {
+          ctrl.bindings.push({
+            id: uid("b"),
+            trigger: trigName,
+            action: tm.kind,
+            target_kind: "hid",
+            profile_index: pIdx,
+            keys: tm.keys,
+            text: tm.text,
+            media: tm.media,
+            order: ctrl.bindings.length,
+          });
+        }
+        delete trigMap[trigName];
+        changed = true;
+      }
+    }
+    const m = layerVal?.macro;
+    if (m && m.kind && m.kind !== "none") {
+      const defTrig = ctrl.kind === "encoder" ? "enc_press" : "click";
+      const already = ctrl.bindings.some(
+        (b) => b.trigger === defTrig && Number(b.profile_index) === pIdx && b.action === m.kind,
+      );
+      if (!already) {
+        ctrl.bindings.push({
+          id: uid("b"),
+          trigger: defTrig,
+          action: m.kind,
+          target_kind: "hid",
+          profile_index: pIdx,
+          keys: m.keys,
+          text: m.text,
+          media: m.media,
+          order: ctrl.bindings.length,
+        });
+      }
+      layerVal.macro = { kind: "none" };
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+function getEffectiveRulesForControl(ctrl, profIdx = activeProfileIndex(), includeAllProfiles = false) {
+  const list = [...(ctrl.bindings || [])].sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+  if (includeAllProfiles) return list;
+  return list.filter(
+    (b) =>
+      b.profile_index === null ||
+      b.profile_index === undefined ||
+      Number(b.profile_index) === profIdx ||
+      b.action === "next_profile" ||
+      b.action === "set_profile",
   );
 }
 
-function upsertProfileBinding(ctrl, trigger, patch, profIdx = activeProfileIndex()) {
-  ctrl.bindings = (ctrl.bindings || []).filter(
-    (b) => !(b.trigger === trigger && (b.profile_index === null || b.profile_index === undefined || Number(b.profile_index) === profIdx)),
-  );
-  if (patch) {
-    ctrl.bindings.push({
-      id: `b_${ctrl.id}_${profIdx}_${trigger}_${Math.random().toString(36).slice(2, 6)}`,
-      trigger,
-      profile_index: profIdx,
-      ...patch,
-    });
+function triggerLabel(trig) {
+  const all = [...BUTTON_TRIGGERS, ...ENCODER_TRIGGERS];
+  return all.find(([k]) => k === trig)?.[1] || trig;
+}
+
+function triggerShort(trig) {
+  const map = {
+    click: "Klick",
+    double_click: "2× Klick",
+    triple_click: "3× Klick",
+    long_press: "Halten",
+    hold_repeat: "Halten ↻",
+    release: "Loslassen",
+    cw: "Drehen →",
+    ccw: "Drehen ←",
+    enc_press: "Druck",
+    enc_double: "2× Druck",
+    enc_triple: "3× Druck",
+    enc_long: "Druck Halten",
+    enc_hold_repeat: "Druck ↻",
+    enc_release: "Druck Losl.",
+  };
+  return map[trig] || trig;
+}
+
+function formatRuleActionSummary(b) {
+  if (!b) return "Keine Aktion";
+  switch (b.action) {
+    case "toggle":
+      return b.target_kind === "smarthome" ? "SmartHome Ein/Aus" : "LED Ein/Aus";
+    case "turn_on":
+      return `Einschalten${b.brightness !== undefined ? ` (${b.brightness}%)` : ""}`;
+    case "turn_off":
+      return "Ausschalten";
+    case "set_color":
+      return `Farbe ${b.color || "#ffffff"}${b.brightness !== undefined ? ` (${b.brightness}%)` : ""}`;
+    case "step_brightness":
+      return `Helligkeit ${(b.step ?? 15) >= 0 ? "+" : ""}${b.step ?? 15}%`;
+    case "step_hue":
+      return `Farbton ${(b.step ?? 24) >= 0 ? "+" : ""}${b.step ?? 24}°`;
+    case "step_white":
+      return `Weiß ${(b.step ?? 15) >= 0 ? "+" : ""}${b.step ?? 15}%`;
+    case "cycle_mode":
+      return "Modus: Helligkeit ↔ Farbe";
+    case "mode_step":
+      return `Modus-Schritt (${(b.step ?? 15) >= 0 ? "+" : ""}${b.step ?? 15})`;
+    case "set_bundle":
+      return "SmartHome-Wert setzen";
+    case "group_toggle":
+      return "Gruppe Ein/Aus";
+    case "group_brightness":
+      return `Gruppe Helligkeit ${(b.step ?? 10) >= 0 ? "+" : ""}${b.step ?? 10}%`;
+    case "scene":
+      return `Szene (${b.steps?.length || 0} Geräte)`;
+    case "next_profile":
+      return "Geräte-Profil wechseln";
+    case "set_profile":
+      return `Geräte-Profil #${(b.target_profile_index ?? 0) + 1}`;
+    case "hotkey":
+      return `Hotkey ${(b.keys || []).join("+") || "–"}`;
+    case "text":
+      return `Text „${(b.text || "").slice(0, 18)}“`;
+    case "media": {
+      const names = { play_pause: "Play/Pause", vol_up: "Vol +", vol_down: "Vol −", mute: "Stumm", next: "Nächster", prev: "Zurück" };
+      return `Medien: ${names[b.media] || b.media || "Play"}`;
+    }
+    case "ble_command":
+      return `BLE Hex (${(b.ble_hex || "").slice(0, 12) || "–"})`;
+    case "sequence":
+      return `Sequenz (${b.sequence_steps?.length || 0} Schritte)`;
+    case "multi_toggle":
+      return `Mehrstufen-Toggle (${b.sequence_steps?.length || 0} Zustände)`;
+    case "toggle_flag":
+      return `Merker #${(b.flag_index ?? 0) + 1} ${b.flag_value === true ? "EIN" : b.flag_value === false ? "AUS" : "umschalten"}`;
+    case "stop_repeat":
+      return "Wiederholung stoppen";
+    case "led_feedback":
+      return "LED-Bestätigung (Grün)";
+    case "esp_restart":
+      return "ESP32 neu starten";
+    default:
+      return b.action;
   }
 }
 
-function getLayerMacro(ctrl, trigger = null, profIdx = activeProfileIndex()) {
-  if (!ctrl.layers) ctrl.layers = {};
-  const k = String(profIdx);
-  if (!ctrl.layers[k]) ctrl.layers[k] = { macro: { kind: "none" } };
-  if (trigger && ctrl.kind === "encoder") {
-    return ctrl.layers[k].triggers?.[trigger] || ctrl.layers[k].macro || { kind: "none" };
-  }
-  return ctrl.layers[k].macro || { kind: "none" };
-}
-
-function setLayerMacro(ctrl, macroObj, trigger = null, profIdx = activeProfileIndex()) {
-  if (!ctrl.layers) ctrl.layers = {};
-  const k = String(profIdx);
-  if (!ctrl.layers[k]) ctrl.layers[k] = { macro: { kind: "none" } };
-  if (trigger && ctrl.kind === "encoder") {
-    if (!ctrl.layers[k].triggers) ctrl.layers[k].triggers = {};
-    ctrl.layers[k].triggers[trigger] = macroObj;
-    if (trigger === "enc_press") ctrl.layers[k].macro = macroObj;
-  } else {
-    ctrl.layers[k].macro = macroObj;
-  }
+function formatConditionShort(cond) {
+  if (!cond || cond.kind === "always") return "";
+  if (cond.kind === "target_on") return "Wenn Ziel EIN";
+  if (cond.kind === "target_off") return "Wenn Ziel AUS";
+  if (cond.kind === "encoder_mode_is") return `Wenn Modus=${cond.encoder_mode || "brightness"}`;
+  if (cond.kind === "flag_on") return `Wenn Merker #${(cond.flag_index ?? 0) + 1} EIN`;
+  if (cond.kind === "flag_off") return `Wenn Merker #${(cond.flag_index ?? 0) + 1} AUS`;
+  if (cond.kind === "smarthome_connected") return "Wenn SmartHome verbunden";
+  return "";
 }
 
 function defaultDirectTargetId() {
   return project?.direct_targets?.[0]?.id || "";
 }
 
-function formatMacroShort(m) {
-  if (!m || m.kind === "none") return "Keine Aktion";
-  if (m.kind === "hotkey") return `⌨️ ${(m.keys || []).join("+") || "Hotkey"}`;
-  if (m.kind === "text") return `📝 „${(m.text || "").slice(0, 14)}“`;
-  if (m.kind === "media") {
-    const names = { play_pause: "Play/Pause", vol_up: "Vol +", vol_down: "Vol −", mute: "Stumm", next: "Nächster", prev: "Vorheriger" };
-    return `🎵 ${names[m.media] || m.media}`;
+function controlHasPinIssue(ctrl) {
+  const pins = ctrl.kind === "encoder" ? [ctrl.pin_a, ctrl.pin_b, ctrl.pin_sw] : [ctrl.pin];
+  for (const p of pins) {
+    if (getPinIssuesForPin(p).some((x) => x.level === "error")) return true;
   }
-  return m.kind;
+  if (project?.wiring_mode === "matrix" && ctrl.kind === "button") {
+    const rp = project.matrix_row_pins?.[ctrl.matrix_row ?? ctrl.row ?? 0];
+    const cp = project.matrix_col_pins?.[ctrl.matrix_col ?? ctrl.col ?? 0];
+    if (getPinIssuesForPin(rp).some((x) => x.level === "error") || getPinIssuesForPin(cp).some((x) => x.level === "error")) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function controlSymbolInfo(ctrl) {
@@ -216,44 +632,68 @@ function controlSymbolInfo(ctrl) {
   const prof = project.profiles?.[pIdx];
   const isMacroProf = prof?.mode === "macro";
 
-  const profBind = getProfileBinding(ctrl, ctrl.kind === "encoder" ? "enc_press" : "click", pIdx);
-  if (profBind && (profBind.action === "next_profile" || profBind.action === "set_profile")) {
-    return { icon: "profile", summary: "Profil 1 ↔ Profil 2" };
+  // Check active bindings in this profile first
+  const rules = getEffectiveRulesForControl(ctrl, pIdx, false).filter((b) => !b.disabled && b.action !== "none");
+  const legacyTrigMap = ctrl.layers?.[String(pIdx)]?.triggers || {};
+  const legacyMacro = ctrl.layers?.[String(pIdx)]?.macro;
+
+  const isProfile = rules.some((r) => r.action === "next_profile" || r.action === "set_profile");
+  const isModeKey = rules.some((r) => r.action === "cycle_mode") && ctrl.kind === "button";
+
+  if (isProfile) {
+    return { icon: "profile", summary: "Geräte-Profil wechseln", role: "profile", ruleCount: rules.length };
+  }
+  if (isModeKey) {
+    return { icon: "mode", summary: "Modus: Hell ↔ Farbe", role: "mode", ruleCount: rules.length };
   }
 
-  if (ctrl.kind === "encoder") {
-    if (isMacroProf) {
-      const cw = getLayerMacro(ctrl, "cw", pIdx);
-      const pr = getLayerMacro(ctrl, "enc_press", pIdx);
-      if (cw?.media === "vol_up") return { icon: "encoder", summary: "Vol ± · Klick: Stumm" };
-      if (cw?.media === "next") return { icon: "encoder", summary: "Titel ± · Klick: Play" };
-      if (cw?.kind === "hotkey") return { icon: "encoder", summary: `${(cw.keys || []).join("+")} · Klick: ${formatMacroShort(pr)}` };
-      return { icon: "encoder", summary: `${formatMacroShort(cw)}` };
+  if (rules.length > 0) {
+    let icon = ctrl.kind === "encoder" ? "encoder" : "key";
+    const first = rules[0];
+    if (ctrl.kind !== "encoder") {
+      if (first.target_kind === "smarthome") icon = "home";
+      else if (first.action === "sequence" || first.action === "multi_toggle") icon = "macro";
+      else if (first.action === "hotkey" || first.action === "text") icon = "keyboard";
+      else if (first.action === "media") icon = "media";
+      else if (first.action === "set_color") icon = "palette";
+      else if (first.action === "turn_on" || first.action === "turn_off") icon = "power";
+      else icon = "bulb";
     }
-    const cwBind = getProfileBinding(ctrl, "cw", pIdx);
-    const prBind = getProfileBinding(ctrl, "enc_press", pIdx);
-    if (cwBind?.action === "mode_step" || prBind?.action === "cycle_mode") {
-      return { icon: "encoder", summary: "Klick: Helligkeit ↔ Farbe" };
-    }
-    if (cwBind?.action === "step_hue") return { icon: "encoder", summary: "Drehen: Farbe · Klick: An/Aus" };
-    if (cwBind?.action === "step_brightness") return { icon: "encoder", summary: "Drehen: Helligkeit · Klick: An/Aus" };
-    return { icon: "encoder", summary: "Drehgeber einrichten" };
+    const summary =
+      rules.length === 1
+        ? `${triggerShort(first.trigger)}: ${formatRuleActionSummary(first)}`
+        : rules
+            .slice(0, 2)
+            .map((r) => `${triggerShort(r.trigger)}: ${formatRuleActionSummary(r)}`)
+            .join(" · ");
+    return { icon, summary, role: ctrl.kind, ruleCount: rules.length };
   }
 
   if (isMacroProf) {
-    const m = getLayerMacro(ctrl, null, pIdx);
-    if (!m || m.kind === "none") return { icon: "key", summary: "Nicht belegt" };
-    return { icon: m.kind === "media" ? "media" : "keyboard", summary: formatMacroShort(m) };
+    if (ctrl.kind === "encoder") {
+      const cw = legacyTrigMap.cw;
+      const pr = legacyTrigMap.enc_press || legacyMacro;
+      if (cw?.kind === "media" || pr?.kind === "media") {
+        return { icon: "encoder", summary: "Medien / Lautstärke", role: "encoder", ruleCount: Object.keys(legacyTrigMap).length || 1 };
+      }
+    }
+    if (legacyMacro && legacyMacro.kind !== "none") {
+      const lbl =
+        legacyMacro.kind === "hotkey"
+          ? (legacyMacro.keys || []).join("+")
+          : legacyMacro.kind === "text"
+            ? `„${(legacyMacro.text || "").slice(0, 12)}“`
+            : legacyMacro.media || "Makro";
+      return { icon: legacyMacro.kind === "media" ? "media" : "keyboard", summary: lbl, role: ctrl.kind, ruleCount: 1 };
+    }
   }
 
-  const b = getProfileBinding(ctrl, "click", pIdx);
-  if (!b) return { icon: "key", summary: "Nicht belegt" };
-  if (b.action === "cycle_mode") return { icon: "mode", summary: "Modus: Hell ↔ Farbe" };
-  if (b.action === "toggle") return { icon: "bulb", summary: "LED An / Aus" };
-  if (b.action === "turn_on") return { icon: "power", summary: "LED Einschalten" };
-  if (b.action === "turn_off") return { icon: "power", summary: "LED Ausschalten" };
-  if (b.action === "set_color") return { icon: "palette", summary: `Farbe ${b.color || ""}` };
-  return { icon: "bulb", summary: b.action };
+  return {
+    icon: ctrl.kind === "encoder" ? "encoder" : "key",
+    summary: "Nicht belegt – Klicken zum Einrichten",
+    role: ctrl.kind,
+    ruleCount: 0,
+  };
 }
 
 async function refreshValidation() {
@@ -261,9 +701,25 @@ async function refreshValidation() {
   try {
     validationState = await api(`/api/macropads/${encodeURIComponent(project.id)}/validate`, "POST", { controller: project });
   } catch {
-    validationState = { valid: false, errors: ["Validierung fehlgeschlagen."], warnings: [], usedPins: [] };
+    validationState = { valid: false, errors: ["Validierung fehlgeschlagen."], warnings: [], usedPins: [], pinIssues: {} };
   }
   renderValidationStrip();
+  updateFlashCtaState();
+}
+
+function updateFlashCtaState() {
+  const btn = $("#flashBtn");
+  if (!btn) return;
+  if (!validationState.valid) {
+    btn.disabled = true;
+    const reason = validationState.errors?.[0] || "Konfiguration enthält Pin-Fehler.";
+    btn.title = `Flashen deaktiviert: ${reason}`;
+    btn.setAttribute("aria-disabled", "true");
+  } else {
+    btn.disabled = false;
+    btn.title = "Konfiguration und Firmware direkt per USB auf den ESP32 übertragen";
+    btn.removeAttribute("aria-disabled");
+  }
 }
 
 async function saveProject(silent = false) {
@@ -272,14 +728,36 @@ async function saveProject(silent = false) {
   project = saved;
   ensureDefaultProfiles(project);
   dirty = false;
-  $("#dirtyHint").hidden = true;
-  if (!silent) toast("Macropad gespeichert.");
+  lastSavedAtLabel = new Date().toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit" });
+  updateSaveStatusUi();
+  if (!silent) toast("Macropad erfolgreich gespeichert.");
   renderAll();
 }
 
+function confirmUnsavedGuard(actionTitle, actionDescription, onProceed) {
+  if (!dirty) {
+    onProceed();
+    return;
+  }
+  confirmDialogData = {
+    title: actionTitle,
+    description: actionDescription,
+    onSaveAndProceed: async () => {
+      await saveProject(true);
+      closeModal();
+      onProceed();
+    },
+    onDiscardAndProceed: () => {
+      closeModal();
+      onProceed();
+    },
+  };
+  activeModal = "confirm";
+  renderModal();
+}
+
 async function autoAssignPinsForController(ctrl) {
-  const res = await api(`/api/macropads/${encodeURIComponent(ctrl.id)}/auto-pins`, "POST", { controller: ctrl });
-  return res;
+  return api(`/api/macropads/${encodeURIComponent(ctrl.id)}/auto-pins`, "POST", { controller: ctrl });
 }
 
 function ensureMatrixArrays(ctrl) {
@@ -323,7 +801,7 @@ function rebuildControllerGrid(ctrl, cols, rows) {
           col: c,
           matrix_row: r,
           matrix_col: c,
-          layers: { "0": { macro: { kind: "none" } }, "1": { macro: { kind: "hotkey", keys: ["Ctrl", String(idx)] } } },
+          layers: {},
           bindings: [],
         });
       }
@@ -335,7 +813,7 @@ function rebuildControllerGrid(ctrl, cols, rows) {
   ensureMatrixArrays(ctrl);
 }
 
-function renderMatrixPinsSection(ctrl, pinOptsFn, onChanged) {
+function renderMatrixPinsSection(ctrl, pinOptsFn, validationObj, onChanged) {
   ensureMatrixArrays(ctrl);
   return h(
     "div",
@@ -346,7 +824,7 @@ function renderMatrixPinsSection(ctrl, pinOptsFn, onChanged) {
       h("strong", {}, "Schalter-Matrix Pins (Zeilen × Spalten)"),
       h("span", { class: "meta-line" }, `${ctrl.rows} Zeilen (Outputs) × ${ctrl.cols} Spalten (Inputs)`),
     ),
-    h("div", { class: "meta-line" }, "Zeilen-Pins brauchen Ausgangs-GPIOs (keine reinen Input-Pins 34–39). Drehgeber nutzen eigene GPIOs."),
+    h("div", { class: "meta-line" }, "Zeilen-Pins benötigen Ausgangs-GPIOs (keine reinen Eingänge wie GPIO 34–39). Drehgeber nutzen eigene GPIOs."),
     h(
       "div",
       { class: "grid-2" },
@@ -354,14 +832,17 @@ function renderMatrixPinsSection(ctrl, pinOptsFn, onChanged) {
         "div",
         { class: "card-box" },
         h("strong", {}, "Matrix-Zeilen (Outputs)"),
-        (ctrl.matrix_row_pins || []).map((pin, rIdx) =>
-          h(
+        (ctrl.matrix_row_pins || []).map((pin, rIdx) => {
+          const issues = getPinIssuesForPin(pin, validationObj);
+          const cls = pinFieldStatusClass(pin, validationObj);
+          return h(
             "label",
-            { class: "field" },
+            { class: `field ${cls}` },
             `Zeile R${rIdx}`,
             h(
               "select",
               {
+                "aria-label": `Matrix-Zeile R${rIdx} GPIO`,
                 onchange: (e) => {
                   ctrl.matrix_row_pins[rIdx] = e.target.value === "" ? null : Number(e.target.value);
                   onChanged();
@@ -369,21 +850,25 @@ function renderMatrixPinsSection(ctrl, pinOptsFn, onChanged) {
               },
               pinOptsFn("digital_out", pin),
             ),
-          ),
-        ),
+            issues.map((iss) => h("span", { class: `pin-issue-msg ${iss.level}` }, iss.message)),
+          );
+        }),
       ),
       h(
         "div",
         { class: "card-box" },
         h("strong", {}, "Matrix-Spalten (Inputs)"),
-        (ctrl.matrix_col_pins || []).map((pin, cIdx) =>
-          h(
+        (ctrl.matrix_col_pins || []).map((pin, cIdx) => {
+          const issues = getPinIssuesForPin(pin, validationObj);
+          const cls = pinFieldStatusClass(pin, validationObj);
+          return h(
             "label",
-            { class: "field" },
+            { class: `field ${cls}` },
             `Spalte C${cIdx}`,
             h(
               "select",
               {
+                "aria-label": `Matrix-Spalte C${cIdx} GPIO`,
                 onchange: (e) => {
                   ctrl.matrix_col_pins[cIdx] = e.target.value === "" ? null : Number(e.target.value);
                   onChanged();
@@ -391,19 +876,25 @@ function renderMatrixPinsSection(ctrl, pinOptsFn, onChanged) {
               },
               pinOptsFn("digital_in", pin),
             ),
-          ),
-        ),
+            issues.map((iss) => h("span", { class: `pin-issue-msg ${iss.level}` }, iss.message)),
+          );
+        }),
       ),
     ),
   );
 }
 
-// --- Topbar & Profile Switcher ---
+// --- Topbar & Editor Profile Switcher ---
 function renderTopbar() {
   if (!project) return;
-  $("#projNameInput").value = project.name || "Mein ESP32 Macropad";
+  const inp = $("#projNameInput");
+  inp.value = project.name || "Mein ESP32 Macropad";
+  updateProjectNameWidth();
+
   const b = currentBoard();
-  $("#boardChipBadge").textContent = b ? b.name : project.board_id;
+  const hidText = boardSupportsUsbHid() ? "USB-HID + BLE" : "BLE / WLAN (ohne USB-HID)";
+  $("#boardChipBadge").textContent = `${b ? b.name : project.board_id} · ${hidText}`;
+  updateSaveStatusUi();
 
   const pIdx = activeProfileIndex();
   setChildren(
@@ -416,9 +907,11 @@ function renderTopbar() {
           role: "tab",
           class: "prof-pill",
           "aria-selected": idx === pIdx ? "true" : "false",
+          title: `Im Editor zu „${prof.name}“ wechseln (ändert nur die Bearbeitungsansicht)`,
           onclick: () => {
             project.active_profile = idx;
             project.active_layer = idx;
+            editingRuleId = null;
             markDirty();
             renderAll();
           },
@@ -435,7 +928,6 @@ function renderStatusLedBezel() {
   if (!project) return;
   const pIdx = activeProfileIndex();
   const prof = project.profiles?.[pIdx];
-  const color = prof?.color || "#0284c7";
   const sledDisabled = project.status_leds?.mode === "none";
   const leds = [
     { label: "Profil 1", active: !sledDisabled && pIdx === 0, color: project.profiles?.[0]?.color || "#0284c7" },
@@ -461,34 +953,20 @@ function renderStatusLedBezel() {
       ),
     ),
     h(
-      "div",
-      { class: "row-inline" },
-      h("span", { class: "meta-line" }, `Aktiv: ${prof?.name || "Profil 1"}`),
-      h(
-        "button",
-        {
-          type: "button",
-          class: "sm ghost",
-          onclick: () => {
-            project.active_profile = (pIdx + 1) % (project.profiles?.length || 2);
-            project.active_layer = project.active_profile;
-            markDirty();
-            renderAll();
-          },
-        },
-        "Profil wechseln",
-      ),
+      "span",
+      { class: "meta-line" },
+      `Editor-Ansicht: ${prof?.name || "Profil 1"}`,
     ),
   );
 }
 
-// --- Symbolic Layout Grid ---
+// --- Symbolic Layout Grid + Legend ---
 function renderPadGrid() {
   if (!project) return;
   const grid = $("#padGrid");
   const cols = Number(project.cols) || 3;
   const rows = Number(project.rows) || 2;
-  grid.style.gridTemplateColumns = `repeat(${cols}, minmax(120px, 1fr))`;
+  grid.style.gridTemplateColumns = `repeat(${cols}, minmax(130px, 1fr))`;
 
   const cells = [];
   for (let r = 0; r < rows; r++) {
@@ -501,6 +979,7 @@ function renderPadGrid() {
             {
               type: "button",
               class: "sym-cell-empty",
+              "aria-label": `Leere Position Zeile ${r + 1} Spalte ${c + 1} – Taste hinzufügen`,
               onclick: async () => {
                 const newCtrl = {
                   id: `btn_${r}_${c}_${Date.now().toString(36)}`,
@@ -509,7 +988,7 @@ function renderPadGrid() {
                   row: r,
                   col: c,
                   pin: null,
-                  layers: { "0": { macro: { kind: "none" } }, "1": { macro: { kind: "none" } } },
+                  layers: {},
                   bindings: [],
                 };
                 project.controls.push(newCtrl);
@@ -520,7 +999,7 @@ function renderPadGrid() {
                 renderAll();
               },
             },
-            "+ Taste",
+            "+ Taste hinzufügen",
           ),
         );
         continue;
@@ -528,19 +1007,42 @@ function renderPadGrid() {
 
       const info = controlSymbolInfo(ctrl);
       const isSelected = ctrl.id === selectedControlId;
-      const isProfile = info.icon === "profile";
+      const hasErr = controlHasPinIssue(ctrl);
+      const roleTag =
+        info.role === "profile"
+          ? "Geräte-Profil"
+          : info.role === "mode"
+            ? "Modus"
+            : ctrl.kind === "encoder"
+              ? "Drehgeber"
+              : "Taste";
+
       cells.push(
         h(
           "button",
           {
             type: "button",
-            class: `sym-key${ctrl.kind === "encoder" ? " encoder" : ""}${isSelected ? " selected" : ""}${isProfile ? " is-profile-key" : ""}`,
+            role: "gridcell",
+            "aria-pressed": isSelected ? "true" : "false",
+            "aria-label": `${ctrl.label} (${roleTag}): ${info.summary}`,
+            class: `sym-key${ctrl.kind === "encoder" ? " encoder" : ""}${isSelected ? " selected" : ""}${info.role === "profile" ? " is-profile-key" : ""}${info.role === "mode" ? " is-mode-key" : ""}${hasErr ? " has-pin-error" : ""}`,
             onclick: () => {
               selectedControlId = ctrl.id;
+              editingRuleId = null;
               renderPadGrid();
               renderInspector();
             },
           },
+          h(
+            "div",
+            { class: "sym-key-badges" },
+            h("span", { class: "sym-role-tag" }, roleTag),
+            hasErr
+              ? h("span", { class: "sym-count-tag", style: "color:var(--warn);border-color:var(--warn);" }, "! Pin")
+              : info.ruleCount > 0
+                ? h("span", { class: `sym-count-tag${info.ruleCount > 1 ? " multi" : ""}` }, `${info.ruleCount}×`)
+                : null,
+          ),
           h("div", { class: "sym-icon-wrap" }, svgIcon(info.icon, 24)),
           h("div", { class: "sym-key-title" }, ctrl.label),
           h("div", { class: "sym-key-action" }, info.summary),
@@ -549,6 +1051,15 @@ function renderPadGrid() {
     }
   }
   setChildren(grid, cells);
+
+  setChildren(
+    $("#padLegend"),
+    h("span", { class: "legend-item" }, h("span", { class: "legend-swatch" }), "Standard-Taste"),
+    h("span", { class: "legend-item" }, h("span", { class: "legend-swatch encoder" }), "Drehgeber (Drehen + Druck)"),
+    h("span", { class: "legend-item" }, h("span", { class: "legend-swatch profile" }), "Geräte-Profil-Taste (auf ESP32)"),
+    h("span", { class: "legend-item" }, h("span", { class: "legend-swatch mode" }), "Modus-Taste (Helligkeit ↔ Farbe)"),
+    h("span", { class: "legend-item" }, h("span", { class: "legend-swatch conflict" }), "Pin-Konflikt"),
+  );
 }
 
 function renderValidationStrip() {
@@ -557,9 +1068,10 @@ function renderValidationStrip() {
   if (validationState.valid) {
     strip.className = "validation-strip ok";
     const modeNote = project.wiring_mode === "matrix" ? `Matrix ${project.rows}×${project.cols} · ` : "";
+    const warnNote = validationState.warnings?.length ? ` · Hinweis: ${validationState.warnings[0]}` : "";
     setChildren(
       strip,
-      h("span", {}, `✓ Alle ESP32-Pins gültig (${modeNote}${validationState.usedPins?.length || 0} GPIOs vergeben)`),
+      h("span", {}, `✓ Alle ESP32-Pins gültig (${modeNote}${validationState.usedPins?.length || 0} GPIOs)${warnNote}`),
       h(
         "button",
         {
@@ -567,118 +1079,1308 @@ function renderValidationStrip() {
           class: "sm ghost",
           onclick: () => openHardwareModal("pins"),
         },
-        "Pins anzeigen",
+        "Pins bearbeiten",
       ),
     );
   } else {
     strip.className = "validation-strip err";
     setChildren(
       strip,
-      h("span", {}, `⚠ ${validationState.errors?.[0] || "Pin-Konfiguration unvollständig"}`),
+      h("span", {}, `⚠ Flashen gesperrt: ${validationState.errors?.[0] || "Pin-Konfiguration ungültig"}`),
+      h(
+        "div",
+        { class: "row-inline" },
+        h(
+          "button",
+          {
+            type: "button",
+            class: "sm",
+            onclick: () => openHardwareModal("pins"),
+          },
+          "Pins prüfen",
+        ),
+        h(
+          "button",
+          {
+            type: "button",
+            class: "sm primary",
+            onclick: async () => {
+              const res = await autoAssignPinsForController(project);
+              project = res.controller;
+              validationState = res.validation;
+              markDirty();
+              renderAll();
+              toast("Freie ESP32-Pins automatisch vergeben.");
+            },
+          },
+          "Pins automatisch korrigieren",
+        ),
+      ),
+    );
+  }
+  updateFlashCtaState();
+}
+
+// --- Action Editor Helpers ---
+function actionCapabilityNotice(rule) {
+  const notes = [];
+  if ((rule.action === "hotkey" || rule.action === "text" || rule.action === "media") && !boardSupportsUsbHid()) {
+    notes.push({
+      warn: true,
+      text: `Hinweis: ${currentBoard()?.name || "Dieses Board"} hat kein natives USB-HID. Makro wird als serieller JSON-Befehl gesendet (für echtes USB-HID: ESP32-S2/S3).`,
+    });
+  }
+  if (
+    rule.target_kind === "smarthome" ||
+    ["set_bundle", "group_toggle", "group_brightness", "scene"].includes(rule.action)
+  ) {
+    if (!project.plugin_connected) {
+      notes.push({
+        warn: true,
+        text: "SmartHome-Server noch nicht verbunden (Pins & LEDs → SmartHome).",
+      });
+    }
+  }
+  if (rule.action === "ble_command" && !(project.direct_targets || []).some((t) => t.transport === "ble_gatt")) {
+    notes.push({
+      warn: true,
+      text: "Kein BLE-Zielgerät eingerichtet (Pins & LEDs → BLE-LEDs & Scan).",
+    });
+  }
+  return notes;
+}
+
+function renderDynamicStepFields(stepObj, onMutate, isSubStep = false) {
+  const act = stepObj.action;
+  const targets = project.direct_targets || [];
+  const shBundles = smarthomeTargets.bundles || [];
+  const shGroups = smarthomeTargets.groups || [];
+  const isSmartHome =
+    stepObj.target_kind === "smarthome" ||
+    ["set_bundle", "group_toggle", "group_brightness", "scene"].includes(act);
+
+  const fields = [];
+
+  if (["toggle", "turn_on", "turn_off", "set_color", "step_brightness", "step_hue", "step_white", "mode_step", "cycle_mode", "ble_command"].includes(act)) {
+    if (isSmartHome && !isSubStep) {
+      fields.push(
+        shBundles.length
+          ? h(
+              "label",
+              { class: "field" },
+              "SmartHome-Bündel / Gerät",
+              h(
+                "select",
+                {
+                  onchange: (e) => {
+                    stepObj.bundle_id = e.target.value ? Number(e.target.value) : null;
+                    onMutate();
+                  },
+                },
+                [
+                  h("option", { value: "", selected: !stepObj.bundle_id }, "– SmartHome-Gerät wählen –"),
+                  ...shBundles.map((b) => h("option", { value: String(b.id), selected: Number(stepObj.bundle_id) === b.id }, b.name)),
+                ],
+              ),
+            )
+          : h(
+              "div",
+              { class: "status-banner warn" },
+              "Keine SmartHome-Geräte geladen. ",
+              h("button", { type: "button", class: "sm", onclick: () => openHardwareModal("smarthome") }, "SmartHome verbinden"),
+            ),
+      );
+    } else if (isSmartHome && isSubStep) {
+      fields.push(
+        h(
+          "label",
+          { class: "field" },
+          "SmartHome-Bündel-ID",
+          shBundles.length
+            ? h(
+                "select",
+                {
+                  onchange: (e) => {
+                    stepObj.bundle_id = e.target.value ? Number(e.target.value) : null;
+                    onMutate();
+                  },
+                },
+                [
+                  h("option", { value: "", selected: !stepObj.bundle_id }, "– Gerät wählen –"),
+                  ...shBundles.map((b) => h("option", { value: String(b.id), selected: Number(stepObj.bundle_id) === b.id }, b.name)),
+                ],
+              )
+            : h("input", {
+                type: "number",
+                placeholder: "Bündel-ID",
+                value: stepObj.bundle_id ? String(stepObj.bundle_id) : "",
+                onchange: (e) => {
+                  stepObj.bundle_id = e.target.value ? Number(e.target.value) : null;
+                  onMutate();
+                },
+              }),
+        ),
+      );
+    } else if (targets.length) {
+      fields.push(
+        h(
+          "label",
+          { class: "field" },
+          "Ziel-LED / BLE-Gerät",
+          h(
+            "select",
+            {
+              onchange: (e) => {
+                stepObj.direct_target_id = e.target.value || null;
+                onMutate();
+              },
+            },
+            targets.map((t) =>
+              h("option", { value: t.id, selected: (stepObj.direct_target_id || targets[0]?.id) === t.id }, `${t.name} (${t.transport})`),
+            ),
+          ),
+        ),
+      );
+    } else {
+      fields.push(
+        h(
+          "div",
+          { class: "status-banner info" },
+          "Noch keine Direkt-LED eingerichtet. ",
+          h("button", { type: "button", class: "sm", onclick: () => openHardwareModal("leds") }, "BLE-LEDs scannen / hinzufügen"),
+        ),
+      );
+    }
+  }
+
+  if (act === "turn_on" || act === "set_color") {
+    fields.push(
+      h(
+        "div",
+        { class: "grid-2" },
+        act === "set_color"
+          ? h(
+              "label",
+              { class: "field" },
+              "Farbe",
+              h("input", {
+                type: "color",
+                value: stepObj.color || "#ff9b3d",
+                oninput: (e) => {
+                  stepObj.color = e.target.value;
+                  onMutate(false);
+                },
+              }),
+            )
+          : null,
+        h(
+          "label",
+          { class: "field" },
+          "Helligkeit (% optional)",
+          h("input", {
+            type: "number",
+            min: "0",
+            max: "100",
+            placeholder: "Unverändert",
+            value: stepObj.brightness !== undefined && stepObj.brightness !== null ? String(stepObj.brightness) : "",
+            onchange: (e) => {
+              stepObj.brightness = e.target.value === "" ? undefined : Math.max(0, Math.min(100, Number(e.target.value)));
+              onMutate();
+            },
+          }),
+        ),
+      ),
+    );
+  }
+
+  if (act === "step_brightness" || act === "step_hue" || act === "step_white" || act === "mode_step" || act === "group_brightness") {
+    fields.push(
+      h(
+        "label",
+        { class: "field" },
+        act === "step_hue" ? "Farbton-Schritt (°)" : "Schrittweite (% / Stufen, negativ = verringern)",
+        h("input", {
+          type: "number",
+          min: "-100",
+          max: "100",
+          value: String(stepObj.step ?? (act === "step_hue" ? 24 : 15)),
+          onchange: (e) => {
+            stepObj.step = Number(e.target.value) || 0;
+            onMutate();
+          },
+        }),
+      ),
+    );
+  }
+
+  if (act === "set_bundle") {
+    fields.push(
+      h(
+        "label",
+        { class: "field" },
+        "SmartHome JSON-Wert",
+        h("input", {
+          type: "text",
+          class: "mono",
+          value: JSON.stringify(stepObj.value || { on: true, brightness: 80 }),
+          onchange: (e) => {
+            try {
+              stepObj.value = JSON.parse(e.target.value);
+              onMutate();
+            } catch {
+              toast("Ungültiges JSON-Format für SmartHome-Wert.");
+            }
+          },
+        }),
+      ),
+    );
+  }
+
+  if (act === "group_toggle" || act === "group_brightness") {
+    fields.push(
+      h(
+        "label",
+        { class: "field" },
+        "SmartHome-Gruppe",
+        shGroups.length
+          ? h(
+              "select",
+              {
+                onchange: (e) => {
+                  stepObj.group_id = e.target.value ? Number(e.target.value) : null;
+                  onMutate();
+                },
+              },
+              [
+                h("option", { value: "", selected: !stepObj.group_id }, "– Gruppe wählen –"),
+                ...shGroups.map((g) => h("option", { value: String(g.id), selected: Number(stepObj.group_id) === g.id }, g.name)),
+              ],
+            )
+          : h("input", {
+              type: "number",
+              placeholder: "Gruppen-ID (nach SmartHome-Verbindung verfügbar)",
+              value: stepObj.group_id ? String(stepObj.group_id) : "",
+              onchange: (e) => {
+                stepObj.group_id = e.target.value ? Number(e.target.value) : null;
+                onMutate();
+              },
+            }),
+      ),
+    );
+  }
+
+  if (act === "hotkey") {
+    let isManualMode = false;
+    let isRecording = false;
+
+    const hintEl = h(
+      "span",
+      { class: "hotkey-recorder-hint" },
+      "Auf das Feld klicken und gewünschte Tastenkombination auf der Tastatur drücken – wird sofort übernommen.",
+    );
+
+    const recorderInput = h("input", {
+      type: "text",
+      class: "mono hotkey-recorder-input",
+      "data-hotkey-recorder": "1",
+      readonly: "true",
+      value: (stepObj.keys || []).join("+"),
+      placeholder: "Klicken & Tastenkombination ausführen…",
+      "aria-label": "Tastenkombination aufnehmen oder bearbeiten",
+    });
+
+    const manualBtn = h(
+      "button",
+      {
+        type: "button",
+        class: "sm ghost",
+        title: "Tastenkombination manuell als Text eintippen (z. B. für F13–F24 oder Win+L)",
+        "aria-pressed": "false",
+      },
+      "Manuell",
+    );
+
+    const wrap = h(
+      "div",
+      { class: "hotkey-recorder-wrap" },
+      h(
+        "div",
+        { class: "hotkey-recorder-row" },
+        recorderInput,
+        (stepObj.keys || []).length
+          ? h(
+              "button",
+              {
+                type: "button",
+                class: "sm ghost",
+                title: "Aktuelle Tastenkombination löschen",
+                onclick: () => {
+                  stepObj.keys = [];
+                  onMutate();
+                },
+              },
+              "Leeren",
+            )
+          : null,
+        manualBtn,
+      ),
+      hintEl,
+    );
+
+    const setRecordingUi = (active) => {
+      isRecording = active && !isManualMode;
+      wrap.classList.toggle("is-recording", isRecording);
+      wrap.classList.toggle("is-manual", isManualMode);
+      if (isManualMode) {
+        recorderInput.removeAttribute("readonly");
+        recorderInput.value = (stepObj.keys || []).join("+");
+        hintEl.textContent = "Manuelle Eingabe aktiv (Tasten mit + trennen, z. B. Ctrl+Shift+M oder F13).";
+      } else {
+        recorderInput.setAttribute("readonly", "true");
+        if (isRecording) {
+          recorderInput.value = "";
+          recorderInput.placeholder = "Jetzt Tastenkombination drücken…";
+          hintEl.textContent = "● Aufnahme aktiv – jetzt gewünschte Tastenkombination auf der Tastatur drücken…";
+        } else {
+          recorderInput.value = (stepObj.keys || []).join("+");
+          recorderInput.placeholder = "Klicken & Tastenkombination ausführen…";
+          hintEl.textContent =
+            "Auf das Feld klicken und gewünschte Tastenkombination auf der Tastatur drücken – wird sofort übernommen.";
+        }
+      }
+    };
+
+    recorderInput.addEventListener("focus", () => {
+      if (!isManualMode && !isRecording) setRecordingUi(true);
+    });
+    recorderInput.addEventListener("click", () => {
+      if (!isManualMode && !isRecording) setRecordingUi(true);
+    });
+    recorderInput.addEventListener("blur", () => {
+      if (!isManualMode) setRecordingUi(false);
+    });
+    recorderInput.addEventListener("keydown", (e) => {
+      if (isManualMode) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.repeat) return;
+
+      const captured = normalizeHotkeyFromKeyboardEvent(e);
+      if (!captured) {
+        const modPreview = formatHotkeyModifierPreview(e);
+        if (modPreview.length > 0) {
+          recorderInput.value = `${modPreview.join("+")}+…`;
+        }
+        return;
+      }
+
+      stepObj.keys = captured;
+      isRecording = false;
+      wrap.classList.remove("is-recording");
+      recorderInput.value = captured.join("+");
+      recorderInput.blur();
+      onMutate();
+      saveProject(true).catch(() => {});
+      toast(`Tastenkombination „${captured.join("+")}“ gespeichert.`);
+    });
+    recorderInput.addEventListener("keyup", (e) => {
+      if (isManualMode || !isRecording) return;
+      const modPreview = formatHotkeyModifierPreview(e);
+      recorderInput.value = modPreview.length > 0 ? `${modPreview.join("+")}+…` : "";
+    });
+    recorderInput.addEventListener("change", (e) => {
+      if (!isManualMode) return;
+      stepObj.keys = e.target.value
+        .split("+")
+        .map((x) => x.trim())
+        .filter(Boolean);
+      onMutate();
+    });
+
+    manualBtn.addEventListener("click", () => {
+      isManualMode = !isManualMode;
+      manualBtn.setAttribute("aria-pressed", isManualMode ? "true" : "false");
+      manualBtn.textContent = isManualMode ? "Aufnehmen" : "Manuell";
+      setRecordingUi(!isManualMode);
+      recorderInput.focus();
+      if (isManualMode) recorderInput.select();
+    });
+
+    fields.push(
+      h(
+        "div",
+        { class: "grid-2", style: "grid-template-columns:1fr;" },
+        h("div", { class: "field" }, h("span", {}, "Tastenkombination (klicken & ausführen)"), wrap),
+        h(
+          "div",
+          { class: "row-inline" },
+          [
+            ["Strg+C", ["Ctrl", "C"]],
+            ["Strg+V", ["Ctrl", "V"]],
+            ["Alt+Tab", ["Alt", "Tab"]],
+            ["Mute", ["Ctrl", "Shift", "M"]],
+            ["F13", ["F13"]],
+          ].map(([lbl, keys]) =>
+            h(
+              "button",
+              {
+                type: "button",
+                class: "sm",
+                onclick: () => {
+                  stepObj.keys = [...keys];
+                  onMutate();
+                },
+              },
+              lbl,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  if (act === "text") {
+    fields.push(
+      h(
+        "label",
+        { class: "field" },
+        "Textbaustein",
+        h("input", {
+          type: "text",
+          value: stepObj.text || "",
+          placeholder: "Text, der getippt werden soll…",
+          onchange: (e) => {
+            stepObj.text = e.target.value;
+            onMutate();
+          },
+        }),
+      ),
+    );
+  }
+
+  if (act === "media") {
+    fields.push(
+      h(
+        "label",
+        { class: "field" },
+        "Medientaste",
+        h(
+          "select",
+          {
+            onchange: (e) => {
+              stepObj.media = e.target.value;
+              onMutate();
+            },
+          },
+          [
+            ["play_pause", "Play / Pause"],
+            ["vol_up", "Lauter (+)"],
+            ["vol_down", "Leiser (−)"],
+            ["mute", "Stumm"],
+            ["next", "Nächster Titel"],
+            ["prev", "Vorheriger Titel"],
+          ].map(([val, lbl]) => h("option", { value: val, selected: (stepObj.media || "play_pause") === val }, lbl)),
+        ),
+      ),
+    );
+  }
+
+  if (act === "ble_command") {
+    fields.push(
+      h(
+        "label",
+        { class: "field" },
+        "BLE-GATT Hex-Payload (ohne 0x, z. B. 330101...)",
+        h("input", {
+          type: "text",
+          class: "mono",
+          placeholder: "3301010000000000000000000000000000000033",
+          value: stepObj.ble_hex || "",
+          onchange: (e) => {
+            stepObj.ble_hex = e.target.value.trim();
+            onMutate();
+          },
+        }),
+      ),
+    );
+  }
+
+  if (act === "set_profile") {
+    fields.push(
+      h(
+        "label",
+        { class: "field" },
+        "Ziel-Profil auf dem ESP32",
+        h(
+          "select",
+          {
+            onchange: (e) => {
+              stepObj.target_profile_index = Number(e.target.value) || 0;
+              onMutate();
+            },
+          },
+          (project.profiles || []).map((pr, idx) =>
+            h("option", { value: String(idx), selected: Number(stepObj.target_profile_index ?? 0) === idx }, pr.name),
+          ),
+        ),
+      ),
+    );
+  }
+
+  if (act === "toggle_flag") {
+    fields.push(
+      h(
+        "div",
+        { class: "grid-2" },
+        h(
+          "label",
+          { class: "field" },
+          "Merker (Flag 1–8)",
+          h(
+            "select",
+            {
+              onchange: (e) => {
+                stepObj.flag_index = Number(e.target.value) || 0;
+                onMutate();
+              },
+            },
+            Array.from({ length: 8 }, (_, i) =>
+              h("option", { value: String(i), selected: Number(stepObj.flag_index ?? 0) === i }, `Merker #${i + 1}`),
+            ),
+          ),
+        ),
+        h(
+          "label",
+          { class: "field" },
+          "Zustand",
+          h(
+            "select",
+            {
+              onchange: (e) => {
+                const v = e.target.value;
+                stepObj.flag_value = v === "true" ? true : v === "false" ? false : null;
+                onMutate();
+              },
+            },
+            [
+              ["toggle", "Umschalten (EIN ↔ AUS)"],
+              ["true", "Auf EIN setzen"],
+              ["false", "Auf AUS setzen"],
+            ].map(([v, l]) =>
+              h(
+                "option",
+                {
+                  value: v,
+                  selected:
+                    (v === "true" && stepObj.flag_value === true) ||
+                    (v === "false" && stepObj.flag_value === false) ||
+                    (v === "toggle" && (stepObj.flag_value === null || stepObj.flag_value === undefined)),
+                },
+                l,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  return fields;
+}
+
+function renderSequenceOrToggleBuilder(rule, onMutate) {
+  if (!Array.isArray(rule.sequence_steps)) rule.sequence_steps = [];
+  const isMulti = rule.action === "multi_toggle";
+
+  return h(
+    "div",
+    { class: "card-box" },
+    h(
+      "div",
+      { class: "row-inline", style: "justify-content:space-between;" },
+      h("strong", {}, isMulti ? "Zustände (werden bei jedem Auslösen weitergeschaltet)" : "Schritte der Sequenz / des Makros"),
       h(
         "button",
         {
           type: "button",
-          class: "sm primary",
-          onclick: async () => {
-            const res = await autoAssignPinsForController(project);
-            project = res.controller;
-            validationState = res.validation;
-            markDirty();
-            renderAll();
-            toast("Freie ESP32-Pins automatisch vergeben.");
+          class: "sm",
+          onclick: () => {
+            rule.sequence_steps.push({
+              id: uid("st"),
+              action: "turn_on",
+              target_kind: "direct_led",
+              direct_target_id: defaultDirectTargetId() || null,
+              delay_ms: isMulti ? 0 : 150,
+            });
+            onMutate();
           },
         },
-        "Pins automatisch korrigieren",
+        isMulti ? "+ Zustand" : "+ Schritt",
+      ),
+    ),
+    rule.sequence_steps.length === 0
+      ? h("div", { class: "meta-line" }, "Noch keine Schritte angelegt. Klicke oben auf „+“.")
+      : rule.sequence_steps.map((st, sIdx) =>
+          h(
+            "div",
+            { class: "step-item" },
+            h(
+              "div",
+              { class: "row-inline", style: "justify-content:space-between;" },
+              h("strong", {}, isMulti ? `Zustand ${sIdx + 1}` : `Schritt ${sIdx + 1}`),
+              h(
+                "div",
+                { class: "row-inline" },
+                sIdx > 0
+                  ? h(
+                      "button",
+                      {
+                        type: "button",
+                        class: "sm ghost",
+                        title: "Nach oben",
+                        onclick: () => {
+                          const tmp = rule.sequence_steps[sIdx - 1];
+                          rule.sequence_steps[sIdx - 1] = st;
+                          rule.sequence_steps[sIdx] = tmp;
+                          onMutate();
+                        },
+                      },
+                      "↑",
+                    )
+                  : null,
+                h(
+                  "button",
+                  {
+                    type: "button",
+                    class: "sm danger ghost",
+                    title: "Schritt entfernen",
+                    onclick: () => {
+                      rule.sequence_steps.splice(sIdx, 1);
+                      onMutate();
+                    },
+                  },
+                  "Entfernen",
+                ),
+              ),
+            ),
+            h(
+              "div",
+              { class: "grid-2" },
+              h(
+                "label",
+                { class: "field" },
+                "Aktion",
+                h(
+                  "select",
+                  {
+                    onchange: (e) => {
+                      const [tk, act] = e.target.value.split(":");
+                      st.target_kind = tk;
+                      st.action = act;
+                      if (tk === "direct_led" && !st.direct_target_id) st.direct_target_id = defaultDirectTargetId() || null;
+                      onMutate();
+                    },
+                  },
+                  [
+                    ["direct_led:turn_on", "LED Einschalten"],
+                    ["direct_led:turn_off", "LED Ausschalten"],
+                    ["direct_led:toggle", "LED Ein/Aus"],
+                    ["direct_led:set_color", "LED Farbe setzen"],
+                    ["direct_led:step_brightness", "LED Helligkeit ±"],
+                    ["smarthome:toggle", "SmartHome Ein/Aus"],
+                    ["smarthome:turn_on", "SmartHome Einschalten"],
+                    ["smarthome:turn_off", "SmartHome Ausschalten"],
+                    ["smarthome:set_color", "SmartHome Farbe setzen"],
+                    ["hid:hotkey", "Hotkey senden"],
+                    ["hid:text", "Text tippen"],
+                    ["hid:media", "Medientaste"],
+                    ["ble:ble_command", "BLE Hex-Befehl"],
+                    ["profile:next_profile", "Geräte-Profil wechseln"],
+                    ["system:toggle_flag", "Merker umschalten"],
+                    ["system:led_feedback", "Status-LED Bestätigung"],
+                  ].map(([val, lbl]) => {
+                    const curKey = `${st.target_kind || "direct_led"}:${st.action}`;
+                    return h("option", { value: val, selected: curKey === val }, lbl);
+                  }),
+                ),
+              ),
+              !isMulti
+                ? h(
+                    "label",
+                    { class: "field" },
+                    "Pause davor (ms)",
+                    h("input", {
+                      type: "number",
+                      min: "0",
+                      max: "60000",
+                      step: "50",
+                      value: String(st.delay_ms || 0),
+                      onchange: (e) => {
+                        st.delay_ms = Math.max(0, Math.min(60000, Number(e.target.value) || 0));
+                        onMutate();
+                      },
+                    }),
+                  )
+                : null,
+            ),
+            ...renderDynamicStepFields(st, onMutate, true),
+          ),
+        ),
+  );
+}
+
+function renderSceneBuilder(rule, onMutate) {
+  if (!Array.isArray(rule.steps)) rule.steps = [];
+  const shBundles = smarthomeTargets.bundles || [];
+
+  return h(
+    "div",
+    { class: "card-box" },
+    h(
+      "div",
+      { class: "row-inline", style: "justify-content:space-between;" },
+      h("strong", {}, "SmartHome-Szenen-Schritte"),
+      h(
+        "button",
+        {
+          type: "button",
+          class: "sm",
+          onclick: () => {
+            rule.steps.push({ bundle_id: shBundles[0]?.id || 1, value: { on: true, brightness: 80 } });
+            onMutate();
+          },
+        },
+        "+ Gerät zur Szene",
+      ),
+    ),
+    rule.steps.map((s, idx) =>
+      h(
+        "div",
+        { class: "step-item" },
+        h(
+          "div",
+          { class: "grid-2" },
+          h(
+            "label",
+            { class: "field" },
+            `Gerät #${idx + 1}`,
+            shBundles.length
+              ? h(
+                  "select",
+                  {
+                    onchange: (e) => {
+                      s.bundle_id = Number(e.target.value);
+                      onMutate();
+                    },
+                  },
+                  shBundles.map((b) => h("option", { value: String(b.id), selected: Number(s.bundle_id) === b.id }, b.name)),
+                )
+              : h("input", {
+                  type: "number",
+                  value: String(s.bundle_id || 1),
+                  onchange: (e) => {
+                    s.bundle_id = Number(e.target.value) || 1;
+                    onMutate();
+                  },
+                }),
+          ),
+          h(
+            "label",
+            { class: "field" },
+            "Zielwert (JSON)",
+            h("input", {
+              type: "text",
+              class: "mono",
+              value: JSON.stringify(s.value || { on: true }),
+              onchange: (e) => {
+                try {
+                  s.value = JSON.parse(e.target.value);
+                  onMutate();
+                } catch {
+                  toast("Ungültiges JSON in Szenen-Schritt.");
+                }
+              },
+            }),
+          ),
+        ),
+        h(
+          "button",
+          {
+            type: "button",
+            class: "sm danger ghost",
+            onclick: () => {
+              rule.steps.splice(idx, 1);
+              onMutate();
+            },
+          },
+          "Entfernen",
+        ),
+      ),
+    ),
+  );
+}
+
+function renderRuleEditorCard(ctrl, rule, idxInVisible, totalVisible) {
+  const isExpanded = editingRuleId === rule.id;
+  const pIdx = activeProfileIndex();
+  const isGlobal = rule.profile_index === null || rule.profile_index === undefined;
+  const triggers = ctrl.kind === "encoder" ? ENCODER_TRIGGERS : BUTTON_TRIGGERS;
+  const condStr = formatConditionShort(rule.condition);
+  const notes = actionCapabilityNotice(rule);
+
+  const onMutate = (rerenderFull = true) => {
+    markDirty();
+    renderPadGrid();
+    if (rerenderFull) renderInspector();
+  };
+
+  const card = h(
+    "div",
+    {
+      class: `rule-card${rule.disabled ? " is-disabled" : ""}`,
+      draggable: "true",
+      ondragstart: (e) => {
+        dragRuleId = rule.id;
+        e.dataTransfer.effectAllowed = "move";
+        e.dataTransfer.setData("text/plain", rule.id);
+      },
+      ondragover: (e) => {
+        e.preventDefault();
+        card.classList.add("drag-over");
+      },
+      ondragleave: () => card.classList.remove("drag-over"),
+      ondrop: (e) => {
+        e.preventDefault();
+        card.classList.remove("drag-over");
+        if (!dragRuleId || dragRuleId === rule.id) return;
+        const fromIdx = ctrl.bindings.findIndex((x) => x.id === dragRuleId);
+        const toIdx = ctrl.bindings.findIndex((x) => x.id === rule.id);
+        if (fromIdx >= 0 && toIdx >= 0) {
+          const [moved] = ctrl.bindings.splice(fromIdx, 1);
+          ctrl.bindings.splice(toIdx, 0, moved);
+          ctrl.bindings.forEach((b, i) => {
+            b.order = i;
+          });
+          dragRuleId = null;
+          onMutate(true);
+        }
+      },
+    },
+    h(
+      "div",
+      { class: "rule-card-head" },
+      h(
+        "div",
+        { class: "row-inline" },
+        h("span", { class: "rule-drag-handle", title: "Zum Sortieren ziehen", "aria-label": "Reihenfolge per Ziehen ändern" }, "⋮⋮"),
+        h(
+          "input",
+          {
+            type: "checkbox",
+            checked: !rule.disabled,
+            title: "Regel aktivieren / deaktivieren",
+            "aria-label": `Regel ${triggerLabel(rule.trigger)} aktiv`,
+            onchange: (e) => {
+              rule.disabled = !e.target.checked;
+              onMutate(true);
+            },
+          },
+        ),
+        h("span", { class: "rule-trigger-title" }, triggerLabel(rule.trigger)),
+      ),
+      h(
+        "div",
+        { class: "row-inline" },
+        idxInVisible > 0
+          ? h(
+              "button",
+              {
+                type: "button",
+                class: "sm ghost",
+                title: "Regel nach oben",
+                "aria-label": "Regel nach oben verschieben",
+                onclick: () => {
+                  const pos = ctrl.bindings.findIndex((x) => x.id === rule.id);
+                  if (pos > 0) {
+                    const tmp = ctrl.bindings[pos - 1];
+                    ctrl.bindings[pos - 1] = ctrl.bindings[pos];
+                    ctrl.bindings[pos] = tmp;
+                    ctrl.bindings.forEach((b, i) => (b.order = i));
+                    onMutate(true);
+                  }
+                },
+              },
+              "↑",
+            )
+          : null,
+        idxInVisible < totalVisible - 1
+          ? h(
+              "button",
+              {
+                type: "button",
+                class: "sm ghost",
+                title: "Regel nach unten",
+                "aria-label": "Regel nach unten verschieben",
+                onclick: () => {
+                  const pos = ctrl.bindings.findIndex((x) => x.id === rule.id);
+                  if (pos >= 0 && pos < ctrl.bindings.length - 1) {
+                    const tmp = ctrl.bindings[pos + 1];
+                    ctrl.bindings[pos + 1] = ctrl.bindings[pos];
+                    ctrl.bindings[pos] = tmp;
+                    ctrl.bindings.forEach((b, i) => (b.order = i));
+                    onMutate(true);
+                  }
+                },
+              },
+              "↓",
+            )
+          : null,
+        h(
+          "button",
+          {
+            type: "button",
+            class: "sm",
+            onclick: () => {
+              editingRuleId = isExpanded ? null : rule.id;
+              renderInspector();
+            },
+          },
+          isExpanded ? "Fertig" : "Bearbeiten",
+        ),
+        h(
+          "button",
+          {
+            type: "button",
+            class: "sm danger ghost",
+            title: "Regel löschen",
+            "aria-label": "Regel löschen",
+            onclick: () => {
+              ctrl.bindings = ctrl.bindings.filter((x) => x.id !== rule.id);
+              ctrl.bindings.forEach((b, i) => (b.order = i));
+              if (editingRuleId === rule.id) editingRuleId = null;
+              onMutate(true);
+            },
+          },
+          "×",
+        ),
+      ),
+    ),
+    h("div", { class: "rule-summary-line" }, formatRuleActionSummary(rule)),
+    h(
+      "div",
+      { class: "rule-meta-notes" },
+      h("span", { class: "rule-note" }, isGlobal ? "Alle Profile" : project.profiles?.[rule.profile_index ?? pIdx]?.name || `Profil ${(rule.profile_index ?? pIdx) + 1}`),
+      rule.delay_ms > 0 ? h("span", { class: "rule-note" }, `Verzögert: ${rule.delay_ms} ms`) : null,
+      (rule.trigger === "long_press" || rule.trigger === "hold_repeat" || rule.trigger === "enc_long" || rule.trigger === "enc_hold_repeat")
+        ? h("span", { class: "rule-note" }, `Haltezeit: ${rule.hold_ms || 650} ms`)
+        : null,
+      condStr ? h("span", { class: "rule-note" }, condStr) : null,
+      notes.map((n) => h("span", { class: `rule-note${n.warn ? " warn" : ""}` }, n.text)),
+    ),
+  );
+
+  if (isExpanded) {
+    const currentGroupKey = `${rule.target_kind || (rule.action === "next_profile" || rule.action === "set_profile" ? "profile" : "direct_led")}:${rule.action}`;
+    const showHold = ["long_press", "hold_repeat", "enc_long", "enc_hold_repeat"].includes(rule.trigger);
+    const showRepeat = ["hold_repeat", "enc_hold_repeat"].includes(rule.trigger);
+
+    card.append(
+      h(
+        "div",
+        { class: "card-box", style: "background:var(--surf);" },
+        h(
+          "div",
+          { class: "grid-2" },
+          h(
+            "label",
+            { class: "field" },
+            "Auslöser",
+            h(
+              "select",
+              {
+                onchange: (e) => {
+                  rule.trigger = e.target.value;
+                  onMutate(true);
+                },
+              },
+              triggers.map(([v, l]) => h("option", { value: v, selected: rule.trigger === v }, l)),
+            ),
+          ),
+          h(
+            "label",
+            { class: "field" },
+            "Profil-Gültigkeit",
+            h(
+              "select",
+              {
+                onchange: (e) => {
+                  rule.profile_index = e.target.value === "global" ? null : Number(e.target.value);
+                  onMutate(true);
+                },
+              },
+              [
+                h("option", { value: "global", selected: rule.profile_index === null || rule.profile_index === undefined }, "Alle Profile (Global)"),
+                ...(project.profiles || []).map((pr, idx) =>
+                  h("option", { value: String(idx), selected: Number(rule.profile_index) === idx }, `Nur ${pr.name}`),
+                ),
+              ],
+            ),
+          ),
+        ),
+        h(
+          "label",
+          { class: "field" },
+          "Aktionstyp",
+          h(
+            "select",
+            {
+              onchange: (e) => {
+                const [tk, act] = e.target.value.split(":");
+                rule.target_kind = tk;
+                rule.action = act;
+                if (tk === "direct_led" && !rule.direct_target_id) {
+                  rule.direct_target_id = defaultDirectTargetId() || null;
+                }
+                if (act === "sequence" && (!rule.sequence_steps || !rule.sequence_steps.length)) {
+                  rule.sequence_steps = [
+                    { id: uid("st"), action: "turn_on", target_kind: "direct_led", direct_target_id: defaultDirectTargetId() || null, delay_ms: 0 },
+                  ];
+                }
+                if (act === "multi_toggle" && (!rule.sequence_steps || !rule.sequence_steps.length)) {
+                  rule.sequence_steps = [
+                    { id: uid("st"), action: "turn_on", target_kind: "direct_led", direct_target_id: defaultDirectTargetId() || null, brightness: 40, delay_ms: 0 },
+                    { id: uid("st"), action: "turn_on", target_kind: "direct_led", direct_target_id: defaultDirectTargetId() || null, brightness: 100, delay_ms: 0 },
+                    { id: uid("st"), action: "turn_off", target_kind: "direct_led", direct_target_id: defaultDirectTargetId() || null, delay_ms: 0 },
+                  ];
+                }
+                onMutate(true);
+              },
+            },
+            ACTION_GROUPS.map((grp) =>
+              h(
+                "optgroup",
+                { label: grp.label },
+                grp.items.map(([val, lbl]) => h("option", { value: val, selected: currentGroupKey === val }, lbl)),
+              ),
+            ),
+          ),
+        ),
+        ...(rule.action === "sequence" || rule.action === "multi_toggle"
+          ? [renderSequenceOrToggleBuilder(rule, () => onMutate(true))]
+          : rule.action === "scene"
+            ? [renderSceneBuilder(rule, () => onMutate(true))]
+            : renderDynamicStepFields(rule, (full = true) => onMutate(full), false)),
+        h(
+          "div",
+          { class: "grid-2" },
+          h(
+            "label",
+            { class: "field" },
+            "Verzögerung vor Ausführung (ms)",
+            h("input", {
+              type: "number",
+              min: "0",
+              max: "60000",
+              step: "50",
+              value: String(rule.delay_ms || 0),
+              onchange: (e) => {
+                rule.delay_ms = Math.max(0, Math.min(60000, Number(e.target.value) || 0));
+                onMutate(true);
+              },
+            }),
+          ),
+          showHold
+            ? h(
+                "label",
+                { class: "field" },
+                "Haltezeit bis Auslösung (ms)",
+                h("input", {
+                  type: "number",
+                  min: "150",
+                  max: "5000",
+                  step: "50",
+                  value: String(rule.hold_ms || 650),
+                  onchange: (e) => {
+                    rule.hold_ms = Math.max(150, Math.min(5000, Number(e.target.value) || 650));
+                    onMutate(true);
+                  },
+                }),
+              )
+            : null,
+          showRepeat
+            ? h(
+                "label",
+                { class: "field" },
+                "Wiederhol-Intervall (ms)",
+                h("input", {
+                  type: "number",
+                  min: "80",
+                  max: "5000",
+                  step: "20",
+                  value: String(rule.repeat_ms || 180),
+                  onchange: (e) => {
+                    rule.repeat_ms = Math.max(80, Math.min(5000, Number(e.target.value) || 180));
+                    onMutate(true);
+                  },
+                }),
+              )
+            : null,
+        ),
+        h(
+          "div",
+          { class: "card-box" },
+          h("strong", {}, "Ausführungsbedingung"),
+          h(
+            "div",
+            { class: "grid-2" },
+            h(
+              "label",
+              { class: "field" },
+              "Bedingung",
+              h(
+                "select",
+                {
+                  onchange: (e) => {
+                    if (!rule.condition) rule.condition = { kind: "always" };
+                    rule.condition.kind = e.target.value;
+                    if ((e.target.value === "target_on" || e.target.value === "target_off") && !rule.condition.target_id) {
+                      rule.condition.target_id = defaultDirectTargetId() || null;
+                    }
+                    onMutate(true);
+                  },
+                },
+                [
+                  ["always", "Immer ausführen"],
+                  ["target_on", "Nur wenn Ziel-LED EIN ist"],
+                  ["target_off", "Nur wenn Ziel-LED AUS ist"],
+                  ["encoder_mode_is", "Nur bei bestimmtem Drehgeber-Modus"],
+                  ["flag_on", "Nur wenn Merker (Flag) EIN ist"],
+                  ["flag_off", "Nur wenn Merker (Flag) AUS ist"],
+                  ["smarthome_connected", "Nur wenn SmartHome verbunden ist"],
+                ].map(([v, l]) => h("option", { value: v, selected: (rule.condition?.kind || "always") === v }, l)),
+              ),
+            ),
+            (rule.condition?.kind === "target_on" || rule.condition?.kind === "target_off")
+              ? h(
+                  "label",
+                  { class: "field" },
+                  "Prüf-Ziel",
+                  h(
+                    "select",
+                    {
+                      onchange: (e) => {
+                        rule.condition.target_id = e.target.value || null;
+                        onMutate(true);
+                      },
+                    },
+                    (project.direct_targets || []).map((t) =>
+                      h("option", { value: t.id, selected: rule.condition?.target_id === t.id }, t.name),
+                    ),
+                  ),
+                )
+              : rule.condition?.kind === "encoder_mode_is"
+                ? h(
+                    "label",
+                    { class: "field" },
+                    "Drehgeber-Modus",
+                    h(
+                      "select",
+                      {
+                        onchange: (e) => {
+                          rule.condition.encoder_mode = e.target.value;
+                          onMutate(true);
+                        },
+                      },
+                      [
+                        ["brightness", "Helligkeit"],
+                        ["hue", "Farbe (Hue)"],
+                        ["white", "Weiß"],
+                      ].map(([v, l]) => h("option", { value: v, selected: (rule.condition?.encoder_mode || "brightness") === v }, l)),
+                    ),
+                  )
+                : (rule.condition?.kind === "flag_on" || rule.condition?.kind === "flag_off")
+                  ? h(
+                      "label",
+                      { class: "field" },
+                      "Merker-Nummer",
+                      h(
+                        "select",
+                        {
+                          onchange: (e) => {
+                            rule.condition.flag_index = Number(e.target.value) || 0;
+                            onMutate(true);
+                          },
+                        },
+                        Array.from({ length: 8 }, (_, i) =>
+                          h("option", { value: String(i), selected: Number(rule.condition?.flag_index ?? 0) === i }, `Merker #${i + 1}`),
+                        ),
+                      ),
+                    )
+                  : null,
+          ),
+        ),
+        h(
+          "div",
+          { class: "row-inline", style: "justify-content:space-between;" },
+          h(
+            "button",
+            {
+              type: "button",
+              class: "sm",
+              onclick: () => {
+                const name = window.prompt("Name für diese eigene Makro-Vorlage:", `${ctrl.label} · ${triggerLabel(rule.trigger)}`);
+                if (!name || !name.trim()) return;
+                if (!Array.isArray(project.saved_macros)) project.saved_macros = [];
+                const cloned = JSON.parse(JSON.stringify(rule));
+                delete cloned.id;
+                project.saved_macros.push({ id: uid("macro"), name: name.trim(), binding: cloned });
+                markDirty();
+                renderInspector();
+                toast(`Vorlage „${name.trim()}“ gespeichert.`);
+              },
+            },
+            "Als Vorlage speichern",
+          ),
+          h(
+            "button",
+            {
+              type: "button",
+              class: "sm",
+              onclick: () => {
+                const cloned = JSON.parse(JSON.stringify(rule));
+                cloned.id = uid("b");
+                cloned.order = ctrl.bindings.length;
+                ctrl.bindings.push(cloned);
+                editingRuleId = cloned.id;
+                onMutate(true);
+              },
+            },
+            "Regel duplizieren",
+          ),
+        ),
       ),
     );
   }
+
+  return card;
 }
 
-// --- Click-a-Symbol Contextual Action Picker (Right Drawer) ---
-function applyLedButtonChoice(ctrl, choice, targetId, colorHex) {
-  const pIdx = activeProfileIndex();
-  if (choice === "none") {
-    upsertProfileBinding(ctrl, "click", null, pIdx);
-  } else if (choice === "next_profile") {
-    upsertProfileBinding(ctrl, "click", { action: "next_profile", target_kind: "profile", profile_index: null }, pIdx);
-  } else if (choice === "cycle_mode") {
-    upsertProfileBinding(
-      ctrl,
-      "click",
-      { action: "cycle_mode", modes: ["brightness", "hue"], target_kind: "direct_led", direct_target_id: targetId || null },
-      pIdx,
-    );
-  } else {
-    const tgt = targetId || defaultDirectTargetId();
-    const bindObj = {
-      action: choice,
-      target_kind: "direct_led",
-      direct_target_id: tgt,
-    };
-    if (choice === "set_color") bindObj.color = colorHex || "#ff9b3d";
-    upsertProfileBinding(ctrl, "click", bindObj, pIdx);
-  }
-  markDirty();
-  renderAll();
-}
-
-function applyEncoderLedPreset(ctrl, preset, targetId) {
-  const pIdx = activeProfileIndex();
-  const tgt = targetId || defaultDirectTargetId();
-  if (preset === "bright_color_toggle") {
-    upsertProfileBinding(ctrl, "cw", { action: "mode_step", step: 15, target_kind: "direct_led", direct_target_id: tgt }, pIdx);
-    upsertProfileBinding(ctrl, "ccw", { action: "mode_step", step: -15, target_kind: "direct_led", direct_target_id: tgt }, pIdx);
-    upsertProfileBinding(ctrl, "enc_press", { action: "cycle_mode", modes: ["brightness", "hue"], target_kind: "direct_led", direct_target_id: tgt }, pIdx);
-  } else if (preset === "bright_toggle") {
-    upsertProfileBinding(ctrl, "cw", { action: "step_brightness", step: 15, target_kind: "direct_led", direct_target_id: tgt }, pIdx);
-    upsertProfileBinding(ctrl, "ccw", { action: "step_brightness", step: -15, target_kind: "direct_led", direct_target_id: tgt }, pIdx);
-    upsertProfileBinding(ctrl, "enc_press", { action: "toggle", target_kind: "direct_led", direct_target_id: tgt }, pIdx);
-  } else if (preset === "hue_toggle") {
-    upsertProfileBinding(ctrl, "cw", { action: "step_hue", step: 24, target_kind: "direct_led", direct_target_id: tgt }, pIdx);
-    upsertProfileBinding(ctrl, "ccw", { action: "step_hue", step: -24, target_kind: "direct_led", direct_target_id: tgt }, pIdx);
-    upsertProfileBinding(ctrl, "enc_press", { action: "toggle", target_kind: "direct_led", direct_target_id: tgt }, pIdx);
-  } else if (preset === "bright_only_no_press") {
-    upsertProfileBinding(ctrl, "cw", { action: "mode_step", step: 15, target_kind: "direct_led", direct_target_id: tgt }, pIdx);
-    upsertProfileBinding(ctrl, "ccw", { action: "mode_step", step: -15, target_kind: "direct_led", direct_target_id: tgt }, pIdx);
-    upsertProfileBinding(ctrl, "enc_press", { action: "toggle", target_kind: "direct_led", direct_target_id: tgt }, pIdx);
-  }
-  markDirty();
-  renderAll();
-}
-
-function applyEncoderMacroPreset(ctrl, preset) {
-  const pIdx = activeProfileIndex();
-  if (preset === "volume") {
-    setLayerMacro(ctrl, { kind: "media", media: "vol_up" }, "cw", pIdx);
-    setLayerMacro(ctrl, { kind: "media", media: "vol_down" }, "ccw", pIdx);
-    setLayerMacro(ctrl, { kind: "media", media: "mute" }, "enc_press", pIdx);
-  } else if (preset === "media") {
-    setLayerMacro(ctrl, { kind: "media", media: "next" }, "cw", pIdx);
-    setLayerMacro(ctrl, { kind: "media", media: "prev" }, "ccw", pIdx);
-    setLayerMacro(ctrl, { kind: "media", media: "play_pause" }, "enc_press", pIdx);
-  } else if (preset === "zoom") {
-    setLayerMacro(ctrl, { kind: "hotkey", keys: ["Ctrl", "="] }, "cw", pIdx);
-    setLayerMacro(ctrl, { kind: "hotkey", keys: ["Ctrl", "-"] }, "ccw", pIdx);
-    setLayerMacro(ctrl, { kind: "hotkey", keys: ["Ctrl", "0"] }, "enc_press", pIdx);
-  }
-  markDirty();
-  renderAll();
-}
-
+// --- Inspector & Full Action Editor ---
 function renderInspector() {
   const pane = $("#inspectorPane");
   if (!project) return;
   const ctrl = (project.controls || []).find((c) => c.id === selectedControlId) || project.controls?.[0];
   if (!ctrl) {
-    setChildren(pane, h("p", { class: "meta-line" }, "Klicke links auf ein Symbol auf dem Macropad, um seine Funktion auszuwählen."));
+    setChildren(pane, h("p", { class: "meta-line" }, "Klicke links auf ein Symbol auf dem Macropad, um Aktionen zuzuweisen."));
     return;
   }
   selectedControlId = ctrl.id;
+  if (promoteLegacyLayerMacros(ctrl)) {
+    // Promoted seamlessly so all rules appear in the unified editor without duplicate execution
+  }
 
   const pIdx = activeProfileIndex();
   const prof = project.profiles?.[pIdx];
-  const isMacroProf = prof?.mode === "macro";
   const pinSummary =
     ctrl.kind === "encoder"
       ? `GPIO ${ctrl.pin_a ?? "?"}/${ctrl.pin_b ?? "?"}/SW ${ctrl.pin_sw ?? "?"}`
@@ -686,25 +2388,30 @@ function renderInspector() {
         ? `Matrix R${ctrl.matrix_row ?? 0}×C${ctrl.matrix_col ?? 0}`
         : `GPIO ${ctrl.pin ?? "?"}`;
 
-  const sections = [];
+  const visibleRules = getEffectiveRulesForControl(ctrl, pIdx, inspectorShowAllProfiles);
+  const matchingTemplates = BUILTIN_TEMPLATES.filter((t) => t.kind === ctrl.kind);
+  const savedMacros = project.saved_macros || [];
+  const otherControls = (project.controls || []).filter((c) => c.id !== ctrl.id);
 
-  // Header + Name
-  sections.push(
+  let templateSel = null;
+  let transferSel = null;
+
+  const sections = [
     h(
       "div",
       { class: "insp-head" },
       h(
         "div",
         {},
-        h("h2", {}, ctrl.kind === "encoder" ? "Drehgeber" : "Taste"),
-        h("div", { class: "meta-line" }, `Konfiguration für ${prof?.name || "Profil"}`),
+        h("h2", {}, ctrl.label || (ctrl.kind === "encoder" ? "Drehgeber" : "Taste")),
+        h("div", { class: "meta-line" }, `${ctrl.kind === "encoder" ? "Drehgeber" : "Taste"} · Bearbeitungsprofil: ${prof?.name || "Profil 1"}`),
       ),
       h("span", { class: "insp-chip mono" }, pinSummary),
     ),
     h(
       "label",
       { class: "field" },
-      "Beschriftung",
+      "Bezeichnung der Taste / des Drehgebers",
       h("input", {
         type: "text",
         maxlength: "40",
@@ -713,383 +2420,220 @@ function renderInspector() {
           ctrl.label = e.target.value;
           markDirty();
           renderPadGrid();
+          const h2 = pane.querySelector(".insp-head h2");
+          if (h2) h2.textContent = ctrl.label || (ctrl.kind === "encoder" ? "Drehgeber" : "Taste");
         },
       }),
     ),
-  );
-
-  // Contextual Action Picker
-  if (ctrl.kind === "encoder") {
-    if (!isMacroProf) {
-      const targets = project.direct_targets || [];
-      const cwBind = getProfileBinding(ctrl, "cw", pIdx);
-      const prBind = getProfileBinding(ctrl, "enc_press", pIdx);
-      const currentTargetId = cwBind?.direct_target_id || prBind?.direct_target_id || defaultDirectTargetId();
-
-      const activePreset =
-        cwBind?.action === "mode_step" && prBind?.action === "cycle_mode"
-          ? "bright_color_toggle"
-          : cwBind?.action === "mode_step"
-            ? "bright_only_no_press"
-            : cwBind?.action === "step_brightness"
-              ? "bright_toggle"
-              : cwBind?.action === "step_hue"
-                ? "hue_toggle"
-                : "custom";
-
-      sections.push(
-        targets.length
+    h(
+      "div",
+      { class: "row-inline", style: "justify-content:space-between;" },
+      h("strong", {}, `Aktions-Regeln (${visibleRules.length})`),
+      h(
+        "div",
+        { class: "row-inline" },
+        h(
+          "button",
+          {
+            type: "button",
+            class: "sm primary",
+            onclick: () => {
+              const newRule = {
+                id: uid("b"),
+                trigger: ctrl.kind === "encoder" ? "cw" : "click",
+                action: prof?.mode === "macro" ? "hotkey" : "toggle",
+                target_kind: prof?.mode === "macro" ? "hid" : "direct_led",
+                direct_target_id: prof?.mode === "macro" ? null : defaultDirectTargetId() || null,
+                keys: prof?.mode === "macro" ? ["Ctrl", "C"] : undefined,
+                profile_index: pIdx,
+                delay_ms: 0,
+                condition: { kind: "always" },
+                order: (ctrl.bindings || []).length,
+              };
+              if (!Array.isArray(ctrl.bindings)) ctrl.bindings = [];
+              ctrl.bindings.push(newRule);
+              editingRuleId = newRule.id;
+              markDirty();
+              renderAll();
+            },
+          },
+          "+ Aktion hinzufügen",
+        ),
+      ),
+    ),
+    h(
+      "div",
+      { class: "row-inline", style: "justify-content:space-between;" },
+      h(
+        "label",
+        { class: "row-inline", style: "font-size:12.5px; color:var(--mute); cursor:pointer;" },
+        h("input", {
+          type: "checkbox",
+          checked: inspectorShowAllProfiles,
+          onchange: (e) => {
+            inspectorShowAllProfiles = e.target.checked;
+            renderInspector();
+          },
+        }),
+        "Alle Profile anzeigen",
+      ),
+      h(
+        "div",
+        { class: "row-inline" },
+        h(
+          "button",
+          {
+            type: "button",
+            class: "sm",
+            title: "Regeln dieser Taste kopieren",
+            onclick: () => {
+              clipboardRules = JSON.parse(JSON.stringify(getEffectiveRulesForControl(ctrl, pIdx, false)));
+              clipboardSourceLabel = ctrl.label;
+              toast(`${clipboardRules.length} Aktion(en) von „${ctrl.label}“ kopiert.`);
+              renderInspector();
+            },
+          },
+          "Kopieren",
+        ),
+        clipboardRules
           ? h(
-              "label",
-              { class: "field" },
-              "Gesteuerte LED",
-              h(
-                "select",
-                {
-                  onchange: (e) => {
-                    const tid = e.target.value;
-                    if (cwBind) cwBind.direct_target_id = tid;
-                    const ccwBind = getProfileBinding(ctrl, "ccw", pIdx);
-                    if (ccwBind) ccwBind.direct_target_id = tid;
-                    if (prBind) prBind.direct_target_id = tid;
-                    markDirty();
-                    renderAll();
-                  },
+              "button",
+              {
+                type: "button",
+                class: "sm",
+                title: `Kopierte Regeln von ${clipboardSourceLabel} hier einfügen`,
+                onclick: () => {
+                  const copies = JSON.parse(JSON.stringify(clipboardRules)).map((r, i) => ({
+                    ...r,
+                    id: uid("b"),
+                    profile_index: r.profile_index === null ? null : pIdx,
+                    order: (ctrl.bindings?.length || 0) + i,
+                  }));
+                  ctrl.bindings.push(...copies);
+                  markDirty();
+                  renderAll();
+                  toast(`${copies.length} Aktion(en) eingefügt.`);
                 },
-                targets.map((t) => h("option", { value: t.id, selected: t.id === currentTargetId }, `${t.name}`)),
-              ),
+              },
+              "Einfügen",
             )
-          : h(
+          : null,
+      ),
+    ),
+    visibleRules.length === 0
+      ? h(
+          "div",
+          { class: "status-banner info" },
+          "Für diese Taste sind in diesem Profil noch keine Aktionen festgelegt. Klicke auf „+ Aktion hinzufügen“ oder wähle unten eine Vorlage.",
+        )
+      : h(
+          "div",
+          { class: "rule-list" },
+          visibleRules.map((r, i) => renderRuleEditorCard(ctrl, r, i, visibleRules.length)),
+        ),
+    h(
+      "details",
+      { class: "card-box" },
+      h("summary", { style: "cursor:pointer; font-weight:600; font-size:13px;" }, "Vorlagen, eigene Makros & Übertragen"),
+      h(
+        "div",
+        { class: "grid-2", style: "grid-template-columns:1fr; margin-top:8px;" },
+        h(
+          "label",
+          { class: "field" },
+          "Vorlage anwenden",
+          (() => {
+            templateSel = h(
+              "select",
+              {},
+              [
+                ...matchingTemplates.map((t) => h("option", { value: `builtin:${t.id}` }, t.name)),
+                ...savedMacros.map((m) => h("option", { value: `saved:${m.id}` }, `★ ${m.name}`)),
+              ],
+            );
+            return templateSel;
+          })(),
+        ),
+        h(
+          "button",
+          {
+            type: "button",
+            class: "sm",
+            onclick: () => {
+              const val = templateSel?.value || "";
+              if (val.startsWith("builtin:")) {
+                const tpl = matchingTemplates.find((t) => t.id === val.slice(8));
+                if (!tpl) return;
+                const tgtId = defaultDirectTargetId() || null;
+                const newOnes = tpl.rules(tgtId).map((r, i) => ({
+                  ...r,
+                  id: uid("b"),
+                  profile_index: pIdx,
+                  condition: r.condition || { kind: "always" },
+                  order: (ctrl.bindings?.length || 0) + i,
+                }));
+                ctrl.bindings.push(...newOnes);
+                markDirty();
+                renderAll();
+                toast("Vorlage hinzugefügt.");
+              } else if (val.startsWith("saved:")) {
+                const sm = savedMacros.find((m) => m.id === val.slice(6));
+                if (!sm) return;
+                const clone = JSON.parse(JSON.stringify(sm.binding));
+                clone.id = uid("b");
+                clone.profile_index = clone.profile_index === null ? null : pIdx;
+                clone.order = ctrl.bindings?.length || 0;
+                ctrl.bindings.push(clone);
+                markDirty();
+                renderAll();
+                toast(`Gespeichertes Makro „${sm.name}“ hinzugefügt.`);
+              }
+            },
+          },
+          "Vorlage zur Taste hinzufügen",
+        ),
+        otherControls.length
+          ? h(
               "div",
-              { class: "status-banner info" },
-              "Noch keine LED ausgewählt. ",
+              { class: "row-inline", style: "margin-top:4px;" },
+              (() => {
+                transferSel = h(
+                  "select",
+                  { style: "flex:1;" },
+                  otherControls.map((oc) => h("option", { value: oc.id }, oc.label)),
+                );
+                return transferSel;
+              })(),
               h(
                 "button",
-                { type: "button", class: "sm", onclick: () => openHardwareModal("leds") },
-                "LED per Bluetooth suchen",
-              ),
-            ),
-        h(
-          "div",
-          { class: "preset-grid" },
-          h(
-            "button",
-            {
-              type: "button",
-              class: `preset-btn${activePreset === "bright_color_toggle" ? " active" : ""}`,
-              onclick: () => applyEncoderLedPreset(ctrl, "bright_color_toggle", currentTargetId),
-            },
-            h("strong", {}, "Drücken: Helligkeit ↔ Farbe wechseln"),
-            h("span", {}, "Drehen ändert je nach Modus Helligkeit oder Farbe."),
-          ),
-          h(
-            "button",
-            {
-              type: "button",
-              class: `preset-btn${activePreset === "bright_toggle" ? " active" : ""}`,
-              onclick: () => applyEncoderLedPreset(ctrl, "bright_toggle", currentTargetId),
-            },
-            h("strong", {}, "Drehen: Helligkeit · Drücken: LED An/Aus"),
-            h("span", {}, "Falls der Modus lieber über eine separate Taste umgeschaltet wird."),
-          ),
-          h(
-            "button",
-            {
-              type: "button",
-              class: `preset-btn${activePreset === "bright_only_no_press" ? " active" : ""}`,
-              onclick: () => applyEncoderLedPreset(ctrl, "bright_only_no_press", currentTargetId),
-            },
-            h("strong", {}, "Drehen: Modus (Hell/Farbe) · Drücken: LED An/Aus"),
-            h("span", {}, "Umschaltung Helligkeit ↔ Farbe per separater Taste."),
-          ),
-          h(
-            "button",
-            {
-              type: "button",
-              class: `preset-btn${activePreset === "hue_toggle" ? " active" : ""}`,
-              onclick: () => applyEncoderLedPreset(ctrl, "hue_toggle", currentTargetId),
-            },
-            h("strong", {}, "Drehen: Farbe wechseln · Drücken: LED An/Aus"),
-            h("span", {}, "Dreht direkt durch den Farbkreis."),
-          ),
-        ),
-      );
-    } else {
-      const cwM = getLayerMacro(ctrl, "cw", pIdx);
-      const prM = getLayerMacro(ctrl, "enc_press", pIdx);
-      const activeMacroPreset =
-        cwM?.media === "vol_up" ? "volume" : cwM?.media === "next" ? "media" : cwM?.kind === "hotkey" ? "zoom" : "custom";
-
-      sections.push(
-        h(
-          "div",
-          { class: "preset-grid" },
-          h(
-            "button",
-            {
-              type: "button",
-              class: `preset-btn${activeMacroPreset === "volume" ? " active" : ""}`,
-              onclick: () => applyEncoderMacroPreset(ctrl, "volume"),
-            },
-            h("strong", {}, "Lautstärke (+ / − / Stumm)"),
-            h("span", {}, "Rechts = Lauter · Links = Leiser · Druck = Stumm"),
-          ),
-          h(
-            "button",
-            {
-              type: "button",
-              class: `preset-btn${activeMacroPreset === "media" ? " active" : ""}`,
-              onclick: () => applyEncoderMacroPreset(ctrl, "media"),
-            },
-            h("strong", {}, "Medien-Steuerung"),
-            h("span", {}, "Rechts = Nächster Titel · Links = Zurück · Druck = Play/Pause"),
-          ),
-          h(
-            "button",
-            {
-              type: "button",
-              class: `preset-btn${activeMacroPreset === "zoom" ? " active" : ""}`,
-              onclick: () => applyEncoderMacroPreset(ctrl, "zoom"),
-            },
-            h("strong", {}, "Zoom / Timeline"),
-            h("span", {}, "Rechts = Strg + · Links = Strg − · Druck = Strg 0"),
-          ),
-        ),
-        h(
-          "div",
-          { class: "card-box" },
-          h("div", { class: "meta-line" }, "Oder eigene Hotkeys festlegen:"),
-          h(
-            "label",
-            { class: "field" },
-            "Rechts drehen",
-            h("input", {
-              type: "text",
-              class: "mono",
-              value: cwM.kind === "hotkey" ? (cwM.keys || []).join("+") : formatMacroShort(cwM),
-              placeholder: "z. B. Ctrl+Right",
-              onchange: (e) => {
-                const raw = e.target.value.trim();
-                if (!raw) return;
-                setLayerMacro(ctrl, { kind: "hotkey", keys: raw.split("+").map((x) => x.trim()).filter(Boolean) }, "cw", pIdx);
-                markDirty();
-                renderAll();
-              },
-            }),
-          ),
-          h(
-            "label",
-            { class: "field" },
-            "Drücken",
-            h("input", {
-              type: "text",
-              class: "mono",
-              value: prM.kind === "hotkey" ? (prM.keys || []).join("+") : formatMacroShort(prM),
-              placeholder: "z. B. Ctrl+M",
-              onchange: (e) => {
-                const raw = e.target.value.trim();
-                if (!raw) return;
-                setLayerMacro(ctrl, { kind: "hotkey", keys: raw.split("+").map((x) => x.trim()).filter(Boolean) }, "enc_press", pIdx);
-                markDirty();
-                renderAll();
-              },
-            }),
-          ),
-        ),
-      );
-    }
-  } else {
-    // Button Action Picker
-    if (!isMacroProf) {
-      const b = getProfileBinding(ctrl, "click", pIdx);
-      const currentAction = b ? b.action : "none";
-      const currentTarget = b?.direct_target_id || defaultDirectTargetId();
-      const targets = project.direct_targets || [];
-
-      sections.push(
-        h(
-          "label",
-          { class: "field" },
-          "Was soll beim Drücken passieren?",
-          h(
-            "select",
-            {
-              onchange: (e) => applyLedButtonChoice(ctrl, e.target.value, currentTarget, b?.color),
-            },
-            [
-              ["toggle", "LED An / Aus (Umschalten)"],
-              ["turn_on", "LED Einschalten"],
-              ["turn_off", "LED Ausschalten"],
-              ["set_color", "Bestimmte Farbe setzen"],
-              ["cycle_mode", "Drehgeber-Modus wechseln (Helligkeit ↔ Farbe)"],
-              ["next_profile", "Profil wechseln (LED ↔ Macropad)"],
-              ["none", "Keine Aktion"],
-            ].map(([val, lbl]) => h("option", { value: val, selected: currentAction === val }, lbl)),
-          ),
-        ),
-        currentAction === "set_color"
-          ? h(
-              "label",
-              { class: "field" },
-              "Farbe auswählen",
-              h("input", {
-                type: "color",
-                value: b?.color || "#ff9b3d",
-                oninput: (e) => applyLedButtonChoice(ctrl, "set_color", currentTarget, e.target.value),
-              }),
-            )
-          : null,
-        targets.length && currentAction !== "none" && currentAction !== "next_profile"
-          ? h(
-              "label",
-              { class: "field" },
-              "Ziel-LED",
-              h(
-                "select",
                 {
-                  onchange: (e) => applyLedButtonChoice(ctrl, currentAction, e.target.value, b?.color),
-                },
-                targets.map((t) => h("option", { value: t.id, selected: t.id === currentTarget }, t.name)),
-              ),
-            )
-          : null,
-      );
-    } else {
-      const profBind = getProfileBinding(ctrl, "click", pIdx);
-      const m = getLayerMacro(ctrl, null, pIdx);
-      const modeVal = profBind?.action === "next_profile" ? "next_profile" : m?.kind || "none";
-
-      sections.push(
-        h(
-          "label",
-          { class: "field" },
-          "Tasten-Funktion (Profil 2)",
-          h(
-            "select",
-            {
-              onchange: (e) => {
-                const v = e.target.value;
-                if (v === "next_profile") {
-                  upsertProfileBinding(ctrl, "click", { action: "next_profile", target_kind: "profile", profile_index: null }, pIdx);
-                  setLayerMacro(ctrl, { kind: "none" }, null, pIdx);
-                } else {
-                  upsertProfileBinding(ctrl, "click", null, pIdx);
-                  if (v === "hotkey") setLayerMacro(ctrl, { kind: "hotkey", keys: ["Ctrl", "C"] }, null, pIdx);
-                  else if (v === "text") setLayerMacro(ctrl, { kind: "text", text: "Hallo" }, null, pIdx);
-                  else if (v === "media") setLayerMacro(ctrl, { kind: "media", media: "play_pause" }, null, pIdx);
-                  else setLayerMacro(ctrl, { kind: "none" }, null, pIdx);
-                }
-                markDirty();
-                renderAll();
-              },
-            },
-            [
-              ["hotkey", "Tastenkombination (Hotkey)"],
-              ["media", "Medientaste (Play / Vol / Mute)"],
-              ["text", "Text schreiben"],
-              ["next_profile", "Profil wechseln (LED ↔ Macropad)"],
-              ["none", "Keine Aktion"],
-            ].map(([val, lbl]) => h("option", { value: val, selected: modeVal === val }, lbl)),
-          ),
-        ),
-        modeVal === "hotkey"
-          ? h(
-              "div",
-              { class: "card-box" },
-              h(
-                "label",
-                { class: "field" },
-                "Tastenkombination",
-                h("input", {
-                  type: "text",
-                  class: "mono",
-                  value: (m.keys || []).join("+"),
-                  placeholder: "Ctrl+Shift+M",
-                  oninput: (e) => {
-                    setLayerMacro(
-                      ctrl,
-                      { kind: "hotkey", keys: e.target.value.split("+").map((x) => x.trim()).filter(Boolean) },
-                      null,
-                      pIdx,
-                    );
-                    markDirty();
-                    renderPadGrid();
-                  },
-                }),
-              ),
-              h(
-                "div",
-                { class: "row-inline" },
-                [
-                  ["Strg+C", ["Ctrl", "C"]],
-                  ["Strg+V", ["Ctrl", "V"]],
-                  ["Mute", ["Ctrl", "Shift", "M"]],
-                  ["Alt+Tab", ["Alt", "Tab"]],
-                ].map(([lbl, keys]) =>
-                  h(
-                    "button",
-                    {
-                      type: "button",
-                      class: "sm",
-                      onclick: () => {
-                        setLayerMacro(ctrl, { kind: "hotkey", keys }, null, pIdx);
-                        markDirty();
-                        renderAll();
-                      },
-                    },
-                    lbl,
-                  ),
-                ),
-              ),
-            )
-          : null,
-        modeVal === "text"
-          ? h(
-              "label",
-              { class: "field" },
-              "Text",
-              h("input", {
-                type: "text",
-                value: m.text || "",
-                oninput: (e) => {
-                  setLayerMacro(ctrl, { kind: "text", text: e.target.value }, null, pIdx);
-                  markDirty();
-                  renderPadGrid();
-                },
-              }),
-            )
-          : null,
-        modeVal === "media"
-          ? h(
-              "label",
-              { class: "field" },
-              "Medientaste",
-              h(
-                "select",
-                {
-                  onchange: (e) => {
-                    setLayerMacro(ctrl, { kind: "media", media: e.target.value }, null, pIdx);
+                  type: "button",
+                  class: "sm",
+                  onclick: () => {
+                    const target = (project.controls || []).find((c) => c.id === transferSel?.value);
+                    if (!target) return;
+                    const srcRules = getEffectiveRulesForControl(ctrl, pIdx, false);
+                    if (!srcRules.length) {
+                      toast("Diese Taste hat keine Aktionen zum Übertragen.");
+                      return;
+                    }
+                    const copies = JSON.parse(JSON.stringify(srcRules)).map((r, i) => ({
+                      ...r,
+                      id: uid("b"),
+                      order: (target.bindings?.length || 0) + i,
+                    }));
+                    target.bindings.push(...copies);
                     markDirty();
                     renderAll();
+                    toast(`${copies.length} Aktion(en) auf „${target.label}“ übertragen.`);
                   },
                 },
-                [
-                  ["play_pause", "Play / Pause"],
-                  ["vol_up", "Lauter (+)"],
-                  ["vol_down", "Leiser (−)"],
-                  ["mute", "Stumm"],
-                  ["next", "Nächster Titel"],
-                  ["prev", "Vorheriger Titel"],
-                ].map(([val, lbl]) => h("option", { value: val, selected: m.media === val }, lbl)),
+                "Auf Taste übertragen",
               ),
             )
           : null,
-      );
-    }
-  }
-
-  // Quiet bottom hardware link
-  sections.push(
+      ),
+    ),
     h(
       "div",
       { class: "row-inline", style: "justify-content:space-between; padding-top:8px; border-top:1px solid var(--line);" },
@@ -1104,7 +2648,7 @@ function renderInspector() {
         "Pins & LEDs bearbeiten",
       ),
     ),
-  );
+  ];
 
   setChildren(pane, sections);
 }
@@ -1173,11 +2717,16 @@ async function refreshSerialPorts() {
 // --- Modals ---
 function closeModal() {
   activeModal = null;
+  confirmDialogData = null;
   $("#modalRoot").hidden = true;
   setChildren($("#modalRoot"));
 }
 
 function openFlashModal() {
+  if (!validationState.valid) {
+    toast(validationState.errors?.[0] || "Bitte zuerst alle Pin-Konflikte beheben.");
+    return;
+  }
   activeModal = "flash";
   flashLogText = "";
   flashErrorText = "";
@@ -1188,6 +2737,7 @@ function openFlashModal() {
 function openHardwareModal(tab = "pins") {
   activeModal = "hardware";
   hardwareTab = tab;
+  hwFeedbackMsg = "";
   renderModal();
 }
 
@@ -1208,13 +2758,7 @@ function openSetupWizard() {
           kind: "encoder",
           row: r,
           col: c,
-          layers: {
-            "0": { macro: { kind: "none" } },
-            "1": {
-              macro: { kind: "media", media: "mute" },
-              triggers: { cw: { kind: "media", media: "vol_up" }, ccw: { kind: "media", media: "vol_down" }, enc_press: { kind: "media", media: "mute" } },
-            },
-          },
+          layers: {},
           bindings: [],
         });
       } else {
@@ -1226,11 +2770,7 @@ function openSetupWizard() {
           kind: "button",
           row: r,
           col: c,
-          isProfileSwitch: isProf,
-          layers: {
-            "0": { macro: { kind: "none" } },
-            "1": { macro: isProf ? { kind: "none" } : { kind: "hotkey", keys: ["Ctrl", String(idx)] } },
-          },
+          layers: {},
           bindings: isProf ? [{ id: "bp", trigger: "click", action: "next_profile", target_kind: "profile" }] : [],
         });
       }
@@ -1267,7 +2807,7 @@ function openSetupWizard() {
     },
     encoderLedPreset: "bright_color_toggle",
     encoderMacroPreset: "volume",
-    validation: { valid: false, errors: [] },
+    validation: { valid: false, errors: [], warnings: [], pinIssues: {} },
     selectedPort: "",
   };
 
@@ -1295,31 +2835,29 @@ function applyWizardDefaultsToDraft() {
 
   for (const c of d.controls) {
     if (c.kind === "encoder") {
-      if (wizardState.encoderLedPreset === "bright_color_toggle") {
-        c.bindings = [
-          { id: `b_${c.id}_cw`, trigger: "cw", action: "mode_step", step: 15, target_kind: "direct_led", direct_target_id: mainTgtId, profile_index: 0 },
-          { id: `b_${c.id}_ccw`, trigger: "ccw", action: "mode_step", step: -15, target_kind: "direct_led", direct_target_id: mainTgtId, profile_index: 0 },
-          { id: `b_${c.id}_pr`, trigger: "enc_press", action: "cycle_mode", modes: ["brightness", "hue"], target_kind: "direct_led", direct_target_id: mainTgtId, profile_index: 0 },
-        ];
-      } else {
-        c.bindings = [
-          { id: `b_${c.id}_cw`, trigger: "cw", action: "step_brightness", step: 15, target_kind: "direct_led", direct_target_id: mainTgtId, profile_index: 0 },
-          { id: `b_${c.id}_ccw`, trigger: "ccw", action: "step_brightness", step: -15, target_kind: "direct_led", direct_target_id: mainTgtId, profile_index: 0 },
-          { id: `b_${c.id}_pr`, trigger: "enc_press", action: "toggle", target_kind: "direct_led", direct_target_id: mainTgtId, profile_index: 0 },
-        ];
-      }
-
-      if (wizardState.encoderMacroPreset === "media") {
-        c.layers["1"] = {
-          macro: { kind: "media", media: "play_pause" },
-          triggers: { cw: { kind: "media", media: "next" }, ccw: { kind: "media", media: "prev" }, enc_press: { kind: "media", media: "play_pause" } },
-        };
-      } else {
-        c.layers["1"] = {
-          macro: { kind: "media", media: "mute" },
-          triggers: { cw: { kind: "media", media: "vol_up" }, ccw: { kind: "media", media: "vol_down" }, enc_press: { kind: "media", media: "mute" } },
-        };
-      }
+      const p0 = wizardState.encoderLedPreset === "bright_color_toggle"
+        ? [
+            { id: `b_${c.id}_cw`, trigger: "cw", action: "mode_step", step: 15, target_kind: "direct_led", direct_target_id: mainTgtId, profile_index: 0 },
+            { id: `b_${c.id}_ccw`, trigger: "ccw", action: "mode_step", step: -15, target_kind: "direct_led", direct_target_id: mainTgtId, profile_index: 0 },
+            { id: `b_${c.id}_pr`, trigger: "enc_press", action: "cycle_mode", modes: ["brightness", "hue"], target_kind: "direct_led", direct_target_id: mainTgtId, profile_index: 0 },
+          ]
+        : [
+            { id: `b_${c.id}_cw`, trigger: "cw", action: "step_brightness", step: 15, target_kind: "direct_led", direct_target_id: mainTgtId, profile_index: 0 },
+            { id: `b_${c.id}_ccw`, trigger: "ccw", action: "step_brightness", step: -15, target_kind: "direct_led", direct_target_id: mainTgtId, profile_index: 0 },
+            { id: `b_${c.id}_pr`, trigger: "enc_press", action: "toggle", target_kind: "direct_led", direct_target_id: mainTgtId, profile_index: 0 },
+          ];
+      const p1 = wizardState.encoderMacroPreset === "media"
+        ? [
+            { id: `b_${c.id}_m_cw`, trigger: "cw", action: "media", media: "next", target_kind: "hid", profile_index: 1 },
+            { id: `b_${c.id}_m_ccw`, trigger: "ccw", action: "media", media: "prev", target_kind: "hid", profile_index: 1 },
+            { id: `b_${c.id}_m_pr`, trigger: "enc_press", action: "media", media: "play_pause", target_kind: "hid", profile_index: 1 },
+          ]
+        : [
+            { id: `b_${c.id}_m_cw`, trigger: "cw", action: "media", media: "vol_up", target_kind: "hid", profile_index: 1 },
+            { id: `b_${c.id}_m_ccw`, trigger: "ccw", action: "media", media: "vol_down", target_kind: "hid", profile_index: 1 },
+            { id: `b_${c.id}_m_pr`, trigger: "enc_press", action: "media", media: "mute", target_kind: "hid", profile_index: 1 },
+          ];
+      c.bindings = [...p0, ...p1];
     } else if (c.bindings?.some((b) => b.action === "next_profile")) {
       // keep profile switch key
     } else if (c.bindings?.some((b) => b.action === "cycle_mode")) {
@@ -1343,6 +2881,14 @@ function applyWizardDefaultsToDraft() {
           direct_target_id: mainTgtId,
           profile_index: 0,
         },
+        {
+          id: `b_${c.id}_1`,
+          trigger: "click",
+          action: "hotkey",
+          keys: ["Ctrl", String(ledActionIdx)],
+          target_kind: "hid",
+          profile_index: 1,
+        },
       ];
     }
   }
@@ -1357,13 +2903,47 @@ function renderModal() {
   }
   root.hidden = false;
 
-  if (activeModal === "flash") {
-    renderFlashModal(root);
-  } else if (activeModal === "hardware") {
-    renderHardwareModal(root);
-  } else if (activeModal === "wizard") {
-    renderWizardModal(root);
-  }
+  if (activeModal === "flash") renderFlashModal(root);
+  else if (activeModal === "hardware") renderHardwareModal(root);
+  else if (activeModal === "wizard") renderWizardModal(root);
+  else if (activeModal === "confirm") renderConfirmModal(root);
+}
+
+function renderConfirmModal(root) {
+  if (!confirmDialogData) return;
+  setChildren(
+    root,
+    h(
+      "div",
+      { class: "setup-backdrop" },
+      h(
+        "div",
+        { class: "setup-dialog compact", role: "alertdialog", "aria-modal": "true", "aria-label": confirmDialogData.title },
+        h(
+          "div",
+          { class: "setup-head" },
+          h("h2", {}, confirmDialogData.title),
+          h("button", { type: "button", class: "sm ghost", onclick: closeModal }, "Abbrechen"),
+        ),
+        h(
+          "div",
+          { class: "setup-body" },
+          h("div", { class: "status-banner warn" }, confirmDialogData.description),
+        ),
+        h(
+          "div",
+          { class: "setup-foot" },
+          h("button", { type: "button", class: "sm ghost", onclick: closeModal }, "Zurück"),
+          h(
+            "div",
+            { class: "row-inline" },
+            h("button", { type: "button", class: "sm danger", onclick: confirmDialogData.onDiscardAndProceed }, "Ohne Speichern fortfahren"),
+            h("button", { type: "button", class: "sm primary", onclick: confirmDialogData.onSaveAndProceed }, "Speichern & fortfahren"),
+          ),
+        ),
+      ),
+    ),
+  );
 }
 
 function renderFlashModal(root) {
@@ -1400,7 +2980,7 @@ function renderFlashModal(root) {
           (() => {
             portSelectEl = h(
               "select",
-              {},
+              { "aria-label": "ESP32 USB-Port" },
               serialPorts.length
                 ? serialPorts.map((p) => h("option", { value: p.address }, `${p.address} – ${p.name}`))
                 : [h("option", { value: "" }, "Kein USB/COM-Port gefunden – ESP32 per Datenkabel anstecken")],
@@ -1511,15 +3091,28 @@ function renderHardwareModal(root) {
   const pinOptions = (cap, currentPin) => [
     h("option", { value: "", selected: currentPin === null || currentPin === undefined }, "– Kein Pin –"),
     ...pins
-      .filter((p) => !cap || p.capabilities?.includes(cap))
-      .map((p) =>
-        h(
+      .filter((p) => !cap || p.capabilities?.includes(cap) || (Array.isArray(p.flags) && p.flags.includes("flash")))
+      .map((p) => {
+        const isFlash = Array.isArray(p.flags) && p.flags.includes("flash");
+        return h(
           "option",
-          { value: String(p.gpio), selected: Number(currentPin) === p.gpio },
-          `GPIO ${p.gpio} (${p.label})${p.flags?.length ? " [!]" : ""}`,
-        ),
-      ),
+          {
+            value: String(p.gpio),
+            selected: Number(currentPin) === p.gpio,
+            disabled: isFlash,
+          },
+          formatPinLabel(p, cap),
+        );
+      }),
   ];
+
+  const notifyPinChanged = async (msg = "✓ Pin-Änderung übernommen.") => {
+    hwFeedbackMsg = msg;
+    markDirty();
+    await refreshValidation();
+    renderAll();
+    renderModal();
+  };
 
   let tabBody = null;
   if (hardwareTab === "pins") {
@@ -1539,6 +3132,13 @@ function renderHardwareModal(root) {
     tabBody = h(
       "div",
       { class: "card-box" },
+      !validationState.valid
+        ? h("div", { class: "status-banner err" }, `⚠ ${validationState.errors.join(" | ")}`)
+        : validationState.warnings?.length
+          ? h("div", { class: "status-banner warn" }, `Hinweis: ${validationState.warnings.join(" | ")}`)
+          : hwFeedbackMsg
+            ? h("div", { class: "status-banner ok" }, hwFeedbackMsg)
+            : null,
       h(
         "div",
         { class: "grid-2" },
@@ -1549,13 +3149,11 @@ function renderHardwareModal(root) {
           h(
             "select",
             {
-              onchange: (e) => {
+              onchange: async (e) => {
                 project.board_id = e.target.value;
                 const nb = currentBoard();
                 project.variant = nb?.variants?.[0]?.id || "a";
-                markDirty();
-                renderModal();
-                renderTopbar();
+                await notifyPinChanged(`Board geändert auf ${nb?.name || project.board_id}.`);
               },
             },
             espBoards.map((x) => h("option", { value: x.id, selected: x.id === project.board_id }, x.name)),
@@ -1568,10 +3166,9 @@ function renderHardwareModal(root) {
           h(
             "select",
             {
-              onchange: (e) => {
+              onchange: async (e) => {
                 project.variant = e.target.value;
-                markDirty();
-                renderModal();
+                await notifyPinChanged("Board-Variante übernommen.");
               },
             },
             (b?.variants || [{ id: "a", name: "Standard" }]).map((v) =>
@@ -1596,9 +3193,7 @@ function renderHardwareModal(root) {
                 const res = await autoAssignPinsForController(project);
                 project = res.controller;
                 validationState = res.validation;
-                markDirty();
-                renderAll();
-                renderModal();
+                await notifyPinChanged("Verdrahtungsart umgestellt & Pins vergeben.");
               },
             },
             [
@@ -1625,9 +3220,7 @@ function renderHardwareModal(root) {
                 const res = await autoAssignPinsForController(project);
                 project = res.controller;
                 validationState = res.validation;
-                markDirty();
-                renderAll();
-                renderModal();
+                await notifyPinChanged(`Raster auf ${cols}×${project.rows} angepasst.`);
               },
             }),
           ),
@@ -1646,9 +3239,7 @@ function renderHardwareModal(root) {
                 const res = await autoAssignPinsForController(project);
                 project = res.controller;
                 validationState = res.validation;
-                markDirty();
-                renderAll();
-                renderModal();
+                await notifyPinChanged(`Raster auf ${project.cols}×${rows} angepasst.`);
               },
             }),
           ),
@@ -1657,7 +3248,7 @@ function renderHardwareModal(root) {
       h(
         "div",
         { class: "row-inline", style: "justify-content:space-between;" },
-        h("strong", {}, "Status-LEDs & Steuerelement-Pins"),
+        h("strong", {}, "Status-LEDs & Tasten-Pins"),
         h(
           "button",
           {
@@ -1667,10 +3258,11 @@ function renderHardwareModal(root) {
               const res = await autoAssignPinsForController(project);
               project = res.controller;
               validationState = res.validation;
+              hwFeedbackMsg = "✓ Alle ESP32-Pins automatisch & konfliktfrei vergeben.";
               markDirty();
               renderAll();
               renderModal();
-              toast("Alle ESP32-Pins automatisch & konfliktfrei vergeben.");
+              toast("Alle ESP32-Pins automatisch vergeben.");
             },
           },
           "Alle Pins automatisch vergeben",
@@ -1686,11 +3278,9 @@ function renderHardwareModal(root) {
           h(
             "select",
             {
-              onchange: (e) => {
+              onchange: async (e) => {
                 project.status_leds.mode = e.target.value;
-                markDirty();
-                renderAll();
-                renderModal();
+                await notifyPinChanged("Status-LED-Modus übernommen.");
               },
             },
             [
@@ -1704,40 +3294,42 @@ function renderHardwareModal(root) {
         project.status_leds?.mode === "triple_ws2812"
           ? h(
               "label",
-              { class: "field" },
+              { class: `field ${pinFieldStatusClass(project.status_leds.ws2812_pin)}` },
               "WS2812 Data GPIO",
               h(
                 "select",
                 {
-                  onchange: (e) => {
+                  onchange: async (e) => {
                     const p = e.target.value === "" ? null : Number(e.target.value);
                     project.status_leds.ws2812_pin = p;
                     project.status_led_pin = p;
-                    markDirty();
-                    renderAll();
+                    await notifyPinChanged();
                   },
                 },
                 pinOptions("digital_out", project.status_leds.ws2812_pin),
               ),
+              getPinIssuesForPin(project.status_leds.ws2812_pin).map((iss) => h("span", { class: `pin-issue-msg ${iss.level}` }, iss.message)),
             )
           : project.status_leds?.mode === "single"
             ? h(
                 "label",
-                { class: "field" },
+                { class: `field ${pinFieldStatusClass(project.status_leds.pins?.[0] ?? project.status_led_pin)}` },
                 "Status-LED GPIO",
                 h(
                   "select",
                   {
-                    onchange: (e) => {
+                    onchange: async (e) => {
                       const p = e.target.value === "" ? null : Number(e.target.value);
                       if (!Array.isArray(project.status_leds.pins)) project.status_leds.pins = [p];
                       else project.status_leds.pins[0] = p;
                       project.status_led_pin = p;
-                      markDirty();
-                      renderAll();
+                      await notifyPinChanged();
                     },
                   },
                   pinOptions("digital_out", project.status_leds.pins?.[0] ?? project.status_led_pin),
+                ),
+                getPinIssuesForPin(project.status_leds.pins?.[0] ?? project.status_led_pin).map((iss) =>
+                  h("span", { class: `pin-issue-msg ${iss.level}` }, iss.message),
                 ),
               )
             : null,
@@ -1746,35 +3338,32 @@ function renderHardwareModal(root) {
         ? h(
             "div",
             { class: "grid-2" },
-            [0, 1, 2].map((idx) =>
-              h(
+            [0, 1, 2].map((idx) => {
+              const gp = project.status_leds.pins?.[idx];
+              return h(
                 "label",
-                { class: "field" },
+                { class: `field ${pinFieldStatusClass(gp)}` },
                 idx === 0 ? "LED 1 (Profil 1)" : idx === 1 ? "LED 2 (Profil 2)" : "LED 3 (Fehler Rot)",
                 h(
                   "select",
                   {
-                    onchange: (e) => {
+                    onchange: async (e) => {
                       const p = e.target.value === "" ? null : Number(e.target.value);
                       if (!Array.isArray(project.status_leds.pins)) project.status_leds.pins = [4, 22, 23];
                       project.status_leds.pins[idx] = p;
                       if (idx === 0) project.status_led_pin = p;
-                      markDirty();
-                      renderAll();
+                      await notifyPinChanged();
                     },
                   },
-                  pinOptions("digital_out", project.status_leds.pins?.[idx]),
+                  pinOptions("digital_out", gp),
                 ),
-              ),
-            ),
+                getPinIssuesForPin(gp).map((iss) => h("span", { class: `pin-issue-msg ${iss.level}` }, iss.message)),
+              );
+            }),
           )
         : null,
       isMatrix
-        ? renderMatrixPinsSection(project, pinOptions, () => {
-            markDirty();
-            renderAll();
-            renderModal();
-          })
+        ? renderMatrixPinsSection(project, pinOptions, validationState, () => notifyPinChanged())
         : null,
       h(
         "div",
@@ -1790,7 +3379,8 @@ function renderHardwareModal(root) {
               h(
                 "select",
                 {
-                  style: "width:auto; min-height:28px; padding:2px 6px; font-size:11.5px;",
+                  style: "width:auto; min-height:32px; padding:4px 8px; font-size:12.5px;",
+                  "aria-label": `Bauteil-Typ für ${c.label}`,
                   onchange: async (e) => {
                     c.kind = e.target.value;
                     if (c.kind === "encoder") {
@@ -1803,13 +3393,11 @@ function renderHardwareModal(root) {
                     const res = await autoAssignPinsForController(project);
                     project = res.controller;
                     validationState = res.validation;
-                    markDirty();
-                    renderAll();
-                    renderModal();
+                    await notifyPinChanged(`Typ von „${c.label}“ geändert.`);
                   },
                 },
                 [
-                  ["button", "Taster"],
+                  ["button", "Taste"],
                   ["encoder", "Drehgeber"],
                 ].map(([v, l]) => h("option", { value: v, selected: c.kind === v }, l)),
               ),
@@ -1818,52 +3406,26 @@ function renderHardwareModal(root) {
               ? h(
                   "div",
                   { class: "grid-2" },
-                  h(
-                    "label",
-                    { class: "field" },
-                    "CLK",
+                  [
+                    ["CLK", "pin_a"],
+                    ["DT", "pin_b"],
+                    ["SW (Druck-Taste)", "pin_sw"],
+                  ].map(([lbl, prop]) =>
                     h(
-                      "select",
-                      {
-                        onchange: (e) => {
-                          c.pin_a = e.target.value === "" ? null : Number(e.target.value);
-                          markDirty();
-                          renderAll();
+                      "label",
+                      { class: `field ${pinFieldStatusClass(c[prop])}` },
+                      lbl,
+                      h(
+                        "select",
+                        {
+                          onchange: async (e) => {
+                            c[prop] = e.target.value === "" ? null : Number(e.target.value);
+                            await notifyPinChanged();
+                          },
                         },
-                      },
-                      pinOptions("digital_in", c.pin_a),
-                    ),
-                  ),
-                  h(
-                    "label",
-                    { class: "field" },
-                    "DT",
-                    h(
-                      "select",
-                      {
-                        onchange: (e) => {
-                          c.pin_b = e.target.value === "" ? null : Number(e.target.value);
-                          markDirty();
-                          renderAll();
-                        },
-                      },
-                      pinOptions("digital_in", c.pin_b),
-                    ),
-                  ),
-                  h(
-                    "label",
-                    { class: "field" },
-                    "SW",
-                    h(
-                      "select",
-                      {
-                        onchange: (e) => {
-                          c.pin_sw = e.target.value === "" ? null : Number(e.target.value);
-                          markDirty();
-                          renderAll();
-                        },
-                      },
-                      pinOptions("digital_in", c.pin_sw),
+                        pinOptions("digital_in", c[prop]),
+                      ),
+                      getPinIssuesForPin(c[prop]).map((iss) => h("span", { class: `pin-issue-msg ${iss.level}` }, iss.message)),
                     ),
                   ),
                 )
@@ -1878,10 +3440,9 @@ function renderHardwareModal(root) {
                       h(
                         "select",
                         {
-                          onchange: (e) => {
+                          onchange: async (e) => {
                             c.matrix_row = Number(e.target.value);
-                            markDirty();
-                            renderAll();
+                            await notifyPinChanged();
                           },
                         },
                         rowOptions(c.matrix_row ?? c.row ?? 0),
@@ -1894,10 +3455,9 @@ function renderHardwareModal(root) {
                       h(
                         "select",
                         {
-                          onchange: (e) => {
+                          onchange: async (e) => {
                             c.matrix_col = Number(e.target.value);
-                            markDirty();
-                            renderAll();
+                            await notifyPinChanged();
                           },
                         },
                         colOptions(c.matrix_col ?? c.col ?? 0),
@@ -1906,19 +3466,19 @@ function renderHardwareModal(root) {
                   )
                 : h(
                     "label",
-                    { class: "field" },
+                    { class: `field ${pinFieldStatusClass(c.pin)}` },
                     "GPIO",
                     h(
                       "select",
                       {
-                        onchange: (e) => {
+                        onchange: async (e) => {
                           c.pin = e.target.value === "" ? null : Number(e.target.value);
-                          markDirty();
-                          renderAll();
+                          await notifyPinChanged();
                         },
                       },
                       pinOptions("digital_in", c.pin),
                     ),
+                    getPinIssuesForPin(c.pin).map((iss) => h("span", { class: `pin-issue-msg ${iss.level}` }, iss.message)),
                   ),
           ),
         ),
@@ -1931,7 +3491,7 @@ function renderHardwareModal(root) {
       h(
         "div",
         { class: "row-inline", style: "justify-content:space-between;" },
-        h("strong", {}, "Direkte LED-Geräte (Bluetooth / WLAN)"),
+        h("strong", {}, "Direkte LED-Geräte (Bluetooth / WLAN / PWM)"),
         h(
           "div",
           { class: "row-inline" },
@@ -2088,6 +3648,9 @@ function renderHardwareModal(root) {
       "div",
       { class: "card-box" },
       h("strong", {}, "Optional: Mit SmartHome-Server verbinden"),
+      project.plugin_connected
+        ? h("div", { class: "status-banner ok" }, `✓ Mit SmartHome verbunden (${smarthomeTargets.bundles?.length || 0} Geräte, ${smarthomeTargets.groups?.length || 0} Gruppen geladen).`)
+        : h("div", { class: "status-banner info" }, "Verbinde dich mit deinem SmartHome-Server, um Geräte, Gruppen & Szenen auf Tasten zu legen."),
       h(
         "label",
         { class: "field" },
@@ -2123,16 +3686,25 @@ function renderHardwareModal(root) {
             type: "button",
             class: "sm primary",
             onclick: async () => {
-              const res = await api("/api/smarthome/sync", "POST", {
-                url: project.smarthome_url,
-                pluginKey: project.smarthome_plugin_key || "",
-                controller: project,
-              });
-              project.plugin_connected = true;
-              if (res.device_token) project.device_token = res.device_token;
-              smarthomeTargets = res.targets || smarthomeTargets;
-              await saveProject(true);
-              toast("Mit SmartHome-Server synchronisiert.");
+              try {
+                const conn = await api("/api/smarthome/connect", "POST", {
+                  url: project.smarthome_url,
+                  pluginKey: project.smarthome_plugin_key || "",
+                });
+                smarthomeTargets = conn.targets || { bundles: [], groups: [] };
+                const res = await api("/api/smarthome/sync", "POST", {
+                  url: project.smarthome_url,
+                  pluginKey: project.smarthome_plugin_key || "",
+                  controller: project,
+                });
+                project.plugin_connected = true;
+                if (res.device_token) project.device_token = res.device_token;
+                await saveProject(true);
+                renderModal();
+                toast("Mit SmartHome-Server verbunden & synchronisiert.");
+              } catch (err) {
+                toast(err.message);
+              }
             },
           },
           "Verbinden & synchronisieren",
@@ -2148,7 +3720,7 @@ function renderHardwareModal(root) {
       { class: "setup-backdrop" },
       h(
         "div",
-        { class: "setup-dialog", role: "dialog", "aria-modal": "true" },
+        { class: "setup-dialog", role: "dialog", "aria-modal": "true", "aria-label": "Hardware-Pins & LED-Ziele" },
         h(
           "div",
           { class: "setup-head" },
@@ -2305,8 +3877,11 @@ function renderWizardModal(root) {
     const pinOpts = (cap, cur) => [
       h("option", { value: "", selected: cur === null || cur === undefined }, "– Kein Pin –"),
       ...pins
-        .filter((p) => !cap || p.capabilities?.includes(cap))
-        .map((p) => h("option", { value: String(p.gpio), selected: Number(cur) === p.gpio }, `GPIO ${p.gpio}`)),
+        .filter((p) => !cap || p.capabilities?.includes(cap) || (Array.isArray(p.flags) && p.flags.includes("flash")))
+        .map((p) => {
+          const isFlash = Array.isArray(p.flags) && p.flags.includes("flash");
+          return h("option", { value: String(p.gpio), selected: Number(cur) === p.gpio, disabled: isFlash }, formatPinLabel(p, cap));
+        }),
     ];
     const wizRowOpts = (cur) =>
       Array.from({ length: Math.max(1, Number(d.rows) || 1) }, (_, idx) =>
@@ -2323,7 +3898,7 @@ function renderWizardModal(root) {
       h(
         "div",
         { class: "row-inline", style: "justify-content:space-between;" },
-        h("div", { class: "meta-line" }, "Lege fest, wo Taster, Drehgeber oder Profil-/Modus-Taste sitzen. Alle Pins werden automatisch vergeben."),
+        h("div", { class: "meta-line" }, "Lege fest, wo Taste, Drehgeber oder Profil-/Modus-Taste sitzen. Alle Pins werden automatisch vergeben."),
         h(
           "button",
           {
@@ -2338,14 +3913,14 @@ function renderWizardModal(root) {
         ),
       ),
       isMatrix
-        ? renderMatrixPinsSection(d, pinOpts, async () => {
+        ? renderMatrixPinsSection(d, pinOpts, w.validation, async () => {
             w.validation = await api(`/api/macropads/${d.id}/validate`, "POST", { controller: d });
             renderModal();
           })
         : null,
       h(
         "div",
-        { class: "setup-grid", style: `grid-template-columns: repeat(${d.cols}, minmax(0, 1fr))` },
+        { class: "setup-grid", style: `grid-template-columns: repeat(${Math.min(3, d.cols)}, minmax(0, 1fr))` },
         (d.controls || []).map((c) => {
           const role =
             c.kind === "encoder"
@@ -2361,6 +3936,7 @@ function renderWizardModal(root) {
             h(
               "select",
               {
+                "aria-label": `Bauteil-Rolle für ${c.label}`,
                 onchange: async (e) => {
                   const v = e.target.value;
                   if (v === "encoder") {
@@ -2394,7 +3970,7 @@ function renderWizardModal(root) {
                 },
               },
               [
-                ["button", "Taster"],
+                ["button", "Taste"],
                 ["encoder", "Drehgeber"],
                 ["mode", "Taste: Hell ↔ Farbe"],
                 ["profile", "Taste: Profil 1/2"],
@@ -2403,42 +3979,29 @@ function renderWizardModal(root) {
             c.kind === "encoder"
               ? h(
                   "div",
-                  { class: "row-inline" },
-                  h(
-                    "select",
-                    {
-                      "aria-label": "CLK",
-                      onchange: async (e) => {
-                        c.pin_a = e.target.value === "" ? null : Number(e.target.value);
-                        w.validation = await api(`/api/macropads/${d.id}/validate`, "POST", { controller: d });
-                        renderModal();
-                      },
-                    },
-                    pinOpts("digital_in", c.pin_a),
-                  ),
-                  h(
-                    "select",
-                    {
-                      "aria-label": "DT",
-                      onchange: async (e) => {
-                        c.pin_b = e.target.value === "" ? null : Number(e.target.value);
-                        w.validation = await api(`/api/macropads/${d.id}/validate`, "POST", { controller: d });
-                        renderModal();
-                      },
-                    },
-                    pinOpts("digital_in", c.pin_b),
-                  ),
-                  h(
-                    "select",
-                    {
-                      "aria-label": "SW",
-                      onchange: async (e) => {
-                        c.pin_sw = e.target.value === "" ? null : Number(e.target.value);
-                        w.validation = await api(`/api/macropads/${d.id}/validate`, "POST", { controller: d });
-                        renderModal();
-                      },
-                    },
-                    pinOpts("digital_in", c.pin_sw),
+                  { class: "grid-2" },
+                  [
+                    ["CLK", "pin_a"],
+                    ["DT", "pin_b"],
+                    ["SW", "pin_sw"],
+                  ].map(([lbl, prop]) =>
+                    h(
+                      "label",
+                      { class: `field ${pinFieldStatusClass(c[prop], w.validation)}` },
+                      lbl,
+                      h(
+                        "select",
+                        {
+                          "aria-label": `${c.label} ${lbl}`,
+                          onchange: async (e) => {
+                            c[prop] = e.target.value === "" ? null : Number(e.target.value);
+                            w.validation = await api(`/api/macropads/${d.id}/validate`, "POST", { controller: d });
+                            renderModal();
+                          },
+                        },
+                        pinOpts("digital_in", c[prop]),
+                      ),
+                    ),
                   ),
                 )
               : isMatrix
@@ -2471,15 +4034,21 @@ function renderWizardModal(root) {
                     ),
                   )
                 : h(
-                    "select",
-                    {
-                      onchange: async (e) => {
-                        c.pin = e.target.value === "" ? null : Number(e.target.value);
-                        w.validation = await api(`/api/macropads/${d.id}/validate`, "POST", { controller: d });
-                        renderModal();
+                    "label",
+                    { class: `field ${pinFieldStatusClass(c.pin, w.validation)}` },
+                    "GPIO",
+                    h(
+                      "select",
+                      {
+                        onchange: async (e) => {
+                          c.pin = e.target.value === "" ? null : Number(e.target.value);
+                          w.validation = await api(`/api/macropads/${d.id}/validate`, "POST", { controller: d });
+                          renderModal();
+                        },
                       },
-                    },
-                    pinOpts("digital_in", c.pin),
+                      pinOpts("digital_in", c.pin),
+                    ),
+                    getPinIssuesForPin(c.pin, w.validation).map((iss) => h("span", { class: `pin-issue-msg ${iss.level}` }, iss.message)),
                   ),
           );
         }),
@@ -2810,8 +4379,10 @@ function renderWizardModal(root) {
               project = replaced;
               ensureDefaultProfiles(project);
               selectedControlId = project.controls?.[0]?.id || null;
+              editingRuleId = null;
               dirty = false;
-              $("#dirtyHint").hidden = true;
+              lastSavedAtLabel = new Date().toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit" });
+              updateSaveStatusUi();
               closeModal();
               await refreshValidation();
               renderAll();
@@ -2829,7 +4400,7 @@ function renderWizardModal(root) {
       { class: "setup-backdrop" },
       h(
         "div",
-        { class: "setup-dialog", role: "dialog", "aria-modal": "true" },
+        { class: "setup-dialog", role: "dialog", "aria-modal": "true", "aria-label": "Neues Macropad einrichten" },
         h(
           "div",
           { class: "setup-head" },
@@ -2862,32 +4433,62 @@ function renderAll() {
   renderInspector();
 }
 
-// --- Static Wireups ---
+// --- Static Wireups & Guards ---
+window.addEventListener("beforeunload", (e) => {
+  if (dirty) {
+    e.preventDefault();
+    e.returnValue = "";
+  }
+});
+
+window.addEventListener("keydown", (e) => {
+  if (e.target && e.target.dataset && e.target.dataset.hotkeyRecorder === "1") return;
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+    e.preventDefault();
+    saveProject(false).catch((err) => toast(err.message));
+  }
+});
+
 $("#projNameInput").addEventListener("input", (e) => {
   if (!project) return;
   project.name = e.target.value;
+  updateProjectNameWidth();
   markDirty();
 });
 $("#hardwareBtn").addEventListener("click", () => openHardwareModal("pins"));
-$("#openWizardBtn").addEventListener("click", () => openSetupWizard());
+$("#openWizardBtn").addEventListener("click", () =>
+  confirmUnsavedGuard(
+    "Neues Macropad einrichten",
+    "Du hast ungespeicherte Änderungen am aktuellen Macropad. Möchtest du vor dem Einrichten speichern?",
+    () => openSetupWizard(),
+  ),
+);
 $("#flashBtn").addEventListener("click", () => openFlashModal());
-$("#saveProjectBtn").addEventListener("click", () => saveProject(false));
+$("#saveProjectBtn").addEventListener("click", () => saveProject(false).catch((err) => toast(err.message)));
 $("#themeToggleBtn").addEventListener("click", () => {
   applyTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark");
 });
-$("#exitAppBtn").addEventListener("click", async () => {
-  try {
-    await api("/api/app/shutdown", "POST");
-  } catch {
-    // closing
-  }
-  setChildren(
-    document.body,
-    h(
-      "main",
-      { class: "app-closed-screen" },
-      h("div", {}, h("h2", {}, "Macropad Studio beendet"), h("p", {}, "Du kannst dieses Fenster jetzt schließen.")),
-    ),
+$("#exitAppBtn").addEventListener("click", () => {
+  const performExit = async () => {
+    dirty = false;
+    try {
+      await api("/api/app/shutdown", "POST");
+    } catch {
+      // closing
+    }
+    setChildren(
+      document.body,
+      h(
+        "main",
+        { class: "app-closed-screen" },
+        h("div", {}, h("h2", {}, "Macropad Studio beendet"), h("p", {}, "Du kannst dieses Fenster jetzt schließen.")),
+      ),
+    );
+  };
+  confirmUnsavedGuard(
+    "Macropad Studio beenden",
+    "Es gibt noch ungespeicherte Änderungen. Möchtest du sie vor dem Beenden speichern?",
+    performExit,
   );
 });
 
@@ -2917,6 +4518,16 @@ async function init() {
   ensureDefaultProfiles(project);
   if (!espBoards.some((b) => b.id === project.board_id)) {
     project.board_id = espBoards[0]?.id || project.board_id;
+  }
+  if (project.plugin_connected && project.smarthome_url) {
+    api("/api/smarthome/connect", "POST", {
+      url: project.smarthome_url,
+      pluginKey: project.smarthome_plugin_key || "",
+    })
+      .then((res) => {
+        if (res?.targets) smarthomeTargets = res.targets;
+      })
+      .catch(() => {});
   }
   selectedControlId = project.controls?.[0]?.id || null;
   await refreshValidation();
