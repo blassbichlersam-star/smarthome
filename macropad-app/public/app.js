@@ -282,6 +282,122 @@ async function autoAssignPinsForController(ctrl) {
   return res;
 }
 
+function ensureMatrixArrays(ctrl) {
+  if (!ctrl) return;
+  const rows = Math.max(1, Math.min(6, Number(ctrl.rows) || 2));
+  const cols = Math.max(1, Math.min(8, Number(ctrl.cols) || 3));
+  if (ctrl.wiring_mode !== "matrix") return;
+
+  const prevRows = Array.isArray(ctrl.matrix_row_pins) ? ctrl.matrix_row_pins : [];
+  const prevCols = Array.isArray(ctrl.matrix_col_pins) ? ctrl.matrix_col_pins : [];
+  ctrl.matrix_row_pins = Array.from({ length: rows }, (_, i) => (Number.isInteger(prevRows[i]) ? prevRows[i] : null));
+  ctrl.matrix_col_pins = Array.from({ length: cols }, (_, i) => (Number.isInteger(prevCols[i]) ? prevCols[i] : null));
+
+  for (const c of ctrl.controls || []) {
+    if (c.kind === "button") {
+      if (!Number.isInteger(c.matrix_row) || c.matrix_row < 0 || c.matrix_row >= rows) {
+        c.matrix_row = Math.max(0, Math.min(rows - 1, Number(c.row) || 0));
+      }
+      if (!Number.isInteger(c.matrix_col) || c.matrix_col < 0 || c.matrix_col >= cols) {
+        c.matrix_col = Math.max(0, Math.min(cols - 1, Number(c.col) || 0));
+      }
+    }
+  }
+}
+
+function rebuildControllerGrid(ctrl, cols, rows) {
+  const prev = ctrl.controls || [];
+  const next = [];
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      const old = prev.find((x) => Number(x.row) === r && Number(x.col) === c);
+      if (old) {
+        next.push(old);
+      } else {
+        const idx = r * cols + c + 1;
+        next.push({
+          id: `btn_${r}_${c}`,
+          label: `Taste ${idx}`,
+          kind: "button",
+          row: r,
+          col: c,
+          matrix_row: r,
+          matrix_col: c,
+          layers: { "0": { macro: { kind: "none" } }, "1": { macro: { kind: "hotkey", keys: ["Ctrl", String(idx)] } } },
+          bindings: [],
+        });
+      }
+    }
+  }
+  ctrl.cols = cols;
+  ctrl.rows = rows;
+  ctrl.controls = next;
+  ensureMatrixArrays(ctrl);
+}
+
+function renderMatrixPinsSection(ctrl, pinOptsFn, onChanged) {
+  ensureMatrixArrays(ctrl);
+  return h(
+    "div",
+    { class: "card-box" },
+    h(
+      "div",
+      { class: "row-inline", style: "justify-content:space-between;" },
+      h("strong", {}, "Schalter-Matrix Pins (Zeilen × Spalten)"),
+      h("span", { class: "meta-line" }, `${ctrl.rows} Zeilen (Outputs) × ${ctrl.cols} Spalten (Inputs)`),
+    ),
+    h("div", { class: "meta-line" }, "Zeilen-Pins brauchen Ausgangs-GPIOs (keine reinen Input-Pins 34–39). Drehgeber nutzen eigene GPIOs."),
+    h(
+      "div",
+      { class: "grid-2" },
+      h(
+        "div",
+        { class: "card-box" },
+        h("strong", {}, "Matrix-Zeilen (Outputs)"),
+        (ctrl.matrix_row_pins || []).map((pin, rIdx) =>
+          h(
+            "label",
+            { class: "field" },
+            `Zeile R${rIdx}`,
+            h(
+              "select",
+              {
+                onchange: (e) => {
+                  ctrl.matrix_row_pins[rIdx] = e.target.value === "" ? null : Number(e.target.value);
+                  onChanged();
+                },
+              },
+              pinOptsFn("digital_out", pin),
+            ),
+          ),
+        ),
+      ),
+      h(
+        "div",
+        { class: "card-box" },
+        h("strong", {}, "Matrix-Spalten (Inputs)"),
+        (ctrl.matrix_col_pins || []).map((pin, cIdx) =>
+          h(
+            "label",
+            { class: "field" },
+            `Spalte C${cIdx}`,
+            h(
+              "select",
+              {
+                onchange: (e) => {
+                  ctrl.matrix_col_pins[cIdx] = e.target.value === "" ? null : Number(e.target.value);
+                  onChanged();
+                },
+              },
+              pinOptsFn("digital_in", pin),
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
+}
+
 // --- Topbar & Profile Switcher ---
 function renderTopbar() {
   if (!project) return;
@@ -440,9 +556,10 @@ function renderValidationStrip() {
   if (!project) return;
   if (validationState.valid) {
     strip.className = "validation-strip ok";
+    const modeNote = project.wiring_mode === "matrix" ? `Matrix ${project.rows}×${project.cols} · ` : "";
     setChildren(
       strip,
-      h("span", {}, `✓ Alle ESP32-Pins gültig (${validationState.usedPins?.length || 0} GPIOs vergeben)`),
+      h("span", {}, `✓ Alle ESP32-Pins gültig (${modeNote}${validationState.usedPins?.length || 0} GPIOs vergeben)`),
       h(
         "button",
         {
@@ -1167,30 +1284,7 @@ async function refreshWizardAutoPins() {
 }
 
 function rebuildWizardGrid(cols, rows) {
-  const prev = wizardState.draft.controls || [];
-  const next = [];
-  for (let r = 0; r < rows; r++) {
-    for (let c = 0; c < cols; c++) {
-      const old = prev.find((x) => Number(x.row) === r && Number(x.col) === c);
-      if (old) {
-        next.push(old);
-      } else {
-        const idx = r * cols + c + 1;
-        next.push({
-          id: `btn_${r}_${c}`,
-          label: `Taste ${idx}`,
-          kind: "button",
-          row: r,
-          col: c,
-          layers: { "0": { macro: { kind: "none" } }, "1": { macro: { kind: "hotkey", keys: ["Ctrl", String(idx)] } } },
-          bindings: [],
-        });
-      }
-    }
-  }
-  wizardState.draft.cols = cols;
-  wizardState.draft.rows = rows;
-  wizardState.draft.controls = next;
+  rebuildControllerGrid(wizardState.draft, cols, rows);
 }
 
 function applyWizardDefaultsToDraft() {
@@ -1429,6 +1523,19 @@ function renderHardwareModal(root) {
 
   let tabBody = null;
   if (hardwareTab === "pins") {
+    ensureMatrixArrays(project);
+    const isMatrix = project.wiring_mode === "matrix";
+    const rowOptions = (cur) =>
+      Array.from({ length: Math.max(1, Number(project.rows) || 1) }, (_, idx) => {
+        const gp = project.matrix_row_pins?.[idx];
+        return h("option", { value: String(idx), selected: Number(cur) === idx }, `R${idx}${Number.isInteger(gp) ? ` (GPIO ${gp})` : ""}`);
+      });
+    const colOptions = (cur) =>
+      Array.from({ length: Math.max(1, Number(project.cols) || 1) }, (_, idx) => {
+        const gp = project.matrix_col_pins?.[idx];
+        return h("option", { value: String(idx), selected: Number(cur) === idx }, `C${idx}${Number.isInteger(gp) ? ` (GPIO ${gp})` : ""}`);
+      });
+
     tabBody = h(
       "div",
       { class: "card-box" },
@@ -1470,6 +1577,80 @@ function renderHardwareModal(root) {
             (b?.variants || [{ id: "a", name: "Standard" }]).map((v) =>
               h("option", { value: v.id, selected: v.id === project.variant }, v.name),
             ),
+          ),
+        ),
+      ),
+      h(
+        "div",
+        { class: "grid-2" },
+        h(
+          "label",
+          { class: "field" },
+          "Verdrahtung",
+          h(
+            "select",
+            {
+              onchange: async (e) => {
+                project.wiring_mode = e.target.value === "matrix" ? "matrix" : "direct";
+                ensureMatrixArrays(project);
+                const res = await autoAssignPinsForController(project);
+                project = res.controller;
+                validationState = res.validation;
+                markDirty();
+                renderAll();
+                renderModal();
+              },
+            },
+            [
+              ["direct", "Direkte GPIOs (1 Pin pro Taste)"],
+              ["matrix", "Schalter-Matrix (Zeilen × Spalten)"],
+            ].map(([v, l]) => h("option", { value: v, selected: (project.wiring_mode || "direct") === v }, l)),
+          ),
+        ),
+        h(
+          "div",
+          { class: "grid-2" },
+          h(
+            "label",
+            { class: "field" },
+            "Spalten",
+            h("input", {
+              type: "number",
+              min: "1",
+              max: "8",
+              value: String(project.cols || 3),
+              onchange: async (e) => {
+                const cols = Math.max(1, Math.min(8, Number(e.target.value) || 3));
+                rebuildControllerGrid(project, cols, Number(project.rows) || 2);
+                const res = await autoAssignPinsForController(project);
+                project = res.controller;
+                validationState = res.validation;
+                markDirty();
+                renderAll();
+                renderModal();
+              },
+            }),
+          ),
+          h(
+            "label",
+            { class: "field" },
+            "Zeilen",
+            h("input", {
+              type: "number",
+              min: "1",
+              max: "6",
+              value: String(project.rows || 2),
+              onchange: async (e) => {
+                const rows = Math.max(1, Math.min(6, Number(e.target.value) || 2));
+                rebuildControllerGrid(project, Number(project.cols) || 3, rows);
+                const res = await autoAssignPinsForController(project);
+                project = res.controller;
+                validationState = res.validation;
+                markDirty();
+                renderAll();
+                renderModal();
+              },
+            }),
           ),
         ),
       ),
@@ -1539,8 +1720,62 @@ function renderHardwareModal(root) {
                 pinOptions("digital_out", project.status_leds.ws2812_pin),
               ),
             )
-          : null,
+          : project.status_leds?.mode === "single"
+            ? h(
+                "label",
+                { class: "field" },
+                "Status-LED GPIO",
+                h(
+                  "select",
+                  {
+                    onchange: (e) => {
+                      const p = e.target.value === "" ? null : Number(e.target.value);
+                      if (!Array.isArray(project.status_leds.pins)) project.status_leds.pins = [p];
+                      else project.status_leds.pins[0] = p;
+                      project.status_led_pin = p;
+                      markDirty();
+                      renderAll();
+                    },
+                  },
+                  pinOptions("digital_out", project.status_leds.pins?.[0] ?? project.status_led_pin),
+                ),
+              )
+            : null,
       ),
+      project.status_leds?.mode === "triple_gpio"
+        ? h(
+            "div",
+            { class: "grid-2" },
+            [0, 1, 2].map((idx) =>
+              h(
+                "label",
+                { class: "field" },
+                idx === 0 ? "LED 1 (Profil 1)" : idx === 1 ? "LED 2 (Profil 2)" : "LED 3 (Fehler Rot)",
+                h(
+                  "select",
+                  {
+                    onchange: (e) => {
+                      const p = e.target.value === "" ? null : Number(e.target.value);
+                      if (!Array.isArray(project.status_leds.pins)) project.status_leds.pins = [4, 22, 23];
+                      project.status_leds.pins[idx] = p;
+                      if (idx === 0) project.status_led_pin = p;
+                      markDirty();
+                      renderAll();
+                    },
+                  },
+                  pinOptions("digital_out", project.status_leds.pins?.[idx]),
+                ),
+              ),
+            ),
+          )
+        : null,
+      isMatrix
+        ? renderMatrixPinsSection(project, pinOptions, () => {
+            markDirty();
+            renderAll();
+            renderModal();
+          })
+        : null,
       h(
         "div",
         { class: "setup-grid", style: `grid-template-columns: repeat(${Math.min(3, Number(project.cols) || 3)}, minmax(0, 1fr))` },
@@ -1548,7 +1783,37 @@ function renderHardwareModal(root) {
           h(
             "div",
             { class: `setup-cell${c.kind === "encoder" ? " is-encoder" : ""}` },
-            h("strong", {}, c.label),
+            h(
+              "div",
+              { class: "row-inline", style: "justify-content:space-between;" },
+              h("strong", {}, c.label),
+              h(
+                "select",
+                {
+                  style: "width:auto; min-height:28px; padding:2px 6px; font-size:11.5px;",
+                  onchange: async (e) => {
+                    c.kind = e.target.value;
+                    if (c.kind === "encoder") {
+                      c.pin = null;
+                    } else {
+                      c.pin_a = null;
+                      c.pin_b = null;
+                      c.pin_sw = null;
+                    }
+                    const res = await autoAssignPinsForController(project);
+                    project = res.controller;
+                    validationState = res.validation;
+                    markDirty();
+                    renderAll();
+                    renderModal();
+                  },
+                },
+                [
+                  ["button", "Taster"],
+                  ["encoder", "Drehgeber"],
+                ].map(([v, l]) => h("option", { value: v, selected: c.kind === v }, l)),
+              ),
+            ),
             c.kind === "encoder"
               ? h(
                   "div",
@@ -1602,22 +1867,59 @@ function renderHardwareModal(root) {
                     ),
                   ),
                 )
-              : h(
-                  "label",
-                  { class: "field" },
-                  "GPIO",
-                  h(
-                    "select",
-                    {
-                      onchange: (e) => {
-                        c.pin = e.target.value === "" ? null : Number(e.target.value);
-                        markDirty();
-                        renderAll();
+              : isMatrix
+                ? h(
+                    "div",
+                    { class: "grid-2" },
+                    h(
+                      "label",
+                      { class: "field" },
+                      "Zeile (R)",
+                      h(
+                        "select",
+                        {
+                          onchange: (e) => {
+                            c.matrix_row = Number(e.target.value);
+                            markDirty();
+                            renderAll();
+                          },
+                        },
+                        rowOptions(c.matrix_row ?? c.row ?? 0),
+                      ),
+                    ),
+                    h(
+                      "label",
+                      { class: "field" },
+                      "Spalte (C)",
+                      h(
+                        "select",
+                        {
+                          onchange: (e) => {
+                            c.matrix_col = Number(e.target.value);
+                            markDirty();
+                            renderAll();
+                          },
+                        },
+                        colOptions(c.matrix_col ?? c.col ?? 0),
+                      ),
+                    ),
+                  )
+                : h(
+                    "label",
+                    { class: "field" },
+                    "GPIO",
+                    h(
+                      "select",
+                      {
+                        onchange: (e) => {
+                          c.pin = e.target.value === "" ? null : Number(e.target.value);
+                          markDirty();
+                          renderAll();
+                        },
                       },
-                    },
-                    pinOptions("digital_in", c.pin),
+                      pinOptions("digital_in", c.pin),
+                    ),
                   ),
-                ),
           ),
         ),
       ),
@@ -1949,10 +2251,10 @@ function renderWizardModal(root) {
           h("input", {
             type: "number",
             min: "1",
-            max: "6",
+            max: "8",
             value: String(d.cols),
             onchange: async (e) => {
-              rebuildWizardGrid(Math.max(1, Math.min(6, Number(e.target.value) || 3)), d.rows);
+              rebuildWizardGrid(Math.max(1, Math.min(8, Number(e.target.value) || 3)), d.rows);
               await refreshWizardAutoPins();
               renderModal();
             },
@@ -1965,25 +2267,55 @@ function renderWizardModal(root) {
           h("input", {
             type: "number",
             min: "1",
-            max: "5",
+            max: "6",
             value: String(d.rows),
             onchange: async (e) => {
-              rebuildWizardGrid(d.cols, Math.max(1, Math.min(5, Number(e.target.value) || 2)));
+              rebuildWizardGrid(d.cols, Math.max(1, Math.min(6, Number(e.target.value) || 2)));
               await refreshWizardAutoPins();
               renderModal();
             },
           }),
         ),
       ),
+      h(
+        "label",
+        { class: "field" },
+        "Verdrahtung",
+        h(
+          "select",
+          {
+            onchange: async (e) => {
+              d.wiring_mode = e.target.value === "matrix" ? "matrix" : "direct";
+              ensureMatrixArrays(d);
+              await refreshWizardAutoPins();
+              renderModal();
+            },
+          },
+          [
+            ["direct", "Direkte GPIOs (1 Pin pro Taste)"],
+            ["matrix", "Schalter-Matrix (Zeilen × Spalten)"],
+          ].map(([v, l]) => h("option", { value: v, selected: (d.wiring_mode || "direct") === v }, l)),
+        ),
+      ),
     );
   } else if (w.step === 2) {
     const pins = getPinsForBoard(d.board_id, d.variant);
+    const isMatrix = d.wiring_mode === "matrix";
+    ensureMatrixArrays(d);
     const pinOpts = (cap, cur) => [
       h("option", { value: "", selected: cur === null || cur === undefined }, "– Kein Pin –"),
       ...pins
         .filter((p) => !cap || p.capabilities?.includes(cap))
         .map((p) => h("option", { value: String(p.gpio), selected: Number(cur) === p.gpio }, `GPIO ${p.gpio}`)),
     ];
+    const wizRowOpts = (cur) =>
+      Array.from({ length: Math.max(1, Number(d.rows) || 1) }, (_, idx) =>
+        h("option", { value: String(idx), selected: Number(cur) === idx }, `R${idx}`),
+      );
+    const wizColOpts = (cur) =>
+      Array.from({ length: Math.max(1, Number(d.cols) || 1) }, (_, idx) =>
+        h("option", { value: String(idx), selected: Number(cur) === idx }, `C${idx}`),
+      );
 
     bodyEl = h(
       "div",
@@ -2005,6 +2337,12 @@ function renderWizardModal(root) {
           "Pins automatisch zuweisen",
         ),
       ),
+      isMatrix
+        ? renderMatrixPinsSection(d, pinOpts, async () => {
+            w.validation = await api(`/api/macropads/${d.id}/validate`, "POST", { controller: d });
+            renderModal();
+          })
+        : null,
       h(
         "div",
         { class: "setup-grid", style: `grid-template-columns: repeat(${d.cols}, minmax(0, 1fr))` },
@@ -2103,17 +2441,46 @@ function renderWizardModal(root) {
                     pinOpts("digital_in", c.pin_sw),
                   ),
                 )
-              : h(
-                  "select",
-                  {
-                    onchange: async (e) => {
-                      c.pin = e.target.value === "" ? null : Number(e.target.value);
-                      w.validation = await api(`/api/macropads/${d.id}/validate`, "POST", { controller: d });
-                      renderModal();
+              : isMatrix
+                ? h(
+                    "div",
+                    { class: "grid-2" },
+                    h(
+                      "select",
+                      {
+                        "aria-label": "Matrix-Zeile",
+                        onchange: async (e) => {
+                          c.matrix_row = Number(e.target.value);
+                          w.validation = await api(`/api/macropads/${d.id}/validate`, "POST", { controller: d });
+                          renderModal();
+                        },
+                      },
+                      wizRowOpts(c.matrix_row ?? c.row ?? 0),
+                    ),
+                    h(
+                      "select",
+                      {
+                        "aria-label": "Matrix-Spalte",
+                        onchange: async (e) => {
+                          c.matrix_col = Number(e.target.value);
+                          w.validation = await api(`/api/macropads/${d.id}/validate`, "POST", { controller: d });
+                          renderModal();
+                        },
+                      },
+                      wizColOpts(c.matrix_col ?? c.col ?? 0),
+                    ),
+                  )
+                : h(
+                    "select",
+                    {
+                      onchange: async (e) => {
+                        c.pin = e.target.value === "" ? null : Number(e.target.value);
+                        w.validation = await api(`/api/macropads/${d.id}/validate`, "POST", { controller: d });
+                        renderModal();
+                      },
                     },
-                  },
-                  pinOpts("digital_in", c.pin),
-                ),
+                    pinOpts("digital_in", c.pin),
+                  ),
           );
         }),
       ),
