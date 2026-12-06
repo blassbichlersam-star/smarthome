@@ -12,12 +12,22 @@ import {
   autoAssignMacropadPins,
   buildMacropadFirmwareFiles,
   computeStatusLedPreview,
+  computeValueStep,
+  createProfileVersionSnapshot,
+  exportLogicalProfile,
+  importLogicalProfileToController,
   normalizeMacropadController,
+  restoreProfileVersionSnapshot,
   stepBrightness,
   stepHueHex,
   switchMacropadProfile,
   validateMacropadConfig,
 } from "../server/macropad.js";
+import {
+  InputTriggerProcessor,
+  LedStateEngine,
+  MacroRuntimeCoordinator,
+} from "../server/macropad-engine.js";
 import { createMacropadApp, resolveMacropadPaths } from "../macropad-app/server.js";
 import { TestBridgeClient } from "../test-suite/bridge-client.js";
 import { BleSimulatorManager } from "../test-suite/simulators/ble-sim.js";
@@ -1559,6 +1569,573 @@ test("LED target selection (cycle_target, select_target, __selected__, __all__) 
     await srv.stop();
   }
 });
+
+test("InputTriggerProcessor handles short_press vs long_press disambiguation, double/triple clicks, hold_repeat, chords, and encoder acceleration/inversion", () => {
+  const proc = new InputTriggerProcessor();
+  const ctrl = normalizeMacropadController({
+    id: "mp_trig_test",
+    name: "Trigger Test Pad",
+    board_id: "esp32-devkit-30",
+    cols: 3,
+    rows: 1,
+    timing: {
+      debounce_ms: 10,
+      double_click_ms: 250,
+      triple_click_ms: 380,
+      long_press_ms: 500,
+      hold_repeat_ms: 120,
+      chord_window_ms: 120,
+    },
+    controls: [
+      {
+        id: "k1",
+        label: "K1",
+        kind: "button",
+        row: 0,
+        col: 0,
+        pin: 13,
+        layers: {},
+        bindings: [
+          { id: "b1", trigger: "click", action: "toggle_flag", flag_index: 0 },
+          { id: "b2", trigger: "double_click", action: "toggle_flag", flag_index: 1 },
+          { id: "b3", trigger: "triple_click", action: "toggle_flag", flag_index: 2 },
+          { id: "b4", trigger: "long_press", action: "toggle_flag", flag_index: 3 },
+          { id: "b5", trigger: "hold_repeat", action: "toggle_flag", flag_index: 4 },
+          { id: "b6", trigger: "chord", combo_keys: ["k1", "k2"], action: "toggle_flag", flag_index: 5 },
+        ],
+      },
+      {
+        id: "k2",
+        label: "K2",
+        kind: "button",
+        row: 0,
+        col: 1,
+        pin: 14,
+        layers: {},
+        bindings: [{ id: "b_k2", trigger: "short_press", action: "toggle_flag", flag_index: 6 }],
+      },
+      {
+        id: "e1",
+        label: "E1",
+        kind: "encoder",
+        row: 0,
+        col: 2,
+        pin_a: 25,
+        pin_b: 26,
+        pin_sw: 27,
+        encoder_settings: { invert: true, accel_enabled: true, accel_fast_ms: 70, accel_multiplier: 5 },
+        layers: {},
+        bindings: [],
+      },
+    ],
+  });
+
+  // 1) Long press fires at >= 500ms, hold_repeat fires while held, release MUST NOT fire click or short_press
+  const p0 = proc.feedKeyState(ctrl, "k1", true, 1000);
+  assert.deepEqual(p0.map((x) => x.trigger), ["press"]);
+  const tLong = proc.tick(ctrl, 1520);
+  assert.deepEqual(tLong.map((x) => x.trigger), ["long_press"]);
+  const tRep = proc.tick(ctrl, 1660);
+  assert.deepEqual(tRep.map((x) => x.trigger), ["hold_repeat"]);
+  const relAfterLong = proc.feedKeyState(ctrl, "k1", false, 1700);
+  assert.deepEqual(relAfterLong.map((x) => x.trigger), ["release"]);
+  assert.equal(proc.tick(ctrl, 2200).length, 0);
+
+  // 2) Short press on k2 (no multi-click binding -> immediate click + short_press)
+  proc.feedKeyState(ctrl, "k2", true, 3000);
+  const k2Rel = proc.feedKeyState(ctrl, "k2", false, 3080);
+  assert.equal(k2Rel.some((x) => x.trigger === "short_press"), true);
+  assert.equal(k2Rel.some((x) => x.trigger === "click"), true);
+  assert.equal(k2Rel.some((x) => x.trigger === "long_press"), false);
+
+  // 3) Double click & Triple click disambiguation on k1
+  proc.feedKeyState(ctrl, "k1", true, 4000);
+  proc.feedKeyState(ctrl, "k1", false, 4050);
+  proc.feedKeyState(ctrl, "k1", true, 4120);
+  proc.feedKeyState(ctrl, "k1", false, 4170);
+  const dbl = proc.tick(ctrl, 4600);
+  assert.equal(dbl.some((x) => x.trigger === "double_click"), true);
+  assert.equal(dbl.some((x) => x.trigger === "click"), false);
+
+  proc.feedKeyState(ctrl, "k1", true, 5000);
+  proc.feedKeyState(ctrl, "k1", false, 5040);
+  proc.feedKeyState(ctrl, "k1", true, 5100);
+  proc.feedKeyState(ctrl, "k1", false, 5140);
+  proc.feedKeyState(ctrl, "k1", true, 5200);
+  proc.feedKeyState(ctrl, "k1", false, 5240);
+  const trp = proc.tick(ctrl, 5700);
+  assert.equal(trp.some((x) => x.trigger === "triple_click"), true);
+
+  // 4) Multi-key chord detection within chord_window_ms
+  proc.feedKeyState(ctrl, "k1", true, 6000);
+  const chordEvs = proc.feedKeyState(ctrl, "k2", true, 6040);
+  assert.equal(chordEvs.some((x) => x.trigger === "chord" && x.control_id === "k1"), true);
+
+  // 5) Encoder invert + speed acceleration
+  const slowEnc = proc.feedEncoderDetent(ctrl, "e1", 1, 7000);
+  assert.ok(slowEnc);
+  assert.equal(slowEnc.trigger, "ccw"); // inverted +1 -> ccw
+  assert.equal(slowEnc.steps, 1);
+  assert.equal(slowEnc.accelerated, false);
+
+  const fastEnc = proc.feedEncoderDetent(ctrl, "e1", 1, 7030);
+  assert.ok(fastEnc);
+  assert.equal(fastEnc.trigger, "ccw");
+  assert.equal(fastEnc.steps, 5);
+  assert.equal(fastEnc.accelerated, true);
+});
+
+test("computeValueStep bounds (clamp/wrap/bounce/toggle/reset), FlowBlocks, Dry-Run isolation, Automations, LED groups & Versioning/Portability", async () => {
+  // 1) ValueChange math
+  assert.equal(computeValueStep(95, { mode: "relative", min: 0, max: 100, step: 15, bounds: "clamp" }).value, 100);
+  assert.equal(computeValueStep(95, { mode: "relative", min: 0, max: 100, step: 15, bounds: "wrap" }).value, 9);
+  const bnc = computeValueStep(95, { mode: "relative", min: 0, max: 100, step: 15, direction: 1, bounds: "bounce" });
+  assert.equal(bnc.value, 90);
+  assert.equal(bnc.nextDirection, -1);
+  assert.equal(computeValueStep(0, { mode: "toggle", min: 0, max: 100, step: 10 }).value, 100);
+  assert.equal(computeValueStep(60, { mode: "reset", min: 0, max: 100, step: 10, reset_value: 25 }).value, 25);
+
+  // 2) MacroRuntimeCoordinator: Dry-Run isolation + FlowBlocks (AND/OR, Loop, Parallel, ErrorHandler, Pause/Resume/Stop)
+  let realSmartHomeCalls = 0;
+  const runtime = new MacroRuntimeCoordinator({
+    executeSmartHomeBundle: async () => {
+      realSmartHomeCalls += 1;
+      return { ok: true, message: "real updated" };
+    },
+    launchProgram: async () => ({ ok: false, message: "Blocked test launch" }),
+  });
+
+  const ctrlA = normalizeMacropadController({
+    id: "mp_flow_a",
+    name: "Flow Pad A",
+    board_id: "esp32-devkit-30",
+    cols: 2,
+    rows: 2,
+    direct_targets: [
+      { id: "dt_desk", name: "Schreibtisch", transport: "ble_gatt", ble_mac: "A4:C1:38:AA:00:01", ble_protocol: "govee_h617a" },
+    ],
+    variables: [
+      { id: "v_cnt", name: "zaehler", scope: "controller", type: "number", value: 2, default_value: 2, min: 0, max: 50 },
+      { id: "v_err", name: "err_hits", scope: "controller", type: "number", value: 0, default_value: 0 },
+    ],
+    led_groups: [
+      { id: "grp_row0", name: "Zeile 0", selector: "row", row: 0, color: "#00ffaa", brightness: 90 },
+    ],
+    led_effects: [
+      { id: "fx_rain", name: "Rainbow", group_id: "grp_row0", kind: "rainbow", color: "#38bdf8", speed_ms: 1000, brightness: 100, active: true },
+    ],
+    automations: [
+      {
+        id: "auto_press",
+        name: "On Key Press Inc",
+        enabled: true,
+        event: "key_press",
+        actions: [{ id: "ab1", kind: "variable", variable_op: { name: "zaehler", op: "add", value: 1 } }],
+      },
+    ],
+    controls: [
+      {
+        id: "btn_1",
+        label: "Flow Key",
+        kind: "button",
+        row: 0,
+        col: 0,
+        pin: 13,
+        layers: {},
+        bindings: [
+          {
+            id: "b_flow",
+            trigger: "click",
+            action: "flow",
+            flow_blocks: [
+              {
+                id: "cond_1",
+                kind: "condition",
+                condition: {
+                  operator: "AND",
+                  clauses: [{ kind: "variable_cmp", variable_name: "zaehler", op: ">=", compare_value: 2 }],
+                },
+                children: [
+                  {
+                    id: "loop_1",
+                    kind: "loop",
+                    repeat_count: 2,
+                    interval_ms: 0,
+                    children: [
+                      { id: "vc_1", kind: "value_change", value_change: { target_type: "direct_led", target_id: "dt_desk", property: "brightness", mode: "relative", step: -15, min: 0, max: 100, bounds: "clamp" } },
+                    ],
+                  },
+                ],
+              },
+              {
+                id: "par_1",
+                kind: "parallel",
+                children: [
+                  { id: "sh_dry", kind: "action", step: { action: "turn_on", target_kind: "smarthome", bundle_id: 99, brightness: 80 } },
+                  { id: "var_ok", kind: "variable", variable_op: { name: "zaehler", op: "add", value: 3 } },
+                ],
+              },
+              {
+                id: "try_1",
+                kind: "error_handler",
+                children: [{ id: "fail_prog", kind: "action", step: { action: "open_program", target_kind: "system", program_preset: "forbidden_cmd" } }],
+                on_error: [{ id: "rec_1", kind: "variable", variable_op: { name: "err_hits", op: "add", value: 1 } }],
+              },
+            ],
+          },
+        ],
+      },
+      { id: "btn_2", label: "K2", kind: "button", row: 1, col: 0, pin: 14, layers: {}, bindings: [] },
+    ],
+  });
+  runtime.registerController(ctrlA);
+
+  // Dry-run physical simulation MUST NOT invoke real executeSmartHomeBundle or mutate real controller variable
+  const simOut = await runtime.simulatePhysicalInput({
+    controllerId: ctrlA.id,
+    controlId: "btn_1",
+    kind: "click",
+    dryRun: true,
+  });
+  assert.equal(realSmartHomeCalls, 0);
+  assert.equal(simOut.results[0].simulated, true);
+  const dryOverlay = runtime.snapshotDryRunState(ctrlA);
+  assert.equal(dryOverlay["direct:dt_desk"]?.brightness, 50); // 80 default - 2*15 = 50
+  assert.equal(dryOverlay["bundle:99"]?.on, true);
+  // Real controller variable remains untouched at 2 during dry-run!
+  assert.equal(ctrlA.variables?.find((v) => v.name === "zaehler")?.value, 2);
+
+  // Pause & Stop control on a long-delay Flow run
+  const slowBinding = {
+    id: "b_slow",
+    trigger: "click" as const,
+    action: "flow" as const,
+    flow_blocks: [
+      { id: "d1", kind: "delay" as const, delay_ms: 1500 },
+      { id: "v_after", kind: "variable" as const, variable_op: { name: "zaehler", op: "add" as const, value: 100 } },
+    ],
+  };
+  const slowPromise = runtime.executeBindingRun({
+    controllerId: ctrlA.id,
+    controlId: "btn_1",
+    binding: slowBinding,
+    dryRun: true,
+  });
+  await new Promise((r) => setTimeout(r, 30));
+  const runningRun = runtime.listMacroRuns().find((r) => r.binding_id === "b_slow");
+  assert.ok(runningRun);
+  const paused = runtime.controlMacroRun(runningRun.run_id, "pause");
+  assert.equal(paused?.status, "paused");
+  const stopped = runtime.controlMacroRun(runningRun.run_id, "stop");
+  assert.equal(stopped?.status, "stopped");
+  const finishedSlow = await slowPromise;
+  assert.equal(finishedSlow.status, "stopped");
+
+  // 3) LedStateEngine animated frame + truthful status LED on error
+  const ledEngine = new LedStateEngine();
+  const map = new Map([[ctrlA.id, ctrlA]]);
+  const f1 = ledEngine.computeFrame(map, ctrlA, "error", "BLE Verbindungsfehler", 1000);
+  const f2 = ledEngine.computeFrame(map, ctrlA, "error", "BLE Verbindungsfehler", 1350);
+  assert.equal(f1.status_leds.every((s) => s.color === "#ef4444" && s.active), true);
+  assert.notEqual(f1.pixels[0].color, f2.pixels[0].color); // animated rainbow progresses
+
+  // 4) Versioning + Cross-Board Logical Portability (ESP32-DevKit-30 -> ESP32-S3-DevKitC-1)
+  const snap1 = createProfileVersionSnapshot(ctrlA, "Vor Umbau");
+  ctrlA.controls[0].label = "Umbenannt";
+  ctrlA.controls[0].bindings = [];
+  const restored = restoreProfileVersionSnapshot(ctrlA, snap1.id);
+  assert.equal(restored, true);
+  assert.equal(ctrlA.controls[0].bindings.length, 1);
+
+  const logicalBundle = exportLogicalProfile(ctrlA);
+  const destS3 = normalizeMacropadController({
+    id: "mp_dest_s3",
+    name: "Ziel S3",
+    board_id: "esp32s3-devkitc-1",
+    cols: 2,
+    rows: 1,
+    controls: [
+      { id: "s3_b1", label: "Orig S3 K1", kind: "button", row: 0, col: 0, pin: 4, layers: {}, bindings: [] },
+      { id: "s3_b2", label: "Orig S3 K2", kind: "button", row: 0, col: 1, pin: 5, layers: {}, bindings: [] },
+    ],
+  });
+  const migrated = importLogicalProfileToController(destS3, logicalBundle);
+  assert.equal(migrated.controls[0].pin, 4); // Destination board GPIO preserved!
+  assert.equal(migrated.controls[1].pin, 5);
+  assert.equal(migrated.controls[0].bindings.length, 1);
+  assert.equal(migrated.automations?.length, 1);
+
+  // 5) Firmware emits timing & acceleration settings
+  const boards = loadBoards();
+  const fw = buildMacropadFirmwareFiles(ctrlA, { board: boards["esp32-devkit-30"] });
+  assert.equal(fw.sketchIno.includes("DOUBLE_CLICK_MS"), true);
+  assert.equal(fw.sketchIno.includes("LONG_PRESS_MS"), true);
+  assert.equal(fw.sketchIno.includes("short_press"), true);
+  assert.equal(fw.sketchIno.includes("accelEnabled"), true);
+});
+
+test("Macropad Studio HTTP API: clone, versions, export/import-logical, simulation, security allowlist, and SmartHome capabilities/commands", async () => {
+  // Desktop-disabled vs Desktop-enabled security check for /api/system/launch
+  const nonDesktopApp = createMacropadApp({ desktop: false });
+  const nonDesktopSrv = await new Promise<http.Server>((resolve) => {
+    const s = nonDesktopApp.listen(0, "127.0.0.1", () => resolve(s));
+  });
+  const desktopApp = createMacropadApp({ desktop: true });
+  const desktopSrv = await new Promise<http.Server>((resolve) => {
+    const s = desktopApp.listen(0, "127.0.0.1", () => resolve(s));
+  });
+
+  const nonDesktopUrl = `http://127.0.0.1:${(nonDesktopSrv.address() as { port: number }).port}`;
+  const desktopUrl = `http://127.0.0.1:${(desktopSrv.address() as { port: number }).port}`;
+
+  try {
+    const blockedNonDesktop = await fetch(`${nonDesktopUrl}/api/system/launch`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ preset: "calculator" }),
+    });
+    assert.equal(blockedNonDesktop.status, 403);
+
+    const blockedDisallowed = await fetch(`${desktopUrl}/api/system/launch`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ preset: "rm -rf /" }),
+    });
+    assert.equal(blockedDisallowed.status, 400);
+
+    // Clone, Versions, Logical Export/Import & Simulation API
+    const pads = (await (await fetch(`${desktopUrl}/api/macropads`)).json()) as Array<{ id: string }>;
+    const firstId = pads[0].id;
+
+    const cloneRes = await fetch(`${desktopUrl}/api/macropads/${encodeURIComponent(firstId)}/clone`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: "Geklontes Studio Pad" }),
+    });
+    assert.equal(cloneRes.status, 201);
+    const cloned = (await cloneRes.json()) as { id: string; name: string };
+    assert.equal(cloned.name, "Geklontes Studio Pad");
+
+    const verCreate = await fetch(`${desktopUrl}/api/macropads/${encodeURIComponent(cloned.id)}/versions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ note: "API Snapshot" }),
+    });
+    assert.equal(verCreate.status, 201);
+    const verData = (await verCreate.json()) as { snapshot: { id: string } };
+
+    const verRestore = await fetch(`${desktopUrl}/api/macropads/${encodeURIComponent(cloned.id)}/versions/restore`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ version_id: verData.snapshot.id }),
+    });
+    assert.equal(verRestore.status, 200);
+
+    const expRes = await fetch(`${desktopUrl}/api/macropads/${encodeURIComponent(firstId)}/export-logical`);
+    assert.equal(expRes.status, 200);
+    const exported = await expRes.json();
+
+    const impRes = await fetch(`${desktopUrl}/api/macropads/${encodeURIComponent(cloned.id)}/import-logical`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(exported),
+    });
+    assert.equal(impRes.status, 200);
+
+    const simRes = await fetch(`${desktopUrl}/api/macropads/${encodeURIComponent(cloned.id)}/simulate/input`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ control_id: "btn_1", kind: "click", dry_run: true }),
+    });
+    assert.equal(simRes.status, 200);
+    const simJson = (await simRes.json()) as { dry_run: boolean; led_frame: { status_leds: unknown[] } };
+    assert.equal(simJson.dry_run, true);
+    assert.equal(simJson.led_frame.status_leds.length, 3);
+  } finally {
+    await new Promise<void>((resolve) => nonDesktopSrv.close(() => resolve()));
+    await new Promise<void>((resolve) => desktopSrv.close(() => resolve()));
+  }
+
+  // SmartHome capability-aware targets + command lifecycle dedup over WS
+  const testKey = "mp-cap-lifecycle-key";
+  const srv = await startSmartHomeTestServer({
+    SMARTHOME_INSTANCE: "test",
+    SMARTHOME_TEST_API_KEY: testKey,
+  });
+  const bleSim = new BleSimulatorManager();
+
+  try {
+    const hdrs = await loginAdmin(srv.baseUrl);
+    const bridge = new TestBridgeClient(srv.baseUrl, testKey);
+    await bridge.verifyTestTarget();
+
+    // Add both an RGB strip and a SwitchBot switch
+    const rgbStrip = bleSim.createFromInput({ template_id: "govee_h617a", name: "Cap_RGB", address: "A4:C1:38:99:00:01" });
+    const relay = bleSim.createFromInput({ template_id: "switchbot_relay", name: "Cap_Relay", address: "A4:C1:38:99:00:02" });
+    await bleSim.syncToBridge(bridge, rgbStrip.address);
+    await bleSim.syncToBridge(bridge, relay.address);
+
+    const rgbRes = await fetch(`${srv.baseUrl}/api/devices/ble`, {
+      method: "POST",
+      headers: hdrs,
+      body: JSON.stringify({ name: "RGB Strip", address: rgbStrip.address, plugin_id: "govee_h617a", group_id: 1 }),
+    });
+    const relRes = await fetch(`${srv.baseUrl}/api/devices/ble`, {
+      method: "POST",
+      headers: hdrs,
+      body: JSON.stringify({ name: "Schaltrelais", address: relay.address, plugin_id: "switchbot_relay", group_id: 1 }),
+    });
+    const rgbId = ((await rgbRes.json()) as { bundle_id: number }).bundle_id;
+    const relId = ((await relRes.json()) as { bundle_id: number }).bundle_id;
+
+    const enableRes = await fetch(`${srv.baseUrl}/api/admin/settings`, {
+      method: "PUT",
+      headers: hdrs,
+      body: JSON.stringify({ macropad_plugin_enabled: true }),
+    });
+    const { macropad_plugin_key: pluginKey } = (await enableRes.json()) as { macropad_plugin_key: string };
+
+    const targetsRes = await fetch(`${srv.baseUrl}/api/plugins/macropad/targets`, {
+      headers: { "X-Macropad-Plugin-Key": pluginKey },
+    });
+    assert.equal(targetsRes.status, 200);
+    const targetsJson = (await targetsRes.json()) as {
+      bundles: Array<{
+        id: number;
+        capabilities: { on: boolean; brightness: boolean; color: boolean; supported_properties: string[] };
+      }>;
+    };
+    const tRgb = targetsJson.bundles.find((b) => b.id === rgbId)!;
+    const tRel = targetsJson.bundles.find((b) => b.id === relId)!;
+    assert.equal(tRgb.capabilities.color, true);
+    assert.equal(tRgb.capabilities.brightness, true);
+    assert.equal(tRel.capabilities.on, true);
+    assert.equal(tRel.capabilities.color, false);
+    assert.equal(tRel.capabilities.brightness, false);
+
+    // Sync controller and verify WS command lifecycle & dedup
+    const ctrl = normalizeMacropadController({
+      id: "mp_cmd_life",
+      name: "Lifecycle Pad",
+      board_id: "esp32-devkit-30",
+      cols: 1,
+      rows: 1,
+      wiring_mode: "direct",
+      plugin_connected: true,
+      controls: [
+        {
+          id: "b1",
+          label: "Step",
+          kind: "button",
+          row: 0,
+          col: 0,
+          pin: 13,
+          layers: {},
+          bindings: [
+            {
+              id: "bind_vc",
+              trigger: "click",
+              action: "value_change",
+              target_kind: "smarthome",
+              bundle_id: rgbId,
+              value_change: { target_type: "smarthome", bundle_id: rgbId, property: "brightness", mode: "relative", step: 25, min: 0, max: 100, bounds: "clamp" },
+            },
+          ],
+        },
+      ],
+    });
+    const syncR = await fetch(`${srv.baseUrl}/api/plugins/macropad/controllers/sync`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Macropad-Plugin-Key": pluginKey },
+      body: JSON.stringify({ controller: ctrl }),
+    });
+    assert.equal(syncR.status, 200);
+    const { device_token: token } = (await syncR.json()) as { device_token: string };
+
+    const ws = new WebSocket(srv.baseUrl.replace("http://", "ws://") + "/ws/device", {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    await new Promise<void>((resolve, reject) => {
+      ws.once("open", () => resolve());
+      ws.once("error", reject);
+    });
+    ws.send(JSON.stringify({ t: "hello", proto: 1, chip: "esp32", fw: "macropad-3.0.0" }));
+    await new Promise((r) => setTimeout(r, 80));
+
+    const ackPromise = new Promise<Record<string, unknown>>((resolve) => {
+      ws.on("message", (raw) => {
+        const msg = JSON.parse(raw.toString()) as Record<string, unknown>;
+        if (msg.t === "macropad_ack" && msg.cmd_id === "dedup_cmd_1") resolve(msg);
+      });
+    });
+    ws.send(JSON.stringify({ t: "macropad_event", cmd_id: "dedup_cmd_1", control_id: "b1", trigger: "click" }));
+    const ack1 = await ackPromise;
+    assert.equal(ack1.ok, true);
+
+    // Send same cmd_id again -> should be deduplicated without incrementing brightness a second time
+    const ack2Promise = new Promise<Record<string, unknown>>((resolve) => {
+      const h = (raw: WebSocket.RawData) => {
+        const msg = JSON.parse(raw.toString()) as Record<string, unknown>;
+        if (msg.t === "macropad_ack" && msg.cmd_id === "dedup_cmd_1") {
+          ws.off("message", h);
+          resolve(msg);
+        }
+      };
+      ws.on("message", h);
+    });
+    ws.send(JSON.stringify({ t: "macropad_event", cmd_id: "dedup_cmd_1", control_id: "b1", trigger: "click" }));
+    const ack2 = await ack2Promise;
+    assert.equal(ack2.deduplicated, true);
+
+    const cmdsRes = await fetch(`${srv.baseUrl}/api/plugins/macropad/commands`, {
+      headers: { "X-Macropad-Plugin-Key": pluginKey },
+    });
+    assert.equal(cmdsRes.status, 200);
+    const cmdsData = (await cmdsRes.json()) as { commands: Array<{ cmd_id: string; stage: string }> };
+    const foundCmd = cmdsData.commands.find((c) => c.cmd_id === "dedup_cmd_1");
+    assert.ok(foundCmd);
+    assert.equal(foundCmd.stage, "executed");
+
+    ws.close();
+  } finally {
+    for (const b of bleSim.list()) bleSim.stopAutoStream(b.address);
+    await srv.stop();
+  }
+});
+
+test("Macropad Studio frontend assets (index.html, style.css, app.js, studio-modules.js) satisfy syntax, offline & terminology invariants", () => {
+  const pubDir = path.resolve(process.cwd(), "macropad-app", "public");
+  const html = fs.readFileSync(path.join(pubDir, "index.html"), "utf8");
+  const css = fs.readFileSync(path.join(pubDir, "style.css"), "utf8");
+  const appJs = fs.readFileSync(path.join(pubDir, "app.js"), "utf8");
+  const studioJs = fs.readFileSync(path.join(pubDir, "studio-modules.js"), "utf8");
+
+  // Offline guarantee: no remote URLs
+  assert.equal(/https?:\/\//i.test(html), false);
+  assert.equal(/https?:\/\//i.test(css), false);
+
+  // Terminology & forbidden APIs
+  for (const [name, src] of [
+    ["index.html", html],
+    ["app.js", appJs],
+    ["studio-modules.js", studioJs],
+  ] as const) {
+    assert.equal(/\bTaster\b/.test(src), false, `${name} must use 'Taste' instead of 'Taster'`);
+    assert.equal(/window\.(alert|open|prompt)\b/.test(src), false, `${name} must not use window.alert/open/prompt`);
+  }
+
+  // Key UI hooks present
+  assert.equal(html.includes('id="controllerSwitchSelect"'), true);
+  assert.equal(html.includes('id="studioNav"'), true);
+  assert.equal(html.includes('id="layoutToolbar"'), true);
+  assert.equal(html.includes('id="studioViewPane"'), true);
+  assert.equal(html.includes('src="/studio-modules.js"'), true);
+
+  // Syntax check via vm.Script (parses without executing)
+  new vm.Script(appJs, { filename: "macropad-app/public/app.js" });
+  new vm.Script(studioJs, { filename: "macropad-app/public/studio-modules.js" });
+});
+
 
 
 

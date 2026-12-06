@@ -10,12 +10,18 @@ import {
   autoAssignMacropadPins,
   buildMacropadFirmwareFiles,
   computeStatusLedPreview,
+  createProfileVersionSnapshot,
   DirectBleLedProtocol,
+  exportLogicalProfile,
+  importLogicalProfileToController,
+  LogicalProfileBundle,
   MacropadController,
   MacropadLedHealthState,
   normalizeMacropadController,
+  restoreProfileVersionSnapshot,
   validateMacropadConfig,
 } from "../server/macropad.js";
+import { MacroRuntimeCoordinator } from "../server/macropad-engine.js";
 
 export interface MacropadAppPaths {
   isPackaged: boolean;
@@ -305,11 +311,142 @@ export interface CreateMacropadAppOptions {
   onShutdown?: () => void;
 }
 
+export const SAFE_SYSTEM_PRESETS = [
+  { id: "calculator", label: "Taschenrechner öffnen" },
+  { id: "notepad", label: "Editor / Notizen öffnen" },
+  { id: "data_folder", label: "Macropad-Datenordner öffnen" },
+  { id: "browser_smarthome", label: "SmartHome Web-Oberfläche öffnen" },
+] as const;
+
+export type SafeSystemPresetId = (typeof SAFE_SYSTEM_PRESETS)[number]["id"];
+
+export function isAllowedSystemPreset(preset: string): preset is SafeSystemPresetId {
+  return SAFE_SYSTEM_PRESETS.some((p) => p.id === preset);
+}
+
+async function launchSafeDesktopPreset(
+  preset: string,
+  args: string[] | undefined,
+  isDesktop: boolean,
+  dataDir: string,
+): Promise<{ ok: boolean; message: string }> {
+  if (!isDesktop) {
+    return { ok: false, message: "System-Programmstart ist aus Sicherheitsgründen nur in der lokalen Desktop-App erlaubt." };
+  }
+  if (!isAllowedSystemPreset(preset)) {
+    return { ok: false, message: `Programm-Preset „${preset}“ steht nicht auf der Sicherheits-Allowlist.` };
+  }
+
+  let cmd = "";
+  let cmdArgs: string[] = [];
+  const plat = process.platform;
+
+  if (preset === "calculator") {
+    if (plat === "win32") {
+      cmd = "calc.exe";
+    } else if (plat === "darwin") {
+      cmd = "open";
+      cmdArgs = ["-a", "Calculator"];
+    } else {
+      cmd = "gnome-calculator";
+    }
+  } else if (preset === "notepad") {
+    if (plat === "win32") {
+      cmd = "notepad.exe";
+    } else if (plat === "darwin") {
+      cmd = "open";
+      cmdArgs = ["-a", "TextEdit"];
+    } else {
+      cmd = "gedit";
+    }
+  } else if (preset === "data_folder") {
+    fs.mkdirSync(dataDir, { recursive: true });
+    if (plat === "win32") {
+      cmd = "explorer.exe";
+      cmdArgs = [dataDir];
+    } else if (plat === "darwin") {
+      cmd = "open";
+      cmdArgs = [dataDir];
+    } else {
+      cmd = "xdg-open";
+      cmdArgs = [dataDir];
+    }
+  } else if (preset === "browser_smarthome") {
+    let targetUrl = "http://127.0.0.1:3000";
+    if (args?.[0]) {
+      try {
+        const parsed = new URL(args[0]);
+        if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+          targetUrl = parsed.toString();
+        }
+      } catch {
+        return { ok: false, message: "Ungültige Ziel-URL für Browser-Preset." };
+      }
+    }
+    if (plat === "win32") {
+      cmd = "explorer.exe";
+      cmdArgs = [targetUrl];
+    } else if (plat === "darwin") {
+      cmd = "open";
+      cmdArgs = [targetUrl];
+    } else {
+      cmd = "xdg-open";
+      cmdArgs = [targetUrl];
+    }
+  }
+
+  return new Promise((resolve) => {
+    try {
+      const child = execFile(cmd, cmdArgs, { windowsHide: false }, (err) => {
+        if (err) {
+          resolve({ ok: false, message: `Start fehlgeschlagen (${cmd}): ${err.message}` });
+        }
+      });
+      child.unref();
+      setTimeout(() => {
+        resolve({ ok: true, message: `Systemaktion „${preset}“ gestartet (${cmd}).` });
+      }, 60);
+    } catch (err) {
+      resolve({ ok: false, message: err instanceof Error ? err.message : "Programmstart fehlgeschlagen." });
+    }
+  });
+}
+
 export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
   const isDesktop = Boolean(options.desktop ?? (APP_PATHS.isPackaged || process.env.MACROPAD_DESKTOP === "1"));
   const app = express();
   app.disable("x-powered-by");
   app.use(express.json({ limit: "2mb" }));
+
+  const runtime = new MacroRuntimeCoordinator(
+    {
+      launchProgram: ({ preset, args }) => launchSafeDesktopPreset(preset, args, isDesktop, APP_PATHS.dataDir),
+      executeSmartHomeBundle: async ({ controller, bundleId, value }) => {
+        if (!controller.smarthome_url) {
+          return { ok: true, message: `Lokal simuliert für SmartHome-Bündel #${bundleId}` };
+        }
+        try {
+          const resp = await fetch(
+            `${controller.smarthome_url.replace(/\/+$/, "")}/api/plugins/macropad/controllers/${encodeURIComponent(controller.id)}/trigger`,
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ control_id: "__direct__", trigger: "set_bundle", bundle_id: bundleId, value }),
+            },
+          );
+          const json = (await resp.json().catch(() => ({}))) as { message?: string; ok?: boolean };
+          return { ok: resp.ok && json.ok !== false, message: json.message || `HTTP ${resp.status}` };
+        } catch (err) {
+          return { ok: false, message: err instanceof Error ? err.message : "SmartHome nicht erreichbar." };
+        }
+      },
+    },
+    (ctrl) => {
+      projects.set(ctrl.id, ctrl);
+      saveProjects();
+    },
+  );
+  runtime.syncControllers(Array.from(projects.values()));
 
   app.get("/api/health", (_req: Request, res: Response) => {
     res.json({
@@ -369,6 +506,7 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
     const id = String(req.body?.id || `mp_${Date.now()}`).trim();
     const ctrl = normalizeMacropadController({ ...req.body, id, updated_at: new Date().toISOString() }, id);
     projects.set(ctrl.id, ctrl);
+    runtime.registerController(ctrl);
     saveProjects();
     res.status(201).json(ctrl);
   });
@@ -378,6 +516,7 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
     const ctrl = normalizeMacropadController({ ...req.body, id, updated_at: new Date().toISOString() }, id);
     projects.clear();
     projects.set(ctrl.id, ctrl);
+    runtime.syncControllers([ctrl]);
     saveProjects();
     res.status(200).json(ctrl);
   });
@@ -396,6 +535,7 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
       updated_at: new Date().toISOString(),
     });
     projects.set(id, updated);
+    runtime.registerController(updated);
     saveProjects();
     res.json(updated);
   });
@@ -407,8 +547,104 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
       return;
     }
     projects.delete(id);
+    runtime.unregisterController(id);
     saveProjects();
     res.json({ ok: true });
+  });
+
+  app.post("/api/macropads/:id/clone", (req: Request, res: Response) => {
+    const id = String(req.params.id);
+    const existing = projects.get(id);
+    if (!existing) {
+      res.status(404).json({ detail: "Macropad-Projekt nicht gefunden." });
+      return;
+    }
+    const newId = String(req.body?.new_id || `mp_${Date.now().toString(36)}`).trim();
+    const cloned = normalizeMacropadController(
+      {
+        ...structuredClone(existing),
+        id: newId,
+        name: String(req.body?.name || `${existing.name} (Kopie)`).slice(0, 60),
+        smarthome_device_id: null,
+        device_token: null,
+        plugin_connected: false,
+        updated_at: new Date().toISOString(),
+      },
+      newId,
+    );
+    projects.set(cloned.id, cloned);
+    runtime.registerController(cloned);
+    saveProjects();
+    res.status(201).json(cloned);
+  });
+
+  app.get("/api/macropads/:id/export-logical", (req: Request, res: Response) => {
+    const id = String(req.params.id);
+    const existing = projects.get(id);
+    if (!existing) {
+      res.status(404).json({ detail: "Macropad-Projekt nicht gefunden." });
+      return;
+    }
+    res.json(exportLogicalProfile(existing));
+  });
+
+  app.post("/api/macropads/:id/import-logical", (req: Request, res: Response) => {
+    const id = String(req.params.id);
+    const existing = projects.get(id);
+    if (!existing) {
+      res.status(404).json({ detail: "Macropad-Projekt nicht gefunden." });
+      return;
+    }
+    try {
+      const updated = importLogicalProfileToController(existing, req.body as LogicalProfileBundle);
+      projects.set(id, updated);
+      runtime.registerController(updated);
+      saveProjects();
+      res.json(updated);
+    } catch (err) {
+      res.status(400).json({ detail: err instanceof Error ? err.message : "Logischer Profil-Import fehlgeschlagen." });
+    }
+  });
+
+  app.get("/api/macropads/:id/versions", (req: Request, res: Response) => {
+    const existing = projects.get(String(req.params.id));
+    if (!existing) {
+      res.status(404).json({ detail: "Macropad-Projekt nicht gefunden." });
+      return;
+    }
+    res.json({ versions: existing.profile_versions || [] });
+  });
+
+  app.post("/api/macropads/:id/versions", (req: Request, res: Response) => {
+    const id = String(req.params.id);
+    const existing = projects.get(id);
+    if (!existing) {
+      res.status(404).json({ detail: "Macropad-Projekt nicht gefunden." });
+      return;
+    }
+    const snap = createProfileVersionSnapshot(existing, String(req.body?.note || "Manueller Schnappschuss"));
+    projects.set(id, existing);
+    saveProjects();
+    res.status(201).json({ snapshot: snap, versions: existing.profile_versions || [] });
+  });
+
+  app.post("/api/macropads/:id/versions/restore", (req: Request, res: Response) => {
+    const id = String(req.params.id);
+    const existing = projects.get(id);
+    if (!existing) {
+      res.status(404).json({ detail: "Macropad-Projekt nicht gefunden." });
+      return;
+    }
+    const versionId = String(req.body?.version_id || "");
+    const ok = restoreProfileVersionSnapshot(existing, versionId);
+    if (!ok) {
+      res.status(404).json({ detail: "Version nicht gefunden." });
+      return;
+    }
+    projects.set(id, existing);
+    runtime.registerController(existing);
+    saveProjects();
+    res.json({ ok: true, controller: existing });
   });
 
   app.post("/api/macropads/:id/validate", (req: Request, res: Response) => {
@@ -958,6 +1194,169 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
     } catch (err) {
       res.status(502).json({ detail: err instanceof Error ? err.message : "Live-Test fehlgeschlagen." });
     }
+  });
+
+  // --- Runtime, Simulation, Flows, Variables, LED Frames & Diagnostics ---
+  app.get("/api/runtime/state", (_req: Request, res: Response) => {
+    const controllers = runtime.listControllers().map((c) => ({
+      id: c.id,
+      name: c.name,
+      active_profile: c.active_profile,
+      active_encoder_mode: c.active_encoder_mode,
+      active_layers: runtime.getActiveLayers(c.id),
+      health: runtime.getHealth(c.id),
+      variables: c.variables || [],
+      dry_run_targets: runtime.snapshotDryRunState(c),
+    }));
+    res.json({
+      controllers,
+      runs: runtime.listMacroRuns().slice(0, 20),
+      history: runtime.getHistory(40),
+      errors: runtime.getErrors(25),
+      commands: runtime.getCommands(40),
+    });
+  });
+
+  app.get("/api/runtime/history", (_req: Request, res: Response) => {
+    res.json({ history: runtime.getHistory(120) });
+  });
+
+  app.get("/api/runtime/errors", (_req: Request, res: Response) => {
+    res.json({ errors: runtime.getErrors(80) });
+  });
+
+  app.get("/api/runtime/commands", (_req: Request, res: Response) => {
+    res.json({ commands: runtime.getCommands(80) });
+  });
+
+  app.post("/api/runtime/macro/:runId/control", (req: Request, res: Response) => {
+    const runId = String(req.params.runId);
+    const cmd = String(req.body?.command || "").trim();
+    if (cmd !== "pause" && cmd !== "resume" && cmd !== "stop") {
+      res.status(400).json({ detail: "Ungültiger Steuerbefehl (pause | resume | stop)." });
+      return;
+    }
+    const status = runtime.controlMacroRun(runId, cmd);
+    if (!status) {
+      res.status(404).json({ detail: "Makro-Lauf nicht gefunden." });
+      return;
+    }
+    res.json({ ok: true, run: status });
+  });
+
+  app.post("/api/macropads/:id/simulate/input", async (req: Request, res: Response) => {
+    const id = String(req.params.id);
+    if (req.body?.controller) {
+      const updated = normalizeMacropadController({ ...projects.get(id), ...req.body.controller, id }, id);
+      projects.set(id, updated);
+      runtime.registerController(updated);
+    }
+    const ctrl = runtime.getController(id);
+    if (!ctrl) {
+      res.status(404).json({ detail: "Macropad-Projekt nicht gefunden." });
+      return;
+    }
+    try {
+      const controlId = String(req.body?.control_id || ctrl.controls[0]?.id || "");
+      const kind = String(req.body?.kind || "click") as Parameters<typeof runtime.simulatePhysicalInput>[0]["kind"];
+      const dryRun = req.body?.dry_run !== false;
+      const nowMs = req.body?.now_ms !== undefined ? Number(req.body.now_ms) : Date.now();
+      const sim = await runtime.simulatePhysicalInput({
+        controllerId: id,
+        controlId,
+        kind,
+        nowMs,
+        dryRun,
+      });
+      const h = runtime.getHealth(id);
+      res.json({
+        ok: true,
+        ...sim,
+        dry_run: dryRun,
+        dry_run_targets: runtime.snapshotDryRunState(ctrl),
+        led_frame: runtime.leds.computeFrame(new Map(projects), ctrl, h.state, h.reason, nowMs),
+      });
+    } catch (err) {
+      res.status(400).json({ detail: err instanceof Error ? err.message : "Simulation fehlgeschlagen." });
+    }
+  });
+
+  app.post("/api/macropads/:id/simulate/reset", (req: Request, res: Response) => {
+    runtime.resetDryRunOverlay();
+    const id = String(req.params.id);
+    runtime.input.resetController(id);
+    res.json({ ok: true });
+  });
+
+  app.post("/api/macropads/:id/macros/:bindingId/test", async (req: Request, res: Response) => {
+    const id = String(req.params.id);
+    if (req.body?.controller) {
+      const updated = normalizeMacropadController({ ...projects.get(id), ...req.body.controller, id }, id);
+      projects.set(id, updated);
+      runtime.registerController(updated);
+    }
+    const ctrl = runtime.getController(id);
+    if (!ctrl) {
+      res.status(404).json({ detail: "Macropad-Projekt nicht gefunden." });
+      return;
+    }
+    const bindingId = String(req.params.bindingId);
+    let foundControlId = String(req.body?.control_id || "");
+    let binding = req.body?.binding;
+    if (!binding) {
+      for (const c of ctrl.controls) {
+        const match = (c.bindings || []).find((b) => b.id === bindingId);
+        if (match) {
+          binding = match;
+          foundControlId = c.id;
+          break;
+        }
+      }
+    }
+    if (!binding) {
+      res.status(404).json({ detail: "Makro / Bindung nicht gefunden." });
+      return;
+    }
+    const dryRun = req.body?.dry_run !== false;
+    const run = await runtime.executeBindingRun({
+      controllerId: id,
+      controlId: foundControlId || "direct_test",
+      binding,
+      steps: Number(req.body?.steps ?? 1),
+      dryRun,
+    });
+    res.json({ ok: run.status !== "failed", run, dry_run_targets: runtime.snapshotDryRunState(ctrl) });
+  });
+
+  app.get("/api/macropads/:id/led-frame", (req: Request, res: Response) => {
+    const id = String(req.params.id);
+    const ctrl = runtime.getController(id) || projects.get(id);
+    if (!ctrl) {
+      res.status(404).json({ detail: "Macropad-Projekt nicht gefunden." });
+      return;
+    }
+    const atMs = req.query.at_ms !== undefined ? Number(req.query.at_ms) : Date.now();
+    const h = runtime.getHealth(id);
+    res.json(runtime.leds.computeFrame(new Map(projects), ctrl, h.state, h.reason, Number.isFinite(atMs) ? atMs : Date.now()));
+  });
+
+  app.get("/api/system/presets", (_req: Request, res: Response) => {
+    res.json({ desktop: isDesktop, presets: SAFE_SYSTEM_PRESETS });
+  });
+
+  app.post("/api/system/launch", async (req: Request, res: Response) => {
+    const preset = String(req.body?.preset || "").trim();
+    const args = Array.isArray(req.body?.args) ? req.body.args.map(String) : undefined;
+    if (!isDesktop) {
+      res.status(403).json({ detail: "System-Programmstart ist nur in der lokalen Desktop-Anwendung verfügbar." });
+      return;
+    }
+    if (!isAllowedSystemPreset(preset)) {
+      res.status(400).json({ detail: `Nicht erlaubtes System-Preset: '${preset}'.` });
+      return;
+    }
+    const result = await launchSafeDesktopPreset(preset, args, isDesktop, APP_PATHS.dataDir);
+    res.status(result.ok ? 200 : 500).json(result);
   });
 
   app.use("/", express.static(APP_PATHS.publicDir));

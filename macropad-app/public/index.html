@@ -38,6 +38,7 @@
               aria-label="Projektname des Macropads"
               title="Projektname bearbeiten"
             />
+            <select id="controllerSwitchSelect" class="ctrl-switch-select" aria-label="Aktives Macropad auswählen" title="Zwischen mehreren Makropads wechseln"></select>
             <span id="boardChipBadge" class="board-meta mono" title="Ausgewähltes ESP32-Board">ESP32</span>
             <span id="saveStatus" class="save-status saved" role="status" aria-live="polite">✓ Gespeichert</span>
           </div>
@@ -107,22 +108,30 @@
         </div>
       </header>
 
-      <main class="workspace">
-        <section class="canvas-pane" aria-label="Macropad-Layout">
-          <div class="pad-enclosure">
-            <div id="statusLedBezel" class="pad-bezel" aria-label="Status-LED Vorschau"></div>
-            <div id="padGrid" class="pad-grid" role="grid" aria-label="Tasten und Drehgeber"></div>
-            <div id="padLegend" class="pad-legend" aria-label="Legende für Tastenarten"></div>
-          </div>
-          <div id="validationStrip" class="validation-strip" role="status" aria-live="polite"></div>
-        </section>
+      <div class="studio-shell">
+        <nav id="studioNav" class="studio-nav" aria-label="Studio-Bereiche"></nav>
+        <div class="studio-body">
+          <main id="editorWorkspace" class="workspace">
+            <section class="canvas-pane" aria-label="Macropad-Layout">
+              <div id="layoutToolbar" class="layout-toolbar"></div>
+              <div class="pad-enclosure">
+                <div id="statusLedBezel" class="pad-bezel" aria-label="Status-LED Vorschau"></div>
+                <div id="padGrid" class="pad-grid" role="grid" aria-label="Tasten und Drehgeber"></div>
+                <div id="padLegend" class="pad-legend" aria-label="Legende für Tastenarten"></div>
+              </div>
+              <div id="validationStrip" class="validation-strip" role="status" aria-live="polite"></div>
+            </section>
 
-        <aside id="inspectorPane" class="inspector-pane" aria-label="Aktionseditor für ausgewählte Taste"></aside>
-      </main>
+            <aside id="inspectorPane" class="inspector-pane" aria-label="Aktionseditor für ausgewählte Taste"></aside>
+          </main>
+          <section id="studioViewPane" class="studio-view-pane" hidden aria-label="Erweiterter Studio-Arbeitsbereich"></section>
+        </div>
+      </div>
     </div>
 
     <div id="modalRoot" hidden></div>
     <div id="toast" role="status" aria-live="polite"></div>
     <script src="/app.js"></script>
+    <script src="/studio-modules.js"></script>
   </body>
 </html>

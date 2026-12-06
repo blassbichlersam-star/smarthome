@@ -160,9 +160,12 @@ const BUTTON_TRIGGERS = [
   ["click", "Einzelklick"],
   ["double_click", "Doppelklick"],
   ["triple_click", "Dreifachklick"],
-  ["long_press", "Gedrückt halten"],
+  ["short_press", "Kurzer Tastendruck (nur wenn kein Halten)"],
+  ["long_press", "Langer Tastendruck (Gedrückt halten)"],
   ["hold_repeat", "Wiederholen beim Halten"],
+  ["press", "Sofort beim Drücken"],
   ["release", "Beim Loslassen"],
+  ["chord", "Tastenkombination (Multi-Taste)"],
 ];
 
 const ENCODER_TRIGGERS = [
@@ -187,6 +190,7 @@ const ACTION_GROUPS = [
       ["direct_led:step_brightness", "Helligkeit erhöhen / verringern"],
       ["direct_led:step_hue", "Farbton drehen (± Grad)"],
       ["direct_led:step_white", "Weiß-Anteil anpassen (± %)"],
+      ["direct_led:value_change", "Flexible Wertänderung (Min/Max/Step/Bounds)"],
       ["direct_led:cycle_mode", "Drehgeber-Modus wechseln (Hell ↔ Farbe ↔ Weiß)"],
       ["direct_led:mode_step", "Drehgeber-Modus-Schritt ausführen"],
       ["direct_led:cycle_target", "Aktive LED wechseln (LED 1 / LED 2 / Alle)"],
@@ -203,6 +207,7 @@ const ACTION_GROUPS = [
       ["smarthome:set_color", "SmartHome-Gerät Farbe setzen"],
       ["smarthome:step_brightness", "SmartHome-Gerät Helligkeit ±"],
       ["smarthome:step_hue", "SmartHome-Gerät Farbton ±"],
+      ["smarthome:value_change", "SmartHome Wertänderung (Min/Max/Step/Bounds)"],
       ["smarthome:set_bundle", "SmartHome-Gerät Wert (JSON) setzen"],
       ["smarthome:cycle_target", "Aktives SmartHome-Licht wechseln (+ Alle)"],
       ["smarthome:select_target", "Bestimmtes SmartHome-Licht / Alle wählen"],
@@ -220,19 +225,37 @@ const ACTION_GROUPS = [
     ],
   },
   {
-    label: "Makros, Sequenzen & Zustandslogik",
+    label: "Flows, Makros, Variablen & Timer",
     items: [
+      ["system:flow", "Visueller Flow (Verzweigungen, Schleifen, Parallel, Fehler)"],
       ["system:sequence", "Sequenz / Makro (mehrere Schritte + Pausen)"],
       ["system:multi_toggle", "Mehrstufen-Toggle (Zustände durchschalten)"],
+      ["variable:variable_set", "Variable setzen / zählen / umschalten"],
+      ["variable:value_change", "Variablen-Wert schrittweise ändern"],
+      ["variable:timer_control", "Timer starten / stoppen / zurücksetzen"],
       ["system:toggle_flag", "Zustands-Merker (Flag 1–8) umschalten/setzen"],
       ["system:stop_repeat", "Wiederholungen/Timer stoppen (ideal bei Loslassen)"],
     ],
   },
   {
-    label: "Geräte-Profil & ESP32-System",
+    label: "Ebenen, LED-Gruppen & Effekte",
+    items: [
+      ["layer:layer_switch", "Ebene aktivieren (Umschalten)"],
+      ["layer:layer_toggle", "Ebene ein-/ausschalten (Toggle)"],
+      ["layer:layer_hold", "Momentane Ebene aktivieren (Hold)"],
+      ["layer:layer_pop", "Momentane Ebene deaktivieren (Release)"],
+      ["led_group:led_group_set", "LED-Gruppe schalten / einfärben"],
+      ["led_group:led_effect_start", "LED-Effekt starten (Pulse / Rainbow / Chase)"],
+      ["led_group:led_effect_stop", "LED-Effekt stoppen"],
+    ],
+  },
+  {
+    label: "Geräte-Profil, Multi-Pad & Desktop-System",
     items: [
       ["profile:next_profile", "Nächstes Geräte-Profil auf ESP32"],
       ["profile:set_profile", "Bestimmtes Geräte-Profil auf ESP32 wählen"],
+      ["system:cross_pad_action", "Anderes Macropad / Cross-Controller steuern"],
+      ["system:open_program", "Sichere Desktop-Aktion (Taschenrechner / Editor / Ordner)"],
       ["system:led_feedback", "Status-LED Bestätigung (Grün)"],
       ["system:esp_restart", "ESP32 neu starten"],
     ],
@@ -338,10 +361,13 @@ const BUILTIN_TEMPLATES = [
 // --- State ---
 let allBoards = [];
 let espBoards = [];
+let allProjects = [];
 let project = null;
 let selectedControlId = null;
+let multiSelectedIds = new Set();
 let validationState = { valid: true, errors: [], warnings: [], usedPins: [], pinIssues: {} };
 let smarthomeTargets = { bundles: [], groups: [] };
+let systemPresets = [];
 let dirty = false;
 let lastSavedAtLabel = "";
 let isDesktopMode = false;
@@ -552,9 +578,12 @@ function triggerShort(trig) {
     click: "Klick",
     double_click: "2× Klick",
     triple_click: "3× Klick",
+    short_press: "Kurz",
     long_press: "Halten",
     hold_repeat: "Halten ↻",
+    press: "Drücken",
     release: "Loslassen",
+    chord: "Kombi",
     cw: "Drehen →",
     ccw: "Drehen ←",
     enc_press: "Druck",
@@ -584,6 +613,31 @@ function formatRuleActionSummary(b) {
       return `Farbton ${(b.step ?? 24) >= 0 ? "+" : ""}${b.step ?? 24}°${targetSuffix(b)}`;
     case "step_white":
       return `Weiß ${(b.step ?? 15) >= 0 ? "+" : ""}${b.step ?? 15}%${targetSuffix(b)}`;
+    case "value_change": {
+      const vc = b.value_change || {};
+      return `Wert (${vc.property || "brightness"}: ${(vc.direction ?? 1) < 0 ? "−" : "+"}${vc.step ?? 5}, ${vc.bounds || "clamp"})`;
+    }
+    case "flow":
+      return `Visueller Flow (${b.flow_blocks?.length || 0} Blöcke)`;
+    case "variable_set":
+      return `Variable „${b.variable_op?.name || "?"}“ (${b.variable_op?.op || "set"})`;
+    case "timer_control":
+      return `Timer „${b.timer_op?.timer_id || "?"}“ (${b.timer_op?.op || "start"})`;
+    case "layer_switch":
+    case "layer_toggle":
+    case "layer_hold":
+    case "layer_pop":
+      return `Ebene ${b.target_layer_id || "?"} (${b.action.replace("layer_", "")})`;
+    case "led_group_set":
+      return `LED-Gruppe (${b.led_group_op?.mode || "color"})`;
+    case "led_effect_start":
+      return `LED-Effekt „${b.led_group_op?.effect_kind || "pulse"}“`;
+    case "led_effect_stop":
+      return "LED-Effekt stoppen";
+    case "open_program":
+      return `System: ${b.program_preset || "Preset"}`;
+    case "cross_pad_action":
+      return `Multi-Pad → ${b.target_controller_id || "Pad"}`;
     case "cycle_mode":
       return "Modus: Helligkeit ↔ Farbe";
     case "mode_step":
@@ -655,13 +709,19 @@ function targetSuffix(b) {
   return "";
 }
 
-function formatConditionShort(cond) {
+function formatConditionShort(cond, compound) {
+  if (compound && Array.isArray(compound.clauses) && compound.clauses.length > 0) {
+    return `${compound.operator} (${compound.clauses.length} Prüfungen)`;
+  }
   if (!cond || cond.kind === "always") return "";
   if (cond.kind === "target_on") return "Wenn Ziel EIN";
   if (cond.kind === "target_off") return "Wenn Ziel AUS";
   if (cond.kind === "encoder_mode_is") return `Wenn Modus=${cond.encoder_mode || "brightness"}`;
   if (cond.kind === "flag_on") return `Wenn Merker #${(cond.flag_index ?? 0) + 1} EIN`;
   if (cond.kind === "flag_off") return `Wenn Merker #${(cond.flag_index ?? 0) + 1} AUS`;
+  if (cond.kind === "layer_active") return `Wenn Ebene=${cond.layer_id || "?"}`;
+  if (cond.kind === "profile_is") return `Wenn Profil #${(cond.profile_index ?? 0) + 1}`;
+  if (cond.kind === "variable_cmp") return `Wenn ${cond.variable_name || "?"} ${cond.op || "=="} ${cond.compare_value ?? ""}`;
   if (cond.kind === "smarthome_connected") return "Wenn SmartHome verbunden";
   return "";
 }
@@ -1019,97 +1079,204 @@ function renderStatusLedBezel() {
   );
 }
 
-// --- Symbolic Layout Grid + Legend ---
+// --- Symbolic Layout Grid + Free Layout + Legend ---
+function getControlLedPreviewColor(ctrl) {
+  if (!project) return null;
+  const grp = (project.led_groups || []).find((g) => {
+    if (g.selector === "all") return true;
+    if (g.selector === "row") return g.row === ctrl.row;
+    if (g.selector === "col") return g.col === ctrl.col;
+    if (g.selector === "manual") return (g.led_ids || []).includes(ctrl.id);
+    if (g.selector === "range") {
+      const idx = ctrl.led_index ?? 0;
+      return idx >= (g.from_index ?? 0) && idx <= (g.to_index ?? 99);
+    }
+    return false;
+  });
+  return grp?.color || project.profiles?.[activeProfileIndex()]?.color || null;
+}
+
 function renderPadGrid() {
   if (!project) return;
   const grid = $("#padGrid");
-  const cols = Number(project.cols) || 3;
-  const rows = Number(project.rows) || 2;
-  grid.style.gridTemplateColumns = `repeat(${cols}, minmax(130px, 1fr))`;
+  const isFree = project.layout_mode === "free";
+  grid.classList.toggle("free-mode", isFree);
 
-  const cells = [];
-  for (let r = 0; r < rows; r++) {
-    for (let c = 0; c < cols; c++) {
-      const ctrl = (project.controls || []).find((x) => Number(x.row) === r && Number(x.col) === c);
-      if (!ctrl) {
+  if (isFree) {
+    grid.style.gridTemplateColumns = "";
+    const unitPx = 128;
+    let maxW = 460;
+    let maxH = 320;
+    const freeItems = (project.controls || []).map((ctrl, idx) => {
+      const x = Number(ctrl.x ?? ctrl.col ?? 0);
+      const y = Number(ctrl.y ?? ctrl.row ?? 0);
+      const wu = Number(ctrl.w_units ?? ctrl.w ?? 1);
+      const hu = Number(ctrl.h_units ?? ctrl.h ?? 1);
+      const leftPx = Math.round(x * unitPx + 14);
+      const topPx = Math.round(y * unitPx + 14);
+      const widthPx = Math.round(wu * unitPx - 10);
+      const heightPx = Math.round(hu * unitPx - 10);
+      maxW = Math.max(maxW, leftPx + widthPx + 20);
+      maxH = Math.max(maxH, topPx + heightPx + 20);
+
+      const info = controlSymbolInfo(ctrl);
+      const isSelected = ctrl.id === selectedControlId;
+      const isMulti = multiSelectedIds.has(ctrl.id);
+      const hasErr = controlHasPinIssue(ctrl);
+      const ledColor = getControlLedPreviewColor(ctrl);
+      const shapeCls = ctrl.shape ? ` shape-${ctrl.shape}` : "";
+      const roleTag =
+        info.role === "profile" ? "Profil" : info.role === "mode" ? "Modus" : ctrl.kind === "encoder" ? "Drehgeber" : "Taste";
+
+      return h(
+        "button",
+        {
+          type: "button",
+          role: "gridcell",
+          "aria-pressed": isSelected ? "true" : "false",
+          "aria-label": `${ctrl.label} (${roleTag}): ${info.summary}`,
+          style: `left:${leftPx}px; top:${topPx}px; width:${widthPx}px; height:${heightPx}px;`,
+          class: `sym-key free-placed${shapeCls}${ctrl.kind === "encoder" ? " encoder" : ""}${isSelected ? " selected" : ""}${isMulti ? " multi-selected" : ""}${info.role === "profile" ? " is-profile-key" : ""}${info.role === "mode" ? " is-mode-key" : ""}${hasErr ? " has-pin-error" : ""}`,
+          onclick: (e) => {
+            if (e.shiftKey || e.ctrlKey || e.metaKey) {
+              if (multiSelectedIds.has(ctrl.id)) multiSelectedIds.delete(ctrl.id);
+              else multiSelectedIds.add(ctrl.id);
+            } else {
+              multiSelectedIds.clear();
+            }
+            selectedControlId = ctrl.id;
+            editingRuleId = null;
+            renderPadGrid();
+            renderInspector();
+            window.StudioModules?.renderLayoutToolbar?.();
+          },
+        },
+        h(
+          "div",
+          { class: "sym-key-badges" },
+          h("span", { class: "sym-role-tag" }, roleTag),
+          hasErr
+            ? h("span", { class: "sym-count-tag", style: "color:var(--warn);border-color:var(--warn);" }, "! Pin")
+            : info.ruleCount > 0
+              ? h("span", { class: `sym-count-tag${info.ruleCount > 1 ? " multi" : ""}` }, `${info.ruleCount}×`)
+              : null,
+        ),
+        h("div", { class: "sym-icon-wrap" }, svgIcon(info.icon, 22)),
+        h("div", { class: "sym-key-title" }, ctrl.label),
+        h("div", { class: "sym-key-action" }, info.summary),
+        ledColor ? h("span", { class: "sym-key-led-bar", style: `background:${ledColor}` }) : null,
+      );
+    });
+    grid.style.minHeight = `${maxH}px`;
+    grid.style.minWidth = `${maxW}px`;
+    setChildren(grid, freeItems);
+  } else {
+    grid.style.minHeight = "";
+    grid.style.minWidth = "";
+    const cols = Number(project.cols) || 3;
+    const rows = Number(project.rows) || 2;
+    grid.style.gridTemplateColumns = `repeat(${cols}, minmax(130px, 1fr))`;
+
+    const cells = [];
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        const ctrl = (project.controls || []).find((x) => Number(x.row) === r && Number(x.col) === c);
+        if (!ctrl) {
+          cells.push(
+            h(
+              "button",
+              {
+                type: "button",
+                class: "sym-cell-empty",
+                "aria-label": `Leere Position Zeile ${r + 1} Spalte ${c + 1} – Taste hinzufügen`,
+                onclick: async () => {
+                  window.StudioModules?.pushUndoSnapshot?.();
+                  const newCtrl = {
+                    id: `btn_${r}_${c}_${Date.now().toString(36)}`,
+                    label: `Taste ${r * cols + c + 1}`,
+                    kind: "button",
+                    row: r,
+                    col: c,
+                    x: c,
+                    y: r,
+                    w_units: 1,
+                    h_units: 1,
+                    shape: "rect",
+                    pin: null,
+                    layers: {},
+                    bindings: [],
+                  };
+                  project.controls.push(newCtrl);
+                  const autoRes = await autoAssignPinsForController(project);
+                  project = autoRes.controller;
+                  selectedControlId = newCtrl.id;
+                  markDirty();
+                  renderAll();
+                },
+              },
+              "+ Taste hinzufügen",
+            ),
+          );
+          continue;
+        }
+
+        const info = controlSymbolInfo(ctrl);
+        const isSelected = ctrl.id === selectedControlId;
+        const isMulti = multiSelectedIds.has(ctrl.id);
+        const hasErr = controlHasPinIssue(ctrl);
+        const ledColor = getControlLedPreviewColor(ctrl);
+        const roleTag =
+          info.role === "profile"
+            ? "Geräte-Profil"
+            : info.role === "mode"
+              ? "Modus"
+              : ctrl.kind === "encoder"
+                ? "Drehgeber"
+                : "Taste";
+
         cells.push(
           h(
             "button",
             {
               type: "button",
-              class: "sym-cell-empty",
-              "aria-label": `Leere Position Zeile ${r + 1} Spalte ${c + 1} – Taste hinzufügen`,
-              onclick: async () => {
-                const newCtrl = {
-                  id: `btn_${r}_${c}_${Date.now().toString(36)}`,
-                  label: `Taste ${r * cols + c + 1}`,
-                  kind: "button",
-                  row: r,
-                  col: c,
-                  pin: null,
-                  layers: {},
-                  bindings: [],
-                };
-                project.controls.push(newCtrl);
-                const autoRes = await autoAssignPinsForController(project);
-                project = autoRes.controller;
-                selectedControlId = newCtrl.id;
-                markDirty();
-                renderAll();
+              role: "gridcell",
+              "aria-pressed": isSelected ? "true" : "false",
+              "aria-label": `${ctrl.label} (${roleTag}): ${info.summary}`,
+              class: `sym-key${ctrl.kind === "encoder" ? " encoder" : ""}${isSelected ? " selected" : ""}${isMulti ? " multi-selected" : ""}${info.role === "profile" ? " is-profile-key" : ""}${info.role === "mode" ? " is-mode-key" : ""}${hasErr ? " has-pin-error" : ""}`,
+              onclick: (e) => {
+                if (e.shiftKey || e.ctrlKey || e.metaKey) {
+                  if (multiSelectedIds.has(ctrl.id)) multiSelectedIds.delete(ctrl.id);
+                  else multiSelectedIds.add(ctrl.id);
+                } else {
+                  multiSelectedIds.clear();
+                }
+                selectedControlId = ctrl.id;
+                editingRuleId = null;
+                renderPadGrid();
+                renderInspector();
+                window.StudioModules?.renderLayoutToolbar?.();
               },
             },
-            "+ Taste hinzufügen",
+            h(
+              "div",
+              { class: "sym-key-badges" },
+              h("span", { class: "sym-role-tag" }, roleTag),
+              hasErr
+                ? h("span", { class: "sym-count-tag", style: "color:var(--warn);border-color:var(--warn);" }, "! Pin")
+                : info.ruleCount > 0
+                  ? h("span", { class: `sym-count-tag${info.ruleCount > 1 ? " multi" : ""}` }, `${info.ruleCount}×`)
+                  : null,
+            ),
+            h("div", { class: "sym-icon-wrap" }, svgIcon(info.icon, 24)),
+            h("div", { class: "sym-key-title" }, ctrl.label),
+            h("div", { class: "sym-key-action" }, info.summary),
+            ledColor ? h("span", { class: "sym-key-led-bar", style: `background:${ledColor}` }) : null,
           ),
         );
-        continue;
       }
-
-      const info = controlSymbolInfo(ctrl);
-      const isSelected = ctrl.id === selectedControlId;
-      const hasErr = controlHasPinIssue(ctrl);
-      const roleTag =
-        info.role === "profile"
-          ? "Geräte-Profil"
-          : info.role === "mode"
-            ? "Modus"
-            : ctrl.kind === "encoder"
-              ? "Drehgeber"
-              : "Taste";
-
-      cells.push(
-        h(
-          "button",
-          {
-            type: "button",
-            role: "gridcell",
-            "aria-pressed": isSelected ? "true" : "false",
-            "aria-label": `${ctrl.label} (${roleTag}): ${info.summary}`,
-            class: `sym-key${ctrl.kind === "encoder" ? " encoder" : ""}${isSelected ? " selected" : ""}${info.role === "profile" ? " is-profile-key" : ""}${info.role === "mode" ? " is-mode-key" : ""}${hasErr ? " has-pin-error" : ""}`,
-            onclick: () => {
-              selectedControlId = ctrl.id;
-              editingRuleId = null;
-              renderPadGrid();
-              renderInspector();
-            },
-          },
-          h(
-            "div",
-            { class: "sym-key-badges" },
-            h("span", { class: "sym-role-tag" }, roleTag),
-            hasErr
-              ? h("span", { class: "sym-count-tag", style: "color:var(--warn);border-color:var(--warn);" }, "! Pin")
-              : info.ruleCount > 0
-                ? h("span", { class: `sym-count-tag${info.ruleCount > 1 ? " multi" : ""}` }, `${info.ruleCount}×`)
-                : null,
-          ),
-          h("div", { class: "sym-icon-wrap" }, svgIcon(info.icon, 24)),
-          h("div", { class: "sym-key-title" }, ctrl.label),
-          h("div", { class: "sym-key-action" }, info.summary),
-        ),
-      );
     }
+    setChildren(grid, cells);
   }
-  setChildren(grid, cells);
 
   setChildren(
     $("#padLegend"),
@@ -1124,13 +1291,19 @@ function renderPadGrid() {
 function renderValidationStrip() {
   const strip = $("#validationStrip");
   if (!project) return;
+  const unconf = validationState.unconfiguredControls?.length || 0;
+  const broken = validationState.brokenReferences?.length || 0;
   if (validationState.valid) {
     strip.className = "validation-strip ok";
     const modeNote = project.wiring_mode === "matrix" ? `Matrix ${project.rows}×${project.cols} · ` : "";
+    const diagParts = [];
+    if (unconf > 0) diagParts.push(`${unconf} unkonfigurierte Taste(n)`);
+    if (broken > 0) diagParts.push(`⚠ ${broken} ungültige Ziel-Referenz(en)`);
     const warnNote = validationState.warnings?.length ? ` · Hinweis: ${validationState.warnings[0]}` : "";
+    const extraDiag = diagParts.length ? ` · ${diagParts.join(" · ")}` : "";
     setChildren(
       strip,
-      h("span", {}, `✓ Alle ESP32-Pins gültig (${modeNote}${validationState.usedPins?.length || 0} GPIOs)${warnNote}`),
+      h("span", {}, `✓ Alle ESP32-Pins gültig (${modeNote}${validationState.usedPins?.length || 0} GPIOs)${extraDiag}${warnNote}`),
       h(
         "button",
         {
@@ -1390,12 +1563,17 @@ function renderDynamicStepFields(stepObj, onMutate, isSubStep = false) {
     }
   }
 
+  const selectedBundleObj = isSmartHome ? shBundles.find((b) => b.id === Number(stepObj.bundle_id)) : null;
+  const bundleCaps = selectedBundleObj?.capabilities || { on: true, brightness: true, color: true, white: true };
+
   if (act === "turn_on" || act === "set_color") {
+    const showColor = act === "set_color" && (!isSmartHome || !selectedBundleObj || bundleCaps.color !== false);
+    const showBr = !isSmartHome || !selectedBundleObj || bundleCaps.brightness !== false;
     fields.push(
       h(
         "div",
         { class: "grid-2" },
-        act === "set_color"
+        showColor
           ? h(
               "label",
               { class: "field" },
@@ -1410,22 +1588,24 @@ function renderDynamicStepFields(stepObj, onMutate, isSubStep = false) {
               }),
             )
           : null,
-        h(
-          "label",
-          { class: "field" },
-          "Helligkeit (% optional)",
-          h("input", {
-            type: "number",
-            min: "0",
-            max: "100",
-            placeholder: "Unverändert",
-            value: stepObj.brightness !== undefined && stepObj.brightness !== null ? String(stepObj.brightness) : "",
-            onchange: (e) => {
-              stepObj.brightness = e.target.value === "" ? undefined : Math.max(0, Math.min(100, Number(e.target.value)));
-              onMutate();
-            },
-          }),
-        ),
+        showBr
+          ? h(
+              "label",
+              { class: "field" },
+              "Helligkeit (% optional)",
+              h("input", {
+                type: "number",
+                min: "0",
+                max: "100",
+                placeholder: "Unverändert",
+                value: stepObj.brightness !== undefined && stepObj.brightness !== null ? String(stepObj.brightness) : "",
+                onchange: (e) => {
+                  stepObj.brightness = e.target.value === "" ? undefined : Math.max(0, Math.min(100, Number(e.target.value)));
+                  onMutate();
+                },
+              }),
+            )
+          : h("div", { class: "status-banner info" }, "Dieses SmartHome-Gerät unterstützt nur Ein / Aus (Switch)."),
       ),
     );
   }
@@ -1446,6 +1626,191 @@ function renderDynamicStepFields(stepObj, onMutate, isSubStep = false) {
             onMutate();
           },
         }),
+      ),
+    );
+  }
+
+  if (act === "value_change") {
+    if (!stepObj.value_change) {
+      stepObj.value_change = {
+        target_type: isSmartHome ? "smarthome" : stepObj.target_kind === "variable" ? "variable" : "direct_led",
+        target_id: defaultDirectTargetId() || null,
+        bundle_id: stepObj.bundle_id ?? null,
+        property: "brightness",
+        mode: "relative",
+        start_value: 50,
+        min: 0,
+        max: 100,
+        step: 10,
+        direction: 1,
+        bounds: "clamp",
+      };
+    }
+    const vc = stepObj.value_change;
+    fields.push(
+      h(
+        "div",
+        { class: "card-box" },
+        h("strong", {}, "Wertänderungs-Konfiguration"),
+        h(
+          "div",
+          { class: "grid-2" },
+          h(
+            "label",
+            { class: "field" },
+            "Eigenschaft",
+            h(
+              "select",
+              {
+                onchange: (e) => {
+                  vc.property = e.target.value;
+                  onMutate();
+                },
+              },
+              [
+                ["brightness", "Helligkeit"],
+                ["hue", "Farbton (0–360°)"],
+                ["saturation", "Sättigung"],
+                ["color_temp", "Farbtemperatur (K)"],
+                ["white", "Weiß-Anteil"],
+                ["volume", "Lautstärke"],
+                ["effect_speed", "Effekt-Tempo"],
+                ["value", "Variablen-Wert"],
+              ].map(([v, l]) => h("option", { value: v, selected: vc.property === v }, l)),
+            ),
+          ),
+          h(
+            "label",
+            { class: "field" },
+            "Modus",
+            h(
+              "select",
+              {
+                onchange: (e) => {
+                  vc.mode = e.target.value;
+                  onMutate();
+                },
+              },
+              [
+                ["relative", "Relativ (± Schritt)"],
+                ["absolute", "Absoluter Wert"],
+                ["toggle", "Min ↔ Max Umschalten"],
+                ["reset", "Auf Startwert zurücksetzen"],
+              ].map(([v, l]) => h("option", { value: v, selected: vc.mode === v }, l)),
+            ),
+          ),
+          vc.target_type === "variable"
+            ? h(
+                "label",
+                { class: "field" },
+                "Variablenname",
+                h("input", {
+                  type: "text",
+                  value: vc.variable_name || "",
+                  placeholder: "z. B. dim_level",
+                  onchange: (e) => {
+                    vc.variable_name = e.target.value.trim();
+                    onMutate();
+                  },
+                }),
+              )
+            : vc.target_type === "smarthome"
+              ? h(
+                  "label",
+                  { class: "field" },
+                  "SmartHome-Bündel",
+                  h(
+                    "select",
+                    {
+                      onchange: (e) => {
+                        vc.bundle_id = e.target.value ? Number(e.target.value) : null;
+                        onMutate();
+                      },
+                    },
+                    [
+                      h("option", { value: "", selected: !vc.bundle_id }, "– wählen –"),
+                      ...shBundles.map((b) => h("option", { value: String(b.id), selected: Number(vc.bundle_id) === b.id }, b.name)),
+                    ],
+                  ),
+                )
+              : null,
+          h(
+            "label",
+            { class: "field" },
+            "Grenzen (Bounds)",
+            h(
+              "select",
+              {
+                onchange: (e) => {
+                  vc.bounds = e.target.value;
+                  onMutate();
+                },
+              },
+              [
+                ["clamp", "Clamp (bei Min/Max stoppen)"],
+                ["wrap", "Wrap (überlaufen/herumwickeln)"],
+                ["bounce", "Bounce (Richtung umkehren)"],
+              ].map(([v, l]) => h("option", { value: v, selected: (vc.bounds || "clamp") === v }, l)),
+            ),
+          ),
+          h(
+            "label",
+            { class: "field" },
+            "Min",
+            h("input", {
+              type: "number",
+              value: String(vc.min ?? 0),
+              onchange: (e) => {
+                vc.min = Number(e.target.value) || 0;
+                onMutate();
+              },
+            }),
+          ),
+          h(
+            "label",
+            { class: "field" },
+            "Max",
+            h("input", {
+              type: "number",
+              value: String(vc.max ?? 100),
+              onchange: (e) => {
+                vc.max = Number(e.target.value) || 100;
+                onMutate();
+              },
+            }),
+          ),
+          h(
+            "label",
+            { class: "field" },
+            "Schrittweite (Step)",
+            h("input", {
+              type: "number",
+              value: String(vc.step ?? 10),
+              onchange: (e) => {
+                vc.step = Number(e.target.value) || 1;
+                onMutate();
+              },
+            }),
+          ),
+          h(
+            "label",
+            { class: "field" },
+            "Richtung",
+            h(
+              "select",
+              {
+                onchange: (e) => {
+                  vc.direction = Number(e.target.value) < 0 ? -1 : 1;
+                  onMutate();
+                },
+              },
+              [
+                h("option", { value: "1", selected: (vc.direction ?? 1) >= 0 }, "Erhöhen (+1)"),
+                h("option", { value: "-1", selected: (vc.direction ?? 1) < 0 }, "Verringern (−1)"),
+              ],
+            ),
+          ),
+        ),
       ),
     );
   }
@@ -1817,6 +2182,289 @@ function renderDynamicStepFields(stepObj, onMutate, isSubStep = false) {
               ),
             ),
           ),
+        ),
+      ),
+    );
+  }
+
+  if (act === "variable_set") {
+    if (!stepObj.variable_op) stepObj.variable_op = { name: "counter_1", op: "add", value: 1 };
+    const vo = stepObj.variable_op;
+    fields.push(
+      h(
+        "div",
+        { class: "grid-2" },
+        h(
+          "label",
+          { class: "field" },
+          "Variablenname",
+          h("input", {
+            type: "text",
+            value: vo.name || "",
+            onchange: (e) => {
+              vo.name = e.target.value.trim();
+              onMutate();
+            },
+          }),
+        ),
+        h(
+          "label",
+          { class: "field" },
+          "Operation",
+          h(
+            "select",
+            {
+              onchange: (e) => {
+                vo.op = e.target.value;
+                onMutate();
+              },
+            },
+            [
+              ["set", "Wert setzen"],
+              ["add", "Addieren (+)"],
+              ["sub", "Subtrahieren (−)"],
+              ["toggle", "Boolean umschalten"],
+              ["reset", "Zurücksetzen"],
+            ].map(([v, l]) => h("option", { value: v, selected: vo.op === v }, l)),
+          ),
+        ),
+        h(
+          "label",
+          { class: "field" },
+          "Wert",
+          h("input", {
+            type: "text",
+            value: vo.value !== undefined ? String(vo.value) : "",
+            onchange: (e) => {
+              const raw = e.target.value.trim();
+              vo.value = raw === "true" ? true : raw === "false" ? false : /^-?\d+(\.\d+)?$/.test(raw) ? Number(raw) : raw;
+              onMutate();
+            },
+          }),
+        ),
+      ),
+    );
+  }
+
+  if (act === "timer_control") {
+    if (!stepObj.timer_op) stepObj.timer_op = { timer_id: "timer_1", op: "start", interval_ms: 1000, repeat: true };
+    const to = stepObj.timer_op;
+    fields.push(
+      h(
+        "div",
+        { class: "grid-2" },
+        h(
+          "label",
+          { class: "field" },
+          "Timer-ID",
+          h("input", {
+            type: "text",
+            value: to.timer_id || "timer_1",
+            onchange: (e) => {
+              to.timer_id = e.target.value.trim();
+              onMutate();
+            },
+          }),
+        ),
+        h(
+          "label",
+          { class: "field" },
+          "Timer-Befehl",
+          h(
+            "select",
+            {
+              onchange: (e) => {
+                to.op = e.target.value;
+                onMutate();
+              },
+            },
+            [
+              ["start", "Starten"],
+              ["stop", "Stoppen"],
+              ["toggle", "Start / Stopp umschalten"],
+              ["reset", "Zurücksetzen"],
+            ].map(([v, l]) => h("option", { value: v, selected: to.op === v }, l)),
+          ),
+        ),
+        h(
+          "label",
+          { class: "field" },
+          "Intervall (ms)",
+          h("input", {
+            type: "number",
+            min: "100",
+            value: String(to.interval_ms || 1000),
+            onchange: (e) => {
+              to.interval_ms = Math.max(100, Number(e.target.value) || 1000);
+              onMutate();
+            },
+          }),
+        ),
+      ),
+    );
+  }
+
+  if (act === "layer_switch" || act === "layer_toggle" || act === "layer_hold" || act === "layer_pop") {
+    const layers = project.layers_config || [];
+    fields.push(
+      h(
+        "label",
+        { class: "field" },
+        "Ziel-Ebene",
+        layers.length
+          ? h(
+              "select",
+              {
+                onchange: (e) => {
+                  stepObj.target_layer_id = e.target.value;
+                  onMutate();
+                },
+              },
+              layers.map((l) => h("option", { value: l.id, selected: stepObj.target_layer_id === l.id }, `${l.name} (${l.mode})`)),
+            )
+          : h("input", {
+              type: "text",
+              value: stepObj.target_layer_id || "layer_0",
+              onchange: (e) => {
+                stepObj.target_layer_id = e.target.value.trim();
+                onMutate();
+              },
+            }),
+      ),
+    );
+  }
+
+  if (act === "led_group_set" || act === "led_effect_start" || act === "led_effect_stop") {
+    if (!stepObj.led_group_op) stepObj.led_group_op = { group_id: project.led_groups?.[0]?.id || "grp_all", mode: "color", color: "#0284c7", brightness: 85, effect_kind: "pulse", speed_ms: 1200 };
+    const lg = stepObj.led_group_op;
+    fields.push(
+      h(
+        "div",
+        { class: "grid-2" },
+        h(
+          "label",
+          { class: "field" },
+          "LED-Gruppe",
+          h(
+            "select",
+            {
+              onchange: (e) => {
+                lg.group_id = e.target.value;
+                onMutate();
+              },
+            },
+            [
+              h("option", { value: "__all__", selected: lg.group_id === "__all__" }, "Alle LEDs"),
+              ...(project.led_groups || []).map((g) => h("option", { value: g.id, selected: lg.group_id === g.id }, g.name)),
+            ],
+          ),
+        ),
+        act === "led_effect_start"
+          ? h(
+              "label",
+              { class: "field" },
+              "Effekt-Typ",
+              h(
+                "select",
+                {
+                  onchange: (e) => {
+                    lg.effect_kind = e.target.value;
+                    onMutate();
+                  },
+                },
+                ["static", "blink", "pulse", "fade", "rainbow", "chase", "gradient"].map((k) =>
+                  h("option", { value: k, selected: (lg.effect_kind || "pulse") === k }, k),
+                ),
+              ),
+            )
+          : null,
+        act !== "led_effect_stop"
+          ? h(
+              "label",
+              { class: "field" },
+              "Farbe",
+              h("input", {
+                type: "color",
+                value: lg.color || "#0284c7",
+                onchange: (e) => {
+                  lg.color = e.target.value;
+                  onMutate();
+                },
+              }),
+            )
+          : null,
+      ),
+    );
+  }
+
+  if (act === "open_program") {
+    const presets = systemPresets.length
+      ? systemPresets
+      : [
+          { id: "calculator", label: "Taschenrechner öffnen" },
+          { id: "notepad", label: "Editor / Notizen öffnen" },
+          { id: "data_folder", label: "Macropad-Datenordner öffnen" },
+          { id: "browser_smarthome", label: "SmartHome Web-Oberfläche öffnen" },
+        ];
+    fields.push(
+      h(
+        "label",
+        { class: "field" },
+        "Erlaubtes System-Preset (Desktop-App)",
+        h(
+          "select",
+          {
+            onchange: (e) => {
+              stepObj.program_preset = e.target.value;
+              onMutate();
+            },
+          },
+          [
+            h("option", { value: "", selected: !stepObj.program_preset }, "– Aktion wählen –"),
+            ...presets.map((p) => h("option", { value: p.id, selected: stepObj.program_preset === p.id }, p.label)),
+          ],
+        ),
+      ),
+    );
+  }
+
+  if (act === "cross_pad_action") {
+    fields.push(
+      h(
+        "label",
+        { class: "field" },
+        "Ziel-Macropad (Cross-Controller)",
+        h(
+          "select",
+          {
+            onchange: (e) => {
+              stepObj.target_controller_id = e.target.value || null;
+              onMutate();
+            },
+          },
+          [
+            h("option", { value: "", selected: !stepObj.target_controller_id }, "– Controller wählen –"),
+            ...allProjects.map((mp) => h("option", { value: mp.id, selected: stepObj.target_controller_id === mp.id }, mp.name)),
+          ],
+        ),
+      ),
+    );
+  }
+
+  if (act === "flow" && !isSubStep) {
+    fields.push(
+      h(
+        "div",
+        { class: "status-banner info row-inline", style: "justify-content:space-between;" },
+        h("span", {}, `Visueller Flow (${stepObj.flow_blocks?.length || 0} Blöcke)`),
+        h(
+          "button",
+          {
+            type: "button",
+            class: "sm primary",
+            onclick: () => window.StudioModules?.openFlowForBinding?.(stepObj),
+          },
+          "Im Flow-Editor öffnen →",
         ),
       ),
     );
@@ -2266,6 +2914,22 @@ function renderRuleEditorCard(ctrl, rule, idxInVisible, totalVisible) {
             ),
           ),
         ),
+        rule.trigger === "chord"
+          ? h(
+              "label",
+              { class: "field" },
+              "Kombinations-Tasten (IDs mit Komma getrennt, z. B. btn_1,btn_2)",
+              h("input", {
+                type: "text",
+                class: "mono",
+                value: (rule.combo_keys || [ctrl.id]).join(","),
+                onchange: (e) => {
+                  rule.combo_keys = e.target.value.split(",").map((s) => s.trim()).filter(Boolean);
+                  onMutate(true);
+                },
+              }),
+            )
+          : null,
         h(
           "label",
           { class: "field" },
@@ -2279,6 +2943,11 @@ function renderRuleEditorCard(ctrl, rule, idxInVisible, totalVisible) {
                 rule.action = act;
                 if (tk === "direct_led" && !rule.direct_target_id) {
                   rule.direct_target_id = defaultDirectTargetId() || null;
+                }
+                if (act === "flow" && (!rule.flow_blocks || !rule.flow_blocks.length)) {
+                  rule.flow_blocks = [
+                    { id: uid("blk"), kind: "action", label: "Schritt 1", step: { action: "toggle", target_kind: "direct_led", direct_target_id: defaultDirectTargetId() || null } },
+                  ];
                 }
                 if (act === "sequence" && (!rule.sequence_steps || !rule.sequence_steps.length)) {
                   rule.sequence_steps = [
@@ -2368,118 +3037,243 @@ function renderRuleEditorCard(ctrl, rule, idxInVisible, totalVisible) {
         h(
           "div",
           { class: "card-box" },
-          h("strong", {}, "Ausführungsbedingung"),
           h(
             "div",
-            { class: "grid-2" },
+            { class: "row-inline", style: "justify-content:space-between;" },
+            h("strong", {}, "Ausführungsbedingung"),
             h(
-              "label",
-              { class: "field" },
-              "Bedingung",
-              h(
-                "select",
-                {
-                  onchange: (e) => {
-                    if (!rule.condition) rule.condition = { kind: "always" };
-                    rule.condition.kind = e.target.value;
-                    if ((e.target.value === "target_on" || e.target.value === "target_off") && !rule.condition.target_id) {
-                      rule.condition.target_id = defaultDirectTargetId() || null;
-                    }
-                    onMutate(true);
-                  },
+              "button",
+              {
+                type: "button",
+                class: "sm ghost",
+                onclick: () => {
+                  if (!rule.compound_condition) {
+                    rule.compound_condition = {
+                      operator: "AND",
+                      clauses: [rule.condition && rule.condition.kind !== "always" ? { ...rule.condition } : { kind: "always" }],
+                    };
+                  } else {
+                    rule.compound_condition.clauses.push({ kind: "always" });
+                  }
+                  onMutate(true);
                 },
-                [
-                  ["always", "Immer ausführen"],
-                  ["target_on", "Nur wenn Ziel-LED EIN ist"],
-                  ["target_off", "Nur wenn Ziel-LED AUS ist"],
-                  ["encoder_mode_is", "Nur bei bestimmtem Drehgeber-Modus"],
-                  ["flag_on", "Nur wenn Merker (Flag) EIN ist"],
-                  ["flag_off", "Nur wenn Merker (Flag) AUS ist"],
-                  ["smarthome_connected", "Nur wenn SmartHome verbunden ist"],
-                ].map(([v, l]) => h("option", { value: v, selected: (rule.condition?.kind || "always") === v }, l)),
-              ),
+              },
+              "+ UND/ODER-Prüfung",
             ),
-            (rule.condition?.kind === "target_on" || rule.condition?.kind === "target_off")
-              ? h(
-                  "label",
-                  { class: "field" },
-                  "Prüf-Ziel",
-                  h(
-                    "select",
-                    {
-                      onchange: (e) => {
-                        rule.condition.target_id = e.target.value || null;
-                        onMutate(true);
-                      },
+          ),
+          rule.compound_condition && Array.isArray(rule.compound_condition.clauses)
+            ? h(
+                "div",
+                { class: "grid-2", style: "grid-template-columns:1fr; gap:8px;" },
+                h(
+                  "select",
+                  {
+                    onchange: (e) => {
+                      rule.compound_condition.operator = e.target.value;
+                      onMutate(true);
                     },
-                    [
-                      h("option", { value: "__selected__", selected: rule.condition?.target_id === "__selected__" }, "★ Aktive LED-Auswahl"),
-                      h("option", { value: "__all__", selected: rule.condition?.target_id === "__all__" }, "✦ Alle LEDs (mind. eine)"),
-                      ...(project.direct_targets || []).map((t) =>
-                        h("option", { value: t.id, selected: rule.condition?.target_id === t.id }, t.name),
-                      ),
-                    ],
-                  ),
-                )
-              : rule.condition?.kind === "encoder_mode_is"
-                ? h(
-                    "label",
-                    { class: "field" },
-                    "Drehgeber-Modus",
+                  },
+                  [
+                    h("option", { value: "AND", selected: rule.compound_condition.operator === "AND" }, "Alle Bedingungen müssen wahr sein (UND)"),
+                    h("option", { value: "OR", selected: rule.compound_condition.operator === "OR" }, "Mindestens eine Bedingung wahr (ODER)"),
+                  ],
+                ),
+                ...rule.compound_condition.clauses.map((cl, cIdx) =>
+                  h(
+                    "div",
+                    { class: "row-inline" },
                     h(
                       "select",
                       {
+                        style: "flex:1;",
                         onchange: (e) => {
-                          rule.condition.encoder_mode = e.target.value;
+                          cl.kind = e.target.value;
                           onMutate(true);
                         },
                       },
                       [
-                        ["brightness", "Helligkeit"],
-                        ["hue", "Farbe (Hue)"],
-                        ["white", "Weiß"],
-                      ].map(([v, l]) => h("option", { value: v, selected: (rule.condition?.encoder_mode || "brightness") === v }, l)),
+                        ["always", "Immer wahr"],
+                        ["target_on", "Ziel EIN"],
+                        ["target_off", "Ziel AUS"],
+                        ["layer_active", "Ebene aktiv"],
+                        ["profile_is", "Profil aktiv"],
+                        ["variable_cmp", "Variable vergleichen"],
+                        ["flag_on", "Merker EIN"],
+                        ["flag_off", "Merker AUS"],
+                      ].map(([v, l]) => h("option", { value: v, selected: cl.kind === v }, l)),
                     ),
-                  )
-                : (rule.condition?.kind === "flag_on" || rule.condition?.kind === "flag_off")
+                    cl.kind === "variable_cmp"
+                      ? h("input", {
+                          type: "text",
+                          style: "width:90px;",
+                          placeholder: "Variable",
+                          value: cl.variable_name || "",
+                          onchange: (e) => {
+                            cl.variable_name = e.target.value.trim();
+                            onMutate(true);
+                          },
+                        })
+                      : null,
+                    cl.kind === "variable_cmp"
+                      ? h("input", {
+                          type: "text",
+                          style: "width:70px;",
+                          placeholder: "Wert",
+                          value: cl.compare_value !== undefined ? String(cl.compare_value) : "",
+                          onchange: (e) => {
+                            cl.compare_value = e.target.value;
+                            onMutate(true);
+                          },
+                        })
+                      : null,
+                    cl.kind === "layer_active"
+                      ? h("input", {
+                          type: "text",
+                          style: "width:90px;",
+                          placeholder: "layer_0",
+                          value: cl.layer_id || "",
+                          onchange: (e) => {
+                            cl.layer_id = e.target.value.trim();
+                            onMutate(true);
+                          },
+                        })
+                      : null,
+                    h(
+                      "button",
+                      {
+                        type: "button",
+                        class: "sm danger ghost",
+                        onclick: () => {
+                          rule.compound_condition.clauses.splice(cIdx, 1);
+                          if (!rule.compound_condition.clauses.length) delete rule.compound_condition;
+                          onMutate(true);
+                        },
+                      },
+                      "×",
+                    ),
+                  ),
+                ),
+              )
+            : h(
+                "div",
+                { class: "grid-2" },
+                h(
+                  "label",
+                  { class: "field" },
+                  "Bedingung",
+                  h(
+                    "select",
+                    {
+                      onchange: (e) => {
+                        if (!rule.condition) rule.condition = { kind: "always" };
+                        rule.condition.kind = e.target.value;
+                        if ((e.target.value === "target_on" || e.target.value === "target_off") && !rule.condition.target_id) {
+                          rule.condition.target_id = defaultDirectTargetId() || null;
+                        }
+                        onMutate(true);
+                      },
+                    },
+                    [
+                      ["always", "Immer ausführen"],
+                      ["target_on", "Nur wenn Ziel-LED EIN ist"],
+                      ["target_off", "Nur wenn Ziel-LED AUS ist"],
+                      ["encoder_mode_is", "Nur bei bestimmtem Drehgeber-Modus"],
+                      ["layer_active", "Nur wenn Ebene aktiv ist"],
+                      ["flag_on", "Nur wenn Merker (Flag) EIN ist"],
+                      ["flag_off", "Nur wenn Merker (Flag) AUS ist"],
+                      ["smarthome_connected", "Nur wenn SmartHome verbunden ist"],
+                    ].map(([v, l]) => h("option", { value: v, selected: (rule.condition?.kind || "always") === v }, l)),
+                  ),
+                ),
+                (rule.condition?.kind === "target_on" || rule.condition?.kind === "target_off")
                   ? h(
                       "label",
                       { class: "field" },
-                      "Merker-Nummer",
+                      "Prüf-Ziel",
                       h(
                         "select",
                         {
                           onchange: (e) => {
-                            rule.condition.flag_index = Number(e.target.value) || 0;
+                            rule.condition.target_id = e.target.value || null;
                             onMutate(true);
                           },
                         },
-                        Array.from({ length: 8 }, (_, i) =>
-                          h("option", { value: String(i), selected: Number(rule.condition?.flag_index ?? 0) === i }, `Merker #${i + 1}`),
-                        ),
+                        [
+                          h("option", { value: "__selected__", selected: rule.condition?.target_id === "__selected__" }, "★ Aktive LED-Auswahl"),
+                          h("option", { value: "__all__", selected: rule.condition?.target_id === "__all__" }, "✦ Alle LEDs (mind. eine)"),
+                          ...(project.direct_targets || []).map((t) =>
+                            h("option", { value: t.id, selected: rule.condition?.target_id === t.id }, t.name),
+                          ),
+                        ],
                       ),
                     )
-                  : null,
-          ),
+                  : rule.condition?.kind === "encoder_mode_is"
+                    ? h(
+                        "label",
+                        { class: "field" },
+                        "Drehgeber-Modus",
+                        h(
+                          "select",
+                          {
+                            onchange: (e) => {
+                              rule.condition.encoder_mode = e.target.value;
+                              onMutate(true);
+                            },
+                          },
+                          [
+                            ["brightness", "Helligkeit"],
+                            ["hue", "Farbe (Hue)"],
+                            ["white", "Weiß"],
+                          ].map(([v, l]) => h("option", { value: v, selected: (rule.condition?.encoder_mode || "brightness") === v }, l)),
+                        ),
+                      )
+                    : (rule.condition?.kind === "flag_on" || rule.condition?.kind === "flag_off")
+                      ? h(
+                          "label",
+                          { class: "field" },
+                          "Merker-Nummer",
+                          h(
+                            "select",
+                            {
+                              onchange: (e) => {
+                                rule.condition.flag_index = Number(e.target.value) || 0;
+                                onMutate(true);
+                              },
+                            },
+                            Array.from({ length: 8 }, (_, i) =>
+                              h("option", { value: String(i), selected: Number(rule.condition?.flag_index ?? 0) === i }, `Merker #${i + 1}`),
+                            ),
+                          ),
+                        )
+                      : null,
+              ),
         ),
         h(
           "div",
-          { class: "row-inline", style: "justify-content:space-between;" },
+          { class: "row-inline", style: "justify-content:space-between; flex-wrap:wrap;" },
+          h(
+            "button",
+            {
+              type: "button",
+              class: "sm primary",
+              onclick: () => window.StudioModules?.testBindingDirect?.(ctrl.id, rule),
+            },
+            "▶ Direkt testen",
+          ),
           h(
             "button",
             {
               type: "button",
               class: "sm",
               onclick: () => {
-                const name = window.prompt("Name für diese eigene Makro-Vorlage:", `${ctrl.label} · ${triggerLabel(rule.trigger)}`);
-                if (!name || !name.trim()) return;
                 if (!Array.isArray(project.saved_macros)) project.saved_macros = [];
                 const cloned = JSON.parse(JSON.stringify(rule));
                 delete cloned.id;
-                project.saved_macros.push({ id: uid("macro"), name: name.trim(), binding: cloned });
+                const autoName = `${ctrl.label} · ${triggerLabel(rule.trigger)}`;
+                project.saved_macros.push({ id: uid("macro"), name: autoName, binding: cloned });
                 markDirty();
                 renderInspector();
-                toast(`Vorlage „${name.trim()}“ gespeichert.`);
+                toast(`Vorlage „${autoName}“ gespeichert.`);
               },
             },
             "Als Vorlage speichern",
@@ -2775,6 +3569,182 @@ function renderInspector() {
               ),
             )
           : null,
+      ),
+    ),
+    h(
+      "details",
+      { class: "card-box" },
+      h("summary", { style: "cursor:pointer; font-weight:600; font-size:13px;" }, "Timing, Geometrie & Drehgeber-Feintuning"),
+      h(
+        "div",
+        { class: "grid-2", style: "margin-top:8px;" },
+        h(
+          "label",
+          { class: "field" },
+          "Entprellzeit (ms)",
+          h("input", {
+            type: "number",
+            min: "5",
+            max: "200",
+            value: String(ctrl.debounce_ms ?? project.timing?.debounce_ms ?? 25),
+            onchange: (e) => {
+              ctrl.debounce_ms = Math.max(5, Math.min(200, Number(e.target.value) || 25));
+              markDirty();
+            },
+          }),
+        ),
+        h(
+          "label",
+          { class: "field" },
+          "Lange Haltezeit (ms)",
+          h("input", {
+            type: "number",
+            min: "150",
+            max: "5000",
+            value: String(ctrl.long_press_ms ?? project.timing?.long_press_ms ?? 650),
+            onchange: (e) => {
+              ctrl.long_press_ms = Math.max(150, Math.min(5000, Number(e.target.value) || 650));
+              markDirty();
+            },
+          }),
+        ),
+        h(
+          "label",
+          { class: "field" },
+          "Form",
+          h(
+            "select",
+            {
+              onchange: (e) => {
+                ctrl.shape = e.target.value;
+                markDirty();
+                renderPadGrid();
+              },
+            },
+            [
+              ["rect", "Standard (Rechteck)"],
+              ["wide", "Breit (2u)"],
+              ["tall", "Hoch (2u)"],
+              ["circle", "Rund"],
+              ["knob", "Drehregler-Knopf"],
+            ].map(([v, l]) => h("option", { value: v, selected: (ctrl.shape || "rect") === v }, l)),
+          ),
+        ),
+        h(
+          "label",
+          { class: "field" },
+          "Breite / Höhe (Einheiten)",
+          h(
+            "div",
+            { class: "row-inline" },
+            h("input", {
+              type: "number",
+              min: "0.5",
+              max: "4",
+              step: "0.25",
+              value: String(ctrl.w_units ?? 1),
+              onchange: (e) => {
+                ctrl.w_units = Math.max(0.5, Math.min(4, Number(e.target.value) || 1));
+                markDirty();
+                renderPadGrid();
+              },
+            }),
+            h("input", {
+              type: "number",
+              min: "0.5",
+              max: "4",
+              step: "0.25",
+              value: String(ctrl.h_units ?? 1),
+              onchange: (e) => {
+                ctrl.h_units = Math.max(0.5, Math.min(4, Number(e.target.value) || 1));
+                markDirty();
+                renderPadGrid();
+              },
+            }),
+          ),
+        ),
+        ...(project.layout_mode === "free"
+          ? [
+              h(
+                "label",
+                { class: "field" },
+                "Freie X-Position",
+                h("input", {
+                  type: "number",
+                  step: "0.25",
+                  value: String(ctrl.x ?? ctrl.col ?? 0),
+                  onchange: (e) => {
+                    ctrl.x = Math.max(0, Number(e.target.value) || 0);
+                    markDirty();
+                    renderPadGrid();
+                  },
+                }),
+              ),
+              h(
+                "label",
+                { class: "field" },
+                "Freie Y-Position",
+                h("input", {
+                  type: "number",
+                  step: "0.25",
+                  value: String(ctrl.y ?? ctrl.row ?? 0),
+                  onchange: (e) => {
+                    ctrl.y = Math.max(0, Number(e.target.value) || 0);
+                    markDirty();
+                    renderPadGrid();
+                  },
+                }),
+              ),
+            ]
+          : []),
+        ...(ctrl.kind === "encoder"
+          ? [
+              h(
+                "label",
+                { class: "row-inline", style: "font-size:12.5px;" },
+                h("input", {
+                  type: "checkbox",
+                  checked: ctrl.encoder_settings?.accel_enabled !== false,
+                  onchange: (e) => {
+                    if (!ctrl.encoder_settings) ctrl.encoder_settings = {};
+                    ctrl.encoder_settings.accel_enabled = e.target.checked;
+                    markDirty();
+                  },
+                }),
+                "Dreh-Beschleunigung aktiv",
+              ),
+              h(
+                "label",
+                { class: "row-inline", style: "font-size:12.5px;" },
+                h("input", {
+                  type: "checkbox",
+                  checked: Boolean(ctrl.encoder_settings?.invert),
+                  onchange: (e) => {
+                    if (!ctrl.encoder_settings) ctrl.encoder_settings = {};
+                    ctrl.encoder_settings.invert = e.target.checked;
+                    markDirty();
+                  },
+                }),
+                "Drehrichtung invertieren",
+              ),
+              h(
+                "label",
+                { class: "field" },
+                "Beschleunigungs-Faktor",
+                h("input", {
+                  type: "number",
+                  min: "1",
+                  max: "10",
+                  value: String(ctrl.encoder_settings?.accel_multiplier ?? 4),
+                  onchange: (e) => {
+                    if (!ctrl.encoder_settings) ctrl.encoder_settings = {};
+                    ctrl.encoder_settings.accel_multiplier = Math.max(1, Math.min(10, Number(e.target.value) || 4));
+                    markDirty();
+                  },
+                }),
+              ),
+            ]
+          : []),
       ),
     ),
     h(
@@ -4584,6 +5554,7 @@ function renderAll() {
   renderPadGrid();
   renderValidationStrip();
   renderInspector();
+  window.StudioModules?.onRenderAll?.();
 }
 
 // --- Static Wireups & Guards ---
@@ -4646,12 +5617,14 @@ $("#exitAppBtn").addEventListener("click", () => {
 });
 
 async function init() {
-  const [health, boards, list] = await Promise.all([
+  const [health, boards, list, presetsRes] = await Promise.all([
     api("/api/health").catch(() => ({ desktop: false })),
     api("/api/boards"),
     api("/api/macropads"),
+    api("/api/system/presets").catch(() => ({ presets: [] })),
   ]);
   isDesktopMode = Boolean(health.desktop);
+  systemPresets = presetsRes?.presets || [];
   $("#exitAppBtn").hidden = !isDesktopMode;
 
   allBoards = boards;
@@ -4659,13 +5632,16 @@ async function init() {
   if (!espBoards.length) espBoards = boards;
 
   if (!list.length) {
-    project = await api("/api/macropads", "POST", {
+    const created = await api("/api/macropads", "POST", {
       name: "Mein ESP32 Macropad",
       board_id: espBoards[0]?.id || "esp32-devkit-30",
       cols: 3,
       rows: 2,
     });
+    allProjects = [created];
+    project = created;
   } else {
+    allProjects = list;
     project = list[0];
   }
   ensureDefaultProfiles(project);

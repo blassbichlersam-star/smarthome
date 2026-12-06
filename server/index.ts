@@ -43,6 +43,10 @@ import {
 } from "./devices.js";
 import { bus, FIRMWARE_VARIANTS, flashJobs } from "./flasher.js";
 import {
+  computeValueStep,
+  FlowBlock,
+  hexToHsl,
+  hslToHex,
   MacropadBinding,
   MacropadCondition,
   MacropadController,
@@ -54,6 +58,11 @@ import {
   switchMacropadProfile,
   validateMacropadConfig,
 } from "./macropad.js";
+import {
+  CommandLifecycleRecord,
+  CommandLifecycleStage,
+  evaluateCompoundCondition,
+} from "./macropad-engine.js";
 import {
   Bundle,
   Device,
@@ -70,8 +79,13 @@ import {
   verifyPassword,
 } from "./store.js";
 
-const PORT = Number(process.env.PORT || process.env.SMARTHOME_PORT || 3000);
-const HOST = process.env.SMARTHOME_HOST || "0.0.0.0";
+const rawEnvPort = process.env.SMARTHOME_PORT || process.env.PORT;
+const resolvedPortStr =
+  !process.env.SMARTHOME_PORT && process.env.NGINX_PORT && rawEnvPort === process.env.NGINX_PORT
+    ? process.env.DEFAULT_APP_PORT || "3000"
+    : rawEnvPort;
+const PORT = Number(resolvedPortStr || process.env.DEFAULT_APP_PORT || 3000);
+const HOST = (process.env.SMARTHOME_HOST || "").trim() || "0.0.0.0";
 const INSTANCE_MODE = getInstanceMode();
 const IS_TEST_INSTANCE = INSTANCE_MODE === "test";
 const TEST_API_KEY = process.env.SMARTHOME_TEST_API_KEY || (IS_TEST_INSTANCE ? "smarthome-local-test-key" : "");
@@ -2721,10 +2735,56 @@ interface MacropadLogEntry {
 }
 
 const macropadLogs: MacropadLogEntry[] = [];
+const macropadCommands: CommandLifecycleRecord[] = [];
+const macropadSeenCmdIds = new Set<string>();
+const macropadGlobalVars = new Map<string, string | number | boolean>();
+const macropadActiveLayers = new Map<string, Set<string>>();
 
 function addMacropadLog(entry: MacropadLogEntry) {
   macropadLogs.unshift(entry);
   if (macropadLogs.length > 100) macropadLogs.pop();
+}
+
+function recordMacropadCommand(params: {
+  cmdId?: string;
+  controllerId: string;
+  controlId: string;
+  trigger: string;
+}): { record: CommandLifecycleRecord; duplicate: boolean } {
+  const cmdId = params.cmdId || `sh_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+  const existing = macropadCommands.find((c) => c.cmd_id === cmdId);
+  if (existing && macropadSeenCmdIds.has(cmdId)) {
+    existing.retries += 1;
+    return { record: existing, duplicate: true };
+  }
+  const now = new Date().toISOString();
+  const rec: CommandLifecycleRecord = {
+    cmd_id: cmdId,
+    controller_id: params.controllerId,
+    control_id: params.controlId,
+    trigger: params.trigger,
+    stage: "received",
+    simulated: false,
+    retries: 0,
+    summary: "",
+    timestamps: { created: now, sent: now, received: now },
+  };
+  macropadSeenCmdIds.add(cmdId);
+  macropadCommands.unshift(rec);
+  if (macropadCommands.length > 150) {
+    const old = macropadCommands.pop();
+    if (old) macropadSeenCmdIds.delete(old.cmd_id);
+  }
+  return { record: rec, duplicate: false };
+}
+
+function advanceMacropadCommand(cmdId: string, stage: CommandLifecycleStage, summary = "", error?: string) {
+  const rec = macropadCommands.find((c) => c.cmd_id === cmdId);
+  if (!rec) return;
+  rec.stage = stage;
+  rec.timestamps[stage] = new Date().toISOString();
+  if (summary) rec.summary = summary;
+  if (error) rec.error = error;
 }
 
 function requireMacropadPlugin(req: Request, res: Response): boolean {
@@ -2773,44 +2833,65 @@ function controllerView(ctrl: MacropadController) {
 
 const multiToggleCursors = new Map<string, number>();
 
+function getCtrlLayersSet(ctrl: MacropadController): Set<string> {
+  let set = macropadActiveLayers.get(ctrl.id);
+  if (!set) {
+    set = new Set<string>();
+    for (const l of ctrl.layers_config || []) {
+      if (l.mode === "permanent" || l.active) set.add(l.id);
+    }
+    if (set.size === 0) set.add(`layer_${ctrl.active_profile || 0}`);
+    macropadActiveLayers.set(ctrl.id, set);
+  }
+  return set;
+}
+
 function evaluateBindingCondition(
   ctrl: MacropadController,
   cond: MacropadCondition | undefined,
   binding: MacropadBinding,
 ): boolean {
-  if (!cond || cond.kind === "always") return true;
-  if (cond.kind === "smarthome_connected") return true;
-  if (cond.kind === "encoder_mode_is") {
-    return (ctrl.active_encoder_mode || "brightness") === (cond.encoder_mode || "brightness");
-  }
-  if (cond.kind === "flag_on" || cond.kind === "flag_off") {
-    const idx = Math.max(0, Math.min(7, Math.trunc(Number(cond.flag_index) || 0)));
-    const val = Boolean(ctrl.runtime_flags?.[idx]);
-    return cond.kind === "flag_on" ? val : !val;
-  }
-  if (cond.kind === "target_on" || cond.kind === "target_off") {
-    let bid: number | undefined;
-    if (cond.target_id === "__all__") bid = -1;
-    else if (cond.target_id === "__selected__") bid = -2;
-    else if (cond.target_id && /^-?\d+$/.test(cond.target_id)) bid = Number(cond.target_id);
-    else if (binding.bundle_id !== undefined && binding.bundle_id !== null) bid = Number(binding.bundle_id);
-
-    if (bid === -2) {
-      const firstControl = Array.from(store.bundles.values()).find((x) => CONTROL.has(x.type));
-      bid =
-        ctrl.active_smarthome_bundle_id !== null && ctrl.active_smarthome_bundle_id !== undefined
-          ? Number(ctrl.active_smarthome_bundle_id)
-          : firstControl?.id;
-    }
-    if (bid === -1) {
-      const anyOn = Array.from(store.bundles.values()).some((x) => CONTROL.has(x.type) && Boolean(x.state?.on));
-      return cond.kind === "target_on" ? anyOn : !anyOn;
-    }
-    if (bid === undefined || !Number.isInteger(bid) || !store.bundles.has(bid)) return true;
-    const isOn = Boolean(store.bundles.get(bid)?.state?.on);
-    return cond.kind === "target_on" ? isOn : !isOn;
-  }
-  return true;
+  return evaluateCompoundCondition(ctrl, binding.compound_condition, cond, {
+    activeLayers: getCtrlLayersSet(ctrl),
+    smartHomeConnected: true,
+    binding,
+    getVariable: (name) => {
+      const local = (ctrl.variables || []).find((v) => v.name === name);
+      if (local && local.scope !== "global") return local;
+      if (macropadGlobalVars.has(name)) {
+        const val = macropadGlobalVars.get(name)!;
+        return {
+          id: `g_${name}`,
+          name,
+          scope: "global",
+          type: typeof val === "boolean" ? "boolean" : typeof val === "number" ? "number" : "string",
+          value: val,
+          default_value: val,
+        };
+      }
+      return local;
+    },
+    getTargetState: (tid) => {
+      const bid = Number(tid);
+      if (!Number.isInteger(bid)) return undefined;
+      const b = store.bundles.get(bid);
+      if (!b) return undefined;
+      return {
+        id: String(b.id),
+        name: b.name,
+        on: Boolean(b.state?.on),
+        brightness: Number(b.state?.brightness ?? 100),
+        color: String(b.state?.color ?? "#ffffff"),
+        white: Number(b.state?.white ?? 0),
+        saturation: 100,
+        color_temp: 3200,
+        volume: 50,
+        effect_speed: 50,
+        value: Number(b.state?.value ?? 0),
+      };
+    },
+    anySmartHomeOn: () => Array.from(store.bundles.values()).some((x) => CONTROL.has(x.type) && Boolean(x.state?.on)),
+  });
 }
 
 async function applyBindingAction(
@@ -2845,34 +2926,145 @@ async function applyBindingAction(
   };
 
   const runStepLike = async (st: Partial<MacropadSequenceStep> & { action: string }) => {
+    const effCtrl =
+      st.target_controller_id && store.macropads.has(st.target_controller_id)
+        ? store.macropads.get(st.target_controller_id)!
+        : ctrl;
     let eff = st.action;
     if (eff === "mode_step") {
-      const mode = ctrl.active_encoder_mode || "brightness";
-      eff = mode === "hue" ? "step_hue" : mode === "white" ? "step_white" : "step_brightness";
+      const mode = effCtrl.active_encoder_mode || "brightness";
+      eff =
+        mode === "hue"
+          ? "step_hue"
+          : mode === "white"
+            ? "step_white"
+            : mode === "saturation" || mode === "color_temp" || mode === "volume" || mode === "effect_speed"
+              ? "value_change"
+              : "step_brightness";
+    }
+
+    if (eff === "layer_switch" || eff === "layer_toggle" || eff === "layer_hold" || eff === "layer_pop") {
+      const set = getCtrlLayersSet(effCtrl);
+      const lid = st.target_layer_id || `layer_${st.target_profile_index ?? 0}`;
+      if (eff === "layer_switch") {
+        set.clear();
+        set.add(lid);
+      } else if (eff === "layer_toggle") {
+        if (set.has(lid)) set.delete(lid);
+        else set.add(lid);
+      } else if (eff === "layer_hold") {
+        set.add(lid);
+      } else if (eff === "layer_pop") {
+        set.delete(lid);
+        if (set.size === 0) set.add(`layer_${effCtrl.active_profile || 0}`);
+      }
+      results.push({ bundle_id: 0, ok: true, message: `Aktive Ebenen: ${Array.from(set).join(", ")}` });
+      return;
+    }
+
+    if (eff === "variable_set" && st.variable_op) {
+      const op = st.variable_op;
+      if (!Array.isArray(effCtrl.variables)) effCtrl.variables = [];
+      let v = effCtrl.variables.find((x) => x.name === op.name);
+      if (!v) {
+        const gVal = macropadGlobalVars.get(op.name) ?? 0;
+        v = {
+          id: `v_${op.name}`,
+          name: op.name,
+          scope: "controller",
+          type: typeof gVal === "boolean" ? "boolean" : typeof gVal === "number" ? "number" : "string",
+          value: gVal,
+          default_value: gVal,
+        };
+        effCtrl.variables.push(v);
+      }
+      if (op.op === "reset") v.value = v.default_value;
+      else if (op.op === "toggle") v.value = !Boolean(v.value);
+      else if (op.op === "add" || op.op === "sub") {
+        const cur = Number(v.value) || 0;
+        const delta = Number(op.value) || 1;
+        v.value = op.op === "add" ? cur + delta : cur - delta;
+      } else if (op.value !== undefined) {
+        v.value = op.value;
+      }
+      if (v.scope === "global") macropadGlobalVars.set(v.name, v.value);
+      effCtrl.updated_at = new Date().toISOString();
+      store.save();
+      results.push({ bundle_id: 0, ok: true, message: `Variable „${v.name}“ = ${String(v.value)}` });
+      return;
+    }
+
+    if (eff === "value_change" && st.value_change) {
+      const vc = st.value_change;
+      if (vc.target_type === "variable" && vc.variable_name) {
+        if (!Array.isArray(effCtrl.variables)) effCtrl.variables = [];
+        let v = effCtrl.variables.find((x) => x.name === vc.variable_name);
+        if (!v) {
+          v = {
+            id: `v_${vc.variable_name}`,
+            name: vc.variable_name,
+            scope: "controller",
+            type: "number",
+            value: vc.start_value ?? vc.min ?? 0,
+            default_value: vc.start_value ?? vc.min ?? 0,
+          };
+          effCtrl.variables.push(v);
+        }
+        const computed = computeValueStep(Number(v.value), vc, Math.abs(stepCount));
+        v.value = computed.value;
+        if (vc.bounds === "bounce") vc.direction = computed.nextDirection;
+        if (v.scope === "global") macropadGlobalVars.set(v.name, v.value);
+        store.save();
+        results.push({ bundle_id: 0, ok: true, message: `Variable „${v.name}“ → ${v.value}` });
+        return;
+      }
+      const bid = Number(vc.bundle_id ?? st.bundle_id ?? effCtrl.active_smarthome_bundle_id);
+      const b = store.bundles.get(bid);
+      if (!b || !CONTROL.has(b.type)) {
+        results.push({ bundle_id: bid || 0, ok: false, message: `Ziel-Bündel #${bid} nicht steuerbar.` });
+        return;
+      }
+      const mult = Math.abs(stepCount);
+      const curNum =
+        vc.property === "hue"
+          ? hexToHsl(b.state.color || "#ffffff").h
+          : vc.property === "white"
+            ? Number(b.state.white ?? 0)
+            : Number(b.state.brightness ?? 100);
+      const computed = computeValueStep(curNum, vc, mult);
+      if (vc.bounds === "bounce") vc.direction = computed.nextDirection;
+      if (vc.property === "hue" && (b.type === "rgb" || b.type === "rgbw")) {
+        await execBundle(b.id, { on: true, color: hslToHex(computed.value, 90, 50) });
+      } else if (vc.property === "white" && b.type === "rgbw") {
+        await execBundle(b.id, { on: true, white: Math.round(computed.value) });
+      } else if (b.type !== "switch") {
+        await execBundle(b.id, { on: computed.value > 0, brightness: Math.round(computed.value) });
+      }
+      return;
     }
 
     if (eff === "next_profile" || eff === "set_profile") {
-      const nextIdx = switchMacropadProfile(ctrl, eff === "set_profile" ? st.target_profile_index : undefined);
-      ctrl.updated_at = new Date().toISOString();
+      const nextIdx = switchMacropadProfile(effCtrl, eff === "set_profile" ? st.target_profile_index : undefined);
+      effCtrl.updated_at = new Date().toISOString();
       store.save();
-      const profName = ctrl.profiles?.[nextIdx]?.name || `Profil ${nextIdx + 1}`;
+      const profName = effCtrl.profiles?.[nextIdx]?.name || `Profil ${nextIdx + 1}`;
       results.push({ bundle_id: 0, ok: true, message: `Profil gewechselt auf „${profName}“.` });
       return;
     }
 
     if (eff === "toggle_flag") {
       const fIdx = Math.max(0, Math.min(7, Math.trunc(Number(st.flag_index) || 0)));
-      if (!Array.isArray(ctrl.runtime_flags)) ctrl.runtime_flags = Array(8).fill(false);
-      const nextVal = st.flag_value === true ? true : st.flag_value === false ? false : !ctrl.runtime_flags[fIdx];
-      ctrl.runtime_flags[fIdx] = nextVal;
-      ctrl.updated_at = new Date().toISOString();
+      if (!Array.isArray(effCtrl.runtime_flags)) effCtrl.runtime_flags = Array(8).fill(false);
+      const nextVal = st.flag_value === true ? true : st.flag_value === false ? false : !effCtrl.runtime_flags[fIdx];
+      effCtrl.runtime_flags[fIdx] = nextVal;
+      effCtrl.updated_at = new Date().toISOString();
       store.save();
       results.push({ bundle_id: 0, ok: true, message: `Zustand/Merker #${fIdx + 1} → ${nextVal ? "EIN" : "AUS"}.` });
       return;
     }
 
-    if (eff === "stop_repeat" || eff === "led_feedback") {
-      results.push({ bundle_id: 0, ok: true, message: eff === "stop_repeat" ? "Wiederholung gestoppt." : "Status-LED bestätigt." });
+    if (eff === "stop_repeat" || eff === "led_feedback" || eff === "led_group_set" || eff === "led_effect_start" || eff === "led_effect_stop") {
+      results.push({ bundle_id: 0, ok: true, message: `LED-/Status-Aktion (${eff}) bestätigt.` });
       return;
     }
 
@@ -2881,8 +3073,8 @@ async function applyBindingAction(
       return;
     }
 
-    if (eff === "hotkey" || eff === "text" || eff === "media") {
-      results.push({ bundle_id: 0, ok: true, message: `Lokales HID-/Seriell-Makro (${eff}) wird auf dem ESP32 ausgeführt.` });
+    if (eff === "hotkey" || eff === "text" || eff === "media" || eff === "open_program") {
+      results.push({ bundle_id: 0, ok: true, message: `Lokales Makro (${eff}) wird auf Host/ESP32 ausgeführt.` });
       return;
     }
 
@@ -2893,23 +3085,23 @@ async function applyBindingAction(
 
     if (eff === "cycle_target" || eff === "select_target") {
       if (st.target_kind === "direct_led" && !st.bundle_id) {
-        const list = (ctrl.direct_targets || []).map((t) => t.id);
+        const list = (effCtrl.direct_targets || []).map((t) => t.id);
         if (eff === "select_target") {
-          ctrl.active_direct_target_id = st.direct_target_id || list[0] || null;
+          effCtrl.active_direct_target_id = st.direct_target_id || list[0] || null;
         } else if (list.length > 0) {
           const includeAll = (st as { include_all_target?: boolean }).include_all_target !== false && list.length > 1;
           const opts = includeAll ? [...list, "__all__"] : list;
-          const rawIdx = opts.indexOf(ctrl.active_direct_target_id || list[0]);
+          const rawIdx = opts.indexOf(effCtrl.active_direct_target_id || list[0]);
           const curIdx = rawIdx >= 0 ? rawIdx : 0;
           const dir = Number(st.step ?? 1) < 0 ? -1 : 1;
-          ctrl.active_direct_target_id = opts[(curIdx + dir + opts.length) % opts.length];
+          effCtrl.active_direct_target_id = opts[(curIdx + dir + opts.length) % opts.length];
         }
-        ctrl.updated_at = new Date().toISOString();
+        effCtrl.updated_at = new Date().toISOString();
         store.save();
         results.push({
           bundle_id: 0,
           ok: true,
-          message: `Direkt-LED-Auswahl: ${ctrl.active_direct_target_id === "__all__" ? "Alle LEDs" : ctrl.active_direct_target_id || "–"}`,
+          message: `Direkt-LED-Auswahl: ${effCtrl.active_direct_target_id === "__all__" ? "Alle LEDs" : effCtrl.active_direct_target_id || "–"}`,
         });
         return;
       }
@@ -2919,24 +3111,24 @@ async function applyBindingAction(
         .map((b) => b.id);
       if (eff === "select_target") {
         const picked = Number(st.bundle_id);
-        ctrl.active_smarthome_bundle_id = Number.isInteger(picked) ? picked : controllableIds[0] ?? null;
+        effCtrl.active_smarthome_bundle_id = Number.isInteger(picked) ? picked : controllableIds[0] ?? null;
       } else if (controllableIds.length > 0) {
         const includeAll = (st as { include_all_target?: boolean }).include_all_target !== false && controllableIds.length > 1;
         const opts: number[] = includeAll ? [...controllableIds, -1] : controllableIds;
         const hasCur =
-          ctrl.active_smarthome_bundle_id !== null && ctrl.active_smarthome_bundle_id !== undefined;
-        const cur = hasCur ? Number(ctrl.active_smarthome_bundle_id) : controllableIds[0];
+          effCtrl.active_smarthome_bundle_id !== null && effCtrl.active_smarthome_bundle_id !== undefined;
+        const cur = hasCur ? Number(effCtrl.active_smarthome_bundle_id) : controllableIds[0];
         const rawIdx = opts.indexOf(cur);
         const curIdx = rawIdx >= 0 ? rawIdx : 0;
         const dir = Number(st.step ?? 1) < 0 ? -1 : 1;
-        ctrl.active_smarthome_bundle_id = opts[(curIdx + dir + opts.length) % opts.length];
+        effCtrl.active_smarthome_bundle_id = opts[(curIdx + dir + opts.length) % opts.length];
       }
-      ctrl.updated_at = new Date().toISOString();
+      effCtrl.updated_at = new Date().toISOString();
       store.save();
       const selName =
-        ctrl.active_smarthome_bundle_id === -1
+        effCtrl.active_smarthome_bundle_id === -1
           ? "Alle Lichter"
-          : store.bundles.get(Number(ctrl.active_smarthome_bundle_id))?.name || `#${ctrl.active_smarthome_bundle_id}`;
+          : store.bundles.get(Number(effCtrl.active_smarthome_bundle_id))?.name || `#${effCtrl.active_smarthome_bundle_id}`;
       results.push({ bundle_id: 0, ok: true, message: `SmartHome-Auswahl: ${selName}` });
       return;
     }
@@ -2949,11 +3141,11 @@ async function applyBindingAction(
     if (eff === "cycle_mode") {
       const list: MacropadEncoderMode[] =
         binding.modes && binding.modes.length > 0 ? binding.modes : ["brightness", "hue", "white"];
-      const curIdx = list.indexOf(ctrl.active_encoder_mode || "brightness");
-      ctrl.active_encoder_mode = list[(curIdx + 1) % list.length];
-      ctrl.updated_at = new Date().toISOString();
+      const curIdx = list.indexOf(effCtrl.active_encoder_mode || "brightness");
+      effCtrl.active_encoder_mode = list[(curIdx + 1) % list.length];
+      effCtrl.updated_at = new Date().toISOString();
       store.save();
-      results.push({ bundle_id: 0, ok: true, message: `Modus gewechselt auf „${ctrl.active_encoder_mode}“.` });
+      results.push({ bundle_id: 0, ok: true, message: `Modus gewechselt auf „${effCtrl.active_encoder_mode}“.` });
       return;
     }
 
@@ -3055,6 +3247,72 @@ async function applyBindingAction(
     }
   };
 
+  const runFlowBlockList = async (blocks: FlowBlock[]) => {
+    for (const blk of blocks) {
+      if (blk.disabled) continue;
+      if (blk.kind === "delay" && blk.delay_ms && blk.delay_ms > 0) {
+        await new Promise((r) => setTimeout(r, Math.min(10_000, Math.round(blk.delay_ms!))));
+      } else if (blk.kind === "condition") {
+        const pass = evaluateCompoundCondition(ctrl, blk.condition, undefined, {
+          activeLayers: getCtrlLayersSet(ctrl),
+          smartHomeConnected: true,
+          binding,
+          getVariable: (name) => (ctrl.variables || []).find((v) => v.name === name),
+          getTargetState: (tid) => {
+            const b = store.bundles.get(Number(tid));
+            return b
+              ? {
+                  id: String(b.id),
+                  on: Boolean(b.state?.on),
+                  brightness: Number(b.state?.brightness ?? 100),
+                  color: String(b.state?.color ?? "#ffffff"),
+                  white: Number(b.state?.white ?? 0),
+                  saturation: 100,
+                  color_temp: 3200,
+                  volume: 50,
+                  effect_speed: 50,
+                  value: 0,
+                }
+              : undefined;
+          },
+          anySmartHomeOn: () => Array.from(store.bundles.values()).some((x) => CONTROL.has(x.type) && Boolean(x.state?.on)),
+        });
+        await runFlowBlockList(pass ? blk.children || [] : blk.else_children || []);
+      } else if (blk.kind === "repeat" || blk.kind === "loop") {
+        const cnt = Math.max(1, Math.min(25, Math.round(blk.repeat_count || 1)));
+        for (let i = 0; i < cnt; i++) {
+          await runFlowBlockList(blk.children || []);
+          if (blk.interval_ms && blk.interval_ms > 0 && i < cnt - 1) {
+            await new Promise((r) => setTimeout(r, Math.min(5000, blk.interval_ms!)));
+          }
+        }
+      } else if (blk.kind === "parallel") {
+        await Promise.all((blk.children || []).map((c) => runFlowBlockList([c])));
+      } else if (blk.kind === "error_handler") {
+        const beforeLen = results.length;
+        await runFlowBlockList(blk.children || []);
+        const hadErr = results.slice(beforeLen).some((r) => !r.ok);
+        if (hadErr && blk.on_error?.length) {
+          await runFlowBlockList(blk.on_error);
+        }
+      } else {
+        const stepObj: Partial<MacropadSequenceStep> & { action: string } = blk.step
+          ? { action: blk.step.action || "none", ...blk.step }
+          : blk.value_change
+            ? { action: "value_change", value_change: blk.value_change }
+            : blk.variable_op
+              ? { action: "variable_set", variable_op: blk.variable_op }
+              : { action: "none" };
+        await runStepLike(stepObj);
+      }
+    }
+  };
+
+  if (binding.action === "flow" && Array.isArray(binding.flow_blocks)) {
+    await runFlowBlockList(binding.flow_blocks);
+    return results;
+  }
+
   if (binding.action === "sequence") {
     for (const st of binding.sequence_steps || []) {
       if (st.delay_ms && st.delay_ms > 0) {
@@ -3097,24 +3355,55 @@ async function executeMacropadEvent(params: {
   trigger: string;
   steps?: number;
   profileIndex?: number;
+  cmdId?: string;
+  bundleIdOverride?: number;
+  valueOverride?: Record<string, unknown>;
   source: "ws" | "http";
 }): Promise<{
   ok: boolean;
+  deduplicated?: boolean;
   message: string;
+  cmd_id?: string;
+  lifecycle_stage?: CommandLifecycleStage;
   controller_id?: string;
   active_profile?: number;
+  active_layers?: string[];
   active_encoder_mode?: MacropadEncoderMode;
   active_direct_target_id?: string | null;
   active_smarthome_bundle_id?: number | null;
   executed: Array<{ bundle_id: number; ok: boolean; message: string }>;
 }> {
+  const cmdRec = recordMacropadCommand({
+    cmdId: params.cmdId,
+    controllerId: params.controllerId || String(params.deviceId || "unknown"),
+    controlId: params.controlId,
+    trigger: params.trigger,
+  });
+
   if (!store.isMacropadPluginEnabled()) {
+    advanceMacropadCommand(cmdRec.record.cmd_id, "failed", "Macropad-Plugin deaktiviert", "MACROPAD_PLUGIN_DISABLED");
     return {
       ok: false,
+      cmd_id: cmdRec.record.cmd_id,
+      lifecycle_stage: "failed",
       message: "Macropad-Plugin ist auf dem SmartHome-Server deaktiviert.",
       executed: [],
     };
   }
+
+  if (cmdRec.duplicate) {
+    return {
+      ok: true,
+      deduplicated: true,
+      cmd_id: cmdRec.record.cmd_id,
+      lifecycle_stage: cmdRec.record.stage,
+      controller_id: cmdRec.record.controller_id,
+      message: "Doppelter Befehl dedupliziert.",
+      executed: [],
+    };
+  }
+
+  advanceMacropadCommand(cmdRec.record.cmd_id, "processed");
 
   let ctrl: MacropadController | undefined;
   if (params.controllerId && store.macropads.has(params.controllerId)) {
@@ -3124,12 +3413,61 @@ async function executeMacropadEvent(params: {
   }
 
   if (!ctrl) {
-    return { ok: false, message: "Macropad-Controller nicht registriert oder nicht synchronisiert.", executed: [] };
+    advanceMacropadCommand(cmdRec.record.cmd_id, "failed", "Controller nicht synchronisiert", "NOT_FOUND");
+    return {
+      ok: false,
+      cmd_id: cmdRec.record.cmd_id,
+      lifecycle_stage: "failed",
+      message: "Macropad-Controller nicht registriert oder nicht synchronisiert.",
+      executed: [],
+    };
+  }
+
+  // Direct bundle invocation from Macro Studio live runner
+  if (params.controlId === "__direct__" && params.bundleIdOverride) {
+    const b = store.bundles.get(params.bundleIdOverride);
+    if (!b || !CONTROL.has(b.type)) {
+      advanceMacropadCommand(cmdRec.record.cmd_id, "failed", "Ziel-Bündel nicht steuerbar.");
+      return {
+        ok: false,
+        cmd_id: cmdRec.record.cmd_id,
+        lifecycle_stage: "failed",
+        controller_id: ctrl.id,
+        message: "Ziel-Bündel nicht gefunden oder nicht steuerbar.",
+        executed: [],
+      };
+    }
+    const r = await comms.executeBundleCommand({
+      bundle: b,
+      value: params.valueOverride || { on: true },
+      userId: 0,
+      reqId: cmdRec.record.cmd_id,
+    });
+    advanceMacropadCommand(cmdRec.record.cmd_id, r.ok ? "executed" : "failed", r.message);
+    return {
+      ok: r.ok,
+      cmd_id: cmdRec.record.cmd_id,
+      lifecycle_stage: r.ok ? "executed" : "failed",
+      controller_id: ctrl.id,
+      active_profile: ctrl.active_profile,
+      active_layers: Array.from(getCtrlLayersSet(ctrl)),
+      active_encoder_mode: ctrl.active_encoder_mode,
+      message: r.message,
+      executed: [{ bundle_id: b.id, ok: r.ok, message: r.message }],
+    };
   }
 
   const control = ctrl.controls.find((c) => c.id === params.controlId);
   if (!control) {
-    return { ok: false, controller_id: ctrl.id, message: `Steuerelement '${params.controlId}' nicht gefunden.`, executed: [] };
+    advanceMacropadCommand(cmdRec.record.cmd_id, "failed", `Steuerelement '${params.controlId}' nicht gefunden.`);
+    return {
+      ok: false,
+      cmd_id: cmdRec.record.cmd_id,
+      lifecycle_stage: "failed",
+      controller_id: ctrl.id,
+      message: `Steuerelement '${params.controlId}' nicht gefunden.`,
+      executed: [],
+    };
   }
 
   if (params.profileIndex !== undefined && Number.isFinite(Number(params.profileIndex))) {
@@ -3150,6 +3488,7 @@ async function executeMacropadEvent(params: {
 
   if (matching.length === 0) {
     const msg = `Keine passende Aktion für „${control.label}“ (${params.trigger}) aktiv.`;
+    advanceMacropadCommand(cmdRec.record.cmd_id, "executed", msg);
     addMacropadLog({
       at: new Date().toISOString(),
       controller_id: ctrl.id,
@@ -3161,8 +3500,11 @@ async function executeMacropadEvent(params: {
     });
     return {
       ok: true,
+      cmd_id: cmdRec.record.cmd_id,
+      lifecycle_stage: "executed",
       controller_id: ctrl.id,
       active_profile: ctrl.active_profile,
+      active_layers: Array.from(getCtrlLayersSet(ctrl)),
       active_encoder_mode: ctrl.active_encoder_mode,
       message: msg,
       executed: [],
@@ -3178,6 +3520,8 @@ async function executeMacropadEvent(params: {
   const summary =
     allExecuted.map((e) => e.message).filter(Boolean).join(" | ") || `${matching.length} Aktion(en) ausgeführt.`;
 
+  advanceMacropadCommand(cmdRec.record.cmd_id, allOk ? "executed" : "failed", summary, allOk ? undefined : summary);
+
   addMacropadLog({
     at: new Date().toISOString(),
     controller_id: ctrl.id,
@@ -3190,8 +3534,11 @@ async function executeMacropadEvent(params: {
 
   return {
     ok: allOk,
+    cmd_id: cmdRec.record.cmd_id,
+    lifecycle_stage: allOk ? "executed" : "failed",
     controller_id: ctrl.id,
     active_profile: ctrl.active_profile,
+    active_layers: Array.from(getCtrlLayersSet(ctrl)),
     active_encoder_mode: ctrl.active_encoder_mode,
     active_direct_target_id: ctrl.active_direct_target_id ?? null,
     active_smarthome_bundle_id: ctrl.active_smarthome_bundle_id ?? null,
@@ -3224,6 +3571,19 @@ app.get("/api/plugins/macropad/targets", (req: Request, res: Response) => {
       const writeChar = writeSvc?.characteristics?.find(
         (c) => c.properties?.includes("write") || c.properties?.includes("writeWithoutResponse"),
       );
+      const capabilities = {
+        on: true,
+        brightness: b.type === "dimmer" || b.type === "rgb" || b.type === "rgbw",
+        color: b.type === "rgb" || b.type === "rgbw",
+        white: b.type === "rgbw",
+        color_temp: false,
+        supported_properties: [
+          "on",
+          ...(b.type === "dimmer" || b.type === "rgb" || b.type === "rgbw" ? ["brightness"] : []),
+          ...(b.type === "rgb" || b.type === "rgbw" ? ["color"] : []),
+          ...(b.type === "rgbw" ? ["white"] : []),
+        ],
+      };
       return {
         id: b.id,
         name: b.name,
@@ -3234,6 +3594,7 @@ app.get("/api/plugins/macropad/targets", (req: Request, res: Response) => {
         device_name: dev?.name || "",
         device_kind: dev?.kind || "microcontroller",
         device_connection_type: dev?.connection_type || null,
+        device_status: dev?.status || "unknown",
         address: dev?.address || dev?.ble_address || "",
         ble_plugin: dev?.ble?.plugin_id || dev?.ble_plugin || null,
         ble_service_uuid: writeSvc?.uuid || null,
@@ -3241,6 +3602,7 @@ app.get("/api/plugins/macropad/targets", (req: Request, res: Response) => {
         online: Boolean(dev?.online),
         state: b.state,
         options: b.options,
+        capabilities,
       };
     });
   res.json({ groups, bundles });
@@ -3251,7 +3613,31 @@ app.get("/api/plugins/macropad/controllers", (req: Request, res: Response) => {
   res.json({
     controllers: Array.from(store.macropads.values()).map(controllerView),
     logs: macropadLogs.slice(0, 40),
+    commands: macropadCommands.slice(0, 40),
   });
+});
+
+app.get("/api/plugins/macropad/commands", (req: Request, res: Response) => {
+  if (!requireMacropadPlugin(req, res)) return;
+  res.json({ commands: macropadCommands.slice(0, 80) });
+});
+
+app.get("/api/plugins/macropad/variables", (req: Request, res: Response) => {
+  if (!requireMacropadPlugin(req, res)) return;
+  res.json({
+    variables: Object.fromEntries(macropadGlobalVars.entries()),
+  });
+});
+
+app.put("/api/plugins/macropad/variables", (req: Request, res: Response) => {
+  if (!requireMacropadPlugin(req, res)) return;
+  const incoming = req.body?.variables;
+  if (incoming && typeof incoming === "object") {
+    for (const [k, v] of Object.entries(incoming as Record<string, string | number | boolean>)) {
+      macropadGlobalVars.set(String(k), v);
+    }
+  }
+  res.json({ ok: true, variables: Object.fromEntries(macropadGlobalVars.entries()) });
 });
 
 app.post("/api/plugins/macropad/controllers/sync", (req: Request, res: Response) => {
@@ -3367,6 +3753,9 @@ app.post("/api/plugins/macropad/controllers/:id/trigger", async (req: Request, r
     trigger,
     steps,
     profileIndex,
+    cmdId: req.body?.cmd_id ? String(req.body.cmd_id) : undefined,
+    bundleIdOverride: req.body?.bundle_id ? Number(req.body.bundle_id) : undefined,
+    valueOverride: req.body?.value && typeof req.body.value === "object" ? req.body.value : undefined,
     source: "http",
   });
   res.status(result.ok ? 200 : 400).json(result);
@@ -3821,18 +4210,22 @@ wssDev.on("connection", (ws: WebSocket, deviceId: number) => {
           trigger: String(msg.trigger || "click"),
           steps: msg.steps !== undefined ? Number(msg.steps) : 1,
           profileIndex: msg.profile_index !== undefined ? Number(msg.profile_index) : undefined,
+          cmdId,
           source: "ws",
         }).then((r) => {
           if (ws.readyState === WebSocket.OPEN) {
             ws.send(
               JSON.stringify({
                 t: "macropad_ack",
-                cmd_id: cmdId,
+                cmd_id: cmdId || r.cmd_id,
+                lifecycle_stage: r.lifecycle_stage,
+                deduplicated: Boolean(r.deduplicated),
                 ok: r.ok,
                 controller_id: r.controller_id,
                 control_id: String(msg.control_id || ""),
                 trigger: String(msg.trigger || "click"),
                 active_profile: r.active_profile,
+                active_layers: r.active_layers,
                 active_encoder_mode: r.active_encoder_mode,
                 active_direct_target_id: r.active_direct_target_id,
                 active_smarthome_bundle_id: r.active_smarthome_bundle_id,
@@ -3928,6 +4321,24 @@ server.on("close", () => {
   comms.stopHealthMonitor();
 });
 
-server.listen(PORT, HOST, () => {
-  console.log(`Smarthome (${INSTANCE_MODE}) running on http://${HOST}:${PORT}`);
+let listenHost = HOST;
+server.on("error", (err: NodeJS.ErrnoException) => {
+  if (
+    (err.code === "ENOTFOUND" || err.code === "EAI_AGAIN" || err.code === "EADDRNOTAVAIL") &&
+    listenHost !== "0.0.0.0"
+  ) {
+    console.warn(
+      `WARNUNG: Konnte nicht auf SMARTHOME_HOST='${listenHost}' binden (${err.code}). Weiche auf 0.0.0.0:${PORT} aus.`,
+    );
+    listenHost = "0.0.0.0";
+    server.listen(PORT, listenHost);
+    return;
+  }
+  throw err;
 });
+
+server.once("listening", () => {
+  console.log(`Smarthome (${INSTANCE_MODE}) running on http://${listenHost}:${PORT}`);
+});
+
+server.listen(PORT, listenHost);

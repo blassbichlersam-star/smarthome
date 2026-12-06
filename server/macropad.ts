@@ -6,9 +6,12 @@ export type MacropadTrigger =
   | "click"
   | "double_click"
   | "triple_click"
+  | "short_press"
   | "long_press"
   | "hold_repeat"
+  | "press"
   | "release"
+  | "chord"
   | "cw"
   | "ccw"
   | "enc_press"
@@ -18,7 +21,7 @@ export type MacropadTrigger =
   | "enc_hold_repeat"
   | "enc_release";
 
-export type MacropadEncoderMode = "brightness" | "hue" | "white";
+export type MacropadEncoderMode = "brightness" | "hue" | "white" | "saturation" | "color_temp" | "volume" | "effect_speed" | "custom";
 export type MacropadProfileMode = "led" | "macro" | "mixed";
 export type StatusLedHardwareMode = "none" | "single" | "triple_gpio" | "triple_ws2812";
 export type StatusLedErrorBehavior = "all_red" | "led3_red_blink" | "led3_steady";
@@ -26,6 +29,27 @@ export type MacropadLedHealthState = "ok" | "connecting" | "tx" | "error";
 
 export type DirectLedTransport = "ble_gatt" | "http_json" | "gpio_pwm" | "neopixel";
 export type DirectBleLedProtocol = "govee_h617a" | "duoco_strip" | "switchbot_relay" | "generic_gatt";
+export type MacropadLayoutMode = "grid" | "free";
+export type MacropadControlShape = "rect" | "wide" | "tall" | "circle" | "knob";
+
+export interface ControllerTimingConfig {
+  debounce_ms: number;
+  double_click_ms: number;
+  triple_click_ms: number;
+  long_press_ms: number;
+  hold_repeat_ms: number;
+  chord_window_ms: number;
+}
+
+export interface EncoderSettings {
+  steps_per_detent?: number;
+  invert?: boolean;
+  accel_enabled?: boolean;
+  accel_fast_ms?: number;
+  accel_multiplier?: number;
+  wrap?: boolean;
+  modes?: MacropadEncoderMode[];
+}
 
 export interface MacropadProfile {
   id: string;
@@ -34,6 +58,7 @@ export interface MacropadProfile {
   mode: MacropadProfileMode;
   color: string;
   led_slot: number;
+  description?: string;
 }
 
 export interface MacropadStatusLedConfig {
@@ -92,7 +117,20 @@ export type MacropadActionType =
   | "led_feedback"
   | "esp_restart"
   | "cycle_target"
-  | "select_target";
+  | "select_target"
+  | "value_change"
+  | "layer_switch"
+  | "layer_hold"
+  | "layer_toggle"
+  | "layer_pop"
+  | "variable_set"
+  | "timer_control"
+  | "led_group_set"
+  | "led_effect_start"
+  | "led_effect_stop"
+  | "flow"
+  | "open_program"
+  | "cross_pad_action";
 
 export type MacropadConditionKind =
   | "always"
@@ -101,13 +139,260 @@ export type MacropadConditionKind =
   | "encoder_mode_is"
   | "flag_on"
   | "flag_off"
-  | "smarthome_connected";
+  | "smarthome_connected"
+  | "layer_active"
+  | "profile_is"
+  | "variable_cmp";
+
+export type ComparisonOp = "==" | "!=" | ">" | ">=" | "<" | "<=" | "contains";
+
+export interface ConditionClause {
+  kind: MacropadConditionKind;
+  target_id?: string | null;
+  encoder_mode?: MacropadEncoderMode;
+  flag_index?: number;
+  layer_id?: string;
+  profile_index?: number;
+  variable_name?: string;
+  op?: ComparisonOp;
+  compare_value?: string | number | boolean;
+}
+
+export interface CompoundConditionExpr {
+  operator: "AND" | "OR";
+  clauses: ConditionClause[];
+}
 
 export interface MacropadCondition {
   kind: MacropadConditionKind;
   target_id?: string | null;
   encoder_mode?: MacropadEncoderMode;
   flag_index?: number;
+  layer_id?: string;
+  profile_index?: number;
+  variable_name?: string;
+  op?: ComparisonOp;
+  compare_value?: string | number | boolean;
+}
+
+export interface ValueChangeConfig {
+  target_type: "direct_led" | "smarthome" | "variable" | "led_group";
+  target_id?: string | null;
+  bundle_id?: number | null;
+  variable_name?: string;
+  property: "brightness" | "hue" | "saturation" | "color_temp" | "white" | "volume" | "effect_speed" | "value";
+  mode: "relative" | "absolute" | "toggle" | "reset";
+  start_value?: number;
+  min?: number;
+  max?: number;
+  step: number;
+  direction?: 1 | -1;
+  bounds?: "clamp" | "wrap" | "bounce";
+  fast_step?: number;
+  reset_value?: number;
+}
+
+export interface VariableOpConfig {
+  name: string;
+  op: "set" | "add" | "sub" | "toggle" | "reset";
+  value?: string | number | boolean;
+}
+
+export interface TimerOpConfig {
+  timer_id: string;
+  op: "start" | "stop" | "reset" | "toggle";
+  interval_ms: number;
+  repeat?: boolean;
+  variable_name?: string;
+}
+
+export interface LedGroupOpConfig {
+  group_id: string;
+  mode: "on" | "off" | "toggle" | "color" | "brightness" | "effect" | "stop_effect";
+  color?: string;
+  secondary_color?: string;
+  brightness?: number;
+  effect_kind?: MacropadLedEffectKind;
+  speed_ms?: number;
+  duration_ms?: number;
+}
+
+export type FlowBlockKind =
+  | "action"
+  | "condition"
+  | "delay"
+  | "repeat"
+  | "loop"
+  | "parallel"
+  | "variable"
+  | "value_change"
+  | "smarthome"
+  | "led"
+  | "profile_layer"
+  | "event"
+  | "error_handler";
+
+export interface FlowBlock {
+  id: string;
+  kind: FlowBlockKind;
+  label?: string;
+  disabled?: boolean;
+  delay_ms?: number;
+  repeat_count?: number;
+  interval_ms?: number;
+  condition?: CompoundConditionExpr;
+  step?: Partial<MacropadSequenceStep>;
+  value_change?: ValueChangeConfig;
+  variable_op?: VariableOpConfig;
+  led_group_op?: LedGroupOpConfig;
+  timer_op?: TimerOpConfig;
+  children?: FlowBlock[];
+  else_children?: FlowBlock[];
+  on_error?: FlowBlock[];
+}
+
+export type MacropadLayerMode = "permanent" | "momentary" | "toggle" | "conditional";
+
+export interface MacropadLayerDef {
+  id: string;
+  index: number;
+  name: string;
+  mode: MacropadLayerMode;
+  color: string;
+  priority: number;
+  active?: boolean;
+  condition?: CompoundConditionExpr;
+}
+
+export type MacropadLedSelector = "all" | "row" | "col" | "range" | "manual" | "cross_pad";
+export type MacropadLedEffectKind =
+  | "static"
+  | "blink"
+  | "pulse"
+  | "fade"
+  | "rainbow"
+  | "chase"
+  | "gradient"
+  | "status_truthful"
+  | "custom";
+
+export interface MacropadLedGroup {
+  id: string;
+  name: string;
+  selector: MacropadLedSelector;
+  row?: number;
+  col?: number;
+  from_index?: number;
+  to_index?: number;
+  led_ids?: string[];
+  target_controller_id?: string | null;
+  color?: string;
+  brightness?: number;
+}
+
+export interface MacropadLedEffect {
+  id: string;
+  name: string;
+  group_id: string;
+  kind: MacropadLedEffectKind;
+  color: string;
+  secondary_color?: string;
+  speed_ms: number;
+  brightness: number;
+  duration_ms?: number;
+  active: boolean;
+}
+
+export interface MacropadExtraLed {
+  id: string;
+  label: string;
+  pin?: number | null;
+  led_index?: number;
+  x?: number;
+  y?: number;
+  default_color?: string;
+}
+
+export type MacropadVariableScope = "global" | "controller" | "profile";
+export type MacropadVariableType = "number" | "string" | "boolean" | "counter" | "timer" | "state";
+
+export interface MacropadVariable {
+  id: string;
+  name: string;
+  scope: MacropadVariableScope;
+  type: MacropadVariableType;
+  value: string | number | boolean;
+  default_value: string | number | boolean;
+  min?: number;
+  max?: number;
+  step?: number;
+  persist?: boolean;
+}
+
+export type AutomationEventType =
+  | "key_press"
+  | "key_release"
+  | "key_combo"
+  | "encoder_turn"
+  | "profile_change"
+  | "layer_change"
+  | "encoder_mode_change"
+  | "device_online"
+  | "device_offline"
+  | "device_value_change"
+  | "variable_change"
+  | "timer_tick"
+  | "macro_complete"
+  | "action_error";
+
+export interface MacropadAutomationRule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  event: AutomationEventType;
+  source_control_id?: string | null;
+  source_device_id?: number | null;
+  source_variable?: string;
+  timer_id?: string;
+  condition?: CompoundConditionExpr;
+  actions: FlowBlock[];
+}
+
+export interface MacropadProfileVersion {
+  id: string;
+  version: number;
+  created_at: string;
+  note: string;
+  snapshot: {
+    profiles: MacropadProfile[];
+    layers_config: MacropadLayerDef[];
+    led_groups: MacropadLedGroup[];
+    led_effects: MacropadLedEffect[];
+    variables: MacropadVariable[];
+    automations: MacropadAutomationRule[];
+    controls_bindings: Array<{ control_id: string; label: string; kind: MacropadControlKind; bindings: MacropadBinding[] }>;
+  };
+}
+
+export interface LogicalProfileBundle {
+  format: "macropad-studio-logical-v2";
+  exported_at: string;
+  name: string;
+  timing: ControllerTimingConfig;
+  profiles: MacropadProfile[];
+  layers_config: MacropadLayerDef[];
+  led_groups: MacropadLedGroup[];
+  led_effects: MacropadLedEffect[];
+  variables: MacropadVariable[];
+  automations: MacropadAutomationRule[];
+  saved_macros: MacropadSavedMacro[];
+  logical_controls: Array<{
+    slot: number;
+    kind: MacropadControlKind;
+    label: string;
+    encoder_settings?: EncoderSettings;
+    bindings: MacropadBinding[];
+  }>;
 }
 
 export interface MacropadSceneStep {
@@ -118,14 +403,17 @@ export interface MacropadSceneStep {
 export interface MacropadSequenceStep {
   id?: string;
   action: MacropadActionType;
-  target_kind?: "smarthome" | "direct_led" | "profile" | "hid" | "system" | "ble";
+  target_kind?: "smarthome" | "direct_led" | "profile" | "hid" | "system" | "ble" | "layer" | "variable" | "led_group";
   direct_target_id?: string | null;
   bundle_id?: number | null;
   group_id?: number | null;
   target_profile_index?: number | null;
+  target_layer_id?: string | null;
+  target_controller_id?: string | null;
   step?: number;
   color?: string;
   brightness?: number;
+  value?: Record<string, unknown>;
   keys?: string[];
   text?: string;
   media?: "play_pause" | "next" | "prev" | "vol_up" | "vol_down" | "mute";
@@ -134,6 +422,12 @@ export interface MacropadSequenceStep {
   flag_value?: boolean | null;
   delay_ms?: number;
   include_all_target?: boolean;
+  value_change?: ValueChangeConfig;
+  variable_op?: VariableOpConfig;
+  timer_op?: TimerOpConfig;
+  led_group_op?: LedGroupOpConfig;
+  program_preset?: string;
+  program_args?: string[];
   label?: string;
 }
 
@@ -141,12 +435,16 @@ export interface MacropadBinding {
   id: string;
   trigger: MacropadTrigger;
   action: MacropadActionType;
-  target_kind?: "smarthome" | "direct_led" | "profile" | "hid" | "system" | "ble";
+  target_kind?: "smarthome" | "direct_led" | "profile" | "hid" | "system" | "ble" | "layer" | "variable" | "led_group";
   profile_index?: number | null;
+  layer_index?: number | null;
   target_profile_index?: number | null;
+  target_layer_id?: string | null;
+  target_controller_id?: string | null;
   direct_target_id?: string | null;
   bundle_id?: number | null;
   group_id?: number | null;
+  combo_keys?: string[];
   step?: number;
   color?: string;
   brightness?: number;
@@ -154,6 +452,13 @@ export interface MacropadBinding {
   modes?: MacropadEncoderMode[];
   steps?: MacropadSceneStep[];
   sequence_steps?: MacropadSequenceStep[];
+  flow_blocks?: FlowBlock[];
+  value_change?: ValueChangeConfig;
+  variable_op?: VariableOpConfig;
+  timer_op?: TimerOpConfig;
+  led_group_op?: LedGroupOpConfig;
+  program_preset?: string;
+  program_args?: string[];
   keys?: string[];
   text?: string;
   media?: "play_pause" | "next" | "prev" | "vol_up" | "vol_down" | "mute";
@@ -161,7 +466,9 @@ export interface MacropadBinding {
   delay_ms?: number;
   hold_ms?: number;
   repeat_ms?: number;
+  repeat_count?: number;
   condition?: MacropadCondition;
+  compound_condition?: CompoundConditionExpr;
   flag_index?: number;
   flag_value?: boolean | null;
   include_all_target?: boolean;
@@ -193,14 +500,25 @@ export interface MacropadControl {
   col: number;
   w?: number;
   h?: number;
+  x?: number;
+  y?: number;
+  w_units?: number;
+  h_units?: number;
+  shape?: MacropadControlShape;
+  rotation?: number;
   pin?: number | null;
   matrix_row?: number | null;
   matrix_col?: number | null;
   pin_a?: number | null;
   pin_b?: number | null;
   pin_sw?: number | null;
+  led_index?: number | null;
   active_low?: boolean;
   debounce_ms?: number;
+  double_click_ms?: number;
+  long_press_ms?: number;
+  hold_repeat_ms?: number;
+  encoder_settings?: EncoderSettings;
   layers: Record<
     string,
     {
@@ -213,19 +531,29 @@ export interface MacropadControl {
 }
 
 export interface MacropadController {
+  schema_version?: number;
   id: string;
   name: string;
   board_id: string;
   variant: string;
   cols: number;
   rows: number;
+  layout_mode?: MacropadLayoutMode;
   wiring_mode: MacropadWiringMode;
   matrix_row_pins: number[];
   matrix_col_pins: number[];
   status_led_pin?: number | null;
   status_leds: MacropadStatusLedConfig;
+  timing?: ControllerTimingConfig;
   profiles: MacropadProfile[];
   active_profile: number;
+  layers_config?: MacropadLayerDef[];
+  led_groups?: MacropadLedGroup[];
+  led_effects?: MacropadLedEffect[];
+  extra_leds?: MacropadExtraLed[];
+  variables?: MacropadVariable[];
+  automations?: MacropadAutomationRule[];
+  profile_versions?: MacropadProfileVersion[];
   direct_targets: MacropadDirectLedTarget[];
   plugin_connected: boolean;
   smarthome_url?: string;
@@ -254,6 +582,8 @@ export interface MacropadValidationResult {
   warnings: string[];
   usedPins: number[];
   pinIssues?: Record<number, MacropadPinIssue[]>;
+  unconfiguredControls?: string[];
+  brokenReferences?: string[];
 }
 
 export interface StatusLedPreviewItem {
@@ -484,6 +814,193 @@ export function stepHueHex(currentHex: string | undefined, deltaDeg: number): st
   return hslToHex(hsl.h + deltaDeg, sat, light);
 }
 
+export function defaultTimingConfig(): ControllerTimingConfig {
+  return {
+    debounce_ms: 25,
+    double_click_ms: 300,
+    triple_click_ms: 340,
+    long_press_ms: 650,
+    hold_repeat_ms: 180,
+    chord_window_ms: 90,
+  };
+}
+
+export function defaultLayersConfig(profiles: MacropadProfile[]): MacropadLayerDef[] {
+  return profiles.map((p, idx) => ({
+    id: `layer_${idx}`,
+    index: idx,
+    name: p.name || `Ebene ${idx + 1}`,
+    mode: idx === 0 ? "permanent" : "toggle",
+    color: p.color || "#0284c7",
+    priority: idx,
+    active: idx === 0,
+  }));
+}
+
+export function computeValueStep(
+  currentValue: number | undefined,
+  cfg: Pick<ValueChangeConfig, "mode" | "start_value" | "min" | "max" | "step" | "direction" | "bounds" | "reset_value">,
+  multiplier = 1,
+): { value: number; nextDirection: 1 | -1 } {
+  const minVal = Number.isFinite(Number(cfg.min)) ? Number(cfg.min) : 0;
+  const maxVal = Number.isFinite(Number(cfg.max)) ? Number(cfg.max) : 100;
+  const lo = Math.min(minVal, maxVal);
+  const hi = Math.max(minVal, maxVal);
+  const cur = Number.isFinite(Number(currentValue))
+    ? Number(currentValue)
+    : Number.isFinite(Number(cfg.start_value))
+      ? Number(cfg.start_value)
+      : lo;
+  const dir: 1 | -1 = cfg.direction === -1 ? -1 : 1;
+
+  if (cfg.mode === "reset") {
+    const resetTo = Number.isFinite(Number(cfg.reset_value))
+      ? Number(cfg.reset_value)
+      : Number.isFinite(Number(cfg.start_value))
+        ? Number(cfg.start_value)
+        : lo;
+    return { value: Math.max(lo, Math.min(hi, resetTo)), nextDirection: dir };
+  }
+  if (cfg.mode === "absolute") {
+    const target = Number.isFinite(Number(cfg.start_value)) ? Number(cfg.start_value) : cur;
+    return { value: Math.max(lo, Math.min(hi, target)), nextDirection: dir };
+  }
+  if (cfg.mode === "toggle") {
+    return { value: cur > lo ? lo : hi, nextDirection: dir };
+  }
+
+  const delta = (Number.isFinite(Number(cfg.step)) ? Number(cfg.step) : 5) * dir * multiplier;
+  const raw = cur + delta;
+  const bounds = cfg.bounds || "clamp";
+  const span = hi - lo;
+
+  if (bounds === "wrap" && span > 0) {
+    const wrapped = ((((raw - lo) % (span + 1)) + (span + 1)) % (span + 1)) + lo;
+    return { value: Math.round(wrapped * 1000) / 1000, nextDirection: dir };
+  }
+  if (bounds === "bounce" && span > 0) {
+    if (raw > hi) {
+      return { value: Math.max(lo, hi - (raw - hi)), nextDirection: -1 };
+    }
+    if (raw < lo) {
+      return { value: Math.min(hi, lo + (lo - raw)), nextDirection: 1 };
+    }
+  }
+  return { value: Math.max(lo, Math.min(hi, Math.round(raw * 1000) / 1000)), nextDirection: dir };
+}
+
+export function createProfileVersionSnapshot(ctrl: MacropadController, note = "Manueller Schnappschuss"): MacropadProfileVersion {
+  const existing = Array.isArray(ctrl.profile_versions) ? ctrl.profile_versions : [];
+  const nextVer = existing.reduce((mx, v) => Math.max(mx, v.version || 0), 0) + 1;
+  const snap: MacropadProfileVersion = {
+    id: `ver_${Date.now().toString(36)}_${nextVer}`,
+    version: nextVer,
+    created_at: new Date().toISOString(),
+    note: String(note || `Version ${nextVer}`).slice(0, 120),
+    snapshot: {
+      profiles: structuredClone(ctrl.profiles || []),
+      layers_config: structuredClone(ctrl.layers_config || []),
+      led_groups: structuredClone(ctrl.led_groups || []),
+      led_effects: structuredClone(ctrl.led_effects || []),
+      variables: structuredClone(ctrl.variables || []),
+      automations: structuredClone(ctrl.automations || []),
+      controls_bindings: (ctrl.controls || []).map((c) => ({
+        control_id: c.id,
+        label: c.label,
+        kind: c.kind,
+        bindings: structuredClone(c.bindings || []),
+      })),
+    },
+  };
+  ctrl.profile_versions = [snap, ...existing].slice(0, 25);
+  return snap;
+}
+
+export function restoreProfileVersionSnapshot(ctrl: MacropadController, versionId: string): boolean {
+  const found = (ctrl.profile_versions || []).find((v) => v.id === versionId);
+  if (!found) return false;
+  const s = found.snapshot;
+  ctrl.profiles = structuredClone(s.profiles);
+  ctrl.layers_config = structuredClone(s.layers_config);
+  ctrl.led_groups = structuredClone(s.led_groups);
+  ctrl.led_effects = structuredClone(s.led_effects);
+  ctrl.variables = structuredClone(s.variables);
+  ctrl.automations = structuredClone(s.automations);
+  for (const cb of s.controls_bindings) {
+    const targetCtrl = ctrl.controls.find((c) => c.id === cb.control_id);
+    if (targetCtrl) {
+      targetCtrl.bindings = structuredClone(cb.bindings);
+    }
+  }
+  ctrl.updated_at = new Date().toISOString();
+  return true;
+}
+
+export function exportLogicalProfile(ctrl: MacropadController): LogicalProfileBundle {
+  return {
+    format: "macropad-studio-logical-v2",
+    exported_at: new Date().toISOString(),
+    name: ctrl.name,
+    timing: structuredClone(ctrl.timing || defaultTimingConfig()),
+    profiles: structuredClone(ctrl.profiles || defaultProfiles()),
+    layers_config: structuredClone(ctrl.layers_config || defaultLayersConfig(ctrl.profiles || defaultProfiles())),
+    led_groups: structuredClone(ctrl.led_groups || []),
+    led_effects: structuredClone(ctrl.led_effects || []),
+    variables: structuredClone(ctrl.variables || []),
+    automations: structuredClone(ctrl.automations || []),
+    saved_macros: structuredClone(ctrl.saved_macros || []),
+    logical_controls: (ctrl.controls || []).map((c, idx) => ({
+      slot: idx,
+      kind: c.kind,
+      label: c.label,
+      encoder_settings: c.encoder_settings ? structuredClone(c.encoder_settings) : undefined,
+      bindings: structuredClone(c.bindings || []),
+    })),
+  };
+}
+
+export function importLogicalProfileToController(
+  targetCtrl: MacropadController,
+  bundle: LogicalProfileBundle,
+): MacropadController {
+  if (!bundle || bundle.format !== "macropad-studio-logical-v2") {
+    throw new Error("Ungültiges logisches Profil-Format.");
+  }
+  createProfileVersionSnapshot(targetCtrl, "Auto-Backup vor Logik-Import");
+  targetCtrl.timing = structuredClone(bundle.timing || defaultTimingConfig());
+  targetCtrl.profiles = structuredClone(bundle.profiles || targetCtrl.profiles);
+  targetCtrl.layers_config = structuredClone(bundle.layers_config || targetCtrl.layers_config || []);
+  targetCtrl.led_groups = structuredClone(bundle.led_groups || []);
+  targetCtrl.led_effects = structuredClone(bundle.led_effects || []);
+  targetCtrl.variables = structuredClone(bundle.variables || []);
+  targetCtrl.automations = structuredClone(bundle.automations || []);
+  targetCtrl.saved_macros = structuredClone(bundle.saved_macros || []);
+
+  // Map logical controls cleanly onto target hardware controls by matching kind + slot order, preserving hardware pins!
+  const targetButtons = targetCtrl.controls.filter((c) => c.kind === "button");
+  const targetEncoders = targetCtrl.controls.filter((c) => c.kind === "encoder");
+  const srcButtons = (bundle.logical_controls || []).filter((c) => c.kind === "button");
+  const srcEncoders = (bundle.logical_controls || []).filter((c) => c.kind === "encoder");
+
+  srcButtons.forEach((src, i) => {
+    const dest = targetButtons[i];
+    if (dest) {
+      dest.label = src.label || dest.label;
+      dest.bindings = structuredClone(src.bindings || []);
+    }
+  });
+  srcEncoders.forEach((src, i) => {
+    const dest = targetEncoders[i];
+    if (dest) {
+      dest.label = src.label || dest.label;
+      if (src.encoder_settings) dest.encoder_settings = structuredClone(src.encoder_settings);
+      dest.bindings = structuredClone(src.bindings || []);
+    }
+  });
+  targetCtrl.updated_at = new Date().toISOString();
+  return normalizeMacropadController(targetCtrl, targetCtrl.id);
+}
+
 export function validateMacropadConfig(
   board: BoardDef,
   variant: string,
@@ -606,24 +1123,59 @@ export function validateMacropadConfig(
     cPins.forEach((p, idx) => claimPin(p, `Matrix-Spalte C${idx}`, "digital_in"));
   }
 
+  for (const extraLed of (cfg as Partial<MacropadController>).extra_leds || []) {
+    if (extraLed.pin !== null && extraLed.pin !== undefined) {
+      claimPin(extraLed.pin, `Zusatz-LED „${extraLed.label || extraLed.id}“`, "digital_out");
+    }
+  }
+
   const seenCell = new Set<string>();
   const seenMatrixPos = new Set<string>();
+  const layoutMode = (cfg as Partial<MacropadController>).layout_mode === "free" ? "free" : "grid";
+  const unconfiguredControls: string[] = [];
+  const brokenReferences: string[] = [];
+  const directIds = new Set((cfg.direct_targets || []).map((t) => t.id));
+  const groupIds = new Set(((cfg as Partial<MacropadController>).led_groups || []).map((g) => g.id));
 
   for (const ctrl of cfg.controls || []) {
     const label = ctrl.label || ctrl.id;
     const w = Math.max(1, ctrl.w || 1);
     const h = Math.max(1, ctrl.h || 1);
-    if (ctrl.col < 0 || ctrl.row < 0 || ctrl.col + w > cols || ctrl.row + h > rows) {
-      errors.push(`${label}: Position (${ctrl.col + 1}/${ctrl.row + 1}) liegt außerhalb des ${cols}×${rows}-Rasters.`);
-    }
-    for (let r = ctrl.row; r < ctrl.row + h; r++) {
-      for (let c = ctrl.col; c < ctrl.col + w; c++) {
-        const key = `${r}:${c}`;
-        if (seenCell.has(key)) {
-          errors.push(`${label}: Überlappung auf Rasterfeld Spalte ${c + 1}, Zeile ${r + 1}.`);
-        } else {
-          seenCell.add(key);
+    if (layoutMode === "grid") {
+      if (ctrl.col < 0 || ctrl.row < 0 || ctrl.col + w > cols || ctrl.row + h > rows) {
+        errors.push(`${label}: Position (${ctrl.col + 1}/${ctrl.row + 1}) liegt außerhalb des ${cols}×${rows}-Rasters.`);
+      }
+      for (let r = ctrl.row; r < ctrl.row + h; r++) {
+        for (let c = ctrl.col; c < ctrl.col + w; c++) {
+          const key = `${r}:${c}`;
+          if (seenCell.has(key)) {
+            errors.push(`${label}: Überlappung auf Rasterfeld Spalte ${c + 1}, Zeile ${r + 1}.`);
+          } else {
+            seenCell.add(key);
+          }
         }
+      }
+    }
+
+    const activeBindings = (ctrl.bindings || []).filter((b) => !b.disabled && b.action !== "none");
+    const hasLegacyMacro = Object.values(ctrl.layers || {}).some(
+      (lv) => (lv?.macro && lv.macro.kind !== "none") || Object.values(lv?.triggers || {}).some((t) => t && t.kind !== "none"),
+    );
+    if (activeBindings.length === 0 && !hasLegacyMacro) {
+      unconfiguredControls.push(ctrl.id);
+    }
+    for (const b of activeBindings) {
+      if (
+        b.target_kind === "direct_led" &&
+        b.direct_target_id &&
+        b.direct_target_id !== "__all__" &&
+        b.direct_target_id !== "__selected__" &&
+        !directIds.has(b.direct_target_id)
+      ) {
+        brokenReferences.push(`${label}: Fehlendes LED-Ziel (${b.direct_target_id})`);
+      }
+      if (b.led_group_op?.group_id && b.led_group_op.group_id !== "__all__" && !groupIds.has(b.led_group_op.group_id)) {
+        brokenReferences.push(`${label}: Fehlende LED-Gruppe (${b.led_group_op.group_id})`);
       }
     }
 
@@ -665,6 +1217,8 @@ export function validateMacropadConfig(
     warnings,
     usedPins: Array.from(usedPins.keys()).sort((a, b) => a - b),
     pinIssues,
+    unconfiguredControls,
+    brokenReferences,
   };
 }
 
@@ -888,6 +1442,16 @@ export function normalizeMacropadController(input: Partial<MacropadController>, 
       }))
     : [];
 
+  const baseTiming = defaultTimingConfig();
+  const timing: ControllerTimingConfig = {
+    debounce_ms: Math.max(5, Math.min(200, Math.round(Number(input.timing?.debounce_ms ?? baseTiming.debounce_ms)))),
+    double_click_ms: Math.max(120, Math.min(1000, Math.round(Number(input.timing?.double_click_ms ?? baseTiming.double_click_ms)))),
+    triple_click_ms: Math.max(120, Math.min(1200, Math.round(Number(input.timing?.triple_click_ms ?? baseTiming.triple_click_ms)))),
+    long_press_ms: Math.max(150, Math.min(5000, Math.round(Number(input.timing?.long_press_ms ?? baseTiming.long_press_ms)))),
+    hold_repeat_ms: Math.max(50, Math.min(5000, Math.round(Number(input.timing?.hold_repeat_ms ?? baseTiming.hold_repeat_ms)))),
+    chord_window_ms: Math.max(30, Math.min(500, Math.round(Number(input.timing?.chord_window_ms ?? baseTiming.chord_window_ms)))),
+  };
+
   const controls: MacropadControl[] = Array.isArray(input.controls)
     ? input.controls.map((c, idx) => ({
         id: String(c.id || `ctrl_${idx + 1}`),
@@ -897,6 +1461,12 @@ export function normalizeMacropadController(input: Partial<MacropadController>, 
         col: Math.max(0, Math.round(Number(c.col) || 0)),
         w: Math.max(1, Math.round(Number(c.w) || 1)),
         h: Math.max(1, Math.round(Number(c.h) || 1)),
+        x: c.x !== undefined && Number.isFinite(Number(c.x)) ? Number(c.x) : Math.max(0, Math.round(Number(c.col) || 0)),
+        y: c.y !== undefined && Number.isFinite(Number(c.y)) ? Number(c.y) : Math.max(0, Math.round(Number(c.row) || 0)),
+        w_units: c.w_units !== undefined && Number.isFinite(Number(c.w_units)) ? Math.max(0.5, Math.min(6, Number(c.w_units))) : Math.max(1, Math.round(Number(c.w) || 1)),
+        h_units: c.h_units !== undefined && Number.isFinite(Number(c.h_units)) ? Math.max(0.5, Math.min(6, Number(c.h_units))) : Math.max(1, Math.round(Number(c.h) || 1)),
+        shape: c.shape || (c.kind === "encoder" ? "knob" : "rect"),
+        rotation: Number.isFinite(Number(c.rotation)) ? Number(c.rotation) : 0,
         pin: c.pin !== null && c.pin !== undefined && Number.isFinite(Number(c.pin)) ? Number(c.pin) : null,
         matrix_row:
           c.matrix_row !== null && c.matrix_row !== undefined && Number.isFinite(Number(c.matrix_row))
@@ -910,8 +1480,21 @@ export function normalizeMacropadController(input: Partial<MacropadController>, 
         pin_b: c.pin_b !== null && c.pin_b !== undefined && Number.isFinite(Number(c.pin_b)) ? Number(c.pin_b) : null,
         pin_sw:
           c.pin_sw !== null && c.pin_sw !== undefined && Number.isFinite(Number(c.pin_sw)) ? Number(c.pin_sw) : null,
+        led_index: c.led_index !== null && c.led_index !== undefined && Number.isFinite(Number(c.led_index)) ? Number(c.led_index) : idx,
         active_low: c.active_low !== false,
-        debounce_ms: Math.max(5, Math.min(200, Math.round(Number(c.debounce_ms) || 25))),
+        debounce_ms: Math.max(5, Math.min(200, Math.round(Number(c.debounce_ms) || timing.debounce_ms))),
+        double_click_ms: c.double_click_ms !== undefined && Number.isFinite(Number(c.double_click_ms)) ? Math.max(120, Math.min(1000, Math.round(Number(c.double_click_ms)))) : undefined,
+        long_press_ms: c.long_press_ms !== undefined && Number.isFinite(Number(c.long_press_ms)) ? Math.max(150, Math.min(5000, Math.round(Number(c.long_press_ms)))) : undefined,
+        hold_repeat_ms: c.hold_repeat_ms !== undefined && Number.isFinite(Number(c.hold_repeat_ms)) ? Math.max(50, Math.min(5000, Math.round(Number(c.hold_repeat_ms)))) : undefined,
+        encoder_settings: c.kind === "encoder" ? {
+          steps_per_detent: Math.max(1, Math.min(8, Math.round(Number(c.encoder_settings?.steps_per_detent) || 4))),
+          invert: Boolean(c.encoder_settings?.invert),
+          accel_enabled: c.encoder_settings?.accel_enabled !== false,
+          accel_fast_ms: Math.max(15, Math.min(300, Math.round(Number(c.encoder_settings?.accel_fast_ms) || 65))),
+          accel_multiplier: Math.max(1, Math.min(10, Math.round(Number(c.encoder_settings?.accel_multiplier) || 4))),
+          wrap: Boolean(c.encoder_settings?.wrap),
+          modes: Array.isArray(c.encoder_settings?.modes) && c.encoder_settings!.modes.length > 0 ? c.encoder_settings!.modes : ["brightness", "hue", "white"],
+        } : undefined,
         layers:
           c.layers && typeof c.layers === "object"
             ? Object.fromEntries(
@@ -934,20 +1517,30 @@ export function normalizeMacropadController(input: Partial<MacropadController>, 
                   b.target_kind === "hid" ||
                   b.target_kind === "system" ||
                   b.target_kind === "ble" ||
-                  b.target_kind === "smarthome"
+                  b.target_kind === "smarthome" ||
+                  b.target_kind === "layer" ||
+                  b.target_kind === "variable" ||
+                  b.target_kind === "led_group"
                     ? b.target_kind
                     : b.action === "next_profile" || b.action === "set_profile"
                       ? "profile"
-                      : b.action === "hotkey" || b.action === "text" || b.action === "media"
-                        ? "hid"
-                        : b.action === "stop_repeat" ||
-                            b.action === "toggle_flag" ||
-                            b.action === "led_feedback" ||
-                            b.action === "esp_restart"
-                          ? "system"
-                          : b.action === "ble_command"
-                            ? "ble"
-                            : "smarthome";
+                      : b.action === "layer_switch" || b.action === "layer_hold" || b.action === "layer_toggle" || b.action === "layer_pop"
+                        ? "layer"
+                        : b.action === "variable_set" || b.action === "timer_control"
+                          ? "variable"
+                          : b.action === "led_group_set" || b.action === "led_effect_start" || b.action === "led_effect_stop"
+                            ? "led_group"
+                            : b.action === "hotkey" || b.action === "text" || b.action === "media"
+                              ? "hid"
+                              : b.action === "stop_repeat" ||
+                                  b.action === "toggle_flag" ||
+                                  b.action === "led_feedback" ||
+                                  b.action === "esp_restart" ||
+                                  b.action === "open_program"
+                                ? "system"
+                                : b.action === "ble_command"
+                                  ? "ble"
+                                  : "smarthome";
                 const cond: MacropadCondition | undefined =
                   b.condition && typeof b.condition === "object" && b.condition.kind
                     ? {
@@ -958,6 +1551,11 @@ export function normalizeMacropadController(input: Partial<MacropadController>, 
                           b.condition.flag_index !== undefined && Number.isFinite(Number(b.condition.flag_index))
                             ? Math.max(0, Math.min(7, Math.trunc(Number(b.condition.flag_index))))
                             : 0,
+                        layer_id: b.condition.layer_id ? String(b.condition.layer_id) : undefined,
+                        profile_index: b.condition.profile_index !== undefined ? Number(b.condition.profile_index) : undefined,
+                        variable_name: b.condition.variable_name ? String(b.condition.variable_name) : undefined,
+                        op: b.condition.op,
+                        compare_value: b.condition.compare_value,
                       }
                     : undefined;
                 const seqSteps: MacropadSequenceStep[] | undefined = Array.isArray(b.sequence_steps)
@@ -974,12 +1572,15 @@ export function normalizeMacropadController(input: Partial<MacropadController>, 
                         Number.isFinite(Number(st.target_profile_index))
                           ? Math.max(0, Math.trunc(Number(st.target_profile_index)))
                           : null,
+                      target_layer_id: st.target_layer_id ? String(st.target_layer_id) : null,
+                      target_controller_id: st.target_controller_id ? String(st.target_controller_id) : null,
                       step: st.step !== undefined ? Number(st.step) : undefined,
                       color: st.color ? String(st.color) : undefined,
                       brightness:
                         st.brightness !== undefined && Number.isFinite(Number(st.brightness))
                           ? Math.max(0, Math.min(100, Math.round(Number(st.brightness))))
                           : undefined,
+                      value: st.value && typeof st.value === "object" ? st.value : undefined,
                       keys: Array.isArray(st.keys) ? st.keys.map(String).filter(Boolean) : undefined,
                       text: st.text !== undefined ? String(st.text) : undefined,
                       media: st.media,
@@ -994,6 +1595,12 @@ export function normalizeMacropadController(input: Partial<MacropadController>, 
                           ? Math.max(0, Math.min(60000, Math.round(Number(st.delay_ms))))
                           : 0,
                       include_all_target: st.include_all_target !== false,
+                      value_change: st.value_change,
+                      variable_op: st.variable_op,
+                      timer_op: st.timer_op,
+                      led_group_op: st.led_group_op,
+                      program_preset: st.program_preset,
+                      program_args: st.program_args,
                       label: st.label ? String(st.label) : undefined,
                     }))
                   : undefined;
@@ -1007,15 +1614,22 @@ export function normalizeMacropadController(input: Partial<MacropadController>, 
                     b.profile_index !== null && b.profile_index !== undefined && Number.isFinite(Number(b.profile_index))
                       ? Math.max(0, Math.trunc(Number(b.profile_index)))
                       : null,
+                  layer_index:
+                    b.layer_index !== null && b.layer_index !== undefined && Number.isFinite(Number(b.layer_index))
+                      ? Math.max(0, Math.trunc(Number(b.layer_index)))
+                      : null,
                   target_profile_index:
                     b.target_profile_index !== null &&
                     b.target_profile_index !== undefined &&
                     Number.isFinite(Number(b.target_profile_index))
                       ? Math.max(0, Math.trunc(Number(b.target_profile_index)))
                       : null,
+                  target_layer_id: b.target_layer_id ? String(b.target_layer_id) : null,
+                  target_controller_id: b.target_controller_id ? String(b.target_controller_id) : null,
                   direct_target_id: b.direct_target_id ? String(b.direct_target_id) : null,
                   bundle_id: b.bundle_id !== null && b.bundle_id !== undefined ? Number(b.bundle_id) : null,
                   group_id: b.group_id !== null && b.group_id !== undefined ? Number(b.group_id) : null,
+                  combo_keys: Array.isArray(b.combo_keys) ? b.combo_keys.map(String).filter(Boolean) : undefined,
                   step: b.step !== undefined ? Number(b.step) : undefined,
                   color: b.color ? String(b.color) : undefined,
                   brightness:
@@ -1026,6 +1640,13 @@ export function normalizeMacropadController(input: Partial<MacropadController>, 
                   modes: Array.isArray(b.modes) ? b.modes : undefined,
                   steps: Array.isArray(b.steps) ? b.steps : undefined,
                   sequence_steps: seqSteps,
+                  flow_blocks: Array.isArray(b.flow_blocks) ? b.flow_blocks : undefined,
+                  value_change: b.value_change,
+                  variable_op: b.variable_op,
+                  timer_op: b.timer_op,
+                  led_group_op: b.led_group_op,
+                  program_preset: b.program_preset ? String(b.program_preset) : undefined,
+                  program_args: Array.isArray(b.program_args) ? b.program_args.map(String) : undefined,
                   keys: Array.isArray(b.keys) ? b.keys.map(String).filter(Boolean) : undefined,
                   text: b.text !== undefined ? String(b.text) : undefined,
                   media: b.media,
@@ -1040,9 +1661,14 @@ export function normalizeMacropadController(input: Partial<MacropadController>, 
                       : undefined,
                   repeat_ms:
                     b.repeat_ms !== undefined && Number.isFinite(Number(b.repeat_ms))
-                      ? Math.max(80, Math.min(5000, Math.round(Number(b.repeat_ms))))
+                      ? Math.max(50, Math.min(5000, Math.round(Number(b.repeat_ms))))
+                      : undefined,
+                  repeat_count:
+                    b.repeat_count !== undefined && Number.isFinite(Number(b.repeat_count))
+                      ? Math.max(1, Math.min(100, Math.round(Number(b.repeat_count))))
                       : undefined,
                   condition: cond,
+                  compound_condition: b.compound_condition,
                   flag_index:
                     b.flag_index !== undefined && Number.isFinite(Number(b.flag_index))
                       ? Math.max(0, Math.min(7, Math.trunc(Number(b.flag_index))))
@@ -1064,7 +1690,7 @@ export function normalizeMacropadController(input: Partial<MacropadController>, 
   const savedMacros: MacropadSavedMacro[] = Array.isArray(input.saved_macros)
     ? input.saved_macros
         .filter((m) => m && m.name && m.binding)
-        .slice(0, 40)
+        .slice(0, 60)
         .map((m, idx) => ({
           id: String(m.id || `macro_${idx + 1}`),
           name: String(m.name).trim().slice(0, 60),
@@ -1073,13 +1699,49 @@ export function normalizeMacropadController(input: Partial<MacropadController>, 
         }))
     : [];
 
+  const layers_config: MacropadLayerDef[] =
+    Array.isArray(input.layers_config) && input.layers_config.length > 0
+      ? input.layers_config.map((l, idx) => ({
+          id: String(l.id || `layer_${idx}`),
+          index: idx,
+          name: String(l.name || `Ebene ${idx + 1}`).slice(0, 48),
+          mode: l.mode === "momentary" || l.mode === "toggle" || l.mode === "conditional" ? l.mode : "permanent",
+          color: String(l.color || "#0284c7"),
+          priority: Number.isFinite(Number(l.priority)) ? Number(l.priority) : idx,
+          active: l.active !== undefined ? Boolean(l.active) : idx === activeProfile,
+          condition: l.condition,
+        }))
+      : defaultLayersConfig(profiles);
+
+  const led_groups: MacropadLedGroup[] = Array.isArray(input.led_groups)
+    ? input.led_groups
+    : [
+        {
+          id: "grp_all",
+          name: "Alle Tasten-LEDs",
+          selector: "all",
+          color: "#0284c7",
+          brightness: 80,
+        },
+      ];
+
+  const led_effects: MacropadLedEffect[] = Array.isArray(input.led_effects) ? input.led_effects : [];
+  const extra_leds: MacropadExtraLed[] = Array.isArray(input.extra_leds) ? input.extra_leds : [];
+  const variables: MacropadVariable[] = Array.isArray(input.variables) ? input.variables : [];
+  const automations: MacropadAutomationRule[] = Array.isArray(input.automations) ? input.automations : [];
+  const profile_versions: MacropadProfileVersion[] = Array.isArray(input.profile_versions)
+    ? input.profile_versions.slice(0, 25)
+    : [];
+
   return {
+    schema_version: 2,
     id: String(input.id || fallbackId || `mp_${Date.now()}`),
     name: String(input.name || "Mein Macropad").trim().slice(0, 60) || "Mein Macropad",
     board_id: String(input.board_id || "esp32-devkit-30"),
     variant: String(input.variant || "a"),
     cols,
     rows,
+    layout_mode: input.layout_mode === "free" ? "free" : "grid",
     wiring_mode: input.wiring_mode === "matrix" ? "matrix" : "direct",
     matrix_row_pins: Array.isArray(input.matrix_row_pins)
       ? input.matrix_row_pins.map((n) => Number(n)).filter(Number.isInteger)
@@ -1094,8 +1756,16 @@ export function normalizeMacropadController(input: Partial<MacropadController>, 
           ? status_leds.pins[0]
           : null,
     status_leds,
+    timing,
     profiles,
     active_profile: activeProfile,
+    layers_config,
+    led_groups,
+    led_effects,
+    extra_leds,
+    variables,
+    automations,
+    profile_versions,
     direct_targets,
     plugin_connected: Boolean(input.plugin_connected),
     smarthome_url: input.smarthome_url ? String(input.smarthome_url).trim() : "",
@@ -1107,7 +1777,13 @@ export function normalizeMacropadController(input: Partial<MacropadController>, 
     device_token: input.device_token ? String(input.device_token).trim() : null,
     active_layer: activeProfile,
     active_encoder_mode:
-      input.active_encoder_mode === "hue" || input.active_encoder_mode === "white"
+      input.active_encoder_mode === "hue" ||
+      input.active_encoder_mode === "white" ||
+      input.active_encoder_mode === "saturation" ||
+      input.active_encoder_mode === "color_temp" ||
+      input.active_encoder_mode === "volume" ||
+      input.active_encoder_mode === "effect_speed" ||
+      input.active_encoder_mode === "custom"
         ? input.active_encoder_mode
         : "brightness",
     active_direct_target_id: input.active_direct_target_id ? String(input.active_direct_target_id) : direct_targets[0]?.id || null,
@@ -1196,6 +1872,7 @@ export function buildMacropadFirmwareFiles(
   const buttons = controller.controls.filter((c) => c.kind === "button");
   const encoders = controller.controls.filter((c) => c.kind === "encoder");
 
+  const globalTiming = controller.timing || defaultTimingConfig();
   const controlTimingMeta = (ctrl: MacropadControl) => {
     const activeBindings = (ctrl.bindings || []).filter((b) => !b.disabled);
     const triggersInLayers = Object.values(ctrl.layers || {}).flatMap((l) =>
@@ -1212,23 +1889,25 @@ export function buildMacropadFirmwareFiles(
       allTrigs.has("triple_click") ||
       allTrigs.has("enc_double") ||
       allTrigs.has("enc_triple");
+    const hasShortPress = allTrigs.has("short_press");
     const hasHoldOrLong =
+      hasShortPress ||
       allTrigs.has("long_press") ||
       allTrigs.has("hold_repeat") ||
       allTrigs.has("enc_long") ||
       allTrigs.has("enc_hold_repeat");
     const holdBind = activeBindings.find((b) => b.hold_ms && b.hold_ms > 0);
     const repBind = activeBindings.find((b) => b.repeat_ms && b.repeat_ms > 0);
-    const holdMs = Math.max(150, Math.min(5000, Math.round(holdBind?.hold_ms ?? 650)));
-    const repeatMs = Math.max(80, Math.min(5000, Math.round(repBind?.repeat_ms ?? 180)));
-    return { hasMultiClick, hasHoldOrLong, holdMs, repeatMs };
+    const holdMs = Math.max(150, Math.min(5000, Math.round(holdBind?.hold_ms ?? ctrl.long_press_ms ?? globalTiming.long_press_ms ?? 650)));
+    const repeatMs = Math.max(50, Math.min(5000, Math.round(repBind?.repeat_ms ?? ctrl.hold_repeat_ms ?? globalTiming.hold_repeat_ms ?? 180)));
+    return { hasMultiClick, hasShortPress, hasHoldOrLong, holdMs, repeatMs };
   };
 
   const directBtnDefs =
     controller.wiring_mode === "direct"
       ? buttons.map((b) => {
           const tm = controlTimingMeta(b);
-          return `{ "${cEscape(b.id)}", "${cEscape(b.label)}", ${b.pin ?? -1}, ${b.debounce_ms ?? 25}, ${tm.holdMs}, ${tm.repeatMs}, ${tm.hasMultiClick ? "true" : "false"}, ${tm.hasHoldOrLong ? "true" : "false"}, false, false, 0, 0, false, 0, 0, 0 }`;
+          return `{ "${cEscape(b.id)}", "${cEscape(b.label)}", ${b.pin ?? -1}, ${b.debounce_ms ?? globalTiming.debounce_ms ?? 25}, ${tm.holdMs}, ${tm.repeatMs}, ${tm.hasMultiClick ? "true" : "false"}, ${tm.hasHoldOrLong ? "true" : "false"}, ${tm.hasShortPress ? "true" : "false"}, false, false, 0, 0, false, 0, 0, 0 }`;
         })
       : [];
 
@@ -1236,13 +1915,16 @@ export function buildMacropadFirmwareFiles(
     controller.wiring_mode === "matrix"
       ? buttons.map((b) => {
           const tm = controlTimingMeta(b);
-          return `{ "${cEscape(b.id)}", "${cEscape(b.label)}", ${b.matrix_row ?? 0}, ${b.matrix_col ?? 0}, ${b.debounce_ms ?? 25}, ${tm.holdMs}, ${tm.repeatMs}, ${tm.hasMultiClick ? "true" : "false"}, ${tm.hasHoldOrLong ? "true" : "false"}, false, false, 0, 0, false, 0, 0, 0 }`;
+          return `{ "${cEscape(b.id)}", "${cEscape(b.label)}", ${b.matrix_row ?? 0}, ${b.matrix_col ?? 0}, ${b.debounce_ms ?? globalTiming.debounce_ms ?? 25}, ${tm.holdMs}, ${tm.repeatMs}, ${tm.hasMultiClick ? "true" : "false"}, ${tm.hasHoldOrLong ? "true" : "false"}, ${tm.hasShortPress ? "true" : "false"}, false, false, 0, 0, false, 0, 0, 0 }`;
         })
       : [];
 
   const encoderDefs = encoders.map((e) => {
     const tm = controlTimingMeta(e);
-    return `{ "${cEscape(e.id)}", "${cEscape(e.label)}", ${e.pin_a ?? -1}, ${e.pin_b ?? -1}, ${e.pin_sw ?? -1}, ${tm.holdMs}, ${tm.repeatMs}, ${tm.hasMultiClick ? "true" : "false"}, ${tm.hasHoldOrLong ? "true" : "false"}, 0, 0, false, false, 0, 0, false, 0, 0, 0 }`;
+    const accelEnabled = e.encoder_settings?.accel_enabled !== false;
+    const accelFastMs = Math.max(15, Math.min(300, Math.round(Number(e.encoder_settings?.accel_fast_ms) || 65)));
+    const accelMult = Math.max(1, Math.min(10, Math.round(Number(e.encoder_settings?.accel_multiplier) || 4)));
+    return `{ "${cEscape(e.id)}", "${cEscape(e.label)}", ${e.pin_a ?? -1}, ${e.pin_b ?? -1}, ${e.pin_sw ?? -1}, ${tm.holdMs}, ${tm.repeatMs}, ${tm.hasMultiClick ? "true" : "false"}, ${tm.hasHoldOrLong ? "true" : "false"}, ${accelEnabled ? "true" : "false"}, ${accelFastMs}, ${accelMult}, 0, 0, 0, false, false, 0, 0, false, 0, 0, 0 }`;
   });
 
   const serverHost = opts.serverHost || "192.168.178.10";
@@ -1619,8 +2301,8 @@ ${useUsbConsumer ? `#include "USBHIDConsumerControl.h"\nUSBHIDConsumerControl Co
 #define DIRECT_HTTP_ENABLED ${useDirectHttp ? "1" : "0"}
 #define STATUS_LED_MODE_${sled.mode.toUpperCase()} 1
 #define STATUS_WS2812_PIN ${sled.ws2812_pin ?? -1}
-#define DOUBLE_CLICK_MS 300
-#define LONG_PRESS_MS 650
+#define DOUBLE_CLICK_MS ${Math.max(120, Math.min(1000, Math.round(globalTiming.double_click_ms || 300)))}
+#define LONG_PRESS_MS ${Math.max(150, Math.min(5000, Math.round(globalTiming.long_press_ms || 650)))}
 
 const int8_t STATUS_GPIO_PINS[3] = { ${sled.pins[0] ?? -1}, ${sled.pins[1] ?? -1}, ${sled.pins[2] ?? -1} };
 ${useWs2812Status ? "Adafruit_NeoPixel statusStrip(3, STATUS_WS2812_PIN, NEO_GRB + NEO_KHZ800);" : ""}
@@ -1643,6 +2325,7 @@ int8_t activeDirectTargetIdx = ${
         : 0
   }; // 0..N-1 = einzelne LED, -2 = alle LEDs
 bool userFlags[8] = { ${controller.runtime_flags?.slice(0, 8).map((v) => (v ? "true" : "false")).join(", ") || "false, false, false, false, false, false, false, false"} };
+uint16_t activeLayerMask = 1; // Bitmaske aktiver Ebenen
 
 enum ProfileMode { PMODE_LED, PMODE_MACRO, PMODE_MIXED };
 struct MacropadProfileCfg {
@@ -1689,6 +2372,7 @@ struct DirectBtn {
   uint16_t repeatMs;
   bool hasMultiClick;
   bool hasHoldOrLong;
+  bool hasShortPress;
   bool lastRaw;
   bool stable;
   uint32_t lastChangeMs;
@@ -1720,6 +2404,7 @@ struct MatrixBtn {
   uint16_t repeatMs;
   bool hasMultiClick;
   bool hasHoldOrLong;
+  bool hasShortPress;
   bool lastRaw;
   bool stable;
   uint32_t lastChangeMs;
@@ -1746,6 +2431,10 @@ struct EncoderCfg {
   uint16_t repeatMs;
   bool hasMultiClick;
   bool hasHoldOrLong;
+  bool accelEnabled;
+  uint16_t accelFastMs;
+  uint8_t accelMult;
+  uint32_t lastDetentMs;
   uint8_t prevAb;
   int8_t accum;
   bool swLastRaw;
@@ -2634,6 +3323,7 @@ void updateButtonState(T& b, bool pressedNow, uint32_t now) {
       b.pressStartMs = now;
       b.lastRepeatMs = now;
       b.longFired = false;
+      emitMacropadTrigger(b.id, "press", 1);
       // Zero-lag Einzelklick, wenn weder Mehrfachklick noch Haltefunktion konfiguriert sind
       if (!b.hasMultiClick && !b.hasHoldOrLong) {
         emitMacropadTrigger(b.id, "click", 1);
@@ -2641,6 +3331,7 @@ void updateButtonState(T& b, bool pressedNow, uint32_t now) {
     } else {
       emitMacropadTrigger(b.id, "release", 1);
       if (!b.longFired) {
+        if (b.hasShortPress) emitMacropadTrigger(b.id, "short_press", 1);
         if (!b.hasMultiClick) {
           if (b.hasHoldOrLong) emitMacropadTrigger(b.id, "click", 1);
         } else {
@@ -2787,10 +3478,14 @@ void loop() {
         enc.prevAb = curAb;
         if (enc.accum >= 4) {
           enc.accum = 0;
-          emitMacropadTrigger(enc.id, "cw", 1);
+          int mult = (enc.accelEnabled && enc.lastDetentMs > 0 && (now - enc.lastDetentMs) <= enc.accelFastMs) ? enc.accelMult : 1;
+          enc.lastDetentMs = now;
+          emitMacropadTrigger(enc.id, "cw", mult);
         } else if (enc.accum <= -4) {
           enc.accum = 0;
-          emitMacropadTrigger(enc.id, "ccw", 1);
+          int mult = (enc.accelEnabled && enc.lastDetentMs > 0 && (now - enc.lastDetentMs) <= enc.accelFastMs) ? enc.accelMult : 1;
+          enc.lastDetentMs = now;
+          emitMacropadTrigger(enc.id, "ccw", mult);
         }
       }
     }
