@@ -29,6 +29,16 @@ import {
   MacroRuntimeCoordinator,
 } from "../server/macropad-engine.js";
 import { createMacropadApp, resolveMacropadPaths } from "../macropad-app/server.js";
+import {
+  formatStudioFlashError,
+  needsEsp32CoreSwitch,
+  parseInstalledArduinoLibs,
+  parseInstalledEsp32CoreVersion,
+  pickCompatibleEsp32CoreVersion,
+  prepareStudioFirmwareFiles,
+  resolveEsp32Fqbn,
+  stripAnsiCodes,
+} from "../macropad-app/firmware-helper.js";
 import { TestBridgeClient } from "../test-suite/bridge-client.js";
 import { BleSimulatorManager } from "../test-suite/simulators/ble-sim.js";
 
@@ -2385,8 +2395,93 @@ test("Macropad Studio onboarding, capabilities, JSON import/export, non-ESP32 bo
   }
 });
 
+test("ESP32 core version pinning, ANSI log stripping, Arduino library checks & firmware compile guards", async () => {
+  // 1) Detect ESP32 Core 4.0.0 as incompatible with BLEDevice.h and select highest 3.x version
+  assert.equal(
+    parseInstalledEsp32CoreVersion(JSON.stringify({ platforms: [{ id: "esp32:esp32", installed_version: "4.0.0" }] })),
+    "4.0.0",
+  );
+  assert.equal(parseInstalledEsp32CoreVersion("ID          Installed Latest Name\nesp32:esp32 4.0.0     4.0.0  esp32"), "4.0.0");
+  assert.equal(needsEsp32CoreSwitch("4.0.0"), true);
+  assert.equal(needsEsp32CoreSwitch(null), true);
+  assert.equal(needsEsp32CoreSwitch("3.3.7"), false);
 
+  const searchPayload = JSON.stringify({
+    platforms: [
+      {
+        id: "esp32:esp32",
+        releases: {
+          "4.0.0": {},
+          "3.3.13": {},
+          "3.3.7": {},
+          "3.0.7": {},
+          "3.4.0-rc1": {},
+          "2.0.17": {},
+        },
+      },
+    ],
+  });
+  assert.equal(pickCompatibleEsp32CoreVersion(searchPayload), "3.3.13");
 
+  // 2) Exact Arduino library parsing & ANSI escape stripping
+  const libs = parseInstalledArduinoLibs(
+    JSON.stringify({
+      installed_libraries: [
+        { library: { name: "ArduinoJson" } },
+        { library: { name: "WebSockets" } },
+      ],
+    }),
+  );
+  assert.equal(libs.has("arduinojson"), true);
+  assert.equal(libs.has("websockets"), true);
+  assert.equal(libs.has("adafruit neopixel"), false);
 
+  const rawAnsi = "\x1b[92mBenutzte Bibliothek\x1b[0m \x1b[93mWebSockets\x1b[0m 2.7.2\nfatal error: BLEDevice.h: No such file or directory";
+  assert.equal(stripAnsiCodes(rawAnsi).includes("\x1b"), false);
+  assert.equal(formatStudioFlashError(rawAnsi).includes("ESP32 Core 3.x"), true);
+  assert.equal(
+    formatStudioFlashError("fatal error: WebSocketsClient.h: No such file or directory").includes("WebSockets"),
+    true,
+  );
 
+  // 3) FQBN mapping & BLE-less ESP32-S2 stripping
+  assert.equal(resolveEsp32Fqbn("esp32s3").fqbn, "esp32:esp32:esp32s3:CDCOnBoot=cdc");
+  assert.equal(resolveEsp32Fqbn("rpi-pico-w").supported, false);
 
+  const boards = loadBoards(path.resolve(process.cwd(), "boards"));
+  const ctrlWithBleAndSh = normalizeMacropadController(
+    {
+      id: "mp_fw_check",
+      name: "FW Test",
+      board_id: "esp32-devkit-30",
+      plugin_connected: true,
+      direct_targets: [{ id: "g1", name: "Govee", transport: "ble_gatt", ble_mac: "A4:C1:38:00:11:22", ble_protocol: "govee_h617a" }],
+    },
+    "mp_fw_check",
+  );
+  const rawEsp32 = buildMacropadFirmwareFiles(ctrlWithBleAndSh, { board: boards["esp32-devkit-30"] });
+  const preppedEsp32 = prepareStudioFirmwareFiles(rawEsp32, "esp32");
+  assert.equal(preppedEsp32.sketchIno.includes("#include <BLEDevice.h>"), true);
+  assert.equal(preppedEsp32.sketchIno.includes("ESP_ARDUINO_VERSION_MAJOR >= 4"), true);
+  assert.equal(preppedEsp32.sketchIno.includes("!__has_include(<WebSocketsClient.h>)"), true);
+  assert.deepEqual(
+    preppedEsp32.requiredLibraries.map((l) => l.name),
+    ["Adafruit NeoPixel", "WebSockets", "ArduinoJson"],
+  );
+
+  const preppedS2 = prepareStudioFirmwareFiles(rawEsp32, "esp32s2");
+  assert.equal(preppedS2.sketchIno.includes("#include <BLEDevice.h>"), false);
+  assert.equal(preppedS2.sketchIno.includes("#define DIRECT_BLE_ENABLED 0"), true);
+
+  // 4) Standalone firmware without plugin_connected must still omit WebSocketsClient
+  const standaloneCtrl = normalizeMacropadController({ id: "mp_solo", board_id: "esp32-devkit-30", plugin_connected: false }, "mp_solo");
+  const preppedSolo = prepareStudioFirmwareFiles(
+    buildMacropadFirmwareFiles(standaloneCtrl, { board: boards["esp32-devkit-30"] }),
+    "esp32",
+  );
+  assert.equal(preppedSolo.sketchIno.includes("WebSocketsClient"), false);
+  assert.deepEqual(
+    preppedSolo.requiredLibraries.map((l) => l.name),
+    ["Adafruit NeoPixel"],
+  );
+});

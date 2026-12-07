@@ -22,6 +22,16 @@ import {
   validateMacropadConfig,
 } from "../server/macropad.js";
 import { MacroRuntimeCoordinator } from "../server/macropad-engine.js";
+import {
+  formatStudioFlashError,
+  needsEsp32CoreSwitch,
+  parseInstalledArduinoLibs,
+  parseInstalledEsp32CoreVersion,
+  pickCompatibleEsp32CoreVersion,
+  prepareStudioFirmwareFiles,
+  resolveEsp32Fqbn,
+  stripAnsiCodes,
+} from "./firmware-helper.js";
 
 function normalizeMacropadController(input: Partial<MacropadController> & Record<string, unknown>, id?: string): MacropadController {
   const noSwitchFlags = new Map<string, boolean>();
@@ -932,7 +942,7 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
         // fallback below
       }
     }
-    const files = buildMacropadFirmwareFiles(ctrl, {
+    const rawFiles = buildMacropadFirmwareFiles(ctrl, {
       board,
       wifiSsid: req.body?.wifi_ssid ? String(req.body.wifi_ssid) : "",
       wifiPass: req.body?.wifi_pass ? String(req.body.wifi_pass) : "",
@@ -940,6 +950,7 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
       serverPort: serverPort || 3000,
       deviceToken: req.body?.device_token ? String(req.body.device_token) : ctrl.device_token || undefined,
     });
+    const files = prepareStudioFirmwareFiles(rawFiles, board.chip);
     res.json({ ...files, validation });
   });
 
@@ -1007,7 +1018,7 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
           windowsHide: true,
         },
         (err, stdout, stderr) => {
-          const combined = `${stdout || ""}\n${stderr || ""}`.trim();
+          const combined = stripAnsiCodes(`${stdout || ""}\n${stderr || ""}`).trim();
           if (err) reject(new Error(combined || err.message));
           else resolve(combined);
         },
@@ -1066,34 +1077,50 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
       setupLog.push("arduino-cli erfolgreich eingerichtet.");
     }
 
-    // Ensure ESP32 core installed
-    const coreList = await runExec(bin, ["core", "list"]).catch(() => "");
-    if (!/\besp32:esp32\b/.test(coreList)) {
-      setupLog.push("Installiere ESP32-Platinenpaket (esp32:esp32)...");
-      await runExec(bin, [
+    // Ensure compatible ESP32 core (3.x; core 4.x removed BLEDevice.h)
+    const coreListJson = await runExec(bin, ["core", "list", "--format", "json"]).catch(
+      () => runExec(bin, ["core", "list"]).catch(() => ""),
+    );
+    const installedEsp32Version = parseInstalledEsp32CoreVersion(coreListJson);
+    if (needsEsp32CoreSwitch(installedEsp32Version)) {
+      const esp32IndexUrl = "https://espressif.github.io/arduino-esp32/package_esp32_index.json";
+      await runExec(bin, ["core", "update-index", "--additional-urls", esp32IndexUrl]);
+      const searchJson = await runExec(bin, [
         "core",
-        "update-index",
+        "search",
+        "esp32:esp32",
+        "--all",
+        "--format",
+        "json",
         "--additional-urls",
-        "https://espressif.github.io/arduino-esp32/package_esp32_index.json",
-      ]);
+        esp32IndexUrl,
+      ]).catch(() => "");
+      const targetCoreVersion = pickCompatibleEsp32CoreVersion(searchJson, "3.3.7");
+
+      if (installedEsp32Version) {
+        setupLog.push(
+          `Inkompatibles ESP32-Core ${installedEsp32Version} erkannt – wechsle automatisch auf kompatibles ESP32-Core ${targetCoreVersion}...`,
+        );
+        await runExec(bin, ["core", "uninstall", "esp32:esp32"]).catch(() => "");
+      } else {
+        setupLog.push(`Installiere kompatibles ESP32-Platinenpaket (esp32:esp32@${targetCoreVersion})...`);
+      }
+
       await runExec(
         bin,
-        [
-          "core",
-          "install",
-          "esp32:esp32",
-          "--additional-urls",
-          "https://espressif.github.io/arduino-esp32/package_esp32_index.json",
-        ],
+        ["core", "install", `esp32:esp32@${targetCoreVersion}`, "--additional-urls", esp32IndexUrl],
         { timeout: 420_000 },
       );
-      setupLog.push("ESP32-Core installiert.");
+      setupLog.push(`ESP32-Core ${targetCoreVersion} installiert.`);
     }
 
     if (neededLibs.length > 0) {
-      const installedLibs = await runExec(bin, ["lib", "list"]).catch(() => "");
+      const installedLibsRaw = await runExec(bin, ["lib", "list", "--format", "json"]).catch(
+        () => runExec(bin, ["lib", "list"]).catch(() => ""),
+      );
+      const installedSet = parseInstalledArduinoLibs(installedLibsRaw);
       for (const lib of neededLibs) {
-        if (!installedLibs.toLowerCase().includes(lib.toLowerCase())) {
+        if (!installedSet.has(lib.toLowerCase())) {
           setupLog.push(`Installiere Bibliothek: ${lib}...`);
           await runExec(bin, ["lib", "install", lib], { timeout: 120_000 });
         }
@@ -1104,13 +1131,7 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
   }
 
   function formatFlashError(raw: string): string {
-    if (/Failed to connect|Wrong boot mode|Timed out waiting for packet header/i.test(raw)) {
-      return "ESP32 antwortet nicht im Bootloader-Modus. Halte beim Starten des Uploads die BOOT-Taste am ESP32 gedrückt (und tippe ggf. kurz EN/RST), oder prüfe USB-Datenkabel & Port.";
-    }
-    if (/Access is denied|Permission denied|Resource busy|could not open port/i.test(raw)) {
-      return "USB-Port ist blockiert oder Zugriff verweigert (z. B. anderer Serial Monitor / Arduino IDE geöffnet). Bitte Port freigeben und erneut versuchen.";
-    }
-    return raw;
+    return formatStudioFlashError(raw);
   }
 
   function mapBleProto(pluginId: string): DirectBleLedProtocol {
@@ -1201,7 +1222,7 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
       }
     }
 
-    const files = buildMacropadFirmwareFiles(ctrl, {
+    const rawFiles = buildMacropadFirmwareFiles(ctrl, {
       board,
       wifiSsid: req.body?.wifi_ssid ? String(req.body.wifi_ssid) : "",
       wifiPass: req.body?.wifi_pass ? String(req.body.wifi_pass) : "",
@@ -1209,6 +1230,7 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
       serverPort: serverPort || 3000,
       deviceToken: req.body?.device_token ? String(req.body.device_token) : ctrl.device_token || undefined,
     });
+    const files = prepareStudioFirmwareFiles(rawFiles, board.chip);
 
     const port = String(req.body?.port || "").trim();
     const autoInstall = req.body?.auto_install === true;
@@ -1221,6 +1243,8 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
         detail:
           "Kein lokales ESP32-Flashtool installiert. Starte den Flash mit automatischer Einrichtung oder lade den Sketch (.ino) herunter.",
         includedModules: files.includedModules,
+        requiredLibraries: files.requiredLibraries,
+        requiredCore: files.requiredCore,
         sketchIno: files.sketchIno,
         platformioIni: files.platformioIni,
         configLine: files.configLine,
@@ -1233,11 +1257,7 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
       return;
     }
 
-    const neededLibs: string[] = [];
-    if (files.sketchIno.includes("Adafruit_NeoPixel")) neededLibs.push("Adafruit NeoPixel");
-    if (files.pluginEnabled) {
-      neededLibs.push("ArduinoJson", "WebSockets");
-    }
+    const neededLibs = files.requiredLibraries.map((l) => l.name);
 
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mp-flash-"));
     try {
@@ -1255,24 +1275,18 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
         cmd = "pio";
         args = ["run", "-t", "upload", "--upload-port", port];
       } else {
+        const fqbnInfo = resolveEsp32Fqbn(board.chip);
+        if (!fqbnInfo.supported) {
+          res.status(400).json({ detail: fqbnInfo.reason || "Board wird beim direkten USB-Flash nicht unterstützt." });
+          return;
+        }
         const ensured = await ensureArduinoCliAndEsp32(neededLibs);
         setupLogs.push(...ensured.setupLog);
         const sketchDir = path.join(tmpDir, "macropad_fw");
         fs.mkdirSync(sketchDir, { recursive: true });
         fs.writeFileSync(path.join(sketchDir, "macropad_fw.ino"), files.sketchIno, "utf8");
-        const chip = String(board.chip || "esp32").toLowerCase();
-        const fqbn =
-          chip === "esp32s3"
-            ? "esp32:esp32:esp32s3:CDCOnBoot=cdc"
-            : chip === "esp32s2"
-              ? "esp32:esp32:esp32s2:CDCOnBoot=cdc"
-              : chip === "esp32c3"
-                ? "esp32:esp32:esp32c3"
-                : chip === "esp32c6"
-                  ? "esp32:esp32:esp32c6"
-                  : "esp32:esp32:esp32";
         cmd = ensured.bin;
-        args = ["compile", "--fqbn", fqbn, "--upload", "-p", port, sketchDir];
+        args = ["compile", "--no-color", "--fqbn", fqbnInfo.fqbn, "--upload", "-p", port, sketchDir];
         cwd = sketchDir;
       }
 
@@ -1281,7 +1295,7 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
       res.json({ ok: true, tool, port, log: combinedLog, includedModules: files.includedModules });
     } catch (err) {
       const raw = err instanceof Error ? err.message : "Upload auf ESP32 fehlgeschlagen.";
-      res.status(500).json({ detail: formatFlashError(raw), raw_log: raw });
+      res.status(500).json({ detail: formatFlashError(raw), raw_log: stripAnsiCodes(raw) });
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

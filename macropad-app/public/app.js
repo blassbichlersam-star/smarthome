@@ -4405,6 +4405,8 @@ function closeModal() {
   setChildren($("#modalRoot"));
 }
 
+let flashPreviewMeta = null;
+
 function openFlashModal() {
   if (!validationState.valid) {
     toast(validationState.errors?.[0] || "Bitte zuerst alle Pin-Konflikte beheben.");
@@ -4413,8 +4415,17 @@ function openFlashModal() {
   activeModal = "flash";
   flashLogText = "";
   flashErrorText = "";
+  flashPreviewMeta = null;
   renderModal();
   refreshSerialPorts();
+  api(`/api/macropads/${encodeURIComponent(project.id)}/firmware`, "POST", { controller: project })
+    .then((meta) => {
+      if (activeModal === "flash") {
+        flashPreviewMeta = meta;
+        renderModal();
+      }
+    })
+    .catch(() => {});
 }
 
 function openHardwareModal(tab = "pins") {
@@ -4890,6 +4901,25 @@ function renderFlashModal(root) {
           h("summary", { style: "cursor:pointer; font-weight:600;" }, "Manueller Sketch (.ino) / PlatformIO Export"),
           h(
             "div",
+            { class: "meta-line", style: "margin-top:8px;" },
+            "Für die Arduino IDE erforderlich: Board-Paket ",
+            h("strong", {}, flashPreviewMeta?.requiredCore || "esp32:esp32 (3.x)"),
+            " (nicht 4.0+, da dort BLEDevice.h entfernt wurde).",
+          ),
+          flashPreviewMeta?.requiredLibraries?.length
+            ? h(
+                "div",
+                { class: "status-banner info", style: "margin-top:6px;" },
+                h("strong", {}, "Benötigte Arduino-Bibliotheken (Bibliotheksverwalter): "),
+                flashPreviewMeta.requiredLibraries.map((l) => `${l.name} (${l.authorHint})`).join(" · "),
+              )
+            : h(
+                "div",
+                { class: "meta-line", style: "margin-top:4px;" },
+                "Hinweis: Beim direkten Flash oben werden Board-Paket (3.x) und alle Bibliotheken automatisch installiert.",
+              ),
+          h(
+            "div",
             { class: "row-inline", style: "margin-top:8px;" },
             h(
               "button",
@@ -4897,7 +4927,7 @@ function renderFlashModal(root) {
                 type: "button",
                 class: "sm",
                 onclick: async () => {
-                  fwPreview = await api(`/api/macropads/${encodeURIComponent(project.id)}/firmware`, "POST", { controller: project });
+                  fwPreview = flashPreviewMeta || (await api(`/api/macropads/${encodeURIComponent(project.id)}/firmware`, "POST", { controller: project }));
                   const blob = new Blob([fwPreview.sketchIno], { type: "text/plain;charset=utf-8" });
                   const a = document.createElement("a");
                   a.href = URL.createObjectURL(blob);
@@ -4913,7 +4943,7 @@ function renderFlashModal(root) {
                 type: "button",
                 class: "sm",
                 onclick: async () => {
-                  fwPreview = await api(`/api/macropads/${encodeURIComponent(project.id)}/firmware`, "POST", { controller: project });
+                  fwPreview = flashPreviewMeta || (await api(`/api/macropads/${encodeURIComponent(project.id)}/firmware`, "POST", { controller: project }));
                   const blob = new Blob([fwPreview.platformioIni], { type: "text/plain;charset=utf-8" });
                   const a = document.createElement("a");
                   a.href = URL.createObjectURL(blob);
