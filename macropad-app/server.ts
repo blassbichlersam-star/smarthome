@@ -17,11 +17,35 @@ import {
   LogicalProfileBundle,
   MacropadController,
   MacropadLedHealthState,
-  normalizeMacropadController,
+  normalizeMacropadController as baseNormalizeMacropadController,
   restoreProfileVersionSnapshot,
   validateMacropadConfig,
 } from "../server/macropad.js";
 import { MacroRuntimeCoordinator } from "../server/macropad-engine.js";
+
+function normalizeMacropadController(input: Partial<MacropadController> & Record<string, unknown>, id?: string): MacropadController {
+  const noSwitchFlags = new Map<string, boolean>();
+  const rawControls = Array.isArray(input?.controls) ? input.controls : [];
+  rawControls.forEach((rawCtrl, idx) => {
+    const c = rawCtrl as { id?: string; kind?: string; encoder_settings?: { has_switch?: boolean } } | null;
+    if (c && c.kind === "encoder" && c.encoder_settings && typeof c.encoder_settings.has_switch === "boolean") {
+      noSwitchFlags.set(String(c.id || `idx_${idx}`), c.encoder_settings.has_switch);
+    }
+  });
+  const norm = baseNormalizeMacropadController(input, id);
+  norm.controls.forEach((ctrl, idx) => {
+    if (ctrl.kind === "encoder") {
+      const flag = noSwitchFlags.get(String(ctrl.id)) ?? noSwitchFlags.get(`idx_${idx}`);
+      if (flag === false) {
+        ctrl.pin_sw = null;
+        (ctrl.encoder_settings as { has_switch?: boolean }).has_switch = false;
+      } else if (flag === true) {
+        (ctrl.encoder_settings as { has_switch?: boolean }).has_switch = true;
+      }
+    }
+  });
+  return norm;
+}
 
 export interface MacropadAppPaths {
   isPackaged: boolean;
@@ -63,9 +87,45 @@ export function resolveMacropadPaths(): MacropadAppPaths {
 const APP_PATHS = resolveMacropadPaths();
 const MEMORY_ONLY = process.env.MACROPAD_MEMORY_ONLY === "1";
 const DB_PATH = MEMORY_ONLY ? null : path.join(APP_PATHS.dataDir, "projects.json");
+const STATE_PATH = MEMORY_ONLY ? null : path.join(APP_PATHS.dataDir, "studio-state.json");
+
+export interface StudioAppState {
+  onboarding_completed: boolean;
+  onboarding_completed_at: string | null;
+  last_connection_mode: string | null;
+}
 
 const boards = loadBoards(APP_PATHS.boardsDir);
 const projects = new Map<string, MacropadController>();
+let studioState: StudioAppState = {
+  onboarding_completed: false,
+  onboarding_completed_at: null,
+  last_connection_mode: null,
+};
+
+function loadStudioState() {
+  if (!STATE_PATH || !fs.existsSync(STATE_PATH)) return;
+  try {
+    const raw = JSON.parse(fs.readFileSync(STATE_PATH, "utf8")) as Partial<StudioAppState>;
+    studioState = {
+      onboarding_completed: Boolean(raw.onboarding_completed),
+      onboarding_completed_at: typeof raw.onboarding_completed_at === "string" ? raw.onboarding_completed_at : null,
+      last_connection_mode: typeof raw.last_connection_mode === "string" ? raw.last_connection_mode : null,
+    };
+  } catch {
+    // ignore corrupt state file
+  }
+}
+
+function saveStudioState() {
+  if (!STATE_PATH) return;
+  fs.mkdirSync(path.dirname(STATE_PATH), { recursive: true });
+  const tmp = `${STATE_PATH}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(studioState, null, 2), "utf8");
+  fs.renameSync(tmp, STATE_PATH);
+}
+
+loadStudioState();
 
 function createStarterProject(): MacropadController {
   return normalizeMacropadController(
@@ -470,9 +530,97 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
     });
   }
 
+  function detectBleAdapterAvailable(): { available: boolean; reason: string | null } {
+    if (process.platform === "linux") {
+      try {
+        if (fs.existsSync("/sys/class/bluetooth")) {
+          const entries = fs.readdirSync("/sys/class/bluetooth").filter((e) => e.startsWith("hci"));
+          if (entries.length > 0) return { available: true, reason: null };
+        }
+      } catch {
+        // ignore sysfs read failure
+      }
+      return { available: false, reason: "Kein aktiver Linux-Bluetooth-Adapter (hci*) gefunden." };
+    }
+    return { available: true, reason: null };
+  }
+
+  function getStudioCapabilities() {
+    const serial = scanRealSerialPorts();
+    const bleAdapter = detectBleAdapterAvailable();
+    const toolchain = detectFlashToolchain();
+    return {
+      auto_discovery: { supported: true, serial_available: serial.available, ble_available: bleAdapter.available },
+      usb_serial: {
+        supported: true,
+        available: serial.available,
+        ports_count: serial.items.length,
+        ports: serial.items,
+        reason: serial.reason || null,
+        toolchain,
+      },
+      ble_scan: {
+        supported: bleAdapter.available,
+        available: bleAdapter.available,
+        reason: bleAdapter.reason,
+      },
+      smarthome: {
+        supported: true,
+        default_url: "http://127.0.0.1:3000",
+      },
+      manual: { supported: true },
+      virtual: { supported: true },
+      import_export: { supported: true },
+      boards_count: Object.keys(boards).length,
+      desktop: isDesktop,
+    };
+  }
+
+  app.get("/api/capabilities", (_req: Request, res: Response) => {
+    res.json(getStudioCapabilities());
+  });
+
+  app.get("/api/onboarding", (_req: Request, res: Response) => {
+    res.json({
+      first_run: !studioState.onboarding_completed,
+      completed: studioState.onboarding_completed,
+      completed_at: studioState.onboarding_completed_at,
+      last_connection_mode: studioState.last_connection_mode,
+      projects_count: projects.size,
+      capabilities: getStudioCapabilities(),
+    });
+  });
+
+  app.post("/api/onboarding/complete", (req: Request, res: Response) => {
+    const completed = req.body?.completed !== false;
+    const mode = req.body?.connection_mode ? String(req.body.connection_mode).trim().slice(0, 40) : studioState.last_connection_mode;
+    studioState = {
+      onboarding_completed: completed,
+      onboarding_completed_at: completed ? new Date().toISOString() : null,
+      last_connection_mode: mode || null,
+    };
+    saveStudioState();
+    res.json({
+      ok: true,
+      first_run: !studioState.onboarding_completed,
+      ...studioState,
+    });
+  });
+
+  app.post("/api/onboarding/reset", (_req: Request, res: Response) => {
+    studioState = {
+      onboarding_completed: false,
+      onboarding_completed_at: null,
+      last_connection_mode: null,
+    };
+    saveStudioState();
+    res.json({ ok: true, first_run: true, ...studioState });
+  });
+
   app.get("/api/boards", (_req: Request, res: Response) => {
     const list = Object.values(boards).map((b) => {
       const chip = String(b.chip || "").toLowerCase();
+      const protos = new Set((b.supported_protocols || []).map((p) => String(p).toLowerCase()));
       return {
         id: b.id,
         name: b.name,
@@ -481,9 +629,9 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
         architecture: b.architecture || b.chip,
         supported_protocols: b.supported_protocols || [],
         capabilities_summary: {
-          supports_usb_hid: chip === "esp32s2" || chip === "esp32s3",
-          supports_ble: chip.startsWith("esp32"),
-          supports_wifi: chip.startsWith("esp") || chip === "rp2040w",
+          supports_usb_hid: chip === "esp32s2" || chip === "esp32s3" || protos.has("usb-hid"),
+          supports_ble: chip.startsWith("esp32") || protos.has("ble"),
+          supports_wifi: chip.startsWith("esp") || chip === "rp2040w" || chip === "rp2350w" || protos.has("wifi"),
         },
         verified: b.verified,
         variants: b.variants,
@@ -519,6 +667,67 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
     runtime.syncControllers([ctrl]);
     saveProjects();
     res.status(200).json(ctrl);
+  });
+
+  app.post("/api/macropads/import", (req: Request, res: Response) => {
+    const rawInput = (req.body?.controller && typeof req.body.controller === "object"
+      ? req.body.controller
+      : req.body) as Record<string, unknown> | undefined;
+    if (!rawInput || typeof rawInput !== "object" || (!Array.isArray(rawInput.controls) && !rawInput.name && !rawInput.board_id)) {
+      res.status(400).json({ detail: "Ungültige Macropad-Konfigurationsdatei (JSON mit controls/board_id erwartet)." });
+      return;
+    }
+    const replaceExisting = req.body?.replace_existing === true;
+    const requestedId = String(rawInput.id || `mp_${Date.now().toString(36)}`).trim() || `mp_${Date.now().toString(36)}`;
+    const id = !replaceExisting && projects.has(requestedId) ? `${requestedId}_${Date.now().toString(36).slice(-4)}` : requestedId;
+    const norm = normalizeMacropadController(
+      {
+        ...rawInput,
+        id,
+        smarthome_device_id: null,
+        device_token: null,
+        plugin_connected: false,
+        updated_at: new Date().toISOString(),
+      },
+      id,
+    );
+    const board = boards[norm.board_id] || boards["esp32-devkit-30"];
+    const validation = board
+      ? validateMacropadConfig(board, norm.variant, norm)
+      : { valid: true, errors: [], warnings: [], usedPins: [], pinIssues: {} };
+    if (replaceExisting) {
+      projects.clear();
+      projects.set(norm.id, norm);
+      runtime.syncControllers([norm]);
+    } else {
+      projects.set(norm.id, norm);
+      runtime.registerController(norm);
+    }
+    saveProjects();
+    studioState = {
+      onboarding_completed: true,
+      onboarding_completed_at: new Date().toISOString(),
+      last_connection_mode: "import",
+    };
+    saveStudioState();
+    res.status(201).json({ ok: true, controller: norm, validation });
+  });
+
+  app.get("/api/macropads/:id/export", (req: Request, res: Response) => {
+    const id = String(req.params.id);
+    const existing = projects.get(id);
+    if (!existing) {
+      res.status(404).json({ detail: "Macropad-Projekt nicht gefunden." });
+      return;
+    }
+    const sanitized = {
+      ...structuredClone(existing),
+      device_token: null,
+      smarthome_plugin_key: "",
+      export_version: 1,
+      exported_at: new Date().toISOString(),
+    };
+    res.json(sanitized);
   });
 
   app.put("/api/macropads/:id", (req: Request, res: Response) => {
@@ -676,13 +885,29 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
   app.post("/api/macropads/:id/auto-pins", (req: Request, res: Response) => {
     const id = String(req.params.id);
     const base = projects.get(id);
-    const ctrl = normalizeMacropadController(req.body?.controller || req.body || base || {}, id);
+    const rawBody = (req.body?.controller || req.body || base || {}) as Partial<MacropadController>;
+    const disabledSwitchIds = new Set<string>();
+    for (const c of rawBody.controls || []) {
+      if (c && c.kind === "encoder" && c.encoder_settings?.has_switch === false && c.id) {
+        disabledSwitchIds.add(String(c.id));
+      }
+    }
+    const ctrl = normalizeMacropadController(rawBody, id);
     const board = boards[ctrl.board_id] || boards["esp32-devkit-30"];
     if (!board) {
       res.status(404).json({ detail: `Board '${ctrl.board_id}' nicht gefunden.` });
       return;
     }
     const result = autoAssignMacropadPins(board, ctrl.variant, ctrl);
+    if (disabledSwitchIds.size > 0) {
+      for (const c of result.controller.controls) {
+        if (c.kind === "encoder" && disabledSwitchIds.has(c.id)) {
+          c.pin_sw = null;
+          c.encoder_settings = { ...(c.encoder_settings || {}), has_switch: false };
+        }
+      }
+      result.validation = validateMacropadConfig(board, result.controller.variant, result.controller);
+    }
     res.json(result);
   });
 

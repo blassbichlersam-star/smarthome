@@ -1090,10 +1090,8 @@ export function validateMacropadConfig(
         claimPin(pin, labels[idx] || `Status-LED ${idx + 1}`, "digital_out");
       });
     } else if (sled.mode === "single") {
-      const singlePin = sled.pins?.[0] ?? cfg.status_led_pin;
-      if (singlePin !== null && singlePin !== undefined) {
-        claimPin(singlePin, "Status-LED", "digital_out");
-      }
+      const singlePin = Array.isArray(sled.pins) && sled.pins.length > 0 ? sled.pins[0] : cfg.status_led_pin;
+      claimPin(singlePin, "Status-LED", "digital_out");
     }
   } else if (!sled && cfg.status_led_pin !== null && cfg.status_led_pin !== undefined) {
     claimPin(cfg.status_led_pin, "Status-LED", "digital_out");
@@ -1300,6 +1298,12 @@ export function autoAssignMacropadPins(
     }
   }
 
+  for (const xl of ctrl.extra_leds || []) {
+    if (xl.pin !== null && xl.pin !== undefined) {
+      xl.pin = takePin(xl.pin, "digital_out");
+    }
+  }
+
   // 3) Matrix pins if matrix mode
   const rowsCount = Math.max(1, Math.min(6, Math.round(ctrl.rows || 2)));
   const colsCount = Math.max(1, Math.min(8, Math.round(ctrl.cols || 3)));
@@ -1369,18 +1373,28 @@ function normalizeStatusLeds(input: Partial<MacropadController>): MacropadStatus
     s.mode === "none" || s.mode === "single" || s.mode === "triple_gpio" || s.mode === "triple_ws2812"
       ? s.mode
       : base.mode;
-  const rawPins = Array.isArray(s.pins) ? s.pins : base.pins;
-  const pinAt = (i: number, fb: number | null) =>
-    rawPins[i] !== null && rawPins[i] !== undefined && Number.isFinite(Number(rawPins[i])) ? Number(rawPins[i]) : fb;
+  const hasPinsArr = Array.isArray(s.pins);
+  const rawPins = hasPinsArr ? s.pins : base.pins;
+  const pinAt = (i: number, fb: number | null): number | null => {
+    if (hasPinsArr && i < rawPins.length) {
+      if (rawPins[i] === null) return null;
+      if (rawPins[i] !== undefined && Number.isFinite(Number(rawPins[i]))) return Number(rawPins[i]);
+      return mode === "triple_gpio" ? fb : null;
+    }
+    return rawPins[i] !== null && rawPins[i] !== undefined && Number.isFinite(Number(rawPins[i])) ? Number(rawPins[i]) : fb;
+  };
+  const ws2812Pin =
+    s.ws2812_pin === null
+      ? null
+      : s.ws2812_pin !== undefined && Number.isFinite(Number(s.ws2812_pin))
+        ? Number(s.ws2812_pin)
+        : base.ws2812_pin;
   const errorBehavior: StatusLedErrorBehavior =
     s.error_behavior === "led3_red_blink" || s.error_behavior === "led3_steady" ? s.error_behavior : "all_red";
   return {
     mode,
-    ws2812_pin:
-      s.ws2812_pin !== null && s.ws2812_pin !== undefined && Number.isFinite(Number(s.ws2812_pin))
-        ? Number(s.ws2812_pin)
-        : base.ws2812_pin,
-    pins: [pinAt(0, base.pins[0]), pinAt(1, base.pins[1]), pinAt(2, base.pins[2])],
+    ws2812_pin: ws2812Pin,
+    pins: [pinAt(0, base.pins[0]), pinAt(1, mode === "single" ? null : base.pins[1]), pinAt(2, mode === "single" ? null : base.pins[2])],
     error_behavior: errorBehavior,
     error_color: s.error_color ? String(s.error_color) : "#ef4444",
     connecting_color: s.connecting_color ? String(s.connecting_color) : "#f59e0b",
@@ -2301,6 +2315,7 @@ ${useUsbConsumer ? `#include "USBHIDConsumerControl.h"\nUSBHIDConsumerControl Co
 #define DIRECT_HTTP_ENABLED ${useDirectHttp ? "1" : "0"}
 #define STATUS_LED_MODE_${sled.mode.toUpperCase()} 1
 #define STATUS_WS2812_PIN ${sled.ws2812_pin ?? -1}
+#define STATUS_ERROR_BEHAVIOR_${sled.error_behavior.toUpperCase()} 1
 #define DOUBLE_CLICK_MS ${Math.max(120, Math.min(1000, Math.round(globalTiming.double_click_ms || 300)))}
 #define LONG_PRESS_MS ${Math.max(150, Math.min(5000, Math.round(globalTiming.long_press_ms || 650)))}
 
@@ -2468,8 +2483,24 @@ void refreshStatusLeds(uint32_t now) {
   if (STATUS_WS2812_PIN >= 0) {
     for (uint8_t i = 0; i < 3; i++) {
       if (currentHealth == LED_ERROR) {
+#if defined(STATUS_ERROR_BEHAVIOR_LED3_STEADY) || defined(STATUS_ERROR_BEHAVIOR_LED3_RED_BLINK)
+        if (i == 2) {
+          bool errOn =
+#if defined(STATUS_ERROR_BEHAVIOR_LED3_STEADY)
+            true;
+#else
+            ledBlinkPhase;
+#endif
+          statusStrip.setPixelColor(i, errOn ? statusStrip.Color(${errRgb[0]}, ${errRgb[1]}, ${errRgb[2]}) : statusStrip.Color(55, 0, 0));
+        } else if (i == activeSlot) {
+          statusStrip.setPixelColor(i, statusStrip.Color(profiles[activeProfile].r, profiles[activeProfile].g, profiles[activeProfile].b));
+        } else {
+          statusStrip.setPixelColor(i, 0);
+        }
+#else
         if (ledBlinkPhase) statusStrip.setPixelColor(i, statusStrip.Color(${errRgb[0]}, ${errRgb[1]}, ${errRgb[2]}));
         else statusStrip.setPixelColor(i, statusStrip.Color(55, 0, 0));
+#endif
       } else if (currentHealth == LED_CONNECTING) {
         bool lit = (i == activeSlot || i == 2) && ledBlinkPhase;
         statusStrip.setPixelColor(i, lit ? statusStrip.Color(${connRgb[0]}, ${connRgb[1]}, ${connRgb[2]}) : 0);
@@ -2488,7 +2519,13 @@ void refreshStatusLeds(uint32_t now) {
     if (STATUS_GPIO_PINS[i] < 0) continue;
     bool on = false;
     if (currentHealth == LED_ERROR) {
+#if defined(STATUS_ERROR_BEHAVIOR_LED3_STEADY)
+      on = (i == 2) ? true : (i == activeSlot);
+#elif defined(STATUS_ERROR_BEHAVIOR_ALL_RED)
+      on = ledBlinkPhase;
+#else
       on = (i == 2) ? ledBlinkPhase : (i == activeSlot);
+#endif
     } else if (currentHealth == LED_CONNECTING) {
       on = (i == activeSlot) && ledBlinkPhase;
     } else {

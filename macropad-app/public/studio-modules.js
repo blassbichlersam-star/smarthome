@@ -496,6 +496,15 @@
             {
               type: "button",
               class: "sm",
+              onclick: () => window.MacropadShared?.exportProjectConfigJson?.(mp),
+            },
+            "Export (.json)",
+          ),
+          h(
+            "button",
+            {
+              type: "button",
+              class: "sm",
               onclick: async () => {
                 try {
                   const cloned = await api(`/api/macropads/${encodeURIComponent(mp.id)}/clone`, "POST", {
@@ -543,6 +552,24 @@
       );
     });
 
+    let overviewFileInput = null;
+    overviewFileInput = h("input", {
+      type: "file",
+      accept: ".json,application/json",
+      style: "display:none",
+      onchange: async (e) => {
+        const file = e.target.files?.[0];
+        if (!file) return;
+        try {
+          const parsed = JSON.parse(await file.text());
+          await window.MacropadShared?.importProjectConfigFromObject?.(parsed, { replaceExisting: false });
+          toast("Konfiguration als Macropad importiert.");
+        } catch (err) {
+          toast(err.message || "Ungültige JSON-Konfigurationsdatei.");
+        }
+      },
+    });
+
     setChildren(
       pane,
       h(
@@ -555,6 +582,7 @@
           h(
             "div",
             { class: "row-inline" },
+            overviewFileInput,
             h(
               "button",
               {
@@ -564,7 +592,7 @@
                   try {
                     const created = await api("/api/macropads", "POST", {
                       name: `Macropad ${allProjects.length + 1}`,
-                      board_id: espBoards[0]?.id || "esp32-devkit-30",
+                      board_id: allBoards[0]?.id || "esp32-devkit-30",
                       cols: 3,
                       rows: 2,
                     });
@@ -581,7 +609,9 @@
               },
               "+ Weiteren Controller hinzufügen",
             ),
-            h("button", { type: "button", class: "sm", onclick: () => openHardwareModal("pins") }, "Pins & BLE-LEDs"),
+            h("button", { type: "button", class: "sm", onclick: () => openSetupWizard() }, "Setup-Assistent"),
+            h("button", { type: "button", class: "sm", onclick: () => overviewFileInput?.click() }, "Import (.json)"),
+            h("button", { type: "button", class: "sm", onclick: () => openHardwareModal("pins") }, "Pins & LEDs"),
           ),
         ),
         h(
@@ -1651,12 +1681,17 @@
 
   function renderLedsView(pane) {
     ensureStudioArrays(project);
+    window.MacropadShared?.ensureStatusLedConfig?.(project);
     if (!ledPreviewTimer) {
       refreshLedPreview(pane);
       ledPreviewTimer = setInterval(() => {
         if (activeView === "leds") refreshLedPreview(pane);
       }, 450);
     }
+
+    const outPins = (window.MacropadShared?.getPinsForBoard?.(project.board_id, project.variant) || []).filter(
+      (p) => (p.roles || []).includes("digital_out"),
+    );
 
     setChildren(
       pane,
@@ -1671,6 +1706,35 @@
         ),
         h("div", { id: "ledLivePreviewBox" }),
       ),
+
+      window.MacropadShared?.renderStatusLedConfigBox
+        ? h(
+            "div",
+            { class: "studio-card" },
+            window.MacropadShared.renderStatusLedConfigBox(project, {
+              title: "Status-LED Pins & Hardware-Modus",
+              showBehavior: true,
+              showColors: true,
+              validationObj: validationState,
+              onAutoAssign: async () => {
+                const res = await autoAssignPinsForController(project);
+                if (res?.controller) project = res.controller;
+                if (res?.validation) validationState = res.validation;
+                markDirty();
+                await refreshValidation();
+                renderAll();
+                toast("Status-LED Pins automatisch vergeben.");
+              },
+              onChange: async (msg) => {
+                markDirty();
+                await refreshValidation();
+                renderAll();
+                refreshLedPreview(pane);
+                if (msg) toast(msg);
+              },
+            }),
+          )
+        : null,
 
       h(
         "div",
@@ -1885,6 +1949,7 @@
                       id: uid("xled"),
                       label: `Zusatz-LED ${project.extra_leds.length + 1}`,
                       led_index: (project.controls?.length || 0) + project.extra_leds.length,
+                      pin: null,
                       default_color: "#22c55e",
                     });
                     markDirty();
@@ -1986,41 +2051,79 @@
               ),
             ),
           ),
-          project.extra_leds.map((xl, idx) =>
-            h(
+          project.extra_leds.map((xl, idx) => {
+            const pinCls = window.MacropadShared?.pinFieldStatusClass?.(xl.pin, validationState) || "";
+            const pinIssues = window.MacropadShared?.getPinIssuesForPin?.(xl.pin, validationState) || [];
+            return h(
               "div",
-              { class: "row-inline", style: "justify-content:space-between;" },
-              h("input", {
-                type: "text",
-                value: xl.label,
-                oninput: (e) => {
-                  xl.label = e.target.value;
-                  markDirty();
-                },
-              }),
-              h("input", {
-                type: "color",
-                value: xl.default_color || "#22c55e",
-                oninput: (e) => {
-                  xl.default_color = e.target.value;
-                  markDirty();
-                },
-              }),
+              { class: "card-box" },
               h(
-                "button",
-                {
-                  type: "button",
-                  class: "sm danger",
-                  onclick: () => {
-                    project.extra_leds.splice(idx, 1);
+                "div",
+                { class: "row-inline", style: "justify-content:space-between;" },
+                h("input", {
+                  type: "text",
+                  value: xl.label,
+                  oninput: (e) => {
+                    xl.label = e.target.value;
                     markDirty();
-                    renderActiveStudioView();
                   },
-                },
-                "×",
+                }),
+                h("input", {
+                  type: "color",
+                  value: xl.default_color || "#22c55e",
+                  oninput: (e) => {
+                    xl.default_color = e.target.value;
+                    markDirty();
+                  },
+                }),
+                h(
+                  "button",
+                  {
+                    type: "button",
+                    class: "sm danger",
+                    onclick: async () => {
+                      project.extra_leds.splice(idx, 1);
+                      markDirty();
+                      await refreshValidation();
+                      renderAll();
+                    },
+                  },
+                  "×",
+                ),
               ),
-            ),
-          ),
+              h(
+                "label",
+                { class: `field ${pinCls}` },
+                "GPIO Pin (optional für eigene Status-/Zusatz-LED)",
+                h(
+                  "select",
+                  {
+                    "aria-label": `GPIO Pin für ${xl.label || "Zusatz-LED"}`,
+                    onchange: async (e) => {
+                      xl.pin = e.target.value === "" ? null : Number(e.target.value);
+                      markDirty();
+                      await refreshValidation();
+                      renderAll();
+                      toast("Zusatz-LED Pin aktualisiert.");
+                    },
+                  },
+                  h("option", { value: "", selected: xl.pin == null }, "– Kein Pin –"),
+                  outPins.map((p) =>
+                    h(
+                      "option",
+                      {
+                        value: String(p.gpio),
+                        selected: Number(xl.pin) === p.gpio,
+                        disabled: Boolean(p.flash_reserved),
+                      },
+                      window.MacropadShared?.formatPinLabel?.(p) || `GPIO ${p.gpio}`,
+                    ),
+                  ),
+                ),
+                pinIssues.map((iss) => h("span", { class: `pin-issue-msg ${iss.level}` }, iss.message)),
+              ),
+            );
+          }),
         ),
       ),
     );
@@ -2697,7 +2800,9 @@
                       h("button", { type: "button", class: "sm", onclick: () => triggerSimInput(ctrl.id, "ccw", fastNow) }, "↺ CCW"),
                       h("button", { type: "button", class: "sm", onclick: () => triggerSimInput(ctrl.id, "cw", fastNow) }, "↻ CW"),
                       h("button", { type: "button", class: "sm primary", onclick: () => triggerSimInput(ctrl.id, "cw", fastNow + 20) }, "↻ Schnell (Accel)"),
-                      h("button", { type: "button", class: "sm", onclick: () => triggerSimInput(ctrl.id, "enc_press") }, "Drücken"),
+                      ctrl.encoder_settings?.has_switch !== false
+                        ? h("button", { type: "button", class: "sm", onclick: () => triggerSimInput(ctrl.id, "enc_press") }, "Drücken")
+                        : null,
                     )
                   : h(
                       "div",

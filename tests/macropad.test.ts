@@ -2130,11 +2130,261 @@ test("Macropad Studio frontend assets (index.html, style.css, app.js, studio-mod
   assert.equal(html.includes('id="layoutToolbar"'), true);
   assert.equal(html.includes('id="studioViewPane"'), true);
   assert.equal(html.includes('src="/studio-modules.js"'), true);
+  assert.equal(appJs.includes('data-testid": "status-led-config-box"') || appJs.includes('"data-testid": "status-led-config-box"'), true);
+  assert.equal(appJs.includes("Status-LED Pins ändern"), true);
+  assert.equal(studioJs.includes("Status-LED Pins & Hardware-Modus"), true);
+  assert.equal(studioJs.includes("GPIO Pin (optional für eigene Status-/Zusatz-LED)"), true);
 
   // Syntax check via vm.Script (parses without executing)
   new vm.Script(appJs, { filename: "macropad-app/public/app.js" });
   new vm.Script(studioJs, { filename: "macropad-app/public/studio-modules.js" });
 });
+
+test("Status-LED pin configuration preserves null, validates missing pins, auto-assigns S3 triple_gpio, and emits firmware error_behavior", () => {
+  const boards = loadBoards();
+  const esp32 = boards["esp32-devkit-30"];
+  const esp32s3 = boards["esp32s3-devkitc-1"];
+  assert.ok(esp32 && esp32s3);
+
+  // 1) Explicit null on ws2812_pin or triple_gpio pins must stay null (not silently reset to GPIO 4 / 22 / 23)
+  const missingWs = normalizeMacropadController({
+    id: "mp_sled_null",
+    name: "Null WS2812 Pin",
+    board_id: "esp32-devkit-30",
+    cols: 1,
+    rows: 1,
+    wiring_mode: "direct",
+    status_leds: {
+      mode: "triple_ws2812",
+      ws2812_pin: null,
+      pins: [4, 22, 23],
+      error_behavior: "all_red",
+    },
+    controls: [{ id: "b1", label: "K1", kind: "button", row: 0, col: 0, pin: 13, layers: {}, bindings: [] }],
+  });
+  assert.equal(missingWs.status_leds.ws2812_pin, null);
+  const valWs = validateMacropadConfig(esp32, "a", missingWs);
+  assert.equal(valWs.valid, false);
+  assert.equal(valWs.errors.some((e) => e.includes("WS2812") && e.includes("Kein gültiger GPIO-Pin")), true);
+
+  // 2) single mode with explicit null pin must also fail validation instead of silently passing
+  const missingSingle = normalizeMacropadController({
+    id: "mp_sled_single",
+    name: "Null Single Pin",
+    board_id: "esp32-devkit-30",
+    cols: 1,
+    rows: 1,
+    wiring_mode: "direct",
+    status_leds: {
+      mode: "single",
+      pins: [null],
+      error_behavior: "led3_steady",
+    },
+    controls: [{ id: "b1", label: "K1", kind: "button", row: 0, col: 0, pin: 13, layers: {}, bindings: [] }],
+  });
+  assert.equal(missingSingle.status_leds.pins[0], null);
+  const valSingle = validateMacropadConfig(esp32, "a", missingSingle);
+  assert.equal(valSingle.valid, false);
+  assert.equal(valSingle.errors.some((e) => e.includes("Status-LED")), true);
+
+  // 3) Switching to ESP32-S3 (which lacks GPIO 22/23) + triple_gpio auto-assigns 3 valid S3 GPIOs
+  const s3Triple = normalizeMacropadController({
+    id: "mp_s3_triple",
+    name: "S3 Triple",
+    board_id: "esp32s3-devkitc-1",
+    cols: 2,
+    rows: 1,
+    wiring_mode: "direct",
+    status_leds: {
+      mode: "triple_gpio",
+      pins: [4, 22, 23],
+      error_behavior: "led3_red_blink",
+    },
+    extra_leds: [{ id: "xl1", label: "Alarm LED", led_index: 2, pin: 22, default_color: "#ef4444" }],
+    controls: [
+      { id: "b1", label: "K1", kind: "button", row: 0, col: 0, pin: 4, layers: {}, bindings: [] },
+      { id: "b2", label: "K2", kind: "button", row: 0, col: 1, pin: 5, layers: {}, bindings: [] },
+    ],
+  });
+  const s3Auto = autoAssignMacropadPins(esp32s3, "a", s3Triple);
+  assert.equal(s3Auto.validation.valid, true, `S3 triple_gpio invalid: ${s3Auto.validation.errors.join("; ")}`);
+  const s3GpioSet = new Set(esp32s3.pins.map((p) => p.gpio).filter((g): g is number => typeof g === "number"));
+  for (const p of s3Auto.controller.status_leds.pins) {
+    assert.equal(typeof p, "number");
+    assert.equal(s3GpioSet.has(p!), true);
+  }
+  assert.equal(new Set(s3Auto.controller.status_leds.pins).size, 3);
+  assert.notEqual(s3Auto.controller.extra_leds?.[0]?.pin, 22);
+  assert.equal(s3GpioSet.has(s3Auto.controller.extra_leds?.[0]?.pin as number), true);
+
+  // 4) Firmware generation emits STATUS_ERROR_BEHAVIOR_* and triple_gpio / WS2812 pin constants
+  const fwTriple = buildMacropadFirmwareFiles({ ...s3Auto.controller, plugin_connected: false }, { board: esp32s3 });
+  assert.equal(fwTriple.sketchIno.includes("#define STATUS_LED_MODE_TRIPLE_GPIO 1"), true);
+  assert.equal(fwTriple.sketchIno.includes("#define STATUS_ERROR_BEHAVIOR_LED3_RED_BLINK 1"), true);
+  assert.equal(
+    fwTriple.sketchIno.includes(
+      `STATUS_GPIO_PINS[3] = { ${s3Auto.controller.status_leds.pins[0]}, ${s3Auto.controller.status_leds.pins[1]}, ${s3Auto.controller.status_leds.pins[2]} }`,
+    ),
+    true,
+  );
+
+  const fwWsSteady = buildMacropadFirmwareFiles(
+    normalizeMacropadController({
+      ...s3Auto.controller,
+      board_id: "esp32-devkit-30",
+      status_leds: { mode: "triple_ws2812", ws2812_pin: 19, pins: [19, null, null], error_behavior: "led3_steady" },
+      controls: [{ id: "b1", label: "K1", kind: "button", row: 0, col: 0, pin: 13, layers: {}, bindings: [] }],
+      extra_leds: [],
+    }),
+    { board: esp32 },
+  );
+  assert.equal(fwWsSteady.sketchIno.includes("#define STATUS_WS2812_PIN 19"), true);
+  assert.equal(fwWsSteady.sketchIno.includes("#define STATUS_ERROR_BEHAVIOR_LED3_STEADY 1"), true);
+});
+
+test("Macropad Studio onboarding, capabilities, JSON import/export, non-ESP32 board & encoder without switch", async () => {
+  const prevMem = process.env.MACROPAD_MEMORY_ONLY;
+  process.env.MACROPAD_MEMORY_ONLY = "1";
+  const mpApp = createMacropadApp({ desktop: false });
+  const srv = await new Promise<http.Server>((resolve) => {
+    const s = mpApp.listen(0, "127.0.0.1", () => resolve(s));
+  });
+  const baseUrl = `http://127.0.0.1:${(srv.address() as { port: number }).port}`;
+
+  try {
+    // 1) Capabilities & onboarding lifecycle
+    const capsRes = await fetch(`${baseUrl}/api/capabilities`);
+    assert.equal(capsRes.status, 200);
+    const caps = (await capsRes.json()) as {
+      boards_count: number;
+      virtual: { supported: boolean };
+      manual: { supported: boolean };
+      smarthome: { supported: boolean };
+    };
+    assert.ok(caps.boards_count >= 20);
+    assert.equal(caps.virtual.supported, true);
+    assert.equal(caps.manual.supported, true);
+    assert.equal(caps.smarthome.supported, true);
+
+    const obReset = await fetch(`${baseUrl}/api/onboarding/reset`, { method: "POST" });
+    assert.equal(obReset.status, 200);
+    const obBefore = (await (await fetch(`${baseUrl}/api/onboarding`)).json()) as {
+      first_run: boolean;
+      completed: boolean;
+    };
+    assert.equal(obBefore.first_run, true);
+    assert.equal(obBefore.completed, false);
+
+    const obDone = await fetch(`${baseUrl}/api/onboarding/complete`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ completed: true, connection_mode: "virtual" }),
+    });
+    assert.equal(obDone.status, 200);
+    const obAfter = (await (await fetch(`${baseUrl}/api/onboarding`)).json()) as {
+      first_run: boolean;
+      completed: boolean;
+      last_connection_mode: string;
+    };
+    assert.equal(obAfter.first_run, false);
+    assert.equal(obAfter.completed, true);
+    assert.equal(obAfter.last_connection_mode, "virtual");
+
+    // 2) Encoder with has_switch: false stays pin_sw: null on auto-pins & validates cleanly on Raspberry Pi Pico W
+    const autoRes = await fetch(`${baseUrl}/api/macropads/mp_studio_1/auto-pins`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        controller: {
+          id: "mp_pico_test",
+          name: "Pico W Pad",
+          board_id: "rpi-pico-w",
+          cols: 2,
+          rows: 1,
+          layout_mode: "free",
+          wiring_mode: "direct",
+          controls: [
+            { id: "btn_1", label: "Taste 1", kind: "button", row: 0, col: 0, x: 0, y: 0, w_units: 1.5, h_units: 1, layers: {}, bindings: [] },
+            {
+              id: "enc_no_sw",
+              label: "Drehgeber ohne SW",
+              kind: "encoder",
+              row: 0,
+              col: 1,
+              x: 2,
+              y: 0,
+              w_units: 1,
+              h_units: 1,
+              pin_sw: null,
+              encoder_settings: { has_switch: false, accel_enabled: true },
+              layers: {},
+              bindings: [],
+            },
+          ],
+        },
+      }),
+    });
+    assert.equal(autoRes.status, 200);
+    const autoJson = (await autoRes.json()) as {
+      controller: {
+        board_id: string;
+        controls: Array<{ id: string; pin?: number | null; pin_a?: number | null; pin_b?: number | null; pin_sw?: number | null }>;
+      };
+      validation: { valid: boolean; errors: string[] };
+    };
+    assert.equal(autoJson.validation.valid, true, `Pico W auto-pins failed: ${autoJson.validation.errors.join("; ")}`);
+    const encCtrl = autoJson.controller.controls.find((c) => c.id === "enc_no_sw")!;
+    assert.equal(typeof encCtrl.pin_a, "number");
+    assert.equal(typeof encCtrl.pin_b, "number");
+    assert.equal(encCtrl.pin_sw, null);
+
+    // 3) Full JSON Import & Export (sanitized secrets)
+    const importRes = await fetch(`${baseUrl}/api/macropads/import`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        replace_existing: false,
+        controller: {
+          ...autoJson.controller,
+          id: "mp_imported_pico",
+          device_token: "secret-should-be-stripped",
+          smarthome_plugin_key: "secret-key",
+        },
+      }),
+    });
+    assert.equal(importRes.status, 201);
+    const impJson = (await importRes.json()) as { ok: boolean; controller: { id: string; board_id: string; device_token: string | null } };
+    assert.equal(impJson.ok, true);
+    assert.equal(impJson.controller.board_id, "rpi-pico-w");
+    assert.equal(impJson.controller.device_token, null);
+
+    const exportRes = await fetch(`${baseUrl}/api/macropads/${encodeURIComponent(impJson.controller.id)}/export`);
+    assert.equal(exportRes.status, 200);
+    const expJson = (await exportRes.json()) as {
+      id: string;
+      board_id: string;
+      device_token: string | null;
+      smarthome_plugin_key: string;
+      export_version: number;
+    };
+    assert.equal(expJson.export_version, 1);
+    assert.equal(expJson.board_id, "rpi-pico-w");
+    assert.equal(expJson.device_token, null);
+    assert.equal(expJson.smarthome_plugin_key, "");
+
+    // 4) Static UI hooks for onboarding & capability gating
+    const appJs = fs.readFileSync(path.resolve(process.cwd(), "macropad-app", "public", "app.js"), "utf8");
+    assert.equal(appJs.includes("hasWebSerial()"), true);
+    assert.equal(appJs.includes("hasWebBluetooth()"), true);
+    assert.equal(appJs.includes("Integrierte Drucktaste (SW-Pin)"), true);
+    assert.equal(appJs.includes("Konfiguration importieren (.json)"), true);
+    assert.equal(appJs.includes("autostart"), true);
+  } finally {
+    process.env.MACROPAD_MEMORY_ONLY = prevMem;
+    await new Promise<void>((resolve) => srv.close(() => resolve()));
+  }
+});
+
 
 
 

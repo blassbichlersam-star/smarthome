@@ -3,10 +3,10 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
-    <title>Macropad Studio – ESP32 Konfigurator</title>
+    <title>Macropad Studio – Konfigurator &amp; Steuerung</title>
     <meta
       name="description"
-      content="Professioneller ESP32-Macropad-Konfigurator mit symbolischem Layout, flexiblem Aktions- und Makro-Editor, BLE-LED-Scan und direktem ESP32-USB-Flash."
+      content="Eigenständiger Macropad-Konfigurator mit Setup-Assistent, flexibler Hardware- und Pin-Konfiguration, Direkt-LED- und SmartHome-Steuerung sowie virtuellem Simulator."
     />
     <link rel="stylesheet" href="/style.css" />
   </head>
@@ -39,7 +39,7 @@
               title="Projektname bearbeiten"
             />
             <select id="controllerSwitchSelect" class="ctrl-switch-select" aria-label="Aktives Macropad auswählen" title="Zwischen mehreren Makropads wechseln"></select>
-            <span id="boardChipBadge" class="board-meta mono" title="Ausgewähltes ESP32-Board">ESP32</span>
+            <span id="boardChipBadge" class="board-meta mono" title="Ausgewählter Mikrocontroller">Controller</span>
             <span id="saveStatus" class="save-status saved" role="status" aria-live="polite">✓ Gespeichert</span>
           </div>
         </div>
@@ -53,7 +53,7 @@
           <button
             type="button"
             id="hardwareBtn"
-            title="ESP32-GPIO-Pins, Matrix, Status-LEDs und Bluetooth-Geräte einrichten"
+            title="Mikrocontroller, GPIO-Pins, Matrix, Status-LEDs und Geräte-Verbindung einrichten"
             aria-label="Pins und LEDs konfigurieren"
           >
             Pins &amp; LEDs
@@ -61,10 +61,10 @@
           <button
             type="button"
             id="openWizardBtn"
-            title="Assistent zum Einrichten eines neuen Macropads starten"
-            aria-label="Neues Macropad einrichten"
+            title="Setup-Assistent zum Einrichten oder Importieren eines Macropads starten"
+            aria-label="Setup-Assistent öffnen"
           >
-            Neues Macropad
+            Setup-Assistent
           </button>
           <button
             type="button"
@@ -78,10 +78,10 @@
             type="button"
             id="flashBtn"
             class="primary cta-flash"
-            title="Konfiguration und Firmware direkt per USB auf den ESP32 übertragen"
-            aria-label="Auf ESP32 flashen"
+            title="Konfiguration und Firmware direkt per USB auf den Controller übertragen"
+            aria-label="Firmware flashen"
           >
-            Auf ESP32 flashen
+            Firmware flashen
           </button>
 
           <span class="topbar-sep" aria-hidden="true"></span>
