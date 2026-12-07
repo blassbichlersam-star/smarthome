@@ -23,7 +23,9 @@ import {
 } from "../server/macropad.js";
 import { MacroRuntimeCoordinator } from "../server/macropad-engine.js";
 import {
+  findIncompatibleEsp32DirNames,
   formatStudioFlashError,
+  getMacropadBuildId,
   needsEsp32CoreSwitch,
   parseInstalledArduinoLibs,
   parseInstalledEsp32CoreVersion,
@@ -522,6 +524,7 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
     res.json({
       ok: true,
       app: "macropad-studio",
+      build_id: getMacropadBuildId(),
       projects: projects.size,
       desktop: isDesktop,
       packaged: APP_PATHS.isPackaged,
@@ -968,6 +971,9 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
       ARDUINO_DIRECTORIES_DOWNLOADS: path.join(managedArduinoRoot, "downloads"),
       ARDUINO_DIRECTORIES_USER: path.join(managedArduinoRoot, "user"),
       ARDUINO_BOARD_MANAGER_ADDITIONAL_URLS: "https://espressif.github.io/arduino-esp32/package_esp32_index.json",
+      NO_COLOR: "1",
+      CLICOLOR: "0",
+      CLICOLOR_FORCE: "0",
     };
   }
 
@@ -1001,11 +1007,11 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
     };
   }
 
-  function runExec(
+  function runExecDetailed(
     cmd: string,
     args: string[],
     opts: { cwd?: string; timeout?: number; env?: NodeJS.ProcessEnv } = {},
-  ): Promise<string> {
+  ): Promise<{ stdout: string; stderr: string; combined: string }> {
     return new Promise((resolve, reject) => {
       execFile(
         cmd,
@@ -1018,12 +1024,63 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
           windowsHide: true,
         },
         (err, stdout, stderr) => {
-          const combined = stripAnsiCodes(`${stdout || ""}\n${stderr || ""}`).trim();
+          const cleanOut = stripAnsiCodes(stdout || "").trim();
+          const cleanErr = stripAnsiCodes(stderr || "").trim();
+          const combined = [cleanOut, cleanErr].filter(Boolean).join("\n").trim();
           if (err) reject(new Error(combined || err.message));
-          else resolve(combined);
+          else resolve({ stdout: cleanOut, stderr: cleanErr, combined });
         },
       );
     });
+  }
+
+  function runExec(
+    cmd: string,
+    args: string[],
+    opts: { cwd?: string; timeout?: number; env?: NodeJS.ProcessEnv } = {},
+  ): Promise<string> {
+    return runExecDetailed(cmd, args, opts).then((r) => r.combined);
+  }
+
+  function getEsp32HardwareDir(): string {
+    return path.join(managedArduinoRoot, "data", "packages", "esp32", "hardware", "esp32");
+  }
+
+  function listDiskIncompatibleEsp32Dirs(): string[] {
+    const hwDir = getEsp32HardwareDir();
+    if (!fs.existsSync(hwDir)) return [];
+    try {
+      const entries = fs
+        .readdirSync(hwDir, { withFileTypes: true })
+        .filter((d) => d.isDirectory())
+        .map((d) => d.name);
+      return findIncompatibleEsp32DirNames(entries);
+    } catch {
+      return [];
+    }
+  }
+
+  function removeDiskIncompatibleEsp32Dirs(): string[] {
+    const hwDir = getEsp32HardwareDir();
+    const bad = listDiskIncompatibleEsp32Dirs();
+    for (const verDir of bad) {
+      try {
+        fs.rmSync(path.join(hwDir, verDir), { recursive: true, force: true });
+      } catch {
+        // ignore removal failure; core uninstall handles normal path
+      }
+    }
+    return bad;
+  }
+
+  async function readInstalledEsp32Version(bin: string): Promise<string | null> {
+    const jsonRes = await runExecDetailed(bin, ["core", "list", "--no-color", "--format", "json"]).catch(() => null);
+    if (jsonRes?.stdout) {
+      const parsed = parseInstalledEsp32CoreVersion(jsonRes.stdout);
+      if (parsed) return parsed;
+    }
+    const textRes = await runExecDetailed(bin, ["core", "list", "--no-color"]).catch(() => null);
+    return textRes ? parseInstalledEsp32CoreVersion(textRes.stdout || textRes.combined) : null;
   }
 
   async function ensureArduinoCliAndEsp32(neededLibs: string[]): Promise<{ bin: string; setupLog: string[] }> {
@@ -1078,51 +1135,62 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
     }
 
     // Ensure compatible ESP32 core (3.x; core 4.x removed BLEDevice.h)
-    const coreListJson = await runExec(bin, ["core", "list", "--format", "json"]).catch(
-      () => runExec(bin, ["core", "list"]).catch(() => ""),
-    );
-    const installedEsp32Version = parseInstalledEsp32CoreVersion(coreListJson);
-    if (needsEsp32CoreSwitch(installedEsp32Version)) {
+    const installedEsp32Version = await readInstalledEsp32Version(bin);
+    const incompatibleDiskDirs = listDiskIncompatibleEsp32Dirs();
+
+    if (needsEsp32CoreSwitch(installedEsp32Version) || incompatibleDiskDirs.length > 0) {
       const esp32IndexUrl = "https://espressif.github.io/arduino-esp32/package_esp32_index.json";
-      await runExec(bin, ["core", "update-index", "--additional-urls", esp32IndexUrl]);
-      const searchJson = await runExec(bin, [
+      await runExec(bin, ["core", "update-index", "--no-color", "--additional-urls", esp32IndexUrl]);
+      const searchOut = await runExecDetailed(bin, [
         "core",
         "search",
         "esp32:esp32",
         "--all",
+        "--no-color",
         "--format",
         "json",
         "--additional-urls",
         esp32IndexUrl,
-      ]).catch(() => "");
-      const targetCoreVersion = pickCompatibleEsp32CoreVersion(searchJson, "3.3.7");
+      ]).catch(() => ({ stdout: "", stderr: "", combined: "" }));
+      const targetCoreVersion = pickCompatibleEsp32CoreVersion(searchOut.stdout || searchOut.combined, "3.3.13");
 
-      if (installedEsp32Version) {
+      const detectedBadVersion = installedEsp32Version || incompatibleDiskDirs.join(", ");
+      if (detectedBadVersion) {
         setupLog.push(
-          `Inkompatibles ESP32-Core ${installedEsp32Version} erkannt – wechsle automatisch auf kompatibles ESP32-Core ${targetCoreVersion}...`,
+          `Inkompatibles ESP32-Core ${detectedBadVersion} erkannt – wechsle automatisch auf kompatibles ESP32-Core ${targetCoreVersion}...`,
         );
-        await runExec(bin, ["core", "uninstall", "esp32:esp32"]).catch(() => "");
+        await runExec(bin, ["core", "uninstall", "--no-color", "esp32:esp32"]).catch(() => "");
+        removeDiskIncompatibleEsp32Dirs();
       } else {
         setupLog.push(`Installiere kompatibles ESP32-Platinenpaket (esp32:esp32@${targetCoreVersion})...`);
       }
 
       await runExec(
         bin,
-        ["core", "install", `esp32:esp32@${targetCoreVersion}`, "--additional-urls", esp32IndexUrl],
+        ["core", "install", "--no-color", `esp32:esp32@${targetCoreVersion}`, "--additional-urls", esp32IndexUrl],
         { timeout: 420_000 },
       );
-      setupLog.push(`ESP32-Core ${targetCoreVersion} installiert.`);
+
+      // Final safeguard: ensure no 4.x directory or active core remains
+      removeDiskIncompatibleEsp32Dirs();
+      const verifiedVersion = await readInstalledEsp32Version(bin);
+      if (needsEsp32CoreSwitch(verifiedVersion)) {
+        throw new Error(
+          `Wechsel auf ESP32-Core 3.x (${targetCoreVersion}) fehlgeschlagen (aktuell: ${verifiedVersion || "unbekannt"}). Bitte Internetverbindung prüfen oder Ordner '${getEsp32HardwareDir()}' bereinigen.`,
+        );
+      }
+      setupLog.push(`ESP32-Core ${verifiedVersion || targetCoreVersion} aktiv.`);
     }
 
     if (neededLibs.length > 0) {
-      const installedLibsRaw = await runExec(bin, ["lib", "list", "--format", "json"]).catch(
-        () => runExec(bin, ["lib", "list"]).catch(() => ""),
+      const libsRes = await runExecDetailed(bin, ["lib", "list", "--no-color", "--format", "json"]).catch(() =>
+        runExecDetailed(bin, ["lib", "list", "--no-color"]).catch(() => ({ stdout: "", stderr: "", combined: "" })),
       );
-      const installedSet = parseInstalledArduinoLibs(installedLibsRaw);
+      const installedSet = parseInstalledArduinoLibs(libsRes.stdout || libsRes.combined);
       for (const lib of neededLibs) {
         if (!installedSet.has(lib.toLowerCase())) {
           setupLog.push(`Installiere Bibliothek: ${lib}...`);
-          await runExec(bin, ["lib", "install", lib], { timeout: 120_000 });
+          await runExec(bin, ["lib", "install", "--no-color", lib], { timeout: 120_000 });
         }
       }
     }

@@ -2,10 +2,12 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
+import { getMacropadBuildId } from "./firmware-helper.js";
 import { createMacropadApp, resolveMacropadPaths } from "./server.js";
 
 const DESIRED_PORT = Number(process.env.MACROPAD_PORT || 3010);
 const BIND_HOST = process.env.MACROPAD_HOST || "127.0.0.1";
+const CURRENT_BUILD_ID = getMacropadBuildId();
 
 function findBrowserExecutable(): { bin: string; appFlag: boolean } | null {
   if (process.platform === "win32") {
@@ -70,18 +72,34 @@ function openAppWindow(url: string): void {
   }
 }
 
-async function probeExistingInstance(port: number): Promise<boolean> {
+async function probeExistingInstance(port: number): Promise<{ running: boolean; buildId?: string }> {
   try {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 900);
     const res = await fetch(`http://127.0.0.1:${port}/api/health`, { signal: ctrl.signal });
     clearTimeout(timer);
-    if (!res.ok) return false;
-    const data = (await res.json()) as { app?: string };
-    return data.app === "macropad-studio";
+    if (!res.ok) return { running: false };
+    const data = (await res.json()) as { app?: string; build_id?: string };
+    if (data.app !== "macropad-studio") return { running: false };
+    return { running: true, buildId: typeof data.build_id === "string" ? data.build_id : undefined };
   } catch {
-    return false;
+    return { running: false };
   }
+}
+
+async function stopExistingInstance(port: number): Promise<void> {
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 1200);
+    await fetch(`http://127.0.0.1:${port}/api/app/shutdown`, { method: "POST", signal: ctrl.signal });
+    clearTimeout(timer);
+  } catch {
+    // ignore shutdown request failures
+  }
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 async function boot() {
@@ -125,23 +143,44 @@ async function boot() {
   } catch (err) {
     const code = (err as NodeJS.ErrnoException)?.code;
     if (code === "EADDRINUSE") {
-      const running = await probeExistingInstance(DESIRED_PORT);
-      if (running) {
+      const existing = await probeExistingInstance(DESIRED_PORT);
+      if (existing.running && existing.buildId === CURRENT_BUILD_ID) {
         const existingUrl = `http://127.0.0.1:${DESIRED_PORT}`;
-        writeLog(`Bestehende Instanz geöffnet: ${existingUrl}`);
+        writeLog(`Bestehende Instanz (${CURRENT_BUILD_ID}) geöffnet: ${existingUrl}`);
         openAppWindow(existingUrl);
         setTimeout(() => process.exit(0), 300);
         return;
       }
-      activePort = await listenOnPort(0);
+      if (existing.running) {
+        writeLog(
+          `Ältere Hintergrund-Instanz (${existing.buildId || "legacy"}) wird durch neuen Build (${CURRENT_BUILD_ID}) ersetzt...`,
+        );
+        await stopExistingInstance(DESIRED_PORT);
+        let tookOver = false;
+        for (let attempt = 0; attempt < 16; attempt++) {
+          await sleep(250);
+          try {
+            activePort = await listenOnPort(DESIRED_PORT);
+            tookOver = true;
+            break;
+          } catch (retryErr) {
+            if ((retryErr as NodeJS.ErrnoException)?.code !== "EADDRINUSE") throw retryErr;
+          }
+        }
+        if (!tookOver) {
+          activePort = await listenOnPort(0);
+        }
+      } else {
+        activePort = await listenOnPort(0);
+      }
     } else {
       throw err;
     }
   }
 
   const appUrl = `http://127.0.0.1:${activePort}`;
-  writeLog(`Macropad Studio gestartet: ${appUrl} (Daten: ${paths.dataDir})`);
-  console.log(`Macropad Studio gestartet: ${appUrl}`);
+  writeLog(`Macropad Studio gestartet (${CURRENT_BUILD_ID}): ${appUrl} (Daten: ${paths.dataDir})`);
+  console.log(`Macropad Studio gestartet (${CURRENT_BUILD_ID}): ${appUrl}`);
   console.log(`Datenverzeichnis: ${paths.dataDir}`);
   openAppWindow(appUrl);
 }

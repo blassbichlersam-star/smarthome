@@ -5,19 +5,56 @@ export interface RequiredArduinoLibrary {
   reason: string;
 }
 
-const ANSI_ESCAPE_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
+declare const __MACROPAD_BUILD_ID__: string | undefined;
+
+export function getMacropadBuildId(): string {
+  return typeof __MACROPAD_BUILD_ID__ !== "undefined" ? __MACROPAD_BUILD_ID__ : "dev";
+}
+
+const ANSI_ESCAPE_RE = /(?:\x1b\[|\x9b)[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
 
 export function stripAnsiCodes(input: string): string {
   return String(input || "").replace(ANSI_ESCAPE_RE, "");
+}
+
+function extractJsonPayload(clean: string): string | null {
+  const trimmed = clean.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    try {
+      JSON.parse(trimmed);
+      return trimmed;
+    } catch {
+      // fall through to bracket scan
+    }
+  }
+  const objIdx = trimmed.indexOf("{");
+  const arrIdx = trimmed.indexOf("[");
+  const start =
+    objIdx === -1 ? arrIdx : arrIdx === -1 ? objIdx : Math.min(objIdx, arrIdx);
+  if (start === -1) return null;
+  const closeChar = trimmed[start] === "{" ? "}" : "]";
+  const end = trimmed.lastIndexOf(closeChar);
+  if (end <= start) return null;
+  return trimmed.slice(start, end + 1);
+}
+
+export function findIncompatibleEsp32DirNames(dirNames: string[]): string[] {
+  return dirNames.filter((name) => {
+    const trimmed = String(name || "").trim();
+    if (!/^\d+\.\d+\.\d+/.test(trimmed)) return false;
+    return needsEsp32CoreSwitch(trimmed);
+  });
 }
 
 export function parseInstalledEsp32CoreVersion(rawOutput: string): string | null {
   const clean = stripAnsiCodes(rawOutput).trim();
   if (!clean) return null;
 
-  if (clean.startsWith("{") || clean.startsWith("[")) {
+  const jsonText = extractJsonPayload(clean);
+  if (jsonText) {
     try {
-      const parsed = JSON.parse(clean) as
+      const parsed = JSON.parse(jsonText) as
         | { platforms?: Array<{ id?: string; installed_version?: string; installed?: string; version?: string }> }
         | Array<{ id?: string; installed_version?: string; installed?: string; version?: string }>;
       const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.platforms) ? parsed.platforms : [];
@@ -51,13 +88,14 @@ export function compareSemverDesc(a: string, b: string): number {
   return 0;
 }
 
-export function pickCompatibleEsp32CoreVersion(searchOutput: string, fallback = "3.3.7"): string {
+export function pickCompatibleEsp32CoreVersion(searchOutput: string, fallback = "3.3.13"): string {
   const clean = stripAnsiCodes(searchOutput).trim();
   const candidates = new Set<string>();
 
-  if (clean.startsWith("{") || clean.startsWith("[")) {
+  const jsonText = extractJsonPayload(clean);
+  if (jsonText) {
     try {
-      const parsed = JSON.parse(clean) as
+      const parsed = JSON.parse(jsonText) as
         | { platforms?: Array<{ id?: string; releases?: Record<string, unknown>; installed_version?: string; latest_version?: string }> }
         | Array<{ id?: string; releases?: Record<string, unknown>; version?: string; Version?: string }>;
       const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.platforms) ? parsed.platforms : [];
@@ -68,7 +106,12 @@ export function pickCompatibleEsp32CoreVersion(searchOutput: string, fallback = 
             if (/^[23]\.\d+\.\d+$/.test(key.trim())) candidates.add(key.trim());
           }
         }
-        const single = String((item as { version?: string; Version?: string; latest_version?: string }).version || (item as { Version?: string }).Version || (item as { latest_version?: string }).latest_version || "").trim();
+        const single = String(
+          (item as { version?: string; Version?: string; latest_version?: string }).version ||
+            (item as { Version?: string }).Version ||
+            (item as { latest_version?: string }).latest_version ||
+            "",
+        ).trim();
         if (/^[23]\.\d+\.\d+$/.test(single)) candidates.add(single);
       }
     } catch {
@@ -99,9 +142,10 @@ export function parseInstalledArduinoLibs(rawOutput: string): Set<string> {
   const installed = new Set<string>();
   if (!clean) return installed;
 
-  if (clean.startsWith("{") || clean.startsWith("[")) {
+  const jsonText = extractJsonPayload(clean);
+  if (jsonText) {
     try {
-      const parsed = JSON.parse(clean) as
+      const parsed = JSON.parse(jsonText) as
         | { installed_libraries?: Array<{ library?: { name?: string }; name?: string }> }
         | Array<{ library?: { name?: string }; name?: string }>;
       const list = Array.isArray(parsed)

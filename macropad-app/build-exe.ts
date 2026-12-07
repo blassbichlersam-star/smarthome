@@ -17,7 +17,8 @@ async function build() {
   resetDir(STAGE_DIR);
 
   const bundleFile = path.join(STAGE_DIR, "server.cjs");
-  console.log("1/3 Bündele Macropad Studio TypeScript -> CJS...");
+  const buildId = `studio-${new Date().toISOString().replace(/[:.]/g, "-")}`;
+  console.log(`1/3 Bündele Macropad Studio TypeScript -> CJS (${buildId})...`);
   await esbuild.build({
     entryPoints: [path.resolve(ROOT, "macropad-app", "main.ts")],
     bundle: true,
@@ -25,6 +26,9 @@ async function build() {
     target: "node22",
     format: "cjs",
     outfile: bundleFile,
+    define: {
+      __MACROPAD_BUILD_ID__: JSON.stringify(buildId),
+    },
     logLevel: "info",
   });
 

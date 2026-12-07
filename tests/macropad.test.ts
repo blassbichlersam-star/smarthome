@@ -30,7 +30,9 @@ import {
 } from "../server/macropad-engine.js";
 import { createMacropadApp, resolveMacropadPaths } from "../macropad-app/server.js";
 import {
+  findIncompatibleEsp32DirNames,
   formatStudioFlashError,
+  getMacropadBuildId,
   needsEsp32CoreSwitch,
   parseInstalledArduinoLibs,
   parseInstalledEsp32CoreVersion,
@@ -605,10 +607,12 @@ test("macropad standalone desktop mode, PE binary check, and SmartHome download 
     const health = (await (await fetch(`${mpBase}/api/health`)).json()) as {
       ok: boolean;
       desktop: boolean;
+      build_id?: string;
       projects: number;
     };
     assert.equal(health.ok, true);
     assert.equal(health.desktop, true);
+    assert.equal(health.build_id, getMacropadBuildId());
     assert.ok(health.projects >= 1);
 
     const sdRes = await fetch(`${mpBase}/api/app/shutdown`, { method: "POST" });
@@ -2401,10 +2405,17 @@ test("ESP32 core version pinning, ANSI log stripping, Arduino library checks & f
     parseInstalledEsp32CoreVersion(JSON.stringify({ platforms: [{ id: "esp32:esp32", installed_version: "4.0.0" }] })),
     "4.0.0",
   );
+  assert.equal(
+    parseInstalledEsp32CoreVersion(
+      `Notice: New arduino-cli release available\n${JSON.stringify({ platforms: [{ id: "esp32:esp32", installed_version: "4.0.0" }] })}\nDone`,
+    ),
+    "4.0.0",
+  );
   assert.equal(parseInstalledEsp32CoreVersion("ID          Installed Latest Name\nesp32:esp32 4.0.0     4.0.0  esp32"), "4.0.0");
   assert.equal(needsEsp32CoreSwitch("4.0.0"), true);
   assert.equal(needsEsp32CoreSwitch(null), true);
   assert.equal(needsEsp32CoreSwitch("3.3.7"), false);
+  assert.deepEqual(findIncompatibleEsp32DirNames(["4.0.0", "3.3.13", "1.0.6", "tools"]), ["4.0.0", "1.0.6"]);
 
   const searchPayload = JSON.stringify({
     platforms: [
