@@ -394,6 +394,7 @@ let webSerialDeviceInfo = null;
 let flashRunning = false;
 let flashLogText = "";
 let flashErrorText = "";
+let flashSuccessText = "";
 let wizardState = null;
 
 function hasWebSerial() {
@@ -4415,6 +4416,7 @@ function openFlashModal() {
   activeModal = "flash";
   flashLogText = "";
   flashErrorText = "";
+  flashSuccessText = "";
   flashPreviewMeta = null;
   renderModal();
   refreshSerialPorts();
@@ -4862,6 +4864,7 @@ function renderFlashModal(root) {
                   }
                   flashRunning = true;
                   flashErrorText = "";
+                  flashSuccessText = "";
                   flashLogText = "Prüfe ESP32-Flash-Toolchain & kompiliere Firmware (beim ersten Mal ggf. 1–2 Min.)...";
                   renderModal();
                   try {
@@ -4871,6 +4874,7 @@ function renderFlashModal(root) {
                       port: chosenPort,
                       auto_install: true,
                     });
+                    flashSuccessText = `✓ Firmware erfolgreich auf ${chosenPort} geflasht! Der ESP32 startet jetzt neu.`;
                     flashLogText = res.log || "ESP32 erfolgreich geflasht!";
                     toast("ESP32 erfolgreich geflasht!");
                   } catch (err) {
@@ -4892,8 +4896,18 @@ function renderFlashModal(root) {
                 : "Richtet beim ersten Klick automatisch arduino-cli + ESP32-Core ein",
             ),
           ),
+          flashSuccessText ? h("div", { class: "status-banner ok" }, flashSuccessText) : null,
           flashErrorText ? h("div", { class: "status-banner err" }, flashErrorText) : null,
-          flashLogText ? h("pre", { class: "flash-log" }, flashLogText) : null,
+          flashLogText
+            ? flashSuccessText
+              ? h(
+                  "details",
+                  { class: "meta-line" },
+                  h("summary", { style: "cursor:pointer;" }, "Technisches Upload-Protokoll anzeigen"),
+                  h("pre", { class: "flash-log", style: "margin-top:6px;" }, flashLogText),
+                )
+              : h("pre", { class: "flash-log" }, flashLogText)
+            : null,
         ),
         h(
           "details",
@@ -6985,6 +6999,7 @@ function renderWizardModal(root) {
                     applyWizardDefaultsToDraft();
                     flashRunning = true;
                     flashErrorText = "";
+                    flashSuccessText = "";
                     flashLogText = "Richte Flash-Toolchain ein & übertrage Firmware...";
                     renderModal();
                     try {
@@ -6993,6 +7008,7 @@ function renderWizardModal(root) {
                         port: chosen,
                         auto_install: true,
                       });
+                      flashSuccessText = `✓ Firmware erfolgreich auf ${chosen} geflasht! Der ESP32 startet jetzt neu.`;
                       flashLogText = res.log || "Firmware erfolgreich übertragen!";
                       toast("Firmware erfolgreich geflasht!");
                     } catch (err) {
@@ -7007,8 +7023,18 @@ function renderWizardModal(root) {
                 flashRunning ? "Flashe..." : "Jetzt auf Controller flashen",
               ),
             ),
+            flashSuccessText ? h("div", { class: "status-banner ok" }, flashSuccessText) : null,
             flashErrorText ? h("div", { class: "status-banner err" }, flashErrorText) : null,
-            flashLogText ? h("pre", { class: "flash-log" }, flashLogText) : null,
+            flashLogText
+              ? flashSuccessText
+                ? h(
+                    "details",
+                    { class: "meta-line" },
+                    h("summary", { style: "cursor:pointer;" }, "Technisches Upload-Protokoll anzeigen"),
+                    h("pre", { class: "flash-log", style: "margin-top:6px;" }, flashLogText),
+                  )
+                : h("pre", { class: "flash-log" }, flashLogText)
+              : null,
           )
         : null,
     );
