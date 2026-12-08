@@ -128,6 +128,8 @@ async function boot() {
   const listenOnPort = (port: number): Promise<number> =>
     new Promise((resolve, reject) => {
       const srv = http.createServer(app);
+      srv.requestTimeout = 10 * 60 * 1000;
+      srv.headersTimeout = 60 * 1000;
       srv.once("error", (err: NodeJS.ErrnoException) => reject(err));
       srv.listen(port, BIND_HOST, () => {
         httpServer = srv;

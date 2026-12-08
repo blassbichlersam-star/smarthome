@@ -795,6 +795,8 @@ input[type="color"] {
   border-radius: var(--r-md);
   border: 1px solid var(--line);
   font-size: 13px;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 .status-banner.ok { background: var(--ok-soft); border-color: color-mix(in srgb, var(--ok) 45%, var(--line)); color: var(--ok); }
 .status-banner.err { background: var(--warn-soft); border-color: color-mix(in srgb, var(--warn) 45%, var(--line)); color: var(--warn); }

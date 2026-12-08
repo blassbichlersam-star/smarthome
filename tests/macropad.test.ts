@@ -2454,6 +2454,12 @@ test("ESP32 core version pinning, ANSI log stripping, Arduino library checks & f
     formatStudioFlashError("fatal error: WebSocketsClient.h: No such file or directory").includes("WebSockets"),
     true,
   );
+  assert.equal(formatStudioFlashError("FLASH_UPLOAD_TIMEOUT\nConnecting...").includes("BOOT-Taste"), true);
+  assert.equal(formatStudioFlashError("FLASH_COMPILE_TIMEOUT").includes("Kompilieren"), true);
+  assert.equal(
+    formatStudioFlashError("Command failed: C:\\Users\\test\\arduino-cli.exe compile").includes("ohne Detailmeldung"),
+    true,
+  );
 
   // 3) FQBN mapping & BLE-less ESP32-S2 stripping
   assert.equal(resolveEsp32Fqbn("esp32s3").fqbn, "esp32:esp32:esp32s3:CDCOnBoot=cdc");

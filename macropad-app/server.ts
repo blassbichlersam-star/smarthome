@@ -1,4 +1,4 @@
-import { execFile, execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -1007,37 +1007,102 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
     };
   }
 
+  function killProcessTree(pid: number | undefined): void {
+    if (!pid) return;
+    if (process.platform === "win32") {
+      try {
+        const killer = spawn("taskkill", ["/pid", String(pid), "/T", "/F"], {
+          stdio: "ignore",
+          windowsHide: true,
+        });
+        killer.on("error", () => {});
+        return;
+      } catch {
+        // fallback below
+      }
+    }
+    try {
+      process.kill(pid, "SIGTERM");
+    } catch {
+      // already exited
+    }
+  }
+
   function runExecDetailed(
     cmd: string,
     args: string[],
-    opts: { cwd?: string; timeout?: number; env?: NodeJS.ProcessEnv } = {},
+    opts: { cwd?: string; timeout?: number; env?: NodeJS.ProcessEnv; timeoutMarker?: string } = {},
   ): Promise<{ stdout: string; stderr: string; combined: string }> {
     return new Promise((resolve, reject) => {
-      execFile(
-        cmd,
-        args,
-        {
-          cwd: opts.cwd,
-          timeout: opts.timeout ?? 180_000,
-          env: opts.env ?? arduinoEnv(),
-          maxBuffer: 16 * 1024 * 1024,
-          windowsHide: true,
-        },
-        (err, stdout, stderr) => {
-          const cleanOut = stripAnsiCodes(stdout || "").trim();
-          const cleanErr = stripAnsiCodes(stderr || "").trim();
-          const combined = [cleanOut, cleanErr].filter(Boolean).join("\n").trim();
-          if (err) reject(new Error(combined || err.message));
-          else resolve({ stdout: cleanOut, stderr: cleanErr, combined });
-        },
-      );
+      const timeoutMs = opts.timeout ?? 180_000;
+      const child = spawn(cmd, args, {
+        cwd: opts.cwd,
+        env: opts.env ?? arduinoEnv(),
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+      });
+
+      const outChunks: Buffer[] = [];
+      const errChunks: Buffer[] = [];
+      let totalBytes = 0;
+      const maxBytes = 16 * 1024 * 1024;
+      let timedOut = false;
+      let settled = false;
+
+      const finish = (err: Error | null) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        const cleanOut = stripAnsiCodes(Buffer.concat(outChunks).toString("utf8")).trim();
+        const cleanErr = stripAnsiCodes(Buffer.concat(errChunks).toString("utf8")).trim();
+        const combined = [cleanOut, cleanErr].filter(Boolean).join("\n").trim();
+        if (timedOut) {
+          const marker = opts.timeoutMarker || "FLASH_EXEC_TIMEOUT";
+          reject(new Error([marker, combined].filter(Boolean).join("\n")));
+          return;
+        }
+        if (err) {
+          reject(new Error(combined || `${err.message} (Befehl: ${path.basename(cmd)} ${args.slice(0, 3).join(" ")})`));
+          return;
+        }
+        resolve({ stdout: cleanOut, stderr: cleanErr, combined });
+      };
+
+      const appendChunk = (target: Buffer[], chunk: Buffer | string) => {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        if (totalBytes >= maxBytes) return;
+        totalBytes += buf.length;
+        target.push(buf);
+      };
+
+      child.stdout?.on("data", (d) => appendChunk(outChunks, d));
+      child.stderr?.on("data", (d) => appendChunk(errChunks, d));
+
+      const timer = setTimeout(() => {
+        timedOut = true;
+        killProcessTree(child.pid);
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // ignore
+        }
+      }, timeoutMs);
+
+      child.once("error", (err) => finish(err));
+      child.once("close", (code, signal) => {
+        if (code === 0 && !timedOut) {
+          finish(null);
+        } else {
+          finish(new Error(`Prozess beendet (Code ${code ?? "null"}${signal ? `, Signal ${signal}` : ""})`));
+        }
+      });
     });
   }
 
   function runExec(
     cmd: string,
     args: string[],
-    opts: { cwd?: string; timeout?: number; env?: NodeJS.ProcessEnv } = {},
+    opts: { cwd?: string; timeout?: number; env?: NodeJS.ProcessEnv; timeoutMarker?: string } = {},
   ): Promise<string> {
     return runExecDetailed(cmd, args, opts).then((r) => r.combined);
   }
@@ -1331,17 +1396,19 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
     try {
       let tool = "arduino-cli";
       const setupLogs: string[] = [];
-      let cmd = "";
-      let args: string[] = [];
-      let cwd = tmpDir;
+      let combinedLog = "";
 
       if (usePio && !autoInstall) {
         tool = "platformio";
         fs.mkdirSync(path.join(tmpDir, "src"), { recursive: true });
         fs.writeFileSync(path.join(tmpDir, "platformio.ini"), files.platformioIni, "utf8");
         fs.writeFileSync(path.join(tmpDir, "src", "main.cpp"), files.sketchIno, "utf8");
-        cmd = "pio";
-        args = ["run", "-t", "upload", "--upload-port", port];
+        const pioLog = await runExec("pio", ["run", "-t", "upload", "--upload-port", port], {
+          cwd: tmpDir,
+          timeout: 300_000,
+          timeoutMarker: "FLASH_UPLOAD_TIMEOUT",
+        });
+        combinedLog = [...setupLogs, pioLog].filter(Boolean).join("\n");
       } else {
         const fqbnInfo = resolveEsp32Fqbn(board.chip);
         if (!fqbnInfo.supported) {
@@ -1351,15 +1418,24 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
         const ensured = await ensureArduinoCliAndEsp32(neededLibs);
         setupLogs.push(...ensured.setupLog);
         const sketchDir = path.join(tmpDir, "macropad_fw");
+        const buildOutDir = path.join(tmpDir, "build");
         fs.mkdirSync(sketchDir, { recursive: true });
+        fs.mkdirSync(buildOutDir, { recursive: true });
         fs.writeFileSync(path.join(sketchDir, "macropad_fw.ino"), files.sketchIno, "utf8");
-        cmd = ensured.bin;
-        args = ["compile", "--no-color", "--fqbn", fqbnInfo.fqbn, "--upload", "-p", port, sketchDir];
-        cwd = sketchDir;
+
+        const compileLog = await runExec(
+          ensured.bin,
+          ["compile", "--no-color", "--fqbn", fqbnInfo.fqbn, "--output-dir", buildOutDir, sketchDir],
+          { cwd: sketchDir, timeout: 300_000, timeoutMarker: "FLASH_COMPILE_TIMEOUT" },
+        );
+        const uploadLog = await runExec(
+          ensured.bin,
+          ["upload", "--no-color", "--fqbn", fqbnInfo.fqbn, "-p", port, "--input-dir", buildOutDir],
+          { cwd: sketchDir, timeout: 90_000, timeoutMarker: "FLASH_UPLOAD_TIMEOUT" },
+        );
+        combinedLog = [...setupLogs, compileLog, uploadLog].filter(Boolean).join("\n");
       }
 
-      const uploadLog = await runExec(cmd, args, { cwd, timeout: 300_000 });
-      const combinedLog = [...setupLogs, uploadLog].filter(Boolean).join("\n");
       res.json({ ok: true, tool, port, log: combinedLog, includedModules: files.includedModules });
     } catch (err) {
       const raw = err instanceof Error ? err.message : "Upload auf ESP32 fehlgeschlagen.";

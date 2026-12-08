@@ -281,11 +281,20 @@ export function prepareStudioFirmwareFiles<
 
 export function formatStudioFlashError(rawInput: string): string {
   const raw = stripAnsiCodes(rawInput).trim();
-  if (/Failed to connect|Wrong boot mode|Timed out waiting for packet header/i.test(raw)) {
-    return "ESP32 antwortet nicht im Bootloader-Modus. Halte beim Starten des Uploads die BOOT-Taste am ESP32 gedrückt (und tippe ggf. kurz EN/RST), oder prüfe USB-Datenkabel & Port.";
+  if (/FLASH_COMPILE_TIMEOUT/i.test(raw)) {
+    return "Zeitüberschreitung beim Kompilieren der ESP32-Firmware (über 5 Minuten). Falls ein Virenscanner (z. B. Windows Defender) die Dateien in AppData\\Roaming\\MacropadStudio prüft, bitte kurz warten oder erneut starten.";
   }
-  if (/Access is denied|Permission denied|Resource busy|could not open port/i.test(raw)) {
-    return "USB-Port ist blockiert oder Zugriff verweigert (z. B. anderer Serial Monitor / Arduino IDE geöffnet). Bitte Port freigeben und erneut versuchen.";
+  if (/FLASH_UPLOAD_TIMEOUT/i.test(raw)) {
+    return "Zeitüberschreitung beim Übertragen auf den ESP32 (Kompilierung war erfolgreich, Upload auf den USB-Port hing). Halte am ESP32 beim Starten kurz die BOOT-Taste gedrückt, schließe andere Programme (Serial Monitor / Arduino IDE / Browser-WebSerial) oder stecke das USB-Kabel kurz neu an.";
+  }
+  if (/FLASH_EXEC_TIMEOUT/i.test(raw)) {
+    return "Zeitüberschreitung bei der ESP32-Toolchain-Ausführung. Bitte Internetverbindung bzw. USB-Verbindung prüfen und erneut versuchen.";
+  }
+  if (/Failed to connect|Wrong boot mode|Timed out waiting for packet header|Serial port .* not found|does not exist/i.test(raw)) {
+    return "ESP32 antwortet nicht im Bootloader-Modus oder der USB-Port ist nicht bereit. Halte beim Starten des Uploads die BOOT-Taste am ESP32 gedrückt (und tippe ggf. kurz EN/RST), oder prüfe USB-Datenkabel & Port-Auswahl.";
+  }
+  if (/Access is denied|Permission denied|Resource busy|could not open port|Cannot configure port/i.test(raw)) {
+    return "USB-Port ist blockiert oder Zugriff verweigert (z. B. durch Serial Monitor, Arduino IDE oder aktive Web-Serial-Verbindung im Browser). Bitte Port freigeben bzw. ESP32 kurz ab- und wieder anstecken.";
   }
   if (/BLEDevice\.h:\s*No such file or directory|ESP32 Board-Paket 4\.x/i.test(raw)) {
     return "Inkompatibles ESP32-Boardpaket (4.x) erkannt: ESP32 Core 4.0+ hat BLEDevice.h entfernt. Macropad Studio wechselt automatisch auf ESP32 Core 3.x — bitte Flash erneut starten (oder in der Arduino IDE unter Boardverwalter 'esp32' Version 3.x wählen).";
@@ -298,6 +307,9 @@ export function formatStudioFlashError(rawInput: string): string {
   }
   if (/Adafruit_NeoPixel\.h:\s*No such file or directory/i.test(raw)) {
     return "Die Bibliothek 'Adafruit NeoPixel' fehlt. Bitte über Macropad Studio flashen oder in der Arduino IDE über den Bibliotheksverwalter 'Adafruit NeoPixel' installieren.";
+  }
+  if (/^Command failed:/i.test(raw) && !/\n/.test(raw)) {
+    return "arduino-cli wurde ohne Detailmeldung abgebrochen (möglicherweise USB-Port getrennt, durch anderes Programm/Virenscanner blockiert oder Zeitüberschreitung). Bitte USB-Kabel & COM-Port prüfen und Flash erneut starten.";
   }
   return raw;
 }
