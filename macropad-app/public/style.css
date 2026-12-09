@@ -1493,3 +1493,167 @@ input[type="color"] {
   .wizard-explain-grid { grid-template-columns: 1fr; }
 }
 
+/* Live BLE RSSI Signal Strength Indicator & Dashboard Cards */
+.ble-rssi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 12px;
+}
+
+.ble-rssi-card {
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--surf-alt);
+  padding: 13px 14px;
+  display: grid;
+  gap: 9px;
+  align-content: start;
+}
+
+.ble-rssi-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ble-rssi-card-head .diag-tag {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.ble-rssi-card-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink);
+  line-height: 1.3;
+}
+
+.ble-rssi-card-meta {
+  font-size: 12px;
+  color: var(--mute);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  align-items: center;
+}
+
+.ble-rssi-meter {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line);
+  background: var(--surf);
+  font-variant-numeric: tabular-nums;
+}
+
+.ble-rssi-card .ble-rssi-meter {
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.ble-rssi-card .ble-rssi-label {
+  margin-left: auto;
+  font-weight: 500;
+}
+
+.ble-rssi-meter.compact {
+  padding: 3px 7px;
+  gap: 6px;
+}
+
+.ble-rssi-bars {
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 2.5px;
+  height: 15px;
+  flex-shrink: 0;
+}
+
+.ble-rssi-bar {
+  width: 3.5px;
+  border-radius: 1.5px;
+  background: var(--line-strong);
+  transition: background-color 0.15s ease;
+}
+
+.ble-rssi-bar.b1 { height: 4px; }
+.ble-rssi-bar.b2 { height: 7px; }
+.ble-rssi-bar.b3 { height: 11px; }
+.ble-rssi-bar.b4 { height: 15px; }
+
+.ble-rssi-meter.tier-excellent .ble-rssi-bar.active,
+.ble-rssi-meter.tier-good .ble-rssi-bar.active {
+  background: var(--ok);
+}
+
+.ble-rssi-meter.tier-fair .ble-rssi-bar.active {
+  background: var(--amber);
+}
+
+.ble-rssi-meter.tier-weak .ble-rssi-bar.active {
+  background: var(--warn);
+}
+
+.ble-rssi-meter.tier-excellent,
+.ble-rssi-meter.tier-good {
+  border-color: color-mix(in srgb, var(--ok) 40%, var(--line));
+}
+
+.ble-rssi-meter.tier-fair {
+  border-color: color-mix(in srgb, var(--amber) 45%, var(--line));
+}
+
+.ble-rssi-meter.tier-weak {
+  border-color: color-mix(in srgb, var(--warn) 45%, var(--line));
+}
+
+.ble-rssi-dbm {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
+  white-space: nowrap;
+}
+
+.ble-rssi-label {
+  font-size: 12px;
+  color: var(--mute);
+  white-space: nowrap;
+}
+
+.ble-rssi-meter.tier-excellent .ble-rssi-label,
+.ble-rssi-meter.tier-good .ble-rssi-label {
+  color: var(--ok);
+}
+
+.ble-rssi-meter.tier-fair .ble-rssi-label {
+  color: var(--amber);
+}
+
+.ble-rssi-meter.tier-weak .ble-rssi-label {
+  color: var(--warn);
+}
+
+.ble-rssi-track {
+  height: 5px;
+  border-radius: 3px;
+  background: var(--line);
+  overflow: hidden;
+}
+
+.ble-rssi-fill {
+  height: 100%;
+  border-radius: 3px;
+  transition: width 0.2s ease, background-color 0.2s ease;
+}
+
+.ble-rssi-fill.tier-excellent,
+.ble-rssi-fill.tier-good { background: var(--ok); }
+.ble-rssi-fill.tier-fair { background: var(--amber); }
+.ble-rssi-fill.tier-weak { background: var(--warn); }
+.ble-rssi-fill.tier-none { background: var(--line-strong); }
+
+

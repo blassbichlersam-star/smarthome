@@ -125,6 +125,20 @@ export function expandUuid128(raw: string): string {
   return clean;
 }
 
+function resolveBluezAdapterName(adapterName = ""): string {
+  const explicit = adapterName.trim();
+  if (explicit) return explicit;
+  const btDir = "/sys/class/bluetooth";
+  try {
+    if (!fs.existsSync(btDir)) return "hci0";
+    const adapters = fs.readdirSync(btDir).filter((x) => /^hci\d+$/i.test(x)).sort();
+    if (adapters.includes("hci0")) return "hci0";
+    return adapters[0] || "hci0";
+  } catch {
+    return "hci0";
+  }
+}
+
 function checkBluetoothAdapter(adapterName = ""): { available: boolean; reason?: string } {
   const btDir = "/sys/class/bluetooth";
   if (!fs.existsSync(btDir)) {
@@ -713,17 +727,53 @@ async function resolveBluezCharacteristic(
   return saveAndPick(attrs);
 }
 
-function formatBluezError(err: unknown, fallback: string): { code: string; error: string } {
+export function formatBluezError(err: unknown, fallback: string): { code: string; error: string } {
   const raw = err instanceof Error ? stripAnsi(err.message) : String(err || fallback);
+  const stdout =
+    err && typeof err === "object" && "stdout" in err && typeof (err as { stdout?: unknown }).stdout === "string"
+      ? stripAnsi((err as { stdout: string }).stdout)
+      : "";
   const stderr =
     err && typeof err === "object" && "stderr" in err && typeof (err as { stderr?: unknown }).stderr === "string"
       ? stripAnsi((err as { stderr: string }).stderr)
       : "";
-  const combined = `${raw} ${stderr}`.trim();
+  const cleanedRaw = raw.replace(/^Command failed:\s*[^\n]*\n?/i, "").trim();
+  const combined = `${cleanedRaw} ${stdout} ${stderr} ${raw}`.trim();
+
+  if (/AlreadyConnected|already connected/i.test(combined)) {
+    return { code: "ALREADY_CONNECTED", error: "BLE-Gerät ist bereits verbunden." };
+  }
+  if (/le-connection-abort|Software caused connection abort|ConnectionAttemptFailed/i.test(combined)) {
+    return {
+      code: "BLE_CONNECT_FAILED",
+      error:
+        "BLE-Verbindung wurde während des Aufbaus abgebrochen (le-connection-abort). Prüfe, ob eine andere App (z. B. Handy-App) noch verbunden ist, oder versuche es erneut.",
+    };
+  }
+  if (/br-connection-page-timeout|page[- ]timeout/i.test(combined)) {
+    return {
+      code: "TIMEOUT",
+      error:
+        "BLE-Gerät antwortet nicht (Page-Timeout) – Stromversorgung/Reichweite prüfen oder per Bluetooth-LE-Scan neu suchen.",
+    };
+  }
+  if (/br-connection-create-socket|br-connection-canceled|Input\/output error/i.test(combined)) {
+    return {
+      code: "BLE_CONNECT_FAILED",
+      error:
+        "Bluetooth-LE-Verbindungsaufbau fehlgeschlagen (Adapter-Socket/I/O). Falls ein Scan aktiv war, kurz warten und erneut verbinden.",
+    };
+  }
+  if (/Device\s+\S+\s+not available|NotAvailable|No such device/i.test(combined)) {
+    return {
+      code: "NOT_IN_RANGE",
+      error: "BLE-Gerät aktuell nicht in Reichweite oder nicht per LE-Scan gefunden.",
+    };
+  }
   if (/UnknownObject|DoesNotExist|UnknownInterface/i.test(combined)) {
     return { code: "STALE_PATH", error: "BlueZ-Objektpfad veraltet – erneute Auflösung erforderlich." };
   }
-  if (/NotConnected|not connected|le-connection-abort/i.test(combined)) {
+  if (/NotConnected|not connected/i.test(combined)) {
     return { code: "DISCONNECTED", error: "BLE-Verbindung getrennt oder Gerät nicht verbunden." };
   }
   if (/InProgress|in progress/i.test(combined)) {
@@ -735,7 +785,22 @@ function formatBluezError(err: unknown, fallback: string): { code: string; error
   if (/NotPermitted|NotAuthorized|AccessDenied/i.test(combined)) {
     return { code: "BLE_PERMISSION", error: "GATT-Zugriff nicht erlaubt (Bluetooth-/D-Bus-Berechtigung prüfen)." };
   }
-  return { code: "BLE_WRITE_FAILED", error: stderr.trim() || raw || fallback };
+  if (/NotReady|org\.bluez\.Error\.NotReady/i.test(combined)) {
+    return { code: "NO_BLE_ADAPTER", error: "Bluetooth-Adapter ist deaktiviert oder nicht bereit." };
+  }
+  const detailText = [stderr.trim(), stdout.trim(), cleanedRaw].find((s) => s.length > 0 && !/^Command failed:/i.test(s));
+  return { code: "BLE_WRITE_FAILED", error: detailText || fallback };
+}
+
+export function shouldRetryBleConnect(code?: string | null): boolean {
+  return (
+    code === "BLE_CONNECT_FAILED" ||
+    code === "BLE_BUSY" ||
+    code === "TIMEOUT" ||
+    code === "STALE_PATH" ||
+    code === "DISCONNECTED" ||
+    code === "BLE_WRITE_FAILED"
+  );
 }
 
 export function scanRealBluetooth(adapterName = ""): HardwareScanResult<BleAdvert> {
@@ -853,6 +918,7 @@ export async function scanRealBluetoothAsync(adapterName = "", durationSec = 6):
   const clampedSec = Math.max(2, Math.min(30, Math.round(durationSec || 6)));
   try {
     const liveScanOut = await runActiveBleScanSession(clampedSec).catch(() => "");
+    await stopBluezDiscovery(adapterName).catch(() => {});
     const [{ stdout: devicesOut }, busctlOut] = await Promise.all([
       execFileAsync("bluetoothctl", ["devices"], {
         timeout: 3000,
@@ -1038,6 +1104,103 @@ async function readBluezDeviceFlagsViaBusctl(devPath: string): Promise<{ exists:
   }
 }
 
+async function stopBluezDiscovery(adapterName: string): Promise<void> {
+  const adapter = resolveBluezAdapterName(adapterName);
+  try {
+    await execFileAsync("busctl", ["call", "org.bluez", `/org/bluez/${adapter}`, "org.bluez.Adapter1", "StopDiscovery"], {
+      timeout: 1200,
+      encoding: "utf8",
+    });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+      await runBluetoothctlScript(["scan off"], 1200).catch(() => {});
+    }
+  }
+}
+
+async function discoverSingleBleDeviceLe(btAddr: string, durationSec = 3): Promise<string> {
+  const clamped = Math.max(2, Math.min(8, durationSec));
+  const targetNorm = normalizeMac(btAddr) || btAddr.toUpperCase();
+  return new Promise((resolve) => {
+    let stdout = "";
+    let finished = false;
+    const child = spawn("bluetoothctl", [], { stdio: ["pipe", "pipe", "pipe"] });
+    const timers: NodeJS.Timeout[] = [];
+
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      for (const t of timers) clearTimeout(t);
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+      resolve(stripAnsi(stdout));
+    };
+
+    let sawTarget = false;
+    child.stdout.on("data", (d) => {
+      const chunk = d.toString();
+      stdout += chunk;
+      if (!sawTarget && stripAnsi(chunk).toUpperCase().includes(targetNorm)) {
+        sawTarget = true;
+      }
+    });
+    child.on("error", () => finish());
+    child.on("close", () => finish());
+
+    const sendCmd = (delayMs: number, cmd: string) => {
+      timers.push(
+        setTimeout(() => {
+          if (!finished && child.stdin.writable) {
+            child.stdin.write(`${cmd}\n`);
+          }
+        }, delayMs),
+      );
+    };
+
+    sendCmd(35, "menu scan");
+    sendCmd(80, "clear");
+    sendCmd(125, "transport le");
+    sendCmd(170, "duplicate-data on");
+    sendCmd(215, "back");
+    sendCmd(270, "scan on");
+
+    const scanEndMs = 270 + Math.round(clamped * 1000);
+    sendCmd(scanEndMs, "scan off");
+    sendCmd(scanEndMs + 140, `info ${btAddr}`);
+    sendCmd(scanEndMs + 320, "quit");
+    timers.push(setTimeout(() => finish(), scanEndMs + 1200));
+  });
+}
+
+async function findBluezDevicePath(btAddr: string, adapterName = ""): Promise<string> {
+  const cached = bluezCache.get(btAddr)?.devPath;
+  if (cached) return cached;
+  const resolved = resolveBluezAdapterName(adapterName);
+  const directPath = `/org/bluez/${resolved}/dev_${btAddr.replace(/:/g, "_")}`;
+  const flags = await readBluezDeviceFlagsViaBusctl(directPath);
+  if (flags.exists) return directPath;
+
+  try {
+    const devSlug = `dev_${btAddr.replace(/:/g, "_")}`;
+    const { stdout } = await execFileAsync("busctl", ["tree", "--list", "org.bluez"], {
+      timeout: 1800,
+      encoding: "utf8",
+      maxBuffer: 1024 * 1024,
+    });
+    const matched = stripAnsi(stdout)
+      .split("\n")
+      .map((l) => l.trim())
+      .find((p) => new RegExp(`^/org/bluez/[^/]+/${devSlug}$`).test(p));
+    if (matched) return matched;
+  } catch {
+    // ignore if busctl tree unavailable
+  }
+  return directPath;
+}
+
 export async function ensureBleConnection(
   isTestInstance: boolean,
   address: string,
@@ -1052,36 +1215,14 @@ export async function ensureBleConnection(
         error: adapter.reason || "Kein Bluetooth-Adapter verfügbar.",
       };
     }
+    const resolvedAdapter = resolveBluezAdapterName(adapterName);
     const btAddr = normalizeMac(address) || address.trim();
-    const cachedDevPath =
-      bluezCache.get(btAddr)?.devPath ||
-      `/org/bluez/${adapterName || "hci0"}/dev_${btAddr.replace(/:/g, "_")}`;
+    let devPath = await findBluezDevicePath(btAddr, resolvedAdapter);
 
     // Ultra-fast D-Bus property check (<15ms when already connected)
-    const fast = await readBluezDeviceFlagsViaBusctl(cachedDevPath);
+    const fast = await readBluezDeviceFlagsViaBusctl(devPath);
     if (fast.exists && fast.connected && fast.servicesResolved) {
       return { ok: true, reconnected: false };
-    }
-    if (fast.exists && !fast.connected) {
-      try {
-        await execFileAsync("busctl", ["call", "org.bluez", cachedDevPath, "org.bluez.Device1", "Connect"], {
-          timeout: 7000,
-          encoding: "utf8",
-        });
-        for (let i = 0; i < 16; i++) {
-          const check = await readBluezDeviceFlagsViaBusctl(cachedDevPath);
-          if (check.connected && check.servicesResolved) {
-            return { ok: true, reconnected: true };
-          }
-          await new Promise((r) => setTimeout(r, 75));
-        }
-        const finalCheck = await readBluezDeviceFlagsViaBusctl(cachedDevPath);
-        if (finalCheck.connected) {
-          return { ok: true, reconnected: true };
-        }
-      } catch {
-        // Fall through to bluetoothctl info/scan/connect fallback
-      }
     }
 
     const readInfo = async (): Promise<string | null> => {
@@ -1093,54 +1234,136 @@ export async function ensureBleConnection(
       }
     };
 
-    let info = await readInfo();
-    if (!info || /Device\s+\S+\s+not available/i.test(info)) {
-      // Device isn't in BlueZ cache yet (e.g. manually added or post-restart) -> short active discovery scan
-      await execFileAsync("bluetoothctl", ["--timeout", "3", "scan", "on"], {
-        timeout: 5000,
-        encoding: "utf8",
-      }).catch(() => {});
-      info = await readInfo();
-      if (!info || /Device\s+\S+\s+not available/i.test(info)) {
-        return {
-          ok: false,
-          code: "NOT_IN_RANGE",
-          error: `BLE-Gerät ${btAddr} ist aktuell nicht in Reichweite oder unbekannt.`,
-        };
+    const waitServicesResolved = async (reconnected: boolean): Promise<boolean> => {
+      for (let i = 0; i < 16; i++) {
+        const check = await readBluezDeviceFlagsViaBusctl(devPath);
+        if (check.connected && check.servicesResolved) {
+          return true;
+        }
+        const latest = !check.exists ? await readInfo() : null;
+        if (latest && /Connected:\s*yes/i.test(latest) && /ServicesResolved:\s*yes/i.test(latest)) {
+          return true;
+        }
+        await new Promise((r) => setTimeout(r, 80));
+      }
+      const finalCheck = await readBluezDeviceFlagsViaBusctl(devPath);
+      if (finalCheck.connected) return true;
+      const finalInfo = await readInfo();
+      return Boolean(finalInfo && /Connected:\s*yes/i.test(finalInfo) && reconnected !== undefined);
+    };
+
+    if (fast.exists && fast.connected) {
+      if (await waitServicesResolved(false)) {
+        return { ok: true, reconnected: false };
       }
     }
 
-    const wasConnected = /Connected:\s*yes/i.test(info);
-    if (!wasConnected) {
+    // Check if device exists in BlueZ; if not, run an LE-only discovery scan (avoids BR/EDR page-timeout)
+    let info = fast.exists ? null : await readInfo();
+    if (!fast.exists && (!info || /Device\s+\S+\s+not available/i.test(info))) {
+      await stopBluezDiscovery(resolvedAdapter);
+      await discoverSingleBleDeviceLe(btAddr, 3);
+      devPath = await findBluezDevicePath(btAddr, resolvedAdapter);
+      const afterScanFlags = await readBluezDeviceFlagsViaBusctl(devPath);
+      if (!afterScanFlags.exists) {
+        info = await readInfo();
+        if (!info || /Device\s+\S+\s+not available/i.test(info)) {
+          return {
+            ok: false,
+            code: "NOT_IN_RANGE",
+            error: `BLE-Gerät ${btAddr} ist aktuell nicht in Reichweite oder unbekannt.`,
+          };
+        }
+      }
+    }
+
+    let lastMappedError: { code: string; error: string } = {
+      code: "BLE_CONNECT_FAILED",
+      error: `BLE-Verbindung zu ${btAddr} fehlgeschlagen.`,
+    };
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await stopBluezDiscovery(resolvedAdapter);
+      if (attempt > 0) {
+        await new Promise((r) => setTimeout(r, 320));
+      }
+
+      // 1) Try D-Bus org.bluez.Device1.Connect when device object is known to BlueZ
+      const flagsBefore = await readBluezDeviceFlagsViaBusctl(devPath);
+      if (flagsBefore.exists && flagsBefore.connected) {
+        if (await waitServicesResolved(false)) {
+          return { ok: true, reconnected: false };
+        }
+      }
+      if (flagsBefore.exists) {
+        try {
+          await execFileAsync("busctl", ["call", "org.bluez", devPath, "org.bluez.Device1", "Connect"], {
+            timeout: 7000,
+            encoding: "utf8",
+          });
+          if (await waitServicesResolved(true)) {
+            return { ok: true, reconnected: true };
+          }
+        } catch (err) {
+          const mapped = formatBluezError(err, `BLE-Verbindung zu ${btAddr} fehlgeschlagen.`);
+          if (mapped.code === "ALREADY_CONNECTED") {
+            return { ok: true, reconnected: false };
+          }
+          lastMappedError = {
+            code: mapped.code === "BLE_WRITE_FAILED" ? "BLE_CONNECT_FAILED" : mapped.code,
+            error: mapped.error,
+          };
+        }
+      }
+
+      // 2) Fallback / primary CLI path: bluetoothctl connect <MAC>
+      const latestInfo = await readInfo();
+      if (latestInfo && /Connected:\s*yes/i.test(latestInfo)) {
+        if (await waitServicesResolved(false)) {
+          return { ok: true, reconnected: false };
+        }
+      }
+
       try {
         await execFileAsync("bluetoothctl", ["connect", btAddr], { timeout: 8000, encoding: "utf8" });
+        if (await waitServicesResolved(true)) {
+          return { ok: true, reconnected: true };
+        }
       } catch (err) {
         const mapped = formatBluezError(err, `BLE-Verbindung zu ${btAddr} fehlgeschlagen.`);
-        return {
-          ok: false,
+        if (mapped.code === "ALREADY_CONNECTED") {
+          return { ok: true, reconnected: false };
+        }
+        // Check if BlueZ actually completed connection despite non-zero exit
+        const postInfo = await readInfo();
+        if (postInfo && /Connected:\s*yes/i.test(postInfo)) {
+          return { ok: true, reconnected: true };
+        }
+        lastMappedError = {
           code: mapped.code === "BLE_WRITE_FAILED" ? "BLE_CONNECT_FAILED" : mapped.code,
           error: mapped.error,
         };
       }
-    }
 
-    // Wait briefly until BlueZ finishes GATT service discovery (ServicesResolved: yes)
-    for (let i = 0; i < 16; i++) {
-      const latest = await readInfo();
-      if (latest && /Connected:\s*yes/i.test(latest) && /ServicesResolved:\s*yes/i.test(latest)) {
-        return { ok: true, reconnected: !wasConnected };
+      if (attempt === 0 && shouldRetryBleConnect(lastMappedError.code)) {
+        // Refresh LE advertisement & AddressType before retry if timeout/not-in-range/stale occurred
+        if (
+          lastMappedError.code === "TIMEOUT" ||
+          lastMappedError.code === "STALE_PATH" ||
+          lastMappedError.code === "BLE_CONNECT_FAILED"
+        ) {
+          await discoverSingleBleDeviceLe(btAddr, 2.5);
+          devPath = await findBluezDevicePath(btAddr, resolvedAdapter);
+        }
+        continue;
       }
-      await new Promise((r) => setTimeout(r, 80));
+      break;
     }
 
-    const finalInfo = await readInfo();
-    if (finalInfo && /Connected:\s*yes/i.test(finalInfo)) {
-      return { ok: true, reconnected: !wasConnected };
-    }
     return {
       ok: false,
-      code: "BLE_CONNECT_FAILED",
-      error: `BLE-Verbindung zu ${btAddr} konnte nicht stabil aufgebaut werden.`,
+      code: lastMappedError.code,
+      error: lastMappedError.error,
     };
   }
 

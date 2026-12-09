@@ -387,6 +387,9 @@ let hwFeedbackMsg = "";
 let bleScanResults = [];
 let bleScanLoading = false;
 let bleScanError = "";
+let pairedBleList = [];
+let bleReconnectCheckLoading = false;
+const webBleSessions = new Map();
 let serialPorts = [];
 let serialToolchain = { arduino_cli: false, platformio: false, managed_ready: false };
 let serialScanMsg = "";
@@ -396,6 +399,12 @@ let flashLogText = "";
 let flashErrorText = "";
 let flashSuccessText = "";
 let wizardState = null;
+let appCapabilities = {};
+let flashWifiSsid = "";
+let flashWifiPass = "";
+let flashServerHost = "";
+let flashServerPort = "3000";
+let serialBridgeStatus = { supported: false, running: false, port: null, events_count: 0, last_event: "", error: "" };
 
 function hasWebSerial() {
   return typeof navigator !== "undefined" && Boolean(navigator.serial && typeof navigator.serial.requestPort === "function");
@@ -420,6 +429,68 @@ function boardSupportsUsbHid(boardObj = currentBoard()) {
   if (b?.capabilities_summary) return Boolean(b.capabilities_summary.supports_usb_hid);
   const chip = String(b?.chip || "").toLowerCase();
   return chip === "esp32s2" || chip === "esp32s3";
+}
+
+function boardSupportsBle(boardObj = currentBoard()) {
+  const b = boardObj;
+  if (b?.capabilities_summary) return Boolean(b.capabilities_summary.supports_ble);
+  const chip = String(b?.chip || "").toLowerCase();
+  return chip.startsWith("esp32");
+}
+
+function isPlaceholderBleMac(mac) {
+  const clean = String(mac || "").trim().toUpperCase();
+  return !clean || clean === "A4:C1:38:00:11:22";
+}
+
+function targetUsesAutoNameDiscovery(t) {
+  if (!t || t.transport !== "ble_gatt") return false;
+  const mac = String(t.ble_mac || "").trim();
+  const name = String(t.name || "").trim().toLowerCase();
+  return !mac && Boolean(name) && name !== "neue ble-led" && name !== "bluetooth led";
+}
+
+function controllerHasPlaceholderBleTarget(ctrl = project) {
+  return (ctrl?.direct_targets || []).some(
+    (t) => t.transport === "ble_gatt" && isPlaceholderBleMac(t.ble_mac) && !targetUsesAutoNameDiscovery(t),
+  );
+}
+
+function controllerHasMacroBindings(ctrl = project) {
+  if (!ctrl) return false;
+  return (ctrl.controls || []).some((c) => {
+    const hasLegacy = Object.values(c.layers || {}).some((l) => l?.macro && ["hotkey", "text", "media"].includes(l.macro.kind));
+    const hasBind = (c.bindings || []).some((b) => ["hotkey", "text", "media"].includes(b.action));
+    return hasLegacy || hasBind;
+  });
+}
+
+function controllerNeedsWifiConfig(ctrl = project) {
+  return Boolean(ctrl?.plugin_connected || (ctrl?.direct_targets || []).some((t) => t.transport === "http_json"));
+}
+
+function initFlashConfigFromProject(ctrl = project, caps = appCapabilities) {
+  if (!flashWifiSsid && caps?.wifi?.last_ssid) {
+    flashWifiSsid = caps.wifi.last_ssid;
+  }
+  let parsedHost = "";
+  let parsedPort = "3000";
+  try {
+    if (ctrl?.smarthome_url) {
+      const u = new URL(ctrl.smarthome_url);
+      parsedHost = u.hostname || "";
+      parsedPort = u.port || (u.protocol === "https:" ? "443" : "80");
+    }
+  } catch {
+    // ignore invalid URL
+  }
+  const lan = caps?.smarthome?.lan_ipv4 || "";
+  if (!parsedHost || parsedHost === "127.0.0.1" || parsedHost.toLowerCase() === "localhost") {
+    flashServerHost = lan || "";
+  } else {
+    flashServerHost = parsedHost;
+  }
+  flashServerPort = parsedPort || "3000";
 }
 
 function getPinsForBoard(boardId, variantId) {
@@ -1561,6 +1632,49 @@ function renderExtraLedsSection(ctrl, pinOptsFn, validationObj, onChanged) {
   );
 }
 
+function classifyBleRssiLocal(rssi, status) {
+  if (status === "out_of_range") {
+    return { rssi: null, bars: 0, tier: "none", label: "Außer Reichweite", dbmText: "– dBm", percent: 0 };
+  }
+  const n = rssi === null || rssi === undefined ? NaN : Math.round(Number(rssi));
+  if (!Number.isFinite(n) || n >= 0 || n < -127) {
+    return { rssi: null, bars: 0, tier: "none", label: "Kein Signal", dbmText: "– dBm", percent: 0 };
+  }
+  const dbmText = `${n} dBm`;
+  const percent = Math.max(5, Math.min(100, Math.round(((n + 100) / 60) * 100)));
+  if (n >= -60) return { rssi: n, bars: 4, tier: "excellent", label: "Sehr stark", dbmText, percent };
+  if (n >= -72) return { rssi: n, bars: 3, tier: "good", label: "Gut", dbmText, percent };
+  if (n >= -84) return { rssi: n, bars: 2, tier: "fair", label: "Mäßig", dbmText, percent };
+  return { rssi: n, bars: 1, tier: "weak", label: "Schwach", dbmText, percent };
+}
+
+function renderBleRssiMeter(recOrInput, opts = {}) {
+  const sig = recOrInput?.signal && typeof recOrInput.signal.bars === "number"
+    ? recOrInput.signal
+    : classifyBleRssiLocal(recOrInput?.lastRssi ?? recOrInput?.rssi ?? null, recOrInput?.status || null);
+  return h(
+    "div",
+    {
+      class: `ble-rssi-meter tier-${sig.tier}${opts.compact ? " compact" : ""}`,
+      role: "img",
+      "aria-label": `Signalstärke: ${sig.label} (${sig.dbmText})`,
+      "data-testid": opts.testId || "ble-rssi-meter",
+      "data-rssi": sig.rssi !== null ? String(sig.rssi) : "",
+      "data-bars": String(sig.bars),
+      title: sig.rssi !== null ? `${sig.dbmText} · ${sig.label} (${sig.percent}%)` : sig.label,
+    },
+    h(
+      "span",
+      { class: "ble-rssi-bars", "aria-hidden": "true" },
+      [1, 2, 3, 4].map((idx) =>
+        h("span", { class: `ble-rssi-bar b${idx}${sig.bars >= idx ? " active" : ""}` }),
+      ),
+    ),
+    h("span", { class: "ble-rssi-dbm" }, sig.dbmText),
+    !opts.hideLabel ? h("span", { class: "ble-rssi-label" }, sig.label) : null,
+  );
+}
+
 window.MacropadShared = {
   ensureStatusLedConfig,
   formatStatusLedPinSummary,
@@ -1573,6 +1687,13 @@ window.MacropadShared = {
   importProjectConfigFromObject,
   hasWebSerial,
   hasWebBluetooth,
+  classifyBleRssi: classifyBleRssiLocal,
+  renderBleRssiMeter,
+  refreshPairedBleStatus,
+  runBleReconnectCheck,
+  getPairedBleList: () => pairedBleList,
+  getPairedBleStatusBadge,
+  findPairedBleRecordForTarget,
 };
 
 // --- Status-LED Bezel ---
@@ -1928,10 +2049,17 @@ function renderValidationStrip() {
 function actionCapabilityNotice(rule) {
   const notes = [];
   if ((rule.action === "hotkey" || rule.action === "text" || rule.action === "media") && !boardSupportsUsbHid()) {
-    notes.push({
-      warn: true,
-      text: `Hinweis: ${currentBoard()?.name || "Dieses Board"} hat kein natives USB-HID. Makro wird als serieller JSON-Befehl gesendet (für echtes USB-HID: ESP32-S2/S3).`,
-    });
+    if (boardSupportsBle()) {
+      notes.push({
+        warn: false,
+        text: `Hinweis (${currentBoard()?.name || "ESP32"}): Wird kabellos per Bluetooth-Tastatur (BLE HID) an deinen PC gesendet (1× koppeln unter Windows → Bluetooth → „${project?.name || "Macropad"}“). Alternativ per USB-Live-Brücke im Flash-Dialog.`,
+      });
+    } else {
+      notes.push({
+        warn: true,
+        text: `Hinweis: ${currentBoard()?.name || "Dieses Board"} hat kein natives USB-HID. Makro wird als serieller JSON-Befehl gesendet (für echtes USB-HID: ESP32-S2/S3).`,
+      });
+    }
   }
   if (
     rule.target_kind === "smarthome" ||
@@ -4337,6 +4465,233 @@ function renderInspector() {
   setChildren(pane, sections);
 }
 
+function findPairedBleRecordForTarget(t) {
+  if (!t || !Array.isArray(pairedBleList)) return null;
+  const mac = String(t.ble_mac || "").trim().toUpperCase();
+  const name = String(t.name || "").trim().toLowerCase();
+  return (
+    pairedBleList.find((r) => (t.id && r.targetId === t.id) || (t.web_device_id && r.webDeviceId === t.web_device_id)) ||
+    (mac && mac !== "A4:C1:38:00:11:22" ? pairedBleList.find((r) => String(r.bleMac || "").toUpperCase() === mac) : null) ||
+    (name ? pairedBleList.find((r) => String(r.name || "").trim().toLowerCase() === name) : null) ||
+    null
+  );
+}
+
+function getPairedBleStatusBadge(t) {
+  const rec = findPairedBleRecordForTarget(t);
+  if (!rec) {
+    return t.auto_reconnect === false
+      ? { text: "Auto-Reconnect aus", cls: "save-status" }
+      : { text: "Auto-Reconnect aktiv", cls: "save-status saved" };
+  }
+  if (rec.status === "connected") return { text: "✓ Verbunden", cls: "save-status saved" };
+  if (rec.status === "reconnecting") return { text: "↻ Verbinde erneut...", cls: "save-status dirty" };
+  if (rec.status === "out_of_range") {
+    return { text: t.auto_reconnect === false ? "Außer Reichweite" : "Außer Reichweite · Auto-Reconnect", cls: "save-status dirty" };
+  }
+  return t.auto_reconnect === false
+    ? { text: "Gekoppelt (manuell)", cls: "save-status" }
+    : { text: "Gekoppelt · Auto-Reconnect", cls: "save-status saved" };
+}
+
+async function refreshPairedBleStatus() {
+  try {
+    const res = await api("/api/ble/paired");
+    pairedBleList = Array.isArray(res?.items) ? res.items : [];
+    if (activeModal === "hardware" && hardwareTab === "leds") renderModal();
+    window.StudioModules?.onBleStatusUpdated?.();
+  } catch {
+    // ignore background fetch failure
+  }
+}
+
+async function reportPairedBleStatus(keyOrId, status, extra = {}) {
+  if (!keyOrId) return;
+  try {
+    await api(`/api/ble/paired/${encodeURIComponent(keyOrId)}/status`, "POST", { status, ...extra });
+    await refreshPairedBleStatus();
+  } catch {
+    // ignore if target not yet registered
+  }
+}
+
+async function runBleReconnectCheck() {
+  bleReconnectCheckLoading = true;
+  if (activeModal === "hardware" && hardwareTab === "leds") renderModal();
+  window.StudioModules?.onBleStatusUpdated?.();
+  try {
+    const res = await api("/api/ble/reconnect/check", "POST", { duration_s: 3 });
+    pairedBleList = Array.isArray(res?.items) ? res.items : pairedBleList;
+    if (Array.isArray(res?.resolved_macs) && res.resolved_macs.length > 0 && project) {
+      const updated = await api(`/api/macropads`).catch(() => null);
+      const fresh = Array.isArray(updated) ? updated.find((p) => p.id === project.id) : null;
+      if (fresh) project = fresh;
+    }
+    const backCount = (res?.returned_in_range || []).length;
+    if (backCount > 0) {
+      toast(`✓ ${backCount} BLE-Gerät(e) wieder in Reichweite erkannt!`);
+    } else if (!res?.available) {
+      bleScanError = res?.reason || "Lokaler Bluetooth-Adapter nicht aktiv.";
+    } else {
+      toast("Reichweiten- & RSSI-Prüfung abgeschlossen.");
+    }
+  } catch (err) {
+    bleScanError = err.message;
+  } finally {
+    bleReconnectCheckLoading = false;
+    if (activeModal === "hardware" && hardwareTab === "leds") renderModal();
+    window.StudioModules?.onBleStatusUpdated?.();
+  }
+}
+
+function stopWebBleWatcher(deviceId) {
+  const sess = webBleSessions.get(deviceId);
+  if (!sess) return;
+  if (sess.retryTimer) clearTimeout(sess.retryTimer);
+  if (sess.abortCtrl) {
+    try {
+      sess.abortCtrl.abort();
+    } catch {
+      // ignore
+    }
+  }
+  sess.retryTimer = null;
+  sess.abortCtrl = null;
+}
+
+function scheduleWebBleReconnect(device, meta) {
+  if (!device || meta?.auto_reconnect === false) return;
+  let sess = webBleSessions.get(device.id);
+  if (!sess) {
+    sess = { device, meta, attempts: 0, retryTimer: null, abortCtrl: null, connecting: false, listenersBound: false };
+    webBleSessions.set(device.id, sess);
+  }
+  sess.meta = meta;
+  if (sess.retryTimer) clearTimeout(sess.retryTimer);
+
+  const delayMs = Math.min(30_000, 2000 * Math.pow(2, Math.min(4, sess.attempts)));
+  sess.attempts += 1;
+
+  // Also watch BLE advertisements so returning devices reconnect immediately without waiting for timer
+  if (typeof device.watchAdvertisements === "function" && !sess.abortCtrl) {
+    try {
+      const abortCtrl = new AbortController();
+      sess.abortCtrl = abortCtrl;
+      if (!sess.advBound) {
+        sess.advBound = true;
+        device.addEventListener("advertisementreceived", (ev) => {
+          const liveRssi = typeof ev?.rssi === "number" && ev.rssi < 0 ? ev.rssi : undefined;
+          const targetKey = sess.meta?.target_id || `web:${device.id}`;
+          if (liveRssi !== undefined) {
+            sess.meta = { ...sess.meta, rssi: liveRssi };
+            reportPairedBleStatus(targetKey, device.gatt?.connected ? "connected" : "reconnecting", { rssi: liveRssi });
+          }
+          if (sess.meta?.auto_reconnect === false || device.gatt?.connected || sess.connecting) return;
+          connectAndWatchWebBluetoothDevice(device, sess.meta, { isReconnect: true, rssi: liveRssi });
+        });
+      }
+      device.watchAdvertisements({ signal: abortCtrl.signal }).catch(() => {
+        sess.abortCtrl = null;
+      });
+    } catch {
+      sess.abortCtrl = null;
+    }
+  }
+
+  sess.retryTimer = setTimeout(() => {
+    sess.retryTimer = null;
+    if (sess.meta?.auto_reconnect === false || device.gatt?.connected) return;
+    connectAndWatchWebBluetoothDevice(device, sess.meta, { isReconnect: true });
+  }, delayMs);
+}
+
+async function connectAndWatchWebBluetoothDevice(device, meta, opts = {}) {
+  if (!device) return false;
+  let sess = webBleSessions.get(device.id);
+  if (!sess) {
+    sess = { device, meta, attempts: 0, retryTimer: null, abortCtrl: null, connecting: false, listenersBound: false, advBound: false };
+    webBleSessions.set(device.id, sess);
+  }
+  sess.meta = { ...sess.meta, ...meta };
+  if (!sess.listenersBound) {
+    sess.listenersBound = true;
+    device.addEventListener("gattserverdisconnected", () => {
+      const targetKey = sess.meta?.target_id || `web:${device.id}`;
+      reportPairedBleStatus(targetKey, "out_of_range", {
+        auto_reconnect: sess.meta?.auto_reconnect !== false,
+        error: "Web-Bluetooth-Verbindung getrennt (außer Reichweite)",
+      });
+      if (sess.meta?.auto_reconnect !== false) {
+        scheduleWebBleReconnect(device, sess.meta);
+      }
+    });
+  }
+
+  if (sess.connecting) return false;
+  sess.connecting = true;
+  const targetKey = sess.meta?.target_id || `web:${device.id}`;
+  try {
+    if (opts.isReconnect) {
+      await reportPairedBleStatus(targetKey, "reconnecting", opts.rssi !== undefined ? { rssi: opts.rssi } : {});
+    }
+    if (device.gatt && typeof device.gatt.connect === "function") {
+      await device.gatt.connect();
+    }
+    sess.attempts = 0;
+    stopWebBleWatcher(device.id);
+    const liveRssi = opts.rssi !== undefined ? opts.rssi : sess.meta?.rssi;
+    await reportPairedBleStatus(targetKey, "connected", {
+      auto_reconnect: sess.meta?.auto_reconnect !== false,
+      ...(typeof liveRssi === "number" && liveRssi < 0 ? { rssi: liveRssi } : {}),
+    });
+    if (opts.isReconnect) {
+      toast(`✓ Bluetooth-LED „${device.name || sess.meta?.name || "Gerät"}“ automatisch wiederverbunden!`);
+    }
+    return true;
+  } catch {
+    await reportPairedBleStatus(targetKey, "out_of_range", {
+      auto_reconnect: sess.meta?.auto_reconnect !== false,
+      error: "Wartet auf Rückkehr in BLE-Reichweite",
+    });
+    if (sess.meta?.auto_reconnect !== false) {
+      scheduleWebBleReconnect(device, sess.meta);
+    }
+    return false;
+  } finally {
+    sess.connecting = false;
+  }
+}
+
+async function restorePreviouslyPairedWebBluetoothDevices() {
+  if (typeof navigator === "undefined" || typeof navigator.bluetooth?.getDevices !== "function") return;
+  try {
+    const permitted = await navigator.bluetooth.getDevices();
+    if (!Array.isArray(permitted) || !permitted.length) return;
+    const targets = (project?.direct_targets || []).filter((t) => t.transport === "ble_gatt");
+    for (const dev of permitted) {
+      const devName = String(dev.name || "").trim().toLowerCase();
+      const matchedTarget = targets.find(
+        (t) =>
+          (t.web_device_id && t.web_device_id === dev.id) ||
+          (devName && String(t.name || "").trim().toLowerCase() === devName),
+      );
+      if (!matchedTarget || matchedTarget.auto_reconnect === false) continue;
+      if (!matchedTarget.web_device_id) matchedTarget.web_device_id = dev.id;
+      connectAndWatchWebBluetoothDevice(
+        dev,
+        {
+          target_id: matchedTarget.id,
+          name: matchedTarget.name || dev.name,
+          auto_reconnect: matchedTarget.auto_reconnect !== false,
+        },
+        { isReconnect: true },
+      );
+    }
+  } catch {
+    // getDevices permission or unsupported environment
+  }
+}
+
 // --- Hardware BLE Scan & Serial Ports ---
 async function runBleScan() {
   bleScanLoading = true;
@@ -4345,6 +4700,7 @@ async function runBleScan() {
   try {
     const res = await api("/api/ble/scan", "POST", { duration_s: 5 });
     bleScanResults = res.items || [];
+    await refreshPairedBleStatus();
     if (!res.available) {
       bleScanError = res.reason || "Bluetooth-Scan auf diesem System nicht aktiv. Gerät kann unten manuell per MAC hinzugefügt werden.";
     }
@@ -4361,26 +4717,88 @@ async function scanWebBluetoothDevice(onTargetAdded) {
     toast("Web-Bluetooth wird in diesem Browser nicht unterstützt (Chrome/Edge nutzen).");
     return;
   }
+  const protoDefaults = {
+    govee_h617a: { svc: "00010203-0405-0607-0809-0a0b0c0d1910", chr: "00010203-0405-0607-0809-0a0b0c0d2b11" },
+    duoco_strip: { svc: "0000fff0-0000-1000-8000-00805f9b34fb", chr: "0000fff3-0000-1000-8000-00805f9b34fb" },
+    switchbot_relay: { svc: "00001815-0000-1000-8000-00805f9b34fb", chr: "00002a56-0000-1000-8000-00805f9b34fb" },
+    generic_gatt: { svc: "0000ffe0-0000-1000-8000-00805f9b34fb", chr: "0000ffe1-0000-1000-8000-00805f9b34fb" },
+  };
   try {
     const dev = await navigator.bluetooth.requestDevice({
       acceptAllDevices: true,
-      optionalServices: ["00010203-0405-0607-0809-0a0b0c0d1910", "0000fff0-0000-1000-8000-00805f9b34fb", "cba20d00-224d-11e6-9fb8-0002a5d5c51b"],
+      optionalServices: [
+        "00010203-0405-0607-0809-0a0b0c0d1910",
+        "0000fff0-0000-1000-8000-00805f9b34fb",
+        "cba20d00-224d-11e6-9fb8-0002a5d5c51b",
+        "0000ffe0-0000-1000-8000-00805f9b34fb",
+      ],
     });
     const label = dev.name || "Bluetooth LED";
     const lower = label.toLowerCase();
-    const proto = lower.includes("govee") || lower.includes("ihoment") || lower.includes("h61")
+    let proto = lower.includes("govee") || lower.includes("ihoment") || lower.includes("h61")
       ? "govee_h617a"
       : lower.includes("elk") || lower.includes("bledom") || lower.includes("duoco")
         ? "duoco_strip"
         : lower.includes("switchbot")
           ? "switchbot_relay"
           : "generic_gatt";
+
+    let resolvedMac = "";
+    let resolvedSvc = protoDefaults[proto].svc;
+    let resolvedChr = protoDefaults[proto].chr;
+
+    // Browser Web Bluetooth does not expose MAC addresses; try matching via local backend BLE scan
+    try {
+      const scanRes = await api("/api/ble/scan", "POST", { duration_s: 3 });
+      const items = scanRes?.items || [];
+      if (items.length) {
+        bleScanResults = items;
+        const match = items.find((it) => {
+          const itName = String(it.name || "").trim().toLowerCase();
+          return itName && (itName === lower || itName.startsWith(lower) || lower.startsWith(itName));
+        });
+        if (match?.address) {
+          resolvedMac = match.address;
+          if (match.ble_protocol) proto = match.ble_protocol;
+          if (match.ble_service_uuid) resolvedSvc = match.ble_service_uuid;
+          if (match.ble_char_uuid) resolvedChr = match.ble_char_uuid;
+        }
+      }
+    } catch {
+      // ESP32 firmware can also auto-discover by name / Service-UUID without MAC
+    }
+
+    await api("/api/ble/paired", "POST", {
+      name: label,
+      ble_mac: resolvedMac,
+      ble_protocol: proto,
+      ble_service_uuid: resolvedSvc,
+      ble_char_uuid: resolvedChr,
+      web_device_id: dev.id || null,
+      controller_id: project?.id || null,
+      auto_reconnect: true,
+      status: "paired_idle",
+    }).catch(() => {});
+
     await onTargetAdded({
       name: label,
-      address: "",
+      address: resolvedMac,
       ble_protocol: proto,
+      ble_service_uuid: resolvedSvc,
+      ble_char_uuid: resolvedChr,
+      web_device_id: dev.id || null,
+      auto_reconnect: true,
     });
-    toast(`Bluetooth-Gerät „${label}“ übernommen. Bitte ggf. MAC-Adresse prüfen.`);
+    connectAndWatchWebBluetoothDevice(dev, {
+      name: label,
+      auto_reconnect: true,
+    });
+    await refreshPairedBleStatus();
+    toast(
+      resolvedMac
+        ? `✓ Bluetooth-LED „${label}“ mit MAC (${resolvedMac}) & Auto-Reconnect übernommen!`
+        : `Bluetooth-LED „${label}“ übernommen – ESP32 & Browser verbinden sich automatisch per Name/UUID.`,
+    );
   } catch (err) {
     if (err.name !== "NotFoundError") toast(err.message);
   }
@@ -4391,6 +4809,7 @@ async function refreshSerialPorts() {
     const res = await api("/api/serial/ports");
     serialPorts = res.ports || [];
     serialToolchain = res.toolchain || { arduino_cli: false, platformio: false, managed_ready: false };
+    if (res.bridge) serialBridgeStatus = res.bridge;
     serialScanMsg = serialPorts.length ? `${serialPorts.length} USB/COM-Port(s) gefunden.` : res.reason || "Kein ESP32-USB-Port erkannt.";
   } catch (err) {
     serialScanMsg = err.message;
@@ -4418,12 +4837,35 @@ function openFlashModal() {
   flashErrorText = "";
   flashSuccessText = "";
   flashPreviewMeta = null;
+  initFlashConfigFromProject(project, appCapabilities);
   renderModal();
   refreshSerialPorts();
-  api(`/api/macropads/${encodeURIComponent(project.id)}/firmware`, "POST", { controller: project })
+  api("/api/capabilities")
+    .then((caps) => {
+      appCapabilities = caps || appCapabilities;
+      if (caps?.usb_serial) {
+        serialBridgeStatus = {
+          ...serialBridgeStatus,
+          supported: Boolean(caps.usb_serial.bridge_supported),
+          running: Boolean(caps.usb_serial.bridge_running),
+          port: caps.usb_serial.bridge_port || serialBridgeStatus.port,
+        };
+      }
+      initFlashConfigFromProject(project, appCapabilities);
+      if (activeModal === "flash") renderModal();
+    })
+    .catch(() => {});
+  api(`/api/macropads/${encodeURIComponent(project.id)}/firmware`, "POST", {
+    controller: project,
+    wifi_ssid: flashWifiSsid,
+    wifi_pass: flashWifiPass,
+    server_host: flashServerHost,
+    server_port: Number(flashServerPort) || 3000,
+  })
     .then((meta) => {
       if (activeModal === "flash") {
         flashPreviewMeta = meta;
+        if (!flashServerHost && meta?.resolvedServerHost) flashServerHost = meta.resolvedServerHost;
         renderModal();
       }
     })
@@ -4435,6 +4877,9 @@ function openHardwareModal(tab = "pins") {
   hardwareTab = tab;
   hwFeedbackMsg = "";
   renderModal();
+  if (tab === "leds") {
+    refreshPairedBleStatus();
+  }
 }
 
 async function scanWebSerialDevice(onSelected) {
@@ -4808,6 +5253,19 @@ function renderConfirmModal(root) {
 function renderFlashModal(root) {
   let fwPreview = null;
   let portSelectEl = null;
+  const usesBleHid = !boardSupportsUsbHid() && boardSupportsBle() && (flashPreviewMeta?.bleHidEnabled || controllerHasMacroBindings(project));
+  const hasPlaceholderBle = controllerHasPlaceholderBleTarget(project);
+  const needsWifi = controllerNeedsWifiConfig(project);
+  const bridgeSupported = Boolean(serialBridgeStatus.supported || appCapabilities.usb_serial?.bridge_supported);
+
+  const buildFirmwarePayload = (extra = {}) => ({
+    controller: project,
+    wifi_ssid: flashWifiSsid.trim(),
+    wifi_pass: flashWifiPass,
+    server_host: flashServerHost.trim(),
+    server_port: Number(flashServerPort) || 3000,
+    ...extra,
+  });
 
   const box = h(
     "div",
@@ -4826,6 +5284,111 @@ function renderFlashModal(root) {
         { class: "setup-body" },
         !validationState.valid
           ? h("div", { class: "status-banner err" }, `Pin-Fehler: ${validationState.errors?.[0] || "Bitte Pins korrigieren."}`)
+          : null,
+        usesBleHid
+          ? h(
+              "div",
+              { class: "status-banner info" },
+              `Bluetooth-Tastatur (BLE HID) aktiv: Nach dem Flashen unter Windows einmalig Bluetooth → Gerät hinzufügen → „${project?.name || "Macropad"}“ koppeln, damit Hotkeys & Medien direkt funktionieren.`,
+            )
+          : null,
+        hasPlaceholderBle
+          ? h(
+              "div",
+              { class: "status-banner warn row-inline", style: "justify-content:space-between;" },
+              h(
+                "span",
+                {},
+                "Mindestens ein BLE-LED-Ziel nutzt noch die Beispiel-MAC (A4:C1:38:00:11:22) oder hat keine MAC-Adresse.",
+              ),
+              h(
+                "button",
+                {
+                  type: "button",
+                  class: "sm",
+                  onclick: () => openHardwareModal("leds"),
+                },
+                "BLE-LEDs prüfen →",
+              ),
+            )
+          : null,
+        needsWifi
+          ? h(
+              "div",
+              { class: "card-box" },
+              h("strong", {}, "WLAN & SmartHome-Verbindung (für ESP32)"),
+              h(
+                "div",
+                { class: "grid-2" },
+                h(
+                  "label",
+                  { class: "field" },
+                  "WLAN-Name (2,4 GHz SSID)",
+                  h("input", {
+                    type: "text",
+                    value: flashWifiSsid,
+                    placeholder: appCapabilities.wifi?.last_ssid || "MeinWLAN",
+                    oninput: (e) => {
+                      flashWifiSsid = e.target.value;
+                    },
+                  }),
+                ),
+                h(
+                  "label",
+                  { class: "field" },
+                  "WLAN-Passwort",
+                  h("input", {
+                    type: "password",
+                    value: flashWifiPass,
+                    placeholder: "WLAN-Passwort",
+                    oninput: (e) => {
+                      flashWifiPass = e.target.value;
+                    },
+                  }),
+                ),
+              ),
+              project?.plugin_connected
+                ? h(
+                    "div",
+                    { class: "grid-2" },
+                    h(
+                      "label",
+                      { class: "field" },
+                      "SmartHome-Server IP (LAN-IP)",
+                      h("input", {
+                        type: "text",
+                        class: "mono",
+                        value: flashServerHost,
+                        placeholder: appCapabilities.smarthome?.lan_ipv4 || "192.168.178.10",
+                        oninput: (e) => {
+                          flashServerHost = e.target.value;
+                        },
+                      }),
+                    ),
+                    h(
+                      "label",
+                      { class: "field" },
+                      "Server-Port",
+                      h("input", {
+                        type: "number",
+                        min: "1",
+                        max: "65535",
+                        value: flashServerPort,
+                        oninput: (e) => {
+                          flashServerPort = e.target.value;
+                        },
+                      }),
+                    ),
+                  )
+                : null,
+              project?.plugin_connected
+                ? h(
+                    "div",
+                    { class: "meta-line" },
+                    "Hinweis: Der ESP32 im WLAN benötigt die lokale LAN-IP deines PCs/Servers (nicht 127.0.0.1).",
+                  )
+                : null,
+            )
           : null,
         h(
           "div",
@@ -4869,14 +5432,15 @@ function renderFlashModal(root) {
                   renderModal();
                   try {
                     await saveProject(true);
-                    const res = await api(`/api/macropads/${encodeURIComponent(project.id)}/upload`, "POST", {
-                      controller: project,
-                      port: chosenPort,
-                      auto_install: true,
-                    });
+                    const res = await api(
+                      `/api/macropads/${encodeURIComponent(project.id)}/upload`,
+                      "POST",
+                      buildFirmwarePayload({ port: chosenPort, auto_install: true }),
+                    );
                     flashSuccessText = `✓ Firmware erfolgreich auf ${chosenPort} geflasht! Der ESP32 startet jetzt neu.`;
                     flashLogText = res.log || "ESP32 erfolgreich geflasht!";
                     toast("ESP32 erfolgreich geflasht!");
+                    refreshSerialPorts();
                   } catch (err) {
                     flashErrorText = err.message;
                     flashLogText = err.data?.raw_log || err.message;
@@ -4909,6 +5473,96 @@ function renderFlashModal(root) {
               : h("pre", { class: "flash-log" }, flashLogText)
             : null,
         ),
+        bridgeSupported
+          ? h(
+              "div",
+              { class: "card-box" },
+              h(
+                "div",
+                { class: "row-inline", style: "justify-content:space-between;" },
+                h("strong", {}, "2. Optional: USB-Live-Brücke (Hotkeys per USB-Kabel)"),
+                h(
+                  "span",
+                  { class: `save-status ${serialBridgeStatus.running ? "saved" : ""}` },
+                  serialBridgeStatus.running ? `✓ Aktiv (${serialBridgeStatus.port})` : "Inaktiv",
+                ),
+              ),
+              h(
+                "div",
+                { class: "meta-line" },
+                "Führt Hotkeys, Textbausteine und Medien direkt über das USB-Kabel auf diesem Windows-PC aus – auch ohne Bluetooth-Kopplung. Beim erneuten Flashen wird der Port automatisch freigegeben.",
+              ),
+              h(
+                "div",
+                { class: "row-inline" },
+                serialBridgeStatus.running
+                  ? h(
+                      "button",
+                      {
+                        type: "button",
+                        class: "sm danger",
+                        onclick: async () => {
+                          try {
+                            serialBridgeStatus = await api("/api/serial/bridge/stop", "POST");
+                            toast("USB-Live-Brücke gestoppt.");
+                          } catch (err) {
+                            toast(err.message);
+                          }
+                          renderModal();
+                        },
+                      },
+                      "USB-Live-Brücke stoppen",
+                    )
+                  : h(
+                      "button",
+                      {
+                        type: "button",
+                        class: "sm primary",
+                        disabled: flashRunning,
+                        onclick: async () => {
+                          const chosenPort = portSelectEl?.value || serialPorts[0]?.address || "";
+                          if (!chosenPort) {
+                            toast("Bitte zuerst einen USB/COM-Port auswählen.");
+                            return;
+                          }
+                          try {
+                            serialBridgeStatus = await api("/api/serial/bridge/start", "POST", {
+                              port: chosenPort,
+                              smarthome_url: project.plugin_connected ? project.smarthome_url || "" : "",
+                              plugin_key: project.smarthome_plugin_key || "",
+                            });
+                            toast(`USB-Live-Brücke auf ${chosenPort} gestartet.`);
+                          } catch (err) {
+                            toast(err.message);
+                          }
+                          renderModal();
+                        },
+                      },
+                      "USB-Live-Brücke starten",
+                    ),
+                h(
+                  "button",
+                  {
+                    type: "button",
+                    class: "sm",
+                    onclick: async () => {
+                      try {
+                        serialBridgeStatus = await api("/api/serial/bridge/status");
+                      } catch {
+                        // ignore
+                      }
+                      renderModal();
+                    },
+                  },
+                  "Status prüfen",
+                ),
+              ),
+              serialBridgeStatus.last_event
+                ? h("div", { class: "meta-line mono" }, `Letztes Signal: ${serialBridgeStatus.last_event} (${serialBridgeStatus.events_count || 0}×)`)
+                : null,
+              serialBridgeStatus.error ? h("div", { class: "status-banner err" }, serialBridgeStatus.error) : null,
+            )
+          : null,
         h(
           "details",
           { class: "card-box" },
@@ -4941,7 +5595,7 @@ function renderFlashModal(root) {
                 type: "button",
                 class: "sm",
                 onclick: async () => {
-                  fwPreview = flashPreviewMeta || (await api(`/api/macropads/${encodeURIComponent(project.id)}/firmware`, "POST", { controller: project }));
+                  fwPreview = await api(`/api/macropads/${encodeURIComponent(project.id)}/firmware`, "POST", buildFirmwarePayload());
                   const blob = new Blob([fwPreview.sketchIno], { type: "text/plain;charset=utf-8" });
                   const a = document.createElement("a");
                   a.href = URL.createObjectURL(blob);
@@ -4957,7 +5611,7 @@ function renderFlashModal(root) {
                 type: "button",
                 class: "sm",
                 onclick: async () => {
-                  fwPreview = flashPreviewMeta || (await api(`/api/macropads/${encodeURIComponent(project.id)}/firmware`, "POST", { controller: project }));
+                  fwPreview = await api(`/api/macropads/${encodeURIComponent(project.id)}/firmware`, "POST", buildFirmwarePayload());
                   const blob = new Blob([fwPreview.platformioIni], { type: "text/plain;charset=utf-8" });
                   const a = document.createElement("a");
                   a.href = URL.createObjectURL(blob);
@@ -5400,6 +6054,11 @@ function renderHardwareModal(root) {
           "div",
           { class: "row-inline" },
           h("button", { type: "button", class: "sm primary", disabled: bleScanLoading, onclick: runBleScan }, bleScanLoading ? "Scanne BLE..." : "BLE-LEDs scannen"),
+          h(
+            "button",
+            { type: "button", class: "sm", disabled: bleReconnectCheckLoading, onclick: runBleReconnectCheck },
+            bleReconnectCheckLoading ? "Prüfe Reichweite..." : "Reichweite prüfen",
+          ),
           hasWebBluetooth()
             ? h(
                 "button",
@@ -5408,13 +6067,18 @@ function renderHardwareModal(root) {
                   class: "sm",
                   onclick: () =>
                     scanWebBluetoothDevice((dev) => {
-                      project.direct_targets.push({
+                      const newTarget = {
                         id: `led_${Date.now().toString(36)}`,
                         name: dev.name,
                         transport: "ble_gatt",
                         ble_mac: dev.address,
                         ble_protocol: dev.ble_protocol,
-                      });
+                        ble_service_uuid: dev.ble_service_uuid,
+                        ble_char_uuid: dev.ble_char_uuid,
+                        web_device_id: dev.web_device_id || null,
+                        auto_reconnect: true,
+                      };
+                      project.direct_targets.push(newTarget);
                       markDirty();
                       renderAll();
                       renderModal();
@@ -5437,48 +6101,64 @@ function renderHardwareModal(root) {
                 { class: `ble-scan-item${exists ? " selected" : ""}` },
                 h("div", {}, h("strong", {}, item.name), h("div", { class: "meta-line mono" }, `${item.address} · ${item.plugin_label}`)),
                 h(
-                  "button",
-                  {
-                    type: "button",
-                    class: exists ? "sm" : "sm primary",
-                    onclick: () => {
-                      if (!exists) {
-                        project.direct_targets.push({
-                          id: `led_${Date.now().toString(36)}`,
-                          name: item.name,
-                          transport: "ble_gatt",
-                          ble_mac: item.address,
-                          ble_protocol: item.ble_protocol,
-                          ble_service_uuid: item.ble_service_uuid,
-                          ble_char_uuid: item.ble_char_uuid,
-                        });
-                        markDirty();
-                        renderAll();
-                        renderModal();
-                      }
+                  "div",
+                  { class: "row-inline" },
+                  typeof item.rssi === "number" ? renderBleRssiMeter({ lastRssi: item.rssi, status: "paired_idle" }, { compact: true }) : null,
+                  h(
+                    "button",
+                    {
+                      type: "button",
+                      class: exists ? "sm" : "sm primary",
+                      onclick: () => {
+                        if (!exists) {
+                          project.direct_targets.push({
+                            id: `led_${Date.now().toString(36)}`,
+                            name: item.name,
+                            transport: "ble_gatt",
+                            ble_mac: item.address,
+                            ble_protocol: item.ble_protocol,
+                            ble_service_uuid: item.ble_service_uuid,
+                            ble_char_uuid: item.ble_char_uuid,
+                            auto_reconnect: true,
+                          });
+                          markDirty();
+                          renderAll();
+                          renderModal();
+                        }
+                      },
                     },
-                  },
-                  exists ? "✓ Aktiv" : "Übernehmen",
+                    exists ? "✓ Aktiv" : "Übernehmen",
+                  ),
                 ),
               );
             }),
           )
         : null,
-      (project.direct_targets || []).map((t, idx) =>
-        h(
+      (project.direct_targets || []).map((t, idx) => {
+        const pairedRec = t.transport === "ble_gatt" ? findPairedBleRecordForTarget(t) : null;
+        const bleBadge = t.transport === "ble_gatt" ? getPairedBleStatusBadge(t) : null;
+        return h(
           "div",
           { class: "setup-cell" },
           h(
             "div",
             { class: "row-inline", style: "justify-content:space-between;" },
-            h("strong", {}, t.name),
+            h(
+              "div",
+              { class: "row-inline" },
+              h("strong", {}, t.name),
+              bleBadge ? h("span", { class: bleBadge.cls }, bleBadge.text) : null,
+              t.transport === "ble_gatt" ? renderBleRssiMeter(pairedRec || { status: "paired_idle", lastRssi: null }, { compact: true }) : null,
+            ),
             h(
               "button",
               {
                 type: "button",
                 class: "sm danger",
                 onclick: () => {
-                  project.direct_targets.splice(idx, 1);
+                  const removed = project.direct_targets.splice(idx, 1)[0];
+                  if (removed?.web_device_id) stopWebBleWatcher(removed.web_device_id);
+                  if (removed?.id) api(`/api/ble/paired/${encodeURIComponent(removed.id)}`, "DELETE").catch(() => {});
                   markDirty();
                   renderAll();
                   renderModal();
@@ -5526,8 +6206,46 @@ function renderHardwareModal(root) {
               }),
             ),
           ),
-        ),
-      ),
+          t.transport === "ble_gatt"
+            ? h(
+                "label",
+                { class: "check-row", style: "margin-top:6px;" },
+                h("input", {
+                  type: "checkbox",
+                  checked: t.auto_reconnect !== false,
+                  onchange: (e) => {
+                    t.auto_reconnect = e.target.checked;
+                    if (!t.auto_reconnect && t.web_device_id) stopWebBleWatcher(t.web_device_id);
+                    api("/api/ble/paired", "POST", {
+                      target_id: t.id,
+                      name: t.name,
+                      ble_mac: t.ble_mac || "",
+                      ble_protocol: t.ble_protocol,
+                      auto_reconnect: t.auto_reconnect,
+                    })
+                      .then(() => refreshPairedBleStatus())
+                      .catch(() => {});
+                    markDirty();
+                  },
+                }),
+                h("span", {}, "Automatisch wiederverbinden (sobald wieder in Reichweite)"),
+              )
+            : null,
+          targetUsesAutoNameDiscovery(t)
+            ? h(
+                "div",
+                { class: "status-banner info", style: "margin-top:6px;" },
+                `Browser-Bluetooth-Ziel ohne feste MAC – der ESP32 merkt sich „${t.name}“ und verbindet sich automatisch neu, sobald die LED wieder in Reichweite ist.`,
+              )
+            : t.transport === "ble_gatt" && isPlaceholderBleMac(t.ble_mac)
+              ? h(
+                  "div",
+                  { class: "status-banner warn", style: "margin-top:6px;" },
+                  "Beispiel- oder leere MAC-Adresse – klicke oben auf „BLE-LEDs scannen“ oder trage die echte MAC deiner LED-Leiste ein.",
+                )
+              : null,
+        );
+      }),
       h(
         "button",
         {
@@ -5540,6 +6258,7 @@ function renderHardwareModal(root) {
               transport: "ble_gatt",
               ble_mac: "",
               ble_protocol: "govee_h617a",
+              auto_reconnect: true,
             });
             markDirty();
             renderAll();
@@ -6006,6 +6725,10 @@ function renderWizardModal(root) {
                     transport: "ble_gatt",
                     ble_mac: dev.address,
                     ble_protocol: dev.ble_protocol,
+                    ble_service_uuid: dev.ble_service_uuid,
+                    ble_char_uuid: dev.ble_char_uuid,
+                    web_device_id: dev.web_device_id || null,
+                    auto_reconnect: true,
                   });
                   renderModal();
                 }),
@@ -6755,6 +7478,10 @@ function renderWizardModal(root) {
                         transport: "ble_gatt",
                         ble_mac: dev.address,
                         ble_protocol: dev.ble_protocol,
+                        ble_service_uuid: dev.ble_service_uuid,
+                        ble_char_uuid: dev.ble_char_uuid,
+                        web_device_id: dev.web_device_id || null,
+                        auto_reconnect: true,
                       });
                       renderModal();
                     }),
@@ -6790,6 +7517,7 @@ function renderWizardModal(root) {
                           ble_protocol: item.ble_protocol,
                           ble_service_uuid: item.ble_service_uuid,
                           ble_char_uuid: item.ble_char_uuid,
+                          auto_reconnect: true,
                         });
                       }
                       renderModal();
@@ -6965,6 +7693,52 @@ function renderWizardModal(root) {
         ? h(
             "div",
             { class: "card-box" },
+            !boardSupportsUsbHid(b) && boardSupportsBle(b) && controllerHasMacroBindings(d)
+              ? h(
+                  "div",
+                  { class: "status-banner info" },
+                  `Bluetooth-Tastatur (BLE HID) aktiv: Nach dem Flashen unter Windows 1× Bluetooth → „${d.name}“ koppeln.`,
+                )
+              : null,
+            controllerHasPlaceholderBleTarget(d)
+              ? h(
+                  "div",
+                  { class: "status-banner warn" },
+                  "Hinweis: Eine BLE-LED nutzt noch die Beispiel-MAC (A4:C1:38:00:11:22) – bitte in Schritt 4 oder unter „Pins & LEDs“ durch den Scan ersetzen.",
+                )
+              : null,
+            controllerNeedsWifiConfig(d)
+              ? h(
+                  "div",
+                  { class: "grid-2" },
+                  h(
+                    "label",
+                    { class: "field" },
+                    "WLAN-Name (SSID)",
+                    h("input", {
+                      type: "text",
+                      value: flashWifiSsid,
+                      placeholder: appCapabilities.wifi?.last_ssid || "MeinWLAN",
+                      oninput: (e) => {
+                        flashWifiSsid = e.target.value;
+                      },
+                    }),
+                  ),
+                  h(
+                    "label",
+                    { class: "field" },
+                    "WLAN-Passwort",
+                    h("input", {
+                      type: "password",
+                      value: flashWifiPass,
+                      placeholder: "WLAN-Passwort",
+                      oninput: (e) => {
+                        flashWifiPass = e.target.value;
+                      },
+                    }),
+                  ),
+                )
+              : null,
             h(
               "div",
               { class: "row-inline", style: "justify-content:space-between;" },
@@ -7007,6 +7781,10 @@ function renderWizardModal(root) {
                         controller: d,
                         port: chosen,
                         auto_install: true,
+                        wifi_ssid: flashWifiSsid.trim(),
+                        wifi_pass: flashWifiPass,
+                        server_host: flashServerHost.trim() || appCapabilities.smarthome?.lan_ipv4 || "",
+                        server_port: Number(flashServerPort) || 3000,
                       });
                       flashSuccessText = `✓ Firmware erfolgreich auf ${chosen} geflasht! Der ESP32 startet jetzt neu.`;
                       flashLogText = res.log || "Firmware erfolgreich übertragen!";
@@ -7263,6 +8041,16 @@ async function init() {
   isDesktopMode = Boolean(health.desktop);
   systemPresets = presetsRes?.presets || [];
   onboardingState = onboardingRes || { first_run: false, completed: true, capabilities: {} };
+  appCapabilities = onboardingState?.capabilities || {};
+  if (appCapabilities.wifi?.last_ssid && !flashWifiSsid) flashWifiSsid = appCapabilities.wifi.last_ssid;
+  if (appCapabilities.usb_serial) {
+    serialBridgeStatus = {
+      ...serialBridgeStatus,
+      supported: Boolean(appCapabilities.usb_serial.bridge_supported),
+      running: Boolean(appCapabilities.usb_serial.bridge_running),
+      port: appCapabilities.usb_serial.bridge_port || null,
+    };
+  }
   $("#exitAppBtn").hidden = !isDesktopMode;
 
   allBoards = boards;
@@ -7298,6 +8086,8 @@ async function init() {
   }
   selectedControlId = project.controls?.[0]?.id || null;
   await refreshValidation();
+  await refreshPairedBleStatus();
+  restorePreviouslyPairedWebBluetoothDevices();
   renderAll();
 
   const skipAutoOnboarding = new URLSearchParams(window.location.search).get("autostart") === "1";

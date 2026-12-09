@@ -34,6 +34,19 @@ import {
   resolveEsp32Fqbn,
   stripAnsiCodes,
 } from "./firmware-helper.js";
+import {
+  BleScanAdvertisement,
+  buildPairedDeviceKey,
+  classifyBleRssi,
+  markPairedDeviceOutOfRange,
+  normalizeBleMac,
+  normalizeBleRssi,
+  PairedBleDeviceRecord,
+  planReconnectActions,
+  reconcilePairedDevicesWithScan,
+  recordConnectAttemptResult,
+  syncPairedDevicesFromControllers,
+} from "./ble-reconnect.js";
 
 function normalizeMacropadController(input: Partial<MacropadController> & Record<string, unknown>, id?: string): MacropadController {
   const noSwitchFlags = new Map<string, boolean>();
@@ -42,6 +55,18 @@ function normalizeMacropadController(input: Partial<MacropadController> & Record
     const c = rawCtrl as { id?: string; kind?: string; encoder_settings?: { has_switch?: boolean } } | null;
     if (c && c.kind === "encoder" && c.encoder_settings && typeof c.encoder_settings.has_switch === "boolean") {
       noSwitchFlags.set(String(c.id || `idx_${idx}`), c.encoder_settings.has_switch);
+    }
+  });
+  const targetMeta = new Map<string, { auto_reconnect?: boolean; web_device_id?: string | null }>();
+  const rawTargets = Array.isArray(input?.direct_targets) ? input.direct_targets : [];
+  rawTargets.forEach((rawTgt, idx) => {
+    const t = rawTgt as { id?: string; auto_reconnect?: boolean; web_device_id?: string | null } | null;
+    if (t) {
+      const meta: { auto_reconnect?: boolean; web_device_id?: string | null } = {};
+      if (typeof t.auto_reconnect === "boolean") meta.auto_reconnect = t.auto_reconnect;
+      if (typeof t.web_device_id === "string" && t.web_device_id) meta.web_device_id = t.web_device_id;
+      targetMeta.set(String(t.id || `idx_${idx}`), meta);
+      targetMeta.set(`idx_${idx}`, meta);
     }
   });
   const norm = baseNormalizeMacropadController(input, id);
@@ -55,6 +80,12 @@ function normalizeMacropadController(input: Partial<MacropadController> & Record
         (ctrl.encoder_settings as { has_switch?: boolean }).has_switch = true;
       }
     }
+  });
+  norm.direct_targets.forEach((tgt, idx) => {
+    const meta = targetMeta.get(String(tgt.id)) ?? targetMeta.get(`idx_${idx}`);
+    const ext = tgt as unknown as { auto_reconnect?: boolean; web_device_id?: string | null };
+    ext.auto_reconnect = meta?.auto_reconnect !== false;
+    if (meta?.web_device_id) ext.web_device_id = meta.web_device_id;
   });
   return norm;
 }
@@ -97,32 +128,37 @@ export function resolveMacropadPaths(): MacropadAppPaths {
 }
 
 const APP_PATHS = resolveMacropadPaths();
-const MEMORY_ONLY = process.env.MACROPAD_MEMORY_ONLY === "1";
-const DB_PATH = MEMORY_ONLY ? null : path.join(APP_PATHS.dataDir, "projects.json");
-const STATE_PATH = MEMORY_ONLY ? null : path.join(APP_PATHS.dataDir, "studio-state.json");
+const isMemoryOnly = () => process.env.MACROPAD_MEMORY_ONLY === "1";
+const DB_PATH = path.join(APP_PATHS.dataDir, "projects.json");
+const STATE_PATH = path.join(APP_PATHS.dataDir, "studio-state.json");
+const BLE_PAIRED_PATH = path.join(APP_PATHS.dataDir, "ble-paired.json");
 
 export interface StudioAppState {
   onboarding_completed: boolean;
   onboarding_completed_at: string | null;
   last_connection_mode: string | null;
+  last_wifi_ssid?: string | null;
 }
 
 const boards = loadBoards(APP_PATHS.boardsDir);
 const projects = new Map<string, MacropadController>();
+let pairedBleDevices: PairedBleDeviceRecord[] = [];
 let studioState: StudioAppState = {
   onboarding_completed: false,
   onboarding_completed_at: null,
   last_connection_mode: null,
+  last_wifi_ssid: null,
 };
 
 function loadStudioState() {
-  if (!STATE_PATH || !fs.existsSync(STATE_PATH)) return;
+  if (isMemoryOnly() || !fs.existsSync(STATE_PATH)) return;
   try {
     const raw = JSON.parse(fs.readFileSync(STATE_PATH, "utf8")) as Partial<StudioAppState>;
     studioState = {
       onboarding_completed: Boolean(raw.onboarding_completed),
       onboarding_completed_at: typeof raw.onboarding_completed_at === "string" ? raw.onboarding_completed_at : null,
       last_connection_mode: typeof raw.last_connection_mode === "string" ? raw.last_connection_mode : null,
+      last_wifi_ssid: typeof raw.last_wifi_ssid === "string" ? raw.last_wifi_ssid : null,
     };
   } catch {
     // ignore corrupt state file
@@ -130,11 +166,54 @@ function loadStudioState() {
 }
 
 function saveStudioState() {
-  if (!STATE_PATH) return;
+  if (isMemoryOnly()) return;
   fs.mkdirSync(path.dirname(STATE_PATH), { recursive: true });
   const tmp = `${STATE_PATH}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(studioState, null, 2), "utf8");
   fs.renameSync(tmp, STATE_PATH);
+}
+
+export function getPreferredLanIpv4(): string | null {
+  try {
+    const nets = os.networkInterfaces();
+    const candidates: Array<{ address: string; score: number }> = [];
+    for (const [ifName, list] of Object.entries(nets)) {
+      if (!list) continue;
+      const lowerIf = ifName.toLowerCase();
+      for (const info of list) {
+        if (info.family !== "IPv4" || info.internal) continue;
+        const addr = info.address;
+        if (!addr || addr.startsWith("127.") || addr.startsWith("169.254.")) continue;
+        let score = 10;
+        if (/^(192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)/.test(addr)) score += 30;
+        if (/(wi-fi|wifi|wlan|ethernet|lan|en0|eth0)/i.test(lowerIf)) score += 20;
+        if (/(vethernet|vmware|virtualbox|docker|wsl|tailscale|zerotier|loopback)/i.test(lowerIf)) score -= 25;
+        candidates.push({ address: addr, score });
+      }
+    }
+    candidates.sort((a, b) => b.score - a.score);
+    return candidates[0]?.address || null;
+  } catch {
+    return null;
+  }
+}
+
+export function resolveEsp32ServerHost(requestedHost: string | undefined, smarthomeUrl: string | undefined): string {
+  const reqTrim = String(requestedHost || "").trim();
+  if (reqTrim && reqTrim !== "127.0.0.1" && reqTrim.toLowerCase() !== "localhost") {
+    return reqTrim;
+  }
+  if (smarthomeUrl) {
+    try {
+      const parsed = new URL(smarthomeUrl);
+      if (parsed.hostname && parsed.hostname !== "127.0.0.1" && parsed.hostname.toLowerCase() !== "localhost") {
+        return parsed.hostname;
+      }
+    } catch {
+      // ignore invalid URL
+    }
+  }
+  return getPreferredLanIpv4() || "192.168.178.10";
 }
 
 loadStudioState();
@@ -344,7 +423,7 @@ function createStarterProject(): MacropadController {
 }
 
 function loadProjects() {
-  if (!DB_PATH || !fs.existsSync(DB_PATH)) {
+  if (isMemoryOnly() || !fs.existsSync(DB_PATH)) {
     const starter = createStarterProject();
     projects.set(starter.id, starter);
     saveProjects();
@@ -368,15 +447,45 @@ function loadProjects() {
   }
 }
 
+function loadPairedBleDevices() {
+  if (isMemoryOnly() || !fs.existsSync(BLE_PAIRED_PATH)) return;
+  try {
+    const raw = JSON.parse(fs.readFileSync(BLE_PAIRED_PATH, "utf8")) as PairedBleDeviceRecord[];
+    if (Array.isArray(raw)) {
+      pairedBleDevices = raw;
+    }
+  } catch {
+    // ignore corrupt paired BLE file
+  }
+}
+
+function savePairedBleDevices() {
+  if (isMemoryOnly()) return;
+  fs.mkdirSync(path.dirname(BLE_PAIRED_PATH), { recursive: true });
+  const tmp = `${BLE_PAIRED_PATH}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(pairedBleDevices, null, 2), "utf8");
+  fs.renameSync(tmp, BLE_PAIRED_PATH);
+}
+
+function syncPairedBleRegistry() {
+  pairedBleDevices = syncPairedDevicesFromControllers(
+    pairedBleDevices,
+    Array.from(projects.values()) as unknown as Array<{ id: string; direct_targets?: Array<Record<string, unknown>> }>,
+  );
+  savePairedBleDevices();
+}
+
 function saveProjects() {
-  if (!DB_PATH) return;
+  if (isMemoryOnly()) return;
   fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
   const tmp = `${DB_PATH}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(Array.from(projects.values()), null, 2), "utf8");
   fs.renameSync(tmp, DB_PATH);
 }
 
+loadPairedBleDevices();
 loadProjects();
+syncPairedBleRegistry();
 
 export interface CreateMacropadAppOptions {
   desktop?: boolean;
@@ -486,6 +595,13 @@ async function launchSafeDesktopPreset(
 
 export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
   const isDesktop = Boolean(options.desktop ?? (APP_PATHS.isPackaged || process.env.MACROPAD_DESKTOP === "1"));
+  if (isMemoryOnly()) {
+    projects.clear();
+    const starter = createStarterProject();
+    projects.set(starter.id, starter);
+    pairedBleDevices = [];
+    syncPairedBleRegistry();
+  }
   const app = express();
   app.disable("x-powered-by");
   app.use(express.json({ limit: "2mb" }));
@@ -571,15 +687,23 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
         ports: serial.items,
         reason: serial.reason || null,
         toolchain,
+        bridge_supported: process.platform === "win32",
+        bridge_running: serialBridgeState.running,
+        bridge_port: serialBridgeState.port,
       },
       ble_scan: {
         supported: bleAdapter.available,
         available: bleAdapter.available,
+        native_windows: process.platform === "win32",
         reason: bleAdapter.reason,
       },
       smarthome: {
         supported: true,
         default_url: "http://127.0.0.1:3000",
+        lan_ipv4: getPreferredLanIpv4(),
+      },
+      wifi: {
+        last_ssid: studioState.last_wifi_ssid || "",
       },
       manual: { supported: true },
       virtual: { supported: true },
@@ -669,6 +793,7 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
     projects.set(ctrl.id, ctrl);
     runtime.registerController(ctrl);
     saveProjects();
+    syncPairedBleRegistry();
     res.status(201).json(ctrl);
   });
 
@@ -679,6 +804,7 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
     projects.set(ctrl.id, ctrl);
     runtime.syncControllers([ctrl]);
     saveProjects();
+    syncPairedBleRegistry();
     res.status(200).json(ctrl);
   });
 
@@ -717,6 +843,7 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
       runtime.registerController(norm);
     }
     saveProjects();
+    syncPairedBleRegistry();
     studioState = {
       onboarding_completed: true,
       onboarding_completed_at: new Date().toISOString(),
@@ -759,6 +886,7 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
     projects.set(id, updated);
     runtime.registerController(updated);
     saveProjects();
+    syncPairedBleRegistry();
     res.json(updated);
   });
 
@@ -771,6 +899,7 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
     projects.delete(id);
     runtime.unregisterController(id);
     saveProjects();
+    syncPairedBleRegistry();
     res.json({ ok: true });
   });
 
@@ -934,13 +1063,12 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
       return;
     }
     const validation = validateMacropadConfig(board, ctrl.variant, ctrl);
-    let serverHost = String(req.body?.server_host || "").trim();
+    const serverHost = resolveEsp32ServerHost(req.body?.server_host, ctrl.smarthome_url);
     let serverPort = Number(req.body?.server_port || 0);
-    if ((!serverHost || !serverPort) && ctrl.smarthome_url) {
+    if (!serverPort && ctrl.smarthome_url) {
       try {
         const parsed = new URL(ctrl.smarthome_url);
-        serverHost = serverHost || parsed.hostname;
-        serverPort = serverPort || Number(parsed.port || (parsed.protocol === "https:" ? 443 : 80));
+        serverPort = Number(parsed.port || (parsed.protocol === "https:" ? 443 : 80));
       } catch {
         // fallback below
       }
@@ -949,12 +1077,15 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
       board,
       wifiSsid: req.body?.wifi_ssid ? String(req.body.wifi_ssid) : "",
       wifiPass: req.body?.wifi_pass ? String(req.body.wifi_pass) : "",
-      serverHost: serverHost || "192.168.178.10",
+      serverHost,
       serverPort: serverPort || 3000,
       deviceToken: req.body?.device_token ? String(req.body.device_token) : ctrl.device_token || undefined,
     });
-    const files = prepareStudioFirmwareFiles(rawFiles, board.chip);
-    res.json({ ...files, validation });
+    const autoReconnectByTarget = (ctrl.direct_targets || []).map(
+      (t) => (t as unknown as { auto_reconnect?: boolean }).auto_reconnect !== false,
+    );
+    const files = prepareStudioFirmwareFiles(rawFiles, board.chip, { autoReconnectByTarget });
+    res.json({ ...files, validation, resolvedServerHost: serverHost, resolvedServerPort: serverPort || 3000 });
   });
 
   const managedToolchainDir = path.join(APP_PATHS.dataDir, "toolchain");
@@ -1274,10 +1405,349 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
     return "generic_gatt";
   }
 
+  interface SerialBridgeStatus {
+    supported: boolean;
+    running: boolean;
+    port: string;
+    events_count: number;
+    last_event: string;
+    error: string;
+    recent: string[];
+  }
+  let serialBridgeProc: ReturnType<typeof spawn> | null = null;
+  let serialBridgeState: SerialBridgeStatus = {
+    supported: process.platform === "win32",
+    running: false,
+    port: "",
+    events_count: 0,
+    last_event: "",
+    error: "",
+    recent: [],
+  };
+
+  async function stopSerialBridge(): Promise<void> {
+    if (serialBridgeProc) {
+      const p = serialBridgeProc;
+      serialBridgeProc = null;
+      killProcessTree(p.pid);
+      try {
+        p.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    serialBridgeState.running = false;
+  }
+
+  function startWindowsSerialBridge(port: string, smarthomeUrl: string, pluginKey: string): SerialBridgeStatus {
+    if (process.platform !== "win32") {
+      return { ...serialBridgeState, supported: false, running: false, error: "USB-Live-Brücke ist nur auf Windows verfügbar." };
+    }
+    fs.mkdirSync(APP_PATHS.dataDir, { recursive: true });
+    const bridgeScriptPath = path.join(APP_PATHS.dataDir, "usb-hid-bridge.ps1");
+    const psScript = `
+param([string]$PortName, [string]$SmartHomeUrl = "", [string]$PluginKey = "")
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class WinKeySender {
+  [DllImport("user32.dll")]
+  public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
+  public const uint KEYEVENTF_KEYUP = 0x0002;
+}
+"@
+
+function Resolve-Vk([string]$tok) {
+  $u = $tok.Trim().ToUpperInvariant()
+  switch ($u) {
+    "CTRL" { return 0x11 } "CONTROL" { return 0x11 } "STRG" { return 0x11 }
+    "SHIFT" { return 0x10 }
+    "ALT" { return 0x12 }
+    "GUI" { return 0x5B } "WIN" { return 0x5B } "CMD" { return 0x5B }
+    "ENTER" { return 0x0D } "RETURN" { return 0x0D }
+    "TAB" { return 0x09 }
+    "ESC" { return 0x1B } "ESCAPE" { return 0x1B }
+    "SPACE" { return 0x20 }
+    "BACKSPACE" { return 0x08 }
+    "DELETE" { return 0x2E } "DEL" { return 0x2E }
+    "INSERT" { return 0x2D } "INS" { return 0x2D }
+    "HOME" { return 0x24 } "POS1" { return 0x24 }
+    "END" { return 0x23 } "ENDE" { return 0x23 }
+    "PAGEUP" { return 0x21 } "PGUP" { return 0x21 }
+    "PAGEDOWN" { return 0x22 } "PGDN" { return 0x22 }
+    "UP" { return 0x26 } "DOWN" { return 0x28 } "LEFT" { return 0x25 } "RIGHT" { return 0x27 }
+  }
+  if ($u -match '^F(\\d{1,2})$') {
+    $n = [int]$Matches[1]
+    if ($n -ge 1 -and $n -le 24) { return (0x6F + $n) }
+  }
+  if ($u.Length -eq 1) {
+    $ch = [int][char]$u[0]
+    if (($ch -ge 65 -and $ch -le 90) -or ($ch -ge 48 -and $ch -le 57)) { return $ch }
+  }
+  return 0
+}
+
+function Send-HotkeyCombo([string]$combo) {
+  $parts = $combo -split '\\+' | Where-Object { $_.Trim() -ne '' }
+  $vks = @()
+  foreach ($p in $parts) {
+    $vk = Resolve-Vk $p
+    if ($vk -gt 0) { $vks += [byte]$vk }
+  }
+  foreach ($vk in $vks) { [WinKeySender]::keybd_event($vk, 0, 0, [UIntPtr]::Zero) }
+  Start-Sleep -Milliseconds 20
+  for ($i = $vks.Count - 1; $i -ge 0; $i--) {
+    [WinKeySender]::keybd_event($vks[$i], 0, [WinKeySender]::KEYEVENTF_KEYUP, [UIntPtr]::Zero)
+  }
+}
+
+function Send-Media([string]$cmd) {
+  $vk = switch ($cmd) {
+    "play_pause" { 0xB3 }
+    "next" { 0xB0 }
+    "prev" { 0xB1 }
+    "vol_up" { 0xAF }
+    "vol_down" { 0xAE }
+    "mute" { 0xAD }
+    default { 0 }
+  }
+  if ($vk -gt 0) {
+    [WinKeySender]::keybd_event([byte]$vk, 0, 0, [UIntPtr]::Zero)
+    Start-Sleep -Milliseconds 15
+    [WinKeySender]::keybd_event([byte]$vk, 0, [WinKeySender]::KEYEVENTF_KEYUP, [UIntPtr]::Zero)
+  }
+}
+
+function Send-PlainText([string]$txt) {
+  if ([string]::IsNullOrEmpty($txt)) { return }
+  $escaped = ($txt -replace '([+^%~(){}\\[\\]])', '{$1}')
+  [System.Windows.Forms.SendKeys]::SendWait($escaped)
+}
+
+$sp = New-Object System.IO.Ports.SerialPort($PortName, 115200, [System.IO.Ports.Parity]::None, 8, [System.IO.Ports.StopBits]::One)
+$sp.DtrEnable = $false
+$sp.RtsEnable = $false
+$sp.ReadTimeout = 300
+$sp.NewLine = "\`n"
+$sp.Open()
+Write-Output ("BRIDGE_READY:" + $PortName)
+[Console]::Out.Flush()
+
+try {
+  while ($sp.IsOpen) {
+    try {
+      $line = $sp.ReadLine().Trim()
+      if ($line.StartsWith("{")) {
+        $obj = $line | ConvertFrom-Json
+        if ($obj.t -eq "macro") {
+          if ($obj.kind -eq "hotkey") { Send-HotkeyCombo ([string]$obj.payload) }
+          elseif ($obj.kind -eq "media") { Send-Media ([string]$obj.payload) }
+          elseif ($obj.kind -eq "text") { Send-PlainText ([string]$obj.payload) }
+          Write-Output ("EVENT:" + $obj.kind + "=" + $obj.payload)
+          [Console]::Out.Flush()
+        } elseif ($obj.t -eq "ble_target") {
+          Write-Output ("BLE_TARGET:" + ($obj | ConvertTo-Json -Compress))
+          [Console]::Out.Flush()
+        } elseif ($obj.t -eq "macropad_event" -and -not [string]::IsNullOrWhiteSpace($SmartHomeUrl)) {
+          try {
+            $u = $SmartHomeUrl.TrimEnd('/') + "/api/plugins/macropad/controllers/" + [uri]::EscapeDataString([string]$obj.controller_id) + "/trigger"
+            $hdr = @{ "Content-Type" = "application/json" }
+            if (-not [string]::IsNullOrWhiteSpace($PluginKey)) { $hdr["X-Macropad-Plugin-Key"] = $PluginKey }
+            $body = (@{ control_id = $obj.control_id; trigger = $obj.trigger; steps = ($obj.steps ?? 1) } | ConvertTo-Json -Compress)
+            Invoke-RestMethod -Uri $u -Method Post -Headers $hdr -Body $body -TimeoutSec 2 | Out-Null
+          } catch {}
+        }
+      }
+    } catch [System.TimeoutException] {
+      continue
+    }
+  }
+} finally {
+  if ($sp.IsOpen) { $sp.Close() }
+}
+`;
+    fs.writeFileSync(bridgeScriptPath, psScript, "utf8");
+    const args = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", bridgeScriptPath, "-PortName", port];
+    if (smarthomeUrl) args.push("-SmartHomeUrl", smarthomeUrl);
+    if (pluginKey) args.push("-PluginKey", pluginKey);
+
+    serialBridgeState = {
+      supported: true,
+      running: true,
+      port,
+      events_count: 0,
+      last_event: `Starte USB-Live-Brücke auf ${port}...`,
+      error: "",
+      recent: [],
+    };
+    const child = spawn("powershell", args, {
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    });
+    serialBridgeProc = child;
+
+    let buf = "";
+    child.stdout?.on("data", (d) => {
+      buf += d.toString("utf8");
+      const lines = buf.split(/\r?\n/);
+      buf = lines.pop() || "";
+      for (const ln of lines) {
+        const t = ln.trim();
+        if (!t) continue;
+        if (t.startsWith("BRIDGE_READY:")) {
+          serialBridgeState.last_event = `Verbunden mit ${port} (bereit für Hotkeys & Medien)`;
+        } else if (t.startsWith("BLE_TARGET:")) {
+          try {
+            const bleEvt = JSON.parse(t.slice(11)) as { id?: string; status?: string; rssi?: number };
+            if (bleEvt.id) {
+              const nowMs = Date.now();
+              const cleanRssi = normalizeBleRssi(bleEvt.rssi);
+              pairedBleDevices = pairedBleDevices.map((rec) => {
+                if (rec.targetId !== bleEvt.id) return rec;
+                if (bleEvt.status === "connected" || bleEvt.status === "reconnected") {
+                  return recordConnectAttemptResult(rec, true, nowMs, null, cleanRssi);
+                }
+                if (bleEvt.status === "out_of_range") {
+                  return markPairedDeviceOutOfRange(rec, nowMs, "ESP32 meldet: BLE-Gerät außer Reichweite");
+                }
+                if (cleanRssi !== null) {
+                  return { ...rec, lastRssi: cleanRssi, lastSeenAt: new Date(nowMs).toISOString() };
+                }
+                return rec;
+              });
+              savePairedBleDevices();
+            }
+          } catch {
+            // ignore malformed JSON
+          }
+        } else if (t.startsWith("EVENT:")) {
+          const ev = t.slice(6);
+          serialBridgeState.events_count += 1;
+          serialBridgeState.last_event = ev;
+          serialBridgeState.recent.unshift(ev);
+          if (serialBridgeState.recent.length > 15) serialBridgeState.recent.pop();
+        }
+      }
+    });
+    child.stderr?.on("data", (d) => {
+      const msg = stripAnsiCodes(d.toString("utf8")).trim();
+      if (msg) serialBridgeState.error = msg.slice(0, 260);
+    });
+    child.once("exit", (code) => {
+      if (serialBridgeProc === child) {
+        serialBridgeProc = null;
+        serialBridgeState.running = false;
+        if (code && !serialBridgeState.error) {
+          serialBridgeState.error = `USB-Brücke beendet (Code ${code}).`;
+        }
+      }
+    });
+    return serialBridgeState;
+  }
+
+  async function scanWindowsBleAdvertisements(durationSec: number): Promise<{
+    available: boolean;
+    adapter: string;
+    reason?: string;
+    items: Array<{ address: string; name?: string; rssi?: number; service_uuids?: string[] }>;
+  }> {
+    const dur = Math.max(2, Math.min(12, Math.round(durationSec || 4)));
+    const psCmd = `
+$ErrorActionPreference = 'Stop'
+try {
+  Add-Type -AssemblyName System.Runtime.WindowsRuntime
+  $null = [Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcher, Windows.Devices.Bluetooth, ContentType = WindowsRuntime]
+  $watcher = [Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcher]::new()
+  $watcher.ScanningMode = [Windows.Devices.Bluetooth.Advertisement.BluetoothLEScanningMode]::Active
+  $sync = [hashtable]::Synchronized(@{})
+  $ev = Register-ObjectEvent -InputObject $watcher -EventName Received -MessageData $sync -Action {
+    $a = $EventArgs
+    $addrNum = [uint64]$a.BluetoothAddress
+    if ($addrNum -eq 0) { return }
+    $hex = $addrNum.ToString("X12")
+    $mac = ($hex -replace '(.{2})(?!$)', '$1:').ToUpper()
+    $name = ""
+    if ($a.Advertisement -and $a.Advertisement.LocalName) { $name = [string]$a.Advertisement.LocalName }
+    $uuids = @()
+    if ($a.Advertisement -and $a.Advertisement.ServiceUuids) {
+      foreach ($u in $a.Advertisement.ServiceUuids) { $uuids += $u.ToString().ToLower() }
+    }
+    $map = $Event.MessageData
+    if (-not $map.ContainsKey($mac)) {
+      $map[$mac] = @{ address = $mac; name = $name; rssi = [int]$a.RawSignalStrengthInDBm; service_uuids = $uuids }
+    } else {
+      $cur = $map[$mac]
+      if (-not $cur.name -and $name) { $cur.name = $name }
+      $cur.rssi = [int]$a.RawSignalStrengthInDBm
+      if ($uuids.Count -gt 0) { $cur.service_uuids = @($cur.service_uuids + $uuids | Select-Object -Unique) }
+    }
+  }
+  $watcher.Start()
+  $deadline = [DateTime]::UtcNow.AddSeconds(${dur})
+  while ([DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 150 }
+  $watcher.Stop()
+  Unregister-Event -SourceIdentifier $ev.Name -ErrorAction SilentlyContinue
+  $list = @($sync.Values | Sort-Object { $_.rssi } -Descending)
+  $out = @{ ok = $true; items = $list } | ConvertTo-Json -Depth 4 -Compress
+  Write-Output $out
+} catch {
+  $err = @{ ok = $false; error = $_.Exception.Message } | ConvertTo-Json -Compress
+  Write-Output $err
+}
+`;
+    try {
+      const res = await runExecDetailed("powershell", ["-NoProfile", "-Command", psCmd], {
+        timeout: (dur + 8) * 1000,
+      });
+      const line = res.stdout.split(/\r?\n/).reverse().find((l) => l.trim().startsWith("{"));
+      if (!line) {
+        return {
+          available: false,
+          adapter: "winrt-ble",
+          reason: "Windows Bluetooth-Scan lieferte keine Antwort. Ist Bluetooth am PC eingeschaltet?",
+          items: [],
+        };
+      }
+      const parsed = JSON.parse(line) as {
+        ok?: boolean;
+        error?: string;
+        items?: Array<{ address: string; name?: string; rssi?: number; service_uuids?: string[] }>;
+      };
+      if (!parsed.ok) {
+        return {
+          available: false,
+          adapter: "winrt-ble",
+          reason: parsed.error || "Windows Bluetooth-Adapter nicht bereit (bitte Bluetooth aktivieren).",
+          items: [],
+        };
+      }
+      const items = (Array.isArray(parsed.items) ? parsed.items : []).filter((x) => x && x.address);
+      return {
+        available: true,
+        adapter: "winrt-ble",
+        items,
+      };
+    } catch (err) {
+      return {
+        available: false,
+        adapter: "winrt-ble",
+        reason: err instanceof Error ? err.message : "Windows Bluetooth-Scan fehlgeschlagen.",
+        items: [],
+      };
+    }
+  }
+
   app.post("/api/ble/scan", async (req: Request, res: Response) => {
     const adapter = String(req.body?.adapter || "hci0");
     const duration = Math.max(2, Math.min(20, Math.round(Number(req.body?.duration_s) || 5)));
-    const hw = await scanRealBluetoothAsync(adapter, duration);
+    const hw =
+      process.platform === "win32"
+        ? await scanWindowsBleAdvertisements(duration)
+        : await scanRealBluetoothAsync(adapter, duration);
     const items = hw.items.map((adv) => {
       const plugin = matchPlugin(adv);
       const writeSvc = plugin.default_services.find((s) =>
@@ -1300,12 +1770,246 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
         service_uuids: adv.service_uuids || [],
       };
     });
+    if (items.length > 0) {
+      const recRes = reconcilePairedDevicesWithScan(pairedBleDevices, items, Date.now());
+      pairedBleDevices = recRes.records;
+      savePairedBleDevices();
+    }
     res.json({
       available: hw.available,
       adapter: hw.adapter,
       reason: hw.reason || null,
       count: items.length,
       items,
+    });
+  });
+
+  app.get("/api/ble/paired", (_req: Request, res: Response) => {
+    syncPairedBleRegistry();
+    const nowMs = Date.now();
+    const due = planReconnectActions(pairedBleDevices, nowMs);
+    const items = pairedBleDevices.map((rec) => ({
+      ...rec,
+      signal: classifyBleRssi(rec.lastRssi, rec.status),
+    }));
+    res.json({
+      items,
+      due_count: due.length,
+    });
+  });
+
+  app.post("/api/ble/paired", (req: Request, res: Response) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const name = String(body.name || "").trim() || "Bluetooth LED";
+    const bleMac = normalizeBleMac(body.ble_mac ? String(body.ble_mac) : "");
+    const targetId = body.target_id ? String(body.target_id).trim() : null;
+    const webDeviceId = body.web_device_id ? String(body.web_device_id).trim() : null;
+    const key = String(
+      body.key ||
+        buildPairedDeviceKey({
+          targetId,
+          bleMac,
+          webDeviceId,
+          name,
+        }),
+    ).trim();
+    const nowIso = new Date().toISOString();
+    const idx = pairedBleDevices.findIndex(
+      (r) => r.key === key || (targetId && r.targetId === targetId) || (bleMac && normalizeBleMac(r.bleMac) === bleMac),
+    );
+    const existing = idx >= 0 ? pairedBleDevices[idx] : null;
+    const nextStatus =
+      body.status === "connected" || body.status === "out_of_range" || body.status === "reconnecting" || body.status === "paired_idle"
+        ? body.status
+        : existing?.status || "paired_idle";
+    const incomingRssi = normalizeBleRssi(typeof body.rssi === "number" ? body.rssi : body.rssi !== undefined ? Number(body.rssi) : null);
+
+    const updated: PairedBleDeviceRecord = {
+      key,
+      targetId: targetId ?? existing?.targetId ?? null,
+      controllerId: body.controller_id ? String(body.controller_id) : existing?.controllerId ?? null,
+      name,
+      bleMac: bleMac || existing?.bleMac || "",
+      addressType: body.address_type !== undefined ? Number(body.address_type) : existing?.addressType ?? null,
+      bleProtocol: body.ble_protocol ? String(body.ble_protocol) : existing?.bleProtocol ?? null,
+      bleServiceUuid: body.ble_service_uuid ? String(body.ble_service_uuid) : existing?.bleServiceUuid ?? null,
+      bleCharUuid: body.ble_char_uuid ? String(body.ble_char_uuid) : existing?.bleCharUuid ?? null,
+      webDeviceId: webDeviceId ?? existing?.webDeviceId ?? null,
+      autoReconnect: body.auto_reconnect !== undefined ? Boolean(body.auto_reconnect) : existing?.autoReconnect ?? true,
+      status: nextStatus,
+      pairedAt: existing?.pairedAt || nowIso,
+      lastSeenAt: nextStatus === "connected" || incomingRssi !== null ? nowIso : existing?.lastSeenAt ?? null,
+      lastConnectedAt: nextStatus === "connected" ? nowIso : existing?.lastConnectedAt ?? null,
+      lastDisconnectedAt: nextStatus === "out_of_range" ? nowIso : existing?.lastDisconnectedAt ?? null,
+      reconnectAttempts: nextStatus === "connected" ? 0 : existing?.reconnectAttempts ?? 0,
+      nextRetryAtMs: nextStatus === "connected" ? 0 : existing?.nextRetryAtMs ?? 0,
+      lastRssi: incomingRssi !== null ? incomingRssi : existing?.lastRssi ?? null,
+      lastError: nextStatus === "connected" ? null : existing?.lastError ?? null,
+    };
+
+    if (idx >= 0) {
+      pairedBleDevices[idx] = updated;
+    } else {
+      pairedBleDevices.push(updated);
+    }
+    savePairedBleDevices();
+    res.status(idx >= 0 ? 200 : 201).json({
+      ok: true,
+      device: { ...updated, signal: classifyBleRssi(updated.lastRssi, updated.status) },
+      items: pairedBleDevices.map((rec) => ({ ...rec, signal: classifyBleRssi(rec.lastRssi, rec.status) })),
+    });
+  });
+
+  app.post("/api/ble/paired/:key/status", (req: Request, res: Response) => {
+    const key = decodeURIComponent(String(req.params.key || ""));
+    const keyMac = normalizeBleMac(key.startsWith("mac:") ? key.slice(4) : key);
+    const idx = pairedBleDevices.findIndex(
+      (r) => r.key === key || r.targetId === key || (keyMac && normalizeBleMac(r.bleMac) === keyMac),
+    );
+    if (idx < 0) {
+      res.status(404).json({ detail: "Gekoppeltes BLE-Gerät nicht gefunden." });
+      return;
+    }
+    const nowMs = Date.now();
+    const status = String(req.body?.status || "").trim();
+    const errText = req.body?.error !== undefined ? (req.body.error ? String(req.body.error) : null) : undefined;
+    const cleanRssi = normalizeBleRssi(
+      typeof req.body?.rssi === "number" ? req.body.rssi : req.body?.rssi !== undefined ? Number(req.body.rssi) : null,
+    );
+    let rec = pairedBleDevices[idx];
+    if (req.body?.auto_reconnect !== undefined) {
+      rec = { ...rec, autoReconnect: Boolean(req.body.auto_reconnect) };
+    }
+    if (req.body?.ble_mac) {
+      const mac = normalizeBleMac(String(req.body.ble_mac));
+      if (mac) rec = { ...rec, bleMac: mac };
+    }
+    if (status === "connected") {
+      rec = recordConnectAttemptResult(rec, true, nowMs, null, cleanRssi);
+    } else if (status === "out_of_range") {
+      rec = markPairedDeviceOutOfRange(rec, nowMs, errText);
+    } else if (status === "reconnecting") {
+      rec = {
+        ...rec,
+        status: "reconnecting",
+        lastSeenAt: new Date(nowMs).toISOString(),
+        lastRssi: cleanRssi !== null ? cleanRssi : rec.lastRssi ?? null,
+        lastError: null,
+      };
+    } else if (status === "failed") {
+      rec = recordConnectAttemptResult(rec, false, nowMs, errText, cleanRssi);
+    } else if (cleanRssi !== null) {
+      rec = {
+        ...rec,
+        lastRssi: cleanRssi,
+        lastSeenAt: new Date(nowMs).toISOString(),
+      };
+    }
+    pairedBleDevices[idx] = rec;
+    savePairedBleDevices();
+    res.json({ ok: true, device: { ...rec, signal: classifyBleRssi(rec.lastRssi, rec.status) } });
+  });
+
+  app.delete("/api/ble/paired/:key", (req: Request, res: Response) => {
+    const key = decodeURIComponent(String(req.params.key || ""));
+    const keyMac = normalizeBleMac(key.startsWith("mac:") ? key.slice(4) : key);
+    const before = pairedBleDevices.length;
+    pairedBleDevices = pairedBleDevices.filter(
+      (r) => r.key !== key && r.targetId !== key && !(keyMac && normalizeBleMac(r.bleMac) === keyMac),
+    );
+    savePairedBleDevices();
+    res.json({ ok: true, removed: before - pairedBleDevices.length, items: pairedBleDevices });
+  });
+
+  app.post("/api/ble/reconnect/check", async (req: Request, res: Response) => {
+    syncPairedBleRegistry();
+    const nowMs = Date.now();
+    const explicitAdvs = Array.isArray(req.body?.advertisements)
+      ? (req.body.advertisements as BleScanAdvertisement[])
+      : null;
+
+    let available = true;
+    let reason: string | null = null;
+    let scannedAdvs: BleScanAdvertisement[] = [];
+
+    if (explicitAdvs) {
+      scannedAdvs = explicitAdvs;
+    } else {
+      const adapter = String(req.body?.adapter || "hci0");
+      const duration = Math.max(2, Math.min(12, Math.round(Number(req.body?.duration_s) || 3)));
+      const hw =
+        process.platform === "win32"
+          ? await scanWindowsBleAdvertisements(duration)
+          : await scanRealBluetoothAsync(adapter, duration);
+      available = hw.available;
+      reason = hw.reason || null;
+      scannedAdvs = hw.items.map((adv) => {
+        const plugin = matchPlugin(adv);
+        const writeSvc = plugin.default_services.find((s) =>
+          s.characteristics?.some((c) => c.properties?.includes("write") || c.properties?.includes("writeWithoutResponse")),
+        );
+        const writeChar = writeSvc?.characteristics?.find(
+          (c) => c.properties?.includes("write") || c.properties?.includes("writeWithoutResponse"),
+        );
+        return {
+          address: adv.address,
+          name: adv.name || adv.address,
+          rssi: adv.rssi,
+          service_uuids: adv.service_uuids || [],
+          ble_protocol: mapBleProto(plugin.id),
+          ble_service_uuid: writeSvc?.uuid || null,
+          ble_char_uuid: writeChar?.uuid || null,
+        };
+      });
+    }
+
+    const reconciled = reconcilePairedDevicesWithScan(pairedBleDevices, scannedAdvs, nowMs);
+    pairedBleDevices = reconciled.records;
+
+    // Backfill resolved MAC addresses into matching controller direct_targets
+    let projectsModified = false;
+    if (reconciled.resolvedMacs.length > 0) {
+      for (const rm of reconciled.resolvedMacs) {
+        const pairedRec = pairedBleDevices.find((p) => p.key === rm.key);
+        if (!pairedRec) continue;
+        for (const [ctrlId, ctrl] of projects.entries()) {
+          let changed = false;
+          const nextTargets = (ctrl.direct_targets || []).map((t) => {
+            if (
+              t.transport === "ble_gatt" &&
+              !normalizeBleMac(t.ble_mac) &&
+              ((pairedRec.targetId && t.id === pairedRec.targetId) ||
+                (t.name && t.name.trim().toLowerCase() === pairedRec.name.trim().toLowerCase()))
+            ) {
+              changed = true;
+              return { ...t, ble_mac: rm.bleMac };
+            }
+            return t;
+          });
+          if (changed) {
+            const updatedCtrl = normalizeMacropadController({ ...ctrl, direct_targets: nextTargets }, ctrlId);
+            projects.set(ctrlId, updatedCtrl);
+            runtime.registerController(updatedCtrl);
+            projectsModified = true;
+          }
+        }
+      }
+      if (projectsModified) saveProjects();
+    }
+
+    savePairedBleDevices();
+    const dueForReconnect = planReconnectActions(pairedBleDevices, nowMs);
+    res.json({
+      ok: true,
+      available,
+      reason,
+      returned_in_range: reconciled.returnedInRange,
+      resolved_macs: reconciled.resolvedMacs,
+      due_for_reconnect: dueForReconnect,
+      items: pairedBleDevices.map((rec) => ({
+        ...rec,
+        signal: classifyBleRssi(rec.lastRssi, rec.status),
+      })),
     });
   });
 
@@ -1316,7 +2020,30 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
       reason: serial.reason || null,
       ports: serial.items,
       toolchain: detectFlashToolchain(),
+      bridge: serialBridgeState,
     });
+  });
+
+  app.get("/api/serial/bridge/status", (_req: Request, res: Response) => {
+    res.json(serialBridgeState);
+  });
+
+  app.post("/api/serial/bridge/start", async (req: Request, res: Response) => {
+    const port = String(req.body?.port || "").trim();
+    if (!port) {
+      res.status(400).json({ detail: "Bitte einen USB/COM-Port auswählen." });
+      return;
+    }
+    await stopSerialBridge();
+    const smarthomeUrl = String(req.body?.smarthome_url || "").trim();
+    const pluginKey = String(req.body?.plugin_key || "").trim();
+    const st = startWindowsSerialBridge(port, smarthomeUrl, pluginKey);
+    res.status(st.supported ? 200 : 501).json(st);
+  });
+
+  app.post("/api/serial/bridge/stop", async (_req: Request, res: Response) => {
+    await stopSerialBridge();
+    res.json(serialBridgeState);
   });
 
   app.post("/api/esp32/bootstrap", async (_req: Request, res: Response) => {
@@ -1343,29 +2070,42 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
       return;
     }
 
-    let serverHost = String(req.body?.server_host || "").trim();
+    const port = String(req.body?.port || "").trim();
+    // Always release USB-Serial Live Bridge before flashing so COM port is free
+    if (serialBridgeState.running && (!port || serialBridgeState.port === port)) {
+      await stopSerialBridge();
+    }
+
+    const serverHost = resolveEsp32ServerHost(req.body?.server_host, ctrl.smarthome_url);
     let serverPort = Number(req.body?.server_port || 0);
-    if ((!serverHost || !serverPort) && ctrl.smarthome_url) {
+    if (!serverPort && ctrl.smarthome_url) {
       try {
         const parsed = new URL(ctrl.smarthome_url);
-        serverHost = serverHost || parsed.hostname;
-        serverPort = serverPort || Number(parsed.port || (parsed.protocol === "https:" ? 443 : 80));
+        serverPort = Number(parsed.port || (parsed.protocol === "https:" ? 443 : 80));
       } catch {
         // ignore
       }
     }
 
+    const wifiSsid = req.body?.wifi_ssid ? String(req.body.wifi_ssid).trim() : "";
+    if (wifiSsid && wifiSsid !== studioState.last_wifi_ssid) {
+      studioState.last_wifi_ssid = wifiSsid;
+      saveStudioState();
+    }
+
     const rawFiles = buildMacropadFirmwareFiles(ctrl, {
       board,
-      wifiSsid: req.body?.wifi_ssid ? String(req.body.wifi_ssid) : "",
+      wifiSsid,
       wifiPass: req.body?.wifi_pass ? String(req.body.wifi_pass) : "",
-      serverHost: serverHost || "192.168.178.10",
+      serverHost,
       serverPort: serverPort || 3000,
       deviceToken: req.body?.device_token ? String(req.body.device_token) : ctrl.device_token || undefined,
     });
-    const files = prepareStudioFirmwareFiles(rawFiles, board.chip);
+    const autoReconnectByTarget = (ctrl.direct_targets || []).map(
+      (t) => (t as unknown as { auto_reconnect?: boolean }).auto_reconnect !== false,
+    );
+    const files = prepareStudioFirmwareFiles(rawFiles, board.chip, { autoReconnectByTarget });
 
-    const port = String(req.body?.port || "").trim();
     const autoInstall = req.body?.auto_install === true;
     const usePio = hasPlatformIoBin();
     const existingArduino = resolveArduinoCliBin();

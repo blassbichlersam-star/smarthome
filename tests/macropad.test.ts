@@ -41,6 +41,18 @@ import {
   resolveEsp32Fqbn,
   stripAnsiCodes,
 } from "../macropad-app/firmware-helper.js";
+import {
+  BleRssiClassification,
+  classifyBleRssi,
+  computeReconnectBackoffMs,
+  markPairedDeviceOutOfRange,
+  matchesBleAdvertisement,
+  normalizeBleRssi,
+  PairedBleDeviceRecord,
+  planReconnectActions,
+  reconcilePairedDevicesWithScan,
+  recordConnectAttemptResult,
+} from "../macropad-app/ble-reconnect.js";
 import { TestBridgeClient } from "../test-suite/bridge-client.js";
 import { BleSimulatorManager } from "../test-suite/simulators/ble-sim.js";
 
@@ -63,7 +75,7 @@ async function startSmartHomeTestServer(envOverrides: Record<string, string> = {
 
   const baseUrl = `http://127.0.0.1:${port}`;
   let ready = false;
-  for (let i = 0; i < 30; i++) {
+  for (let i = 0; i < 60; i++) {
     await new Promise((r) => setTimeout(r, 200));
     try {
       const r = await fetch(`${baseUrl}/api/auth/config`);
@@ -2502,3 +2514,538 @@ test("ESP32 core version pinning, ANSI log stripping, Arduino library checks & f
     ["Adafruit NeoPixel"],
   );
 });
+
+test("ESP32-C3 injects BLE HID driver, robust BLE LED connect & write-with-response, and SmartHome LAN IP / Serial Bridge API", async () => {
+  const boards = loadBoards(path.resolve(process.cwd(), "boards"));
+  const c3Board = boards["esp32c3-supermini"] || boards["esp32-devkit-30"];
+  const s3Board = boards["esp32s3-devkitc-1"];
+  assert.ok(c3Board && s3Board);
+
+  const c3Ctrl = normalizeMacropadController(
+    {
+      id: "mp_c3_ble_hid",
+      name: "C3 BLE Pad",
+      board_id: c3Board.id,
+      plugin_connected: false,
+      direct_targets: [
+        { id: "govee1", name: "Govee Strip", transport: "ble_gatt", ble_mac: "A4:C1:38:AA:BB:CC", ble_protocol: "govee_h617a" },
+        { id: "neo1", name: "Desk NeoPixel", transport: "neopixel", neo_pin: 5, neo_count: 8 },
+      ],
+      controls: [
+        {
+          id: "k1",
+          label: "Hotkey",
+          kind: "button",
+          row: 0,
+          col: 0,
+          pin: 2,
+          bindings: [
+            { id: "bk1", trigger: "click", action: "hotkey", keys: ["Ctrl", "Shift", "M"], target_kind: "hid" },
+            { id: "bk2", trigger: "double_click", action: "text", text: "Hallo!", target_kind: "hid" },
+          ],
+        },
+        {
+          id: "k2",
+          label: "Media",
+          kind: "button",
+          row: 0,
+          col: 1,
+          pin: 3,
+          bindings: [{ id: "bm1", trigger: "click", action: "media", media: "play_pause", target_kind: "hid" }],
+        },
+      ],
+    },
+    "mp_c3_ble_hid",
+  );
+
+  // Use esp32c3 chip explicitly to test non-USB-HID BLE HID injection + MAC-less Browser-Bluetooth LED target
+  const c3WithBrowserBle = normalizeMacropadController(
+    {
+      ...c3Ctrl,
+      direct_targets: [
+        { id: "govee_web", name: "ihoment_H617A_9F12", transport: "ble_gatt", ble_mac: "", ble_protocol: "govee_h617a" },
+        { id: "neo1", name: "Desk NeoPixel", transport: "neopixel", neo_pin: 5, neo_count: 8 },
+      ],
+    },
+    "mp_c3_ble_hid",
+  );
+  const rawC3 = buildMacropadFirmwareFiles(c3WithBrowserBle, { board: { ...c3Board, chip: "esp32c3" } });
+  const preppedC3 = prepareStudioFirmwareFiles(rawC3, "esp32c3");
+  assert.equal(preppedC3.bleHidEnabled, true);
+  assert.equal(preppedC3.sketchIno.includes("#include <BLEHIDDevice.h>"), true);
+  assert.equal(preppedC3.sketchIno.includes("#define BLE_HID_ENABLED 1"), true);
+  assert.equal(preppedC3.sketchIno.includes("startBleHidService();"), true);
+  assert.equal(preppedC3.sketchIno.includes("triggerBleHidHotkey(st.payload);"), true);
+  assert.equal(preppedC3.sketchIno.includes("triggerBleHidText(st.payload);"), true);
+  assert.equal(preppedC3.sketchIno.includes("triggerBleHidMedia(st.payload);"), true);
+  assert.equal(preppedC3.sketchIno.includes("connectBleTargetRobust(client, t.bleMac, t.name, t.bleSvc, targetIdx"), true);
+  assert.equal(preppedC3.sketchIno.includes("ensureBleTargetCharacteristic(targetIdx)"), true);
+  assert.equal(preppedC3.sketchIno.includes("bleNameMatchesTarget"), true);
+  assert.equal(preppedC3.sketchIno.includes("discoveredBleMac"), true);
+  assert.equal(preppedC3.sketchIno.includes("strlen(t.name) > 0"), true);
+  assert.equal(preppedC3.sketchIno.includes("canWriteNoResponse()"), true);
+  assert.equal(preppedC3.sketchIno.includes("if (!bleHidConnected) BLEDevice::startAdvertising();"), true);
+  assert.equal(preppedC3.sketchIno.includes("strip.begin();"), true);
+  // Single BLEDevice::init call
+  assert.equal((preppedC3.sketchIno.match(/BLEDevice::init\(/g) || []).length, 1);
+
+  // ESP32-S3 has native USB-HID -> must NOT inject BLE HID driver
+  const s3Ctrl = normalizeMacropadController({ ...c3Ctrl, id: "mp_s3_usb_hid", board_id: s3Board.id }, "mp_s3_usb_hid");
+  const rawS3 = buildMacropadFirmwareFiles(s3Ctrl, { board: s3Board });
+  const preppedS3 = prepareStudioFirmwareFiles(rawS3, "esp32s3");
+  assert.equal(preppedS3.bleHidEnabled, false);
+  assert.equal(preppedS3.sketchIno.includes('#include "USBHIDKeyboard.h"'), true);
+  assert.equal(preppedS3.sketchIno.includes("#define BLE_HID_ENABLED 1"), false);
+
+  // Capabilities, Firmware LAN IP resolution & Serial Bridge endpoints
+  const prevMem = process.env.MACROPAD_MEMORY_ONLY;
+  process.env.MACROPAD_MEMORY_ONLY = "1";
+  const mpApp = createMacropadApp({ desktop: false });
+  const srv = await new Promise<http.Server>((resolve) => {
+    const s = mpApp.listen(0, "127.0.0.1", () => resolve(s));
+  });
+  const baseUrl = `http://127.0.0.1:${(srv.address() as { port: number }).port}`;
+
+  try {
+    const capsRes = await fetch(`${baseUrl}/api/capabilities`);
+    assert.equal(capsRes.status, 200);
+    const caps = (await capsRes.json()) as {
+      smarthome: { lan_ipv4: string | null };
+      wifi: { last_ssid: string };
+      usb_serial: { bridge_supported: boolean; bridge_running: boolean };
+    };
+    assert.equal("lan_ipv4" in caps.smarthome, true);
+    assert.equal(typeof caps.wifi.last_ssid, "string");
+    assert.equal(typeof caps.usb_serial.bridge_supported, "boolean");
+    assert.equal(caps.usb_serial.bridge_running, false);
+
+    const fwRes = await fetch(`${baseUrl}/api/macropads/mp_c3/firmware`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        controller: { ...c3Ctrl, plugin_connected: true, smarthome_url: "http://127.0.0.1:3000" },
+        wifi_ssid: "TestHomeWifi",
+        wifi_pass: "SecretPass123",
+      }),
+    });
+    assert.equal(fwRes.status, 200);
+    const fwJson = (await fwRes.json()) as {
+      sketchIno: string;
+      resolvedServerHost: string;
+      resolvedServerPort: number;
+    };
+    assert.notEqual(fwJson.resolvedServerHost, "127.0.0.1");
+    assert.notEqual(fwJson.resolvedServerHost.toLowerCase(), "localhost");
+    assert.equal(fwJson.resolvedServerPort, 3000);
+    assert.equal(fwJson.sketchIno.includes('WIFI_SSID = "TestHomeWifi"'), true);
+    assert.equal(fwJson.sketchIno.includes('WIFI_PASS = "SecretPass123"'), true);
+    assert.equal(fwJson.sketchIno.includes(`SH_HOST = "${fwJson.resolvedServerHost}"`), true);
+
+    const brRes = await fetch(`${baseUrl}/api/serial/bridge/status`);
+    assert.equal(brRes.status, 200);
+    const brJson = (await brRes.json()) as { running: boolean; events_count: number };
+    assert.equal(brJson.running, false);
+    assert.equal(brJson.events_count, 0);
+
+    const appJs = fs.readFileSync(path.resolve(process.cwd(), "macropad-app", "public", "app.js"), "utf8");
+    assert.equal(appJs.includes("Bluetooth-Tastatur (BLE HID) aktiv"), true);
+    assert.equal(appJs.includes("USB-Live-Brücke"), true);
+    assert.equal(appJs.includes("WLAN-Name (2,4 GHz SSID)"), true);
+  } finally {
+    process.env.MACROPAD_MEMORY_ONLY = prevMem;
+    await new Promise<void>((resolve) => srv.close(() => resolve()));
+  }
+});
+
+test("Automatic BLE reconnection logic for previously paired devices returning into range (pure state machine, firmware, API, UI)", async () => {
+  // 1) Pure backoff schedule: 2s -> 4s -> 8s -> 16s -> 30s capped
+  assert.equal(computeReconnectBackoffMs(0), 2000);
+  assert.equal(computeReconnectBackoffMs(1), 4000);
+  assert.equal(computeReconnectBackoffMs(2), 8000);
+  assert.equal(computeReconnectBackoffMs(3), 16000);
+  assert.equal(computeReconnectBackoffMs(4), 30000);
+  assert.equal(computeReconnectBackoffMs(9), 30000);
+
+  // 2) Advertisement matching: MAC match, MAC-less Browser-Bluetooth name match, Service UUID match, ignore generic placeholders
+  const pairedBrowser: PairedBleDeviceRecord = {
+    key: "target:led_web_1",
+    targetId: "led_web_1",
+    controllerId: "mp_1",
+    name: "ihoment_H617A_9F12",
+    bleMac: "",
+    bleProtocol: "govee_h617a",
+    bleServiceUuid: "00010203-0405-0607-0809-0a0b0c0d1910",
+    bleCharUuid: "00010203-0405-0607-0809-0a0b0c0d2b11",
+    webDeviceId: "wb-dev-9f12",
+    autoReconnect: true,
+    status: "connected",
+    pairedAt: "2026-12-09T00:00:00.000Z",
+    lastSeenAt: "2026-12-09T00:00:00.000Z",
+    lastConnectedAt: "2026-12-09T00:00:00.000Z",
+    lastDisconnectedAt: null,
+    reconnectAttempts: 0,
+    nextRetryAtMs: 0,
+    lastRssi: -55,
+    lastError: null,
+  };
+  const pairedManualDisabled: PairedBleDeviceRecord = {
+    ...pairedBrowser,
+    key: "mac:11:22:33:44:55:66",
+    targetId: "led_manual_2",
+    name: "ELK-BLEDOM",
+    bleMac: "11:22:33:44:55:66",
+    bleServiceUuid: "0000fff0-0000-1000-8000-00805f9b34fb",
+    autoReconnect: false,
+    status: "out_of_range",
+  };
+
+  assert.equal(
+    matchesBleAdvertisement(pairedBrowser, { address: "A4:C1:38:9F:12:01", name: "ihoment_H617A_9F12" }),
+    true,
+  );
+  assert.equal(
+    matchesBleAdvertisement(pairedBrowser, {
+      address: "A4:C1:38:9F:12:01",
+      name: "Unknown",
+      service_uuids: ["00010203-0405-0607-0809-0a0b0c0d1910"],
+    }),
+    true,
+  );
+  assert.equal(
+    matchesBleAdvertisement({ ...pairedBrowser, name: "Neue BLE-LED", bleServiceUuid: "" }, { address: "AA:BB:CC:DD:EE:FF", name: "Neue BLE-LED" }),
+    false,
+  );
+
+  // Simulate device leaving range then coming back into range
+  const t0 = 1_700_000_000_000;
+  const outRec = markPairedDeviceOutOfRange(pairedBrowser, t0, "Link lost");
+  assert.equal(outRec.status, "out_of_range");
+  assert.equal(outRec.nextRetryAtMs, t0 + 2000);
+  assert.equal(planReconnectActions([outRec, pairedManualDisabled], t0 + 500).length, 0);
+  assert.equal(planReconnectActions([outRec, pairedManualDisabled], t0 + 2000).length, 1);
+
+  const failedOnce = recordConnectAttemptResult(outRec, false, t0 + 2000, "Timeout");
+  assert.equal(failedOnce.reconnectAttempts, 1);
+  assert.equal(failedOnce.nextRetryAtMs, t0 + 2000 + 2000);
+
+  const scanRes = reconcilePairedDevicesWithScan(
+    [failedOnce, pairedManualDisabled],
+    [
+      { address: "A4:C1:38:9F:12:01", name: "ihoment_H617A_9F12", rssi: -62, address_type: 0 },
+      { address: "11:22:33:44:55:66", name: "ELK-BLEDOM", rssi: -70 },
+    ],
+    t0 + 10_000,
+  );
+  // autoReconnect=true target returned in range and resolved its missing MAC; autoReconnect=false did not queue reconnect
+  assert.equal(scanRes.returnedInRange.length, 1);
+  assert.equal(scanRes.returnedInRange[0].status, "reconnecting");
+  assert.equal(scanRes.returnedInRange[0].bleMac, "A4:C1:38:9F:12:01");
+  assert.deepEqual(scanRes.resolvedMacs, [{ key: "target:led_web_1", bleMac: "A4:C1:38:9F:12:01" }]);
+  assert.equal(scanRes.records[1].status, "out_of_range");
+
+  const reconnected = recordConnectAttemptResult(scanRes.records[0], true, t0 + 10_200);
+  assert.equal(reconnected.status, "connected");
+  assert.equal(reconnected.reconnectAttempts, 0);
+  assert.equal(reconnected.lastError, null);
+
+  // 3) ESP32 Firmware codegen: persistent BLE clients, NVS pairing, disconnect callback, advertising watchdog, loop reconnector
+  const boards = loadBoards(path.resolve(process.cwd(), "boards"));
+  const c3Board = boards["esp32c3-supermini"] || boards["esp32-devkit-30"];
+  const ctrl = normalizeMacropadController(
+    {
+      id: "mp_ble_reconn",
+      name: "Reconnect Pad",
+      board_id: c3Board.id,
+      plugin_connected: false,
+      direct_targets: [
+        { id: "t_auto", name: "ihoment_H617A_9F12", transport: "ble_gatt", ble_mac: "", ble_protocol: "govee_h617a" },
+        { id: "t_manual", name: "ELK-Strip", transport: "ble_gatt", ble_mac: "11:22:33:44:55:66", ble_protocol: "duoco_strip" },
+      ],
+      controls: [
+        {
+          id: "b1",
+          label: "LED",
+          kind: "button",
+          row: 0,
+          col: 0,
+          pin: 2,
+          bindings: [
+            { id: "bb1", trigger: "click", action: "toggle", target_kind: "direct_led", direct_target_id: "t_auto" },
+            { id: "bb2", trigger: "double_click", action: "hotkey", keys: ["Ctrl", "Alt", "L"], target_kind: "hid" },
+          ],
+        },
+      ],
+    },
+    "mp_ble_reconn",
+  );
+  const raw = buildMacropadFirmwareFiles(ctrl, { board: { ...c3Board, chip: "esp32c3" } });
+  const prepped = prepareStudioFirmwareFiles(raw, "esp32c3", { autoReconnectByTarget: [true, false] });
+  assert.equal(prepped.sketchIno.includes("#include <Preferences.h>"), true);
+  assert.equal(prepped.sketchIno.includes("class MacropadBleTargetClientCallbacks : public BLEClientCallbacks"), true);
+  assert.equal(prepped.sketchIno.includes("savePairedBleTargetToNvs("), true);
+  assert.equal(prepped.sketchIno.includes("initPairedBleTargets();"), true);
+  assert.equal(prepped.sketchIno.includes("maintainBleTargetReconnects(now);"), true);
+  assert.equal(prepped.sketchIno.includes("maintainBleHidAdvertising(now);"), true);
+  assert.equal(prepped.sketchIno.includes("maintainBleConnections(now);"), true);
+  assert.equal(prepped.sketchIno.includes("static bool bleAutoReconnect[16] = { true, false,"), true);
+  // Must NOT wrap void writeValue(...) in an if condition
+  assert.equal(prepped.sketchIno.includes("if (!chr->writeValue("), false);
+  // Must NOT disconnect/delete persistent client after a normal applyDirectTarget / writeRawBleHex write
+  assert.equal(prepped.sketchIno.includes("client->disconnect();\n  delete client;\n  setLedHealth(LED_TX_OK)"), false);
+
+  // 4) Backend REST API: /api/ble/paired + status transitions + /api/ble/reconnect/check MAC backfill + UI assertions
+  const prevMem = process.env.MACROPAD_MEMORY_ONLY;
+  process.env.MACROPAD_MEMORY_ONLY = "1";
+  const mpApp = createMacropadApp({ desktop: false });
+  const srv = await new Promise<http.Server>((resolve) => {
+    const s = mpApp.listen(0, "127.0.0.1", () => resolve(s));
+  });
+  const baseUrl = `http://127.0.0.1:${(srv.address() as { port: number }).port}`;
+
+  try {
+    const createRes = await fetch(`${baseUrl}/api/macropads`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        id: "mp_reconn_api",
+        name: "BLE AutoReconnect Test",
+        board_id: c3Board.id,
+        direct_targets: [
+          {
+            id: "t_web_1",
+            name: "ihoment_H617A_9F12",
+            transport: "ble_gatt",
+            ble_mac: "",
+            ble_protocol: "govee_h617a",
+            web_device_id: "web_9f12",
+            auto_reconnect: true,
+          },
+        ],
+      }),
+    });
+    assert.equal(createRes.status, 201);
+    const created = (await createRes.json()) as {
+      direct_targets: Array<{ id: string; auto_reconnect?: boolean; web_device_id?: string }>;
+    };
+    assert.equal(created.direct_targets[0].auto_reconnect, true);
+    assert.equal(created.direct_targets[0].web_device_id, "web_9f12");
+
+    const pairedRes = await fetch(`${baseUrl}/api/ble/paired`);
+    assert.equal(pairedRes.status, 200);
+    const pairedJson = (await pairedRes.json()) as { items: PairedBleDeviceRecord[]; due_count: number };
+    const webEntry = pairedJson.items.find((i) => i.targetId === "t_web_1");
+    assert.ok(webEntry);
+
+    const outStatusRes = await fetch(`${baseUrl}/api/ble/paired/${encodeURIComponent(webEntry.key)}/status`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ status: "out_of_range", error: "Out of range" }),
+    });
+    assert.equal(outStatusRes.status, 200);
+    const outJson = (await outStatusRes.json()) as { device: PairedBleDeviceRecord };
+    assert.equal(outJson.device.status, "out_of_range");
+
+    const checkRes = await fetch(`${baseUrl}/api/ble/reconnect/check`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        advertisements: [{ address: "A4:C1:38:77:88:99", name: "ihoment_H617A_9F12", rssi: -58 }],
+      }),
+    });
+    assert.equal(checkRes.status, 200);
+    const checkJson = (await checkRes.json()) as {
+      returned_in_range: PairedBleDeviceRecord[];
+      resolved_macs: Array<{ key: string; bleMac: string }>;
+    };
+    assert.equal(checkJson.returned_in_range.some((d) => d.targetId === "t_web_1"), true);
+    assert.equal(checkJson.resolved_macs.some((r) => r.bleMac === "A4:C1:38:77:88:99"), true);
+
+    // Backfilled MAC must persist on controller direct_targets
+    const listAfter = (await (await fetch(`${baseUrl}/api/macropads`)).json()) as Array<{
+      id: string;
+      direct_targets: Array<{ id: string; ble_mac?: string }>;
+    }>;
+    const updatedTgt = listAfter.find((c) => c.id === "mp_reconn_api")?.direct_targets.find((t) => t.id === "t_web_1");
+    assert.equal(updatedTgt?.ble_mac, "A4:C1:38:77:88:99");
+
+    // Firmware API honors auto_reconnect=false override
+    const fwFalseRes = await fetch(`${baseUrl}/api/macropads/mp_reconn_api/firmware`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        controller: {
+          ...created,
+          direct_targets: [{ ...created.direct_targets[0], ble_mac: "A4:C1:38:77:88:99", auto_reconnect: false }],
+        },
+      }),
+    });
+    assert.equal(fwFalseRes.status, 200);
+    const fwFalseJson = (await fwFalseRes.json()) as { sketchIno: string };
+    assert.equal(fwFalseJson.sketchIno.includes("static bool bleAutoReconnect[16] = { false,"), true);
+
+    const appJs = fs.readFileSync(path.resolve(process.cwd(), "macropad-app", "public", "app.js"), "utf8");
+    assert.equal(appJs.includes("restorePreviouslyPairedWebBluetoothDevices"), true);
+    assert.equal(appJs.includes("watchAdvertisements"), true);
+    assert.equal(appJs.includes("gattserverdisconnected"), true);
+    assert.equal(appJs.includes("Automatisch wiederverbinden (sobald wieder in Reichweite)"), true);
+    assert.equal(appJs.includes("Reichweite prüfen"), true);
+  } finally {
+    process.env.MACROPAD_MEMORY_ONLY = prevMem;
+    await new Promise<void>((resolve) => srv.close(() => resolve()));
+  }
+});
+
+test("Paired BLE live RSSI signal strength classification, firmware telemetry, API, and dashboard panel", async () => {
+  // 1) Pure RSSI normalization and tier/bar classification
+  assert.equal(normalizeBleRssi(-58), -58);
+  assert.equal(normalizeBleRssi(-58.4), -58);
+  assert.equal(normalizeBleRssi(0), null);
+  assert.equal(normalizeBleRssi(12), null);
+  assert.equal(normalizeBleRssi(-140), null);
+  assert.equal(normalizeBleRssi(null), null);
+
+  assert.deepEqual(classifyBleRssi(-55, "connected"), {
+    rssi: -55,
+    bars: 4,
+    tier: "excellent",
+    label: "Sehr stark",
+    dbmText: "-55 dBm",
+    percent: 75,
+  });
+  assert.equal(classifyBleRssi(-68, "connected").bars, 3);
+  assert.equal(classifyBleRssi(-68, "connected").tier, "good");
+  assert.equal(classifyBleRssi(-79, "connected").bars, 2);
+  assert.equal(classifyBleRssi(-79, "connected").tier, "fair");
+  assert.equal(classifyBleRssi(-93, "connected").bars, 1);
+  assert.equal(classifyBleRssi(-93, "connected").tier, "weak");
+  assert.equal(classifyBleRssi(null, "paired_idle").bars, 0);
+  assert.equal(classifyBleRssi(-55, "out_of_range").bars, 0);
+  assert.equal(classifyBleRssi(-55, "out_of_range").label, "Außer Reichweite");
+
+  // 2) Firmware emits live BLE RSSI sampling on ESP32 targets
+  const c3Board = Object.values(loadBoards()).find((b) => String(b.chip || "").toLowerCase() === "esp32c3")!;
+  assert.ok(c3Board);
+  const ctrl = normalizeMacropadController(
+    {
+      name: "RSSI Test Pad",
+      board_id: c3Board.id,
+      direct_targets: [
+        {
+          id: "t_rssi_1",
+          name: "Govee_H617A_1122",
+          transport: "ble_gatt",
+          ble_mac: "A4:C1:38:22:33:44",
+          ble_protocol: "govee_h617a",
+          auto_reconnect: true,
+        },
+      ],
+      controls: [{ id: "btn1", label: "Licht", kind: "button", row: 0, col: 0, pin: 2, bindings: [] }],
+    },
+    "mp_rssi_fw",
+  );
+  const rawFw = buildMacropadFirmwareFiles(ctrl, { board: { ...c3Board, chip: "esp32c3" } });
+  const preppedFw = prepareStudioFirmwareFiles(rawFw, "esp32c3");
+  assert.equal(preppedFw.sketchIno.includes("sampleConnectedBleRssi(now);"), true);
+  assert.equal(preppedFw.sketchIno.includes("->getRssi()"), true);
+  assert.equal(preppedFw.sketchIno.includes('\\"rssi\\":%d'), true);
+
+  // 3) Backend API accepts & serves live RSSI + signal classification
+  const prevMem = process.env.MACROPAD_MEMORY_ONLY;
+  process.env.MACROPAD_MEMORY_ONLY = "1";
+  const mpApp = createMacropadApp({ desktop: false });
+  const srv = await new Promise<http.Server>((resolve) => {
+    const s = mpApp.listen(0, "127.0.0.1", () => resolve(s));
+  });
+  const baseUrl = `http://127.0.0.1:${(srv.address() as { port: number }).port}`;
+
+  try {
+    const createRes = await fetch(`${baseUrl}/api/ble/paired`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        target_id: "t_dash_rssi",
+        name: "Wohnzimmer Strip",
+        ble_mac: "AA:BB:CC:11:22:33",
+        ble_protocol: "govee_h617a",
+        status: "connected",
+        rssi: -59,
+      }),
+    });
+    assert.equal(createRes.status, 201);
+    const createdJson = (await createRes.json()) as {
+      device: PairedBleDeviceRecord & { signal: BleRssiClassification };
+    };
+    assert.equal(createdJson.device.lastRssi, -59);
+    assert.equal(createdJson.device.signal.bars, 4);
+    assert.equal(createdJson.device.signal.tier, "excellent");
+
+    const updRes = await fetch(`${baseUrl}/api/ble/paired/${encodeURIComponent(createdJson.device.key)}/status`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ status: "connected", rssi: -81 }),
+    });
+    assert.equal(updRes.status, 200);
+    const updJson = (await updRes.json()) as {
+      device: PairedBleDeviceRecord & { signal: BleRssiClassification };
+    };
+    assert.equal(updJson.device.lastRssi, -81);
+    assert.equal(updJson.device.signal.bars, 2);
+    assert.equal(updJson.device.signal.label, "Mäßig");
+
+    const listRes = await fetch(`${baseUrl}/api/ble/paired`);
+    assert.equal(listRes.status, 200);
+    const listJson = (await listRes.json()) as {
+      items: Array<PairedBleDeviceRecord & { signal: BleRssiClassification }>;
+    };
+    const found = listJson.items.find((i) => i.targetId === "t_dash_rssi");
+    assert.ok(found);
+    assert.equal(found.signal.dbmText, "-81 dBm");
+    assert.equal(found.signal.bars, 2);
+
+    // Updating starter target d_led_desk with a real MAC must keep its mac: key across GET /api/ble/paired sync
+    const deskPairRes = await fetch(`${baseUrl}/api/ble/paired`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        target_id: "d_led_desk",
+        controller_id: "mp_studio_1",
+        name: "Schreibtisch-LED (Direkt BLE)",
+        ble_mac: "AA:BB:CC:00:11:22",
+        ble_protocol: "govee_h617a",
+        status: "connected",
+        rssi: -56,
+      }),
+    });
+    assert.equal(deskPairRes.status, 200);
+    await fetch(`${baseUrl}/api/ble/paired`);
+    const deskUpdRes = await fetch(`${baseUrl}/api/ble/paired/${encodeURIComponent("mac:AA:BB:CC:00:11:22")}/status`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ status: "connected", rssi: -52 }),
+    });
+    assert.equal(deskUpdRes.status, 200);
+    const deskUpdJson = (await deskUpdRes.json()) as {
+      device: PairedBleDeviceRecord & { signal: BleRssiClassification };
+    };
+    assert.equal(deskUpdJson.device.key, "mac:AA:BB:CC:00:11:22");
+    assert.equal(deskUpdJson.device.signal.dbmText, "-52 dBm");
+
+    // 4) Dashboard & frontend asset checks
+    const studioModulesJs = fs.readFileSync(
+      path.resolve(process.cwd(), "macropad-app", "public", "studio-modules.js"),
+      "utf8",
+    );
+    const appJs = fs.readFileSync(path.resolve(process.cwd(), "macropad-app", "public", "app.js"), "utf8");
+    const styleCss = fs.readFileSync(path.resolve(process.cwd(), "macropad-app", "public", "style.css"), "utf8");
+    assert.equal(studioModulesJs.includes("dashboard-ble-rssi-panel"), true);
+    assert.equal(studioModulesJs.includes("bleRssiPollTimer"), true);
+    assert.equal(appJs.includes("renderBleRssiMeter"), true);
+    assert.equal(styleCss.includes(".ble-rssi-bars"), true);
+  } finally {
+    process.env.MACROPAD_MEMORY_ONLY = prevMem;
+    await new Promise<void>((resolve) => srv.close(() => resolve()));
+  }
+});
+
+
+

@@ -12,6 +12,7 @@
   let liveLedFrame = null;
   let ledPreviewTimer = null;
   let runtimePollTimer = null;
+  let bleRssiPollTimer = null;
   let versionsList = [];
   let logicalJsonBuffer = "";
   let importLogicalStatus = "";
@@ -98,6 +99,10 @@
     if (runtimePollTimer) {
       clearInterval(runtimePollTimer);
       runtimePollTimer = null;
+    }
+    if (bleRssiPollTimer) {
+      clearInterval(bleRssiPollTimer);
+      bleRssiPollTimer = null;
     }
   }
 
@@ -188,6 +193,9 @@
     } else {
       editorWs.hidden = true;
       viewPane.hidden = false;
+      if (viewId === "overview") {
+        window.MacropadShared?.refreshPairedBleStatus?.();
+      }
       renderActiveStudioView();
     }
   }
@@ -570,6 +578,143 @@
       },
     });
 
+    if (!bleRssiPollTimer) {
+      bleRssiPollTimer = setInterval(() => {
+        if (activeView === "overview") {
+          window.MacropadShared?.refreshPairedBleStatus?.();
+        }
+      }, 5000);
+    }
+
+    const shared = window.MacropadShared || {};
+    const pairedBleItems = Array.isArray(shared.getPairedBleList?.()) ? shared.getPairedBleList() : [];
+    const bleStatusBadgeForRec = (rec) => {
+      if (rec.status === "connected") return { text: "✓ Verbunden", cls: "diag-tag ok" };
+      if (rec.status === "reconnecting") return { text: "↻ Verbinde...", cls: "diag-tag sim" };
+      if (rec.status === "out_of_range") return { text: "Außer Reichweite", cls: "diag-tag err" };
+      return { text: "Gekoppelt", cls: "diag-tag" };
+    };
+    const formatRelativeSeen = (iso) => {
+      if (!iso) return "Noch kein Signal";
+      const diffSec = Math.max(0, Math.round((Date.now() - Date.parse(iso)) / 1000));
+      if (!Number.isFinite(diffSec)) return "–";
+      if (diffSec < 10) return "Gerade eben";
+      if (diffSec < 60) return `vor ${diffSec} s`;
+      if (diffSec < 3600) return `vor ${Math.round(diffSec / 60)} min`;
+      return `vor ${Math.round(diffSec / 3600)} h`;
+    };
+    const activeRssiReadings = pairedBleItems
+      .filter((r) => r.status !== "out_of_range" && typeof r.lastRssi === "number" && r.lastRssi < 0)
+      .map((r) => r.lastRssi);
+    const bestRssi = activeRssiReadings.length ? Math.max(...activeRssiReadings) : null;
+    const connectedBleCount = pairedBleItems.filter((r) => r.status === "connected").length;
+
+    const bleRssiPanel = h(
+      "div",
+      { class: "studio-card", "data-testid": "dashboard-ble-rssi-panel" },
+      h(
+        "div",
+        { class: "studio-card-head" },
+        h(
+          "div",
+          { class: "row-inline" },
+          h("strong", {}, `Gekoppelte BLE-Geräte & Live-Signalstärke (${pairedBleItems.length})`),
+          h("span", { class: "diag-tag ok" }, "Live · RSSI"),
+        ),
+        h(
+          "div",
+          { class: "row-inline" },
+          h(
+            "button",
+            {
+              type: "button",
+              class: "sm primary",
+              onclick: () => shared.runBleReconnectCheck?.(),
+            },
+            "Live-Signal prüfen",
+          ),
+          h(
+            "button",
+            {
+              type: "button",
+              class: "sm",
+              onclick: () => shared.refreshPairedBleStatus?.(),
+            },
+            "Aktualisieren",
+          ),
+          h(
+            "button",
+            {
+              type: "button",
+              class: "sm",
+              onclick: () => openHardwareModal("leds"),
+            },
+            "BLE-LEDs verwalten",
+          ),
+        ),
+      ),
+      pairedBleItems.length === 0
+        ? h(
+            "div",
+            { class: "status-banner info row-inline", style: "justify-content:space-between;" },
+            h("span", {}, "Noch keine gekoppelten Bluetooth-LE-Geräte vorhanden."),
+            h(
+              "button",
+              { type: "button", class: "sm", onclick: () => openHardwareModal("leds") },
+              "BLE-LEDs einrichten",
+            ),
+          )
+        : h(
+            "div",
+            { class: "ble-rssi-grid" },
+            pairedBleItems.map((rec) => {
+              const sig = rec.signal || shared.classifyBleRssi?.(rec.lastRssi, rec.status) || {
+                bars: 0,
+                tier: "none",
+                label: "Kein Signal",
+                dbmText: "– dBm",
+                percent: 0,
+              };
+              const st = bleStatusBadgeForRec(rec);
+              return h(
+                "div",
+                { class: "ble-rssi-card", "data-testid": `ble-rssi-card-${rec.targetId || rec.key}` },
+                h(
+                  "div",
+                  { class: "ble-rssi-card-head" },
+                  h(
+                    "div",
+                    {},
+                    h("div", { class: "ble-rssi-card-title" }, rec.name || rec.bleMac || "Bluetooth-Gerät"),
+                    h(
+                      "div",
+                      { class: "ble-rssi-card-meta" },
+                      h("span", { class: "mono" }, rec.bleMac || "Auto-Erkennung per Name"),
+                      rec.bleProtocol ? h("span", {}, rec.bleProtocol) : null,
+                    ),
+                  ),
+                  h("span", { class: st.cls }, st.text),
+                ),
+                shared.renderBleRssiMeter
+                  ? shared.renderBleRssiMeter(rec, { testId: `dashboard-rssi-meter-${rec.targetId || rec.key}` })
+                  : h("div", { class: "mono" }, sig.dbmText),
+                h(
+                  "div",
+                  { class: "ble-rssi-track", "aria-hidden": "true" },
+                  h("div", { class: `ble-rssi-fill tier-${sig.tier}`, style: `width:${sig.percent}%` }),
+                ),
+                h(
+                  "div",
+                  { class: "ble-rssi-card-meta" },
+                  h("span", {}, `Zuletzt gesehen: ${formatRelativeSeen(rec.lastSeenAt)}`),
+                  h("span", {}, rec.autoReconnect ? "Auto-Reconnect aktiv" : "Manuell"),
+                  rec.status === "out_of_range" && rec.lastError ? h("span", {}, rec.lastError) : null,
+                ),
+              );
+            }),
+          ),
+    );
+
     setChildren(
       pane,
       h(
@@ -645,6 +790,20 @@
               `${(project.layers_config || []).length} Ebenen · ${(project.direct_targets || []).length} Direkt-LEDs · ${(project.led_groups || []).length} LED-Gruppen`,
             ),
           ),
+          h(
+            "div",
+            { class: "card-box", "data-testid": "dashboard-ble-kpi" },
+            h("strong", {}, "Bluetooth-Signal (RSSI)"),
+            h(
+              "div",
+              { class: "meta-line" },
+              pairedBleItems.length === 0
+                ? "Keine BLE-Geräte gekoppelt"
+                : bestRssi !== null
+                  ? `${connectedBleCount}/${pairedBleItems.length} verbunden · Stärkstes: ${bestRssi} dBm`
+                  : `${pairedBleItems.length} gekoppelt · Kein Live-RSSI`,
+            ),
+          ),
         ),
         (validationState?.errors?.length || 0) > 0 || (validationState?.brokenReferences?.length || 0) > 0
           ? h(
@@ -654,6 +813,7 @@
             )
           : null,
       ),
+      bleRssiPanel,
       h("div", { class: "studio-grid-3" }, padCards),
     );
   }
@@ -3067,6 +3227,11 @@
       renderStudioNav();
       renderLayoutToolbar();
       if (activeView !== "editor") {
+        renderActiveStudioView();
+      }
+    },
+    onBleStatusUpdated: () => {
+      if (activeView === "overview") {
         renderActiveStudioView();
       }
     },

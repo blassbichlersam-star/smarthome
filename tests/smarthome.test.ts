@@ -7,12 +7,14 @@ import test from "node:test";
 import WebSocket from "ws";
 import {
   expandUuid128,
+  formatBluezError,
   parseBluetoothctlAttributes,
   parseBluetoothctlScanOutput,
   parseBluezReadOutput,
   parseBusctlDiscoveredDevices,
   parseBusctlManagedObjects,
   pickMatchingBluezCharacteristic,
+  shouldRetryBleConnect,
 } from "../server/adapters.js";
 import { loadBoards, validatePins } from "../server/boards.js";
 import { decodeBleValue, encodeBleValue, GoveeH617APlugin, matchPlugin } from "../server/ble.js";
@@ -1305,4 +1307,53 @@ test("BLE connection pool holds devices longer, evicts longest-held FIFO device 
     await srv.stop();
   }
 });
+
+test("formatBluezError extracts stdout BlueZ connect causes and identifies retryable BLE connection errors", () => {
+  // bluetoothctl puts real failure reasons on stdout while err.message only says 'Command failed: bluetoothctl connect ...'
+  const leAbortErr = Object.assign(new Error("Command failed: bluetoothctl connect BE:16:A2:00:0F:6D"), {
+    stdout: "Attempting to connect to BE:16:A2:00:0F:6D\nFailed to connect: org.bluez.Error.Failed le-connection-abort-by-local\n",
+    stderr: "",
+  });
+  const parsedAbort = formatBluezError(leAbortErr, "Fallback");
+  assert.equal(parsedAbort.code, "BLE_CONNECT_FAILED");
+  assert.equal(parsedAbort.error.includes("le-connection-abort"), true);
+  assert.equal(parsedAbort.error.includes("Command failed:"), false);
+  assert.equal(shouldRetryBleConnect(parsedAbort.code), true);
+
+  const pageTimeoutErr = Object.assign(new Error("Command failed: bluetoothctl connect BE:16:A2:00:0F:6D"), {
+    stdout: "Failed to connect: org.bluez.Error.Failed br-connection-page-timeout\n",
+    stderr: "",
+  });
+  const parsedTimeout = formatBluezError(pageTimeoutErr, "Fallback");
+  assert.equal(parsedTimeout.code, "TIMEOUT");
+  assert.equal(parsedTimeout.error.includes("Page-Timeout"), true);
+  assert.equal(shouldRetryBleConnect(parsedTimeout.code), true);
+
+  const alreadyConnErr = Object.assign(new Error("Command failed: busctl call ..."), {
+    stdout: "",
+    stderr: "Call failed: org.bluez.Error.AlreadyConnected Already Connected",
+  });
+  assert.equal(formatBluezError(alreadyConnErr, "Fallback").code, "ALREADY_CONNECTED");
+  assert.equal(shouldRetryBleConnect("ALREADY_CONNECTED"), false);
+
+  const busyErr = Object.assign(new Error("Command failed: bluetoothctl connect BE:16:A2:00:0F:6D"), {
+    stdout: "Failed to connect: org.bluez.Error.InProgress Operation already in progress",
+    stderr: "",
+  });
+  assert.equal(formatBluezError(busyErr, "Fallback").code, "BLE_BUSY");
+  assert.equal(shouldRetryBleConnect("BLE_BUSY"), true);
+
+  const notAvailErr = Object.assign(new Error("Command failed: bluetoothctl connect BE:16:A2:00:0F:6D"), {
+    stdout: "Device BE:16:A2:00:0F:6D not available",
+    stderr: "",
+  });
+  assert.equal(formatBluezError(notAvailErr, "Fallback").code, "NOT_IN_RANGE");
+
+  const bareCmdFailed = Object.assign(new Error("Command failed: bluetoothctl connect BE:16:A2:00:0F:6D"), {
+    stdout: "",
+    stderr: "",
+  });
+  assert.equal(formatBluezError(bareCmdFailed, "BLE-Verbindung zu BE:16:A2:00:0F:6D fehlgeschlagen.").error, "BLE-Verbindung zu BE:16:A2:00:0F:6D fehlgeschlagen.");
+});
+
 
