@@ -1098,7 +1098,7 @@ app.post("/api/bundles/:bid/control", async (req: Request, res: Response) => {
   const b = store.bundles.get(bid);
   const lv = b ? store.getLevelForBundle(user, b) : 0;
   if (!b || lv < 2) {
-    res.status(403).json({ detail: "Keine Berechtigung für dieses Gerät." });
+    res.status(403).json({ detail: "Keine Berechtigung: Für dieses Gerät fehlt die Steuerungsfreigabe (Admin kontaktieren)." });
     return;
   }
   const result = await comms.executeBundleCommand({
@@ -1130,7 +1130,7 @@ app.post("/api/devices/:did/warning/ack", (req: Request, res: Response) => {
   const hasAccess =
     user.role === "admin" || store.getDeviceGroupIds(dev).some((gid) => store.getLevel(user, gid) >= 1);
   if (!hasAccess) {
-    res.status(403).json({ detail: "Keine Berechtigung für dieses Gerät." });
+    res.status(403).json({ detail: "Keine Berechtigung: Du benötigst Zugriff auf mindestens eine Gruppe dieses Geräts." });
     return;
   }
   const warn = store.evaluateDeviceWarning(dev);
@@ -1162,7 +1162,7 @@ app.post("/api/devices/:did/warning/unack", (req: Request, res: Response) => {
   const hasAccess =
     user.role === "admin" || store.getDeviceGroupIds(dev).some((gid) => store.getLevel(user, gid) >= 1);
   if (!hasAccess) {
-    res.status(403).json({ detail: "Keine Berechtigung für dieses Gerät." });
+    res.status(403).json({ detail: "Keine Berechtigung: Du benötigst Zugriff auf mindestens eine Gruppe dieses Geräts." });
     return;
   }
   dev.warning_ack = null;
@@ -2909,11 +2909,11 @@ async function applyBindingAction(
   const execBundle = async (bundleId: number, value: Record<string, unknown>) => {
     const b = store.bundles.get(bundleId);
     if (!b) {
-      results.push({ bundle_id: bundleId, ok: false, message: `Bündel #${bundleId} nicht gefunden.` });
+      results.push({ bundle_id: bundleId, ok: false, message: `Zielgerät #${bundleId} wurde nicht gefunden (evtl. gelöscht).` });
       return;
     }
     if (!CONTROL.has(b.type)) {
-      results.push({ bundle_id: bundleId, ok: false, message: `Bündel #${bundleId} (${b.type}) ist nicht steuerbar.` });
+      results.push({ bundle_id: bundleId, ok: false, message: `Zielgerät #${bundleId} (${b.type}) ist ein reiner Sensor und nicht direkt steuerbar.` });
       return;
     }
     const r = await comms.executeBundleCommand({
@@ -3021,7 +3021,7 @@ async function applyBindingAction(
       const bid = Number(vc.bundle_id ?? st.bundle_id ?? effCtrl.active_smarthome_bundle_id);
       const b = store.bundles.get(bid);
       if (!b || !CONTROL.has(b.type)) {
-        results.push({ bundle_id: bid || 0, ok: false, message: `Ziel-Bündel #${bid} nicht steuerbar.` });
+        results.push({ bundle_id: bid || 0, ok: false, message: `Zielgerät #${bid || 0} wurde nicht gefunden oder ist ein reiner Sensor und nicht steuerbar.` });
         return;
       }
       const mult = Math.abs(stepCount);
@@ -3398,7 +3398,7 @@ async function executeMacropadEvent(params: {
       cmd_id: cmdRec.record.cmd_id,
       lifecycle_stage: cmdRec.record.stage,
       controller_id: cmdRec.record.controller_id,
-      message: "Doppelter Befehl dedupliziert.",
+      message: "Doppelter Befehl erkannt und ignoriert (Idempotenz-Schutz).",
       executed: [],
     };
   }
@@ -3418,7 +3418,7 @@ async function executeMacropadEvent(params: {
       ok: false,
       cmd_id: cmdRec.record.cmd_id,
       lifecycle_stage: "failed",
-      message: "Macropad-Controller nicht registriert oder nicht synchronisiert.",
+      message: "Macropad-Controller ist nicht synchronisiert. Bitte im Macropad Studio unter „Pins & LEDs → SmartHome“ neu verbinden.",
       executed: [],
     };
   }
@@ -3427,13 +3427,13 @@ async function executeMacropadEvent(params: {
   if (params.controlId === "__direct__" && params.bundleIdOverride) {
     const b = store.bundles.get(params.bundleIdOverride);
     if (!b || !CONTROL.has(b.type)) {
-      advanceMacropadCommand(cmdRec.record.cmd_id, "failed", "Ziel-Bündel nicht steuerbar.");
+      advanceMacropadCommand(cmdRec.record.cmd_id, "failed", "Zielgerät nicht gefunden oder nicht steuerbar.");
       return {
         ok: false,
         cmd_id: cmdRec.record.cmd_id,
         lifecycle_stage: "failed",
         controller_id: ctrl.id,
-        message: "Ziel-Bündel nicht gefunden oder nicht steuerbar.",
+        message: "Zielgerät nicht gefunden oder nicht steuerbar (bitte im Macropad-Profil neu zuweisen).",
         executed: [],
       };
     }
@@ -4025,6 +4025,10 @@ if (IS_TEST_INSTANCE) {
 
 // --- Static Web UI ---
 const publicDir = path.resolve(process.cwd(), "public");
+const sharedTokensPath = path.resolve(process.cwd(), "shared", "tokens.css");
+app.get("/tokens.css", (_req: Request, res: Response) => {
+  res.sendFile(sharedTokensPath);
+});
 app.get(["/boards", "/boards/"], (_req: Request, res: Response) => {
   res.sendFile(path.join(publicDir, "index.html"));
 });
@@ -4052,14 +4056,14 @@ wssUi.on("connection", (ws: WebSocket, uid: number) => {
       msg = null;
     }
     if (!msg || typeof msg !== "object" || msg.type !== "set") {
-      hub.send(client, { type: "error", message: "Ungültige Nachricht." });
+      hub.send(client, { type: "error", message: "Ungültige WebSocket-Nachricht (erwartet: Aktion „set“ mit gültigem JSON)." });
       return;
     }
     const reqId = typeof msg.req_id === "string" || typeof msg.req_id === "number" ? msg.req_id : null;
     const curUser = store.users.get(client.uid);
     const b = store.bundles.get(Number(msg.bundle_id));
     if (!curUser || !b || store.getLevelForBundle(curUser, b) < 2) {
-      hub.send(client, { type: "error", bundle_id: Number(msg.bundle_id) || null, req_id: reqId, message: "Keine Berechtigung für dieses Gerät." });
+      hub.send(client, { type: "error", bundle_id: Number(msg.bundle_id) || null, req_id: reqId, message: "Keine Berechtigung: Dein Konto darf dieses Gerät nicht steuern." });
       return;
     }
     const idempKey = typeof msg.idempotency_key === "string" ? msg.idempotency_key : undefined;
@@ -4100,7 +4104,7 @@ wssUi.on("connection", (ws: WebSocket, uid: number) => {
         bundle_id: b.id,
         req_id: reqId,
         stage: "failed",
-        message: err instanceof Error ? err.message : "Unerwarteter Fehler bei der Befehlsausführung.",
+        message: err instanceof Error ? err.message : "Unerwarteter Fehler bei der Befehlsausführung. Bitte Gerätestatus prüfen.",
         error_details: null,
       });
     }

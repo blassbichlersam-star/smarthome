@@ -2482,6 +2482,13 @@ try {
     res.status(result.ok ? 200 : 500).json(result);
   });
 
+  app.get("/tokens.css", (_req: Request, res: Response) => {
+    const tokensPath = APP_PATHS.isPackaged
+      ? path.join(APP_PATHS.publicDir, "tokens.css")
+      : path.resolve(process.cwd(), "shared", "tokens.css");
+    res.sendFile(tokensPath);
+  });
+
   app.use("/", express.static(APP_PATHS.publicDir));
 
   return app;

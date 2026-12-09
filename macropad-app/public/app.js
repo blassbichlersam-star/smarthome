@@ -40,16 +40,34 @@ function toast(msg) {
   toastTimer = setTimeout(() => t.classList.remove("show"), 3400);
 }
 
+function formatStudioError(rawMsg, status = 0) {
+  const msg = String(rawMsg || "").trim();
+  if (!msg || msg === "Failed to fetch" || msg === "Load failed" || msg === "NetworkError when attempting to fetch resource.") {
+    return "Keine Verbindung zum Macropad-Dienst. Bitte prüfen, ob Macropad Studio läuft, und erneut versuchen.";
+  }
+  if (/unbekannt|unknown error/i.test(msg)) {
+    return status ? `Aktion fehlgeschlagen (Status ${status}). Bitte Eingaben prüfen und erneut versuchen.` : "Aktion konnte nicht ausgeführt werden. Bitte Eingaben prüfen und erneut versuchen.";
+  }
+  return msg;
+}
+
 async function api(url, method = "GET", body) {
   const opts = { method, headers: {} };
   if (body !== undefined) {
     opts.headers["Content-Type"] = "application/json";
     opts.body = JSON.stringify(body);
   }
-  const r = await fetch(url, opts);
+  let r;
+  try {
+    r = await fetch(url, opts);
+  } catch (netErr) {
+    const err = new Error(formatStudioError(netErr?.message, 0));
+    err.status = 0;
+    throw err;
+  }
   const data = await r.json().catch(() => ({}));
   if (!r.ok) {
-    const err = new Error(data.detail || data.message || r.statusText || "Fehler");
+    const err = new Error(formatStudioError(data.detail || data.message || r.statusText, r.status));
     err.status = r.status;
     err.data = data;
     throw err;
@@ -150,9 +168,43 @@ function svgIcon(kind, size = 22) {
     macro: '<path d="M4 17l6-6-6-6"/><path d="M12 19h8"/>',
     home: '<path d="M3 10l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/>',
     key: '<rect x="4" y="4" width="16" height="16" rx="3"/><rect x="8" y="8" width="8" height="8" rx="1"/>',
+    sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/>',
+    moon: '<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>',
+    eye: '<path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7z"/><circle cx="12" cy="12" r="3"/>',
+    eyeOff: '<path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"/><path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"/><line x1="1" y1="1" x2="23" y2="23"/>',
   };
   el.innerHTML = paths[kind] || paths.key;
   return el;
+}
+
+function createPasswordField({ value = "", placeholder = "", ariaLabel = "Passwort", showLabel = "Passwort anzeigen", hideLabel = "Passwort verbergen", oninput }) {
+  const input = h("input", {
+    type: "password",
+    value,
+    placeholder,
+    "aria-label": ariaLabel,
+    oninput,
+  });
+  const btn = h(
+    "button",
+    {
+      type: "button",
+      class: "pw-toggle",
+      "aria-label": showLabel,
+      "aria-pressed": "false",
+      title: showLabel,
+    },
+    svgIcon("eye", 17),
+  );
+  btn.addEventListener("click", () => {
+    const showing = input.type === "text";
+    input.type = showing ? "password" : "text";
+    btn.setAttribute("aria-pressed", showing ? "false" : "true");
+    btn.setAttribute("aria-label", showing ? showLabel : hideLabel);
+    btn.title = showing ? showLabel : hideLabel;
+    btn.replaceChildren(svgIcon(showing ? "eye" : "eyeOff", 17));
+  });
+  return h("div", { class: "pw-wrap" }, input, btn);
 }
 
 // --- Constants & Metadata ---
@@ -414,9 +466,21 @@ function hasWebBluetooth() {
   return typeof navigator !== "undefined" && Boolean(navigator.bluetooth && typeof navigator.bluetooth.requestDevice === "function");
 }
 
+function syncThemeToggleUi(theme = document.documentElement.dataset.theme || "light") {
+  const btn = $("#themeToggleBtn");
+  if (!btn) return;
+  const isDark = theme === "dark";
+  const lbl = isDark ? "Helles Design aktivieren" : "Dunkles Design aktivieren";
+  btn.setAttribute("aria-pressed", isDark ? "true" : "false");
+  btn.setAttribute("aria-label", lbl);
+  btn.title = lbl;
+  btn.replaceChildren(svgIcon(isDark ? "sun" : "moon", 18));
+}
+
 function applyTheme(theme) {
   document.documentElement.dataset.theme = theme;
   localStorage.setItem("macropad_theme", theme);
+  syncThemeToggleUi(theme);
 }
 applyTheme(localStorage.getItem("macropad_theme") || (matchMedia("(prefers-color-scheme:dark)").matches ? "dark" : "light"));
 
@@ -548,7 +612,7 @@ function updateSaveStatusUi() {
 function updateProjectNameWidth() {
   const inp = $("#projNameInput");
   if (!inp) return;
-  const len = Math.max(14, Math.min(34, (inp.value || "").length + 2));
+  const len = Math.max(14, Math.min(44, (inp.value || "").length + 4));
   inp.style.width = `${len}ch`;
 }
 
@@ -697,27 +761,41 @@ function formatRuleActionSummary(b) {
       return `Weiß ${(b.step ?? 15) >= 0 ? "+" : ""}${b.step ?? 15}%${targetSuffix(b)}`;
     case "value_change": {
       const vc = b.value_change || {};
-      return `Wert (${vc.property || "brightness"}: ${(vc.direction ?? 1) < 0 ? "−" : "+"}${vc.step ?? 5}, ${vc.bounds || "clamp"})`;
+      const propDe = { brightness: "Helligkeit", hue: "Farbton", saturation: "Sättigung", color_temp: "Farbtemperatur", white: "Weiß", volume: "Lautstärke", effect_speed: "Effekt-Tempo", value: "Wert" }[vc.property || "brightness"] || vc.property;
+      const boundsDe = { clamp: "Stoppen", wrap: "Umlauf", bounce: "Umkehren" }[vc.bounds || "clamp"] || vc.bounds;
+      return `Wert (${propDe}: ${(vc.direction ?? 1) < 0 ? "−" : "+"}${vc.step ?? 5}, ${boundsDe})`;
     }
     case "flow":
       return `Visueller Flow (${b.flow_blocks?.length || 0} Blöcke)`;
-    case "variable_set":
-      return `Variable „${b.variable_op?.name || "?"}“ (${b.variable_op?.op || "set"})`;
-    case "timer_control":
-      return `Timer „${b.timer_op?.timer_id || "?"}“ (${b.timer_op?.op || "start"})`;
+    case "variable_set": {
+      const opDe = { set: "Setzen", add: "Addieren", sub: "Subtrahieren", toggle: "Umschalten", reset: "Zurücksetzen" }[b.variable_op?.op || "set"] || b.variable_op?.op;
+      return `Variable „${b.variable_op?.name || "?"}“ (${opDe})`;
+    }
+    case "timer_control": {
+      const opDe = { start: "Starten", stop: "Stoppen", toggle: "Umschalten", reset: "Zurücksetzen" }[b.timer_op?.op || "start"] || b.timer_op?.op;
+      return `Timer „${b.timer_op?.timer_id || "?"}“ (${opDe})`;
+    }
     case "layer_switch":
     case "layer_toggle":
     case "layer_hold":
-    case "layer_pop":
-      return `Ebene ${b.target_layer_id || "?"} (${b.action.replace("layer_", "")})`;
-    case "led_group_set":
-      return `LED-Gruppe (${b.led_group_op?.mode || "color"})`;
-    case "led_effect_start":
-      return `LED-Effekt „${b.led_group_op?.effect_kind || "pulse"}“`;
+    case "layer_pop": {
+      const layDe = { layer_switch: "Aktivieren", layer_toggle: "Umschalten", layer_hold: "Halten", layer_pop: "Deaktivieren" }[b.action] || b.action;
+      return `Ebene ${b.target_layer_id || "?"} (${layDe})`;
+    }
+    case "led_group_set": {
+      const modeDe = { on: "Ein", off: "Aus", toggle: "Umschalten", color: "Farbe", effect: "Effekt", stop_effect: "Effekt stoppen" }[b.led_group_op?.mode || "color"] || b.led_group_op?.mode;
+      return `LED-Gruppe (${modeDe})`;
+    }
+    case "led_effect_start": {
+      const fxDe = { static: "Statisch", blink: "Blinken", pulse: "Pulsieren", fade: "Weicher Übergang", rainbow: "Regenbogen", chase: "Lauflicht", gradient: "Farbverlauf" }[b.led_group_op?.effect_kind || "pulse"] || b.led_group_op?.effect_kind;
+      return `LED-Effekt „${fxDe}“`;
+    }
     case "led_effect_stop":
       return "LED-Effekt stoppen";
-    case "open_program":
-      return `System: ${b.program_preset || "Preset"}`;
+    case "open_program": {
+      const prDe = { calculator: "Taschenrechner", notepad: "Editor / Notizen", data_folder: "Datenordner", browser_smarthome: "SmartHome Web-UI" }[b.program_preset] || b.program_preset || "Preset";
+      return `System: ${prDe}`;
+    }
     case "cross_pad_action":
       return `Multi-Pad → ${b.target_controller_id || "Pad"}`;
     case "cycle_mode":
@@ -745,7 +823,7 @@ function formatRuleActionSummary(b) {
     case "text":
       return `Text „${(b.text || "").slice(0, 18)}“`;
     case "media": {
-      const names = { play_pause: "Play/Pause", vol_up: "Vol +", vol_down: "Vol −", mute: "Stumm", next: "Nächster", prev: "Zurück" };
+      const names = { play_pause: "Play/Pause", vol_up: "Lauter +", vol_down: "Leiser −", mute: "Stumm", next: "Nächster", prev: "Zurück" };
       return `Medien: ${names[b.media] || b.media || "Play"}`;
     }
     case "ble_command":
@@ -755,7 +833,7 @@ function formatRuleActionSummary(b) {
     case "multi_toggle":
       return `Mehrstufen-Toggle (${b.sequence_steps?.length || 0} Zustände)`;
     case "toggle_flag":
-      return `Merker #${(b.flag_index ?? 0) + 1} ${b.flag_value === true ? "EIN" : b.flag_value === false ? "AUS" : "umschalten"}`;
+      return `Merker #${(b.flag_index ?? 0) + 1} ${b.flag_value === true ? "Ein" : b.flag_value === false ? "Aus" : "umschalten"}`;
     case "stop_repeat":
       return "Wiederholung stoppen";
     case "led_feedback":
@@ -793,14 +871,17 @@ function targetSuffix(b) {
 
 function formatConditionShort(cond, compound) {
   if (compound && Array.isArray(compound.clauses) && compound.clauses.length > 0) {
-    return `${compound.operator} (${compound.clauses.length} Prüfungen)`;
+    return `${compound.operator === "OR" ? "ODER" : "UND"} (${compound.clauses.length} Prüfungen)`;
   }
   if (!cond || cond.kind === "always") return "";
-  if (cond.kind === "target_on") return "Wenn Ziel EIN";
-  if (cond.kind === "target_off") return "Wenn Ziel AUS";
-  if (cond.kind === "encoder_mode_is") return `Wenn Modus=${cond.encoder_mode || "brightness"}`;
-  if (cond.kind === "flag_on") return `Wenn Merker #${(cond.flag_index ?? 0) + 1} EIN`;
-  if (cond.kind === "flag_off") return `Wenn Merker #${(cond.flag_index ?? 0) + 1} AUS`;
+  if (cond.kind === "target_on") return "Wenn Ziel Ein";
+  if (cond.kind === "target_off") return "Wenn Ziel Aus";
+  if (cond.kind === "encoder_mode_is") {
+    const mDe = { brightness: "Helligkeit", hue: "Farbton", white: "Weiß" }[cond.encoder_mode || "brightness"] || cond.encoder_mode;
+    return `Wenn Modus=${mDe}`;
+  }
+  if (cond.kind === "flag_on") return `Wenn Merker #${(cond.flag_index ?? 0) + 1} Ein`;
+  if (cond.kind === "flag_off") return `Wenn Merker #${(cond.flag_index ?? 0) + 1} Aus`;
   if (cond.kind === "layer_active") return `Wenn Ebene=${cond.layer_id || "?"}`;
   if (cond.kind === "profile_is") return `Wenn Profil #${(cond.profile_index ?? 0) + 1}`;
   if (cond.kind === "variable_cmp") return `Wenn ${cond.variable_name || "?"} ${cond.op || "=="} ${cond.compare_value ?? ""}`;
@@ -1098,15 +1179,17 @@ function renderTopbar() {
   updateSaveStatusUi();
 
   const pIdx = activeProfileIndex();
+  const profiles = project.profiles || [];
   setChildren(
     $("#profileSwitchBar"),
-    (project.profiles || []).map((prof, idx) =>
+    profiles.map((prof, idx) =>
       h(
         "button",
         {
           type: "button",
           role: "tab",
           class: "prof-pill",
+          tabindex: idx === pIdx ? "0" : "-1",
           "aria-selected": idx === pIdx ? "true" : "false",
           title: `Im Editor zu „${prof.name}“ wechseln (ändert nur die Bearbeitungsansicht)`,
           onclick: () => {
@@ -1115,6 +1198,22 @@ function renderTopbar() {
             editingRuleId = null;
             markDirty();
             renderAll();
+          },
+          onkeydown: (e) => {
+            if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key) || profiles.length < 2) return;
+            e.preventDefault();
+            let next = idx;
+            if (e.key === "ArrowRight") next = (idx + 1) % profiles.length;
+            else if (e.key === "ArrowLeft") next = (idx - 1 + profiles.length) % profiles.length;
+            else if (e.key === "Home") next = 0;
+            else if (e.key === "End") next = profiles.length - 1;
+            project.active_profile = next;
+            project.active_layer = next;
+            editingRuleId = null;
+            markDirty();
+            renderAll();
+            const btns = $("#profileSwitchBar")?.querySelectorAll('[role="tab"]');
+            if (btns && btns[next]) btns[next].focus();
           },
         },
         h("span", { class: "swatch-dot", style: `background:${prof.color || "#0284c7"}` }),
@@ -1579,7 +1678,7 @@ function renderExtraLedsSection(ctrl, pinOptsFn, validationObj, onChanged) {
                 "button",
                 {
                   type: "button",
-                  class: "sm danger",
+                  class: "sm danger btn-icon-sq",
                   "aria-label": `Zusatz-LED ${xl.name || idx + 1} entfernen`,
                   onclick: () => {
                     list.splice(idx, 1);
@@ -1675,6 +1774,22 @@ function renderBleRssiMeter(recOrInput, opts = {}) {
   );
 }
 
+function confirmActionDialog({ title, description, confirmLabel = "Bestätigen", danger = false, onConfirm }) {
+  confirmDialogData = {
+    mode: "action",
+    title,
+    description,
+    confirmLabel,
+    danger,
+    onConfirm: async () => {
+      closeModal();
+      if (onConfirm) await onConfirm();
+    },
+  };
+  activeModal = "confirm";
+  renderModal();
+}
+
 window.MacropadShared = {
   ensureStatusLedConfig,
   formatStatusLedPinSummary,
@@ -1694,6 +1809,7 @@ window.MacropadShared = {
   getPairedBleList: () => pairedBleList,
   getPairedBleStatusBadge,
   findPairedBleRecordForTarget,
+  confirmAction: confirmActionDialog,
 };
 
 // --- Status-LED Bezel ---
@@ -1722,7 +1838,7 @@ function renderStatusLedBezel() {
     { label: "Profil 1", active: !sledDisabled && pIdx === 0, color: project.profiles?.[0]?.color || "#0284c7" },
     { label: "Profil 2", active: !sledDisabled && pIdx === 1, color: project.profiles?.[1]?.color || "#10b981" },
     {
-      label: hasSledError ? "Status (Pin!)" : "Status",
+      label: hasSledError ? "Status · Pin fehlt" : "Status",
       active: !sledDisabled,
       color: hasSledError ? "#ef4444" : "#22c55e",
     },
@@ -1848,7 +1964,7 @@ function renderPadGrid() {
           { class: "sym-key-badges" },
           h("span", { class: "sym-role-tag" }, roleTag),
           hasErr
-            ? h("span", { class: "sym-count-tag", style: "color:var(--warn);border-color:var(--warn);" }, "! Pin")
+            ? h("span", { class: "sym-count-tag", style: "color:var(--warn);border-color:var(--warn);" }, "⚠ Pin fehlt")
             : info.ruleCount > 0
               ? h("span", { class: `sym-count-tag${info.ruleCount > 1 ? " multi" : ""}` }, `${info.ruleCount}×`)
               : null,
@@ -1954,7 +2070,7 @@ function renderPadGrid() {
               { class: "sym-key-badges" },
               h("span", { class: "sym-role-tag" }, roleTag),
               hasErr
-                ? h("span", { class: "sym-count-tag", style: "color:var(--warn);border-color:var(--warn);" }, "! Pin")
+                ? h("span", { class: "sym-count-tag", style: "color:var(--warn);border-color:var(--warn);" }, "⚠ Pin fehlt")
                 : info.ruleCount > 0
                   ? h("span", { class: `sym-count-tag${info.ruleCount > 1 ? " multi" : ""}` }, `${info.ruleCount}×`)
                   : null,
@@ -2243,9 +2359,10 @@ function renderDynamicStepFields(stepObj, onMutate, isSubStep = false) {
                 { value: "__all__", selected: selectedTargetVal === "__all__" },
                 `✦ Alle LEDs gleichzeitig (${targets.length})`,
               ),
-              ...targets.map((t) =>
-                h("option", { value: t.id, selected: selectedTargetVal === t.id }, `${t.name} (${t.transport})`),
-              ),
+              ...targets.map((t) => {
+                const tLabel = { ble_gatt: "Bluetooth LE", gpio_pwm: "GPIO / PWM", neopixel: "WS2812", http_json: "WLAN / HTTP" }[t.transport] || t.transport;
+                return h("option", { value: t.id, selected: selectedTargetVal === t.id }, `${t.name} (${tLabel})`);
+              }),
             ],
           ),
         ),
@@ -2446,9 +2563,9 @@ function renderDynamicStepFields(stepObj, onMutate, isSubStep = false) {
                 },
               },
               [
-                ["clamp", "Clamp (bei Min/Max stoppen)"],
-                ["wrap", "Wrap (überlaufen/herumwickeln)"],
-                ["bounce", "Bounce (Richtung umkehren)"],
+                ["clamp", "Bei Min/Max stoppen"],
+                ["wrap", "Umlauf (Wrap)"],
+                ["bounce", "Richtung umkehren"],
               ].map(([v, l]) => h("option", { value: v, selected: (vc.bounds || "clamp") === v }, l)),
             ),
           ),
@@ -2864,9 +2981,9 @@ function renderDynamicStepFields(stepObj, onMutate, isSubStep = false) {
               },
             },
             [
-              ["toggle", "Umschalten (EIN ↔ AUS)"],
-              ["true", "Auf EIN setzen"],
-              ["false", "Auf AUS setzen"],
+              ["toggle", "Umschalten (Ein ↔ Aus)"],
+              ["true", "Auf Ein setzen"],
+              ["false", "Auf Aus setzen"],
             ].map(([v, l]) =>
               h(
                 "option",
@@ -3071,8 +3188,16 @@ function renderDynamicStepFields(stepObj, onMutate, isSubStep = false) {
                     onMutate();
                   },
                 },
-                ["static", "blink", "pulse", "fade", "rainbow", "chase", "gradient"].map((k) =>
-                  h("option", { value: k, selected: (lg.effect_kind || "pulse") === k }, k),
+                [
+                  ["static", "Statisch"],
+                  ["blink", "Blinken"],
+                  ["pulse", "Pulsieren"],
+                  ["fade", "Weicher Übergang"],
+                  ["rainbow", "Regenbogen"],
+                  ["chase", "Lauflicht (Chase)"],
+                  ["gradient", "Farbverlauf"],
+                ].map(([k, lbl]) =>
+                  h("option", { value: k, selected: (lg.effect_kind || "pulse") === k }, lbl),
                 ),
               ),
             )
@@ -3482,7 +3607,7 @@ function renderRuleEditorCard(ctrl, rule, idxInVisible, totalVisible) {
               "button",
               {
                 type: "button",
-                class: "sm ghost",
+                class: "sm ghost btn-icon-sq",
                 title: "Regel nach oben",
                 "aria-label": "Regel nach oben verschieben",
                 onclick: () => {
@@ -3504,7 +3629,7 @@ function renderRuleEditorCard(ctrl, rule, idxInVisible, totalVisible) {
               "button",
               {
                 type: "button",
-                class: "sm ghost",
+                class: "sm ghost btn-icon-sq",
                 title: "Regel nach unten",
                 "aria-label": "Regel nach unten verschieben",
                 onclick: () => {
@@ -3537,7 +3662,7 @@ function renderRuleEditorCard(ctrl, rule, idxInVisible, totalVisible) {
           "button",
           {
             type: "button",
-            class: "sm danger ghost",
+            class: "sm danger ghost btn-icon-sq",
             title: "Regel löschen",
             "aria-label": "Regel löschen",
             onclick: () => {
@@ -3792,13 +3917,13 @@ function renderRuleEditorCard(ctrl, rule, idxInVisible, totalVisible) {
                       },
                       [
                         ["always", "Immer wahr"],
-                        ["target_on", "Ziel EIN"],
-                        ["target_off", "Ziel AUS"],
+                        ["target_on", "Ziel Ein"],
+                        ["target_off", "Ziel Aus"],
                         ["layer_active", "Ebene aktiv"],
                         ["profile_is", "Profil aktiv"],
                         ["variable_cmp", "Variable vergleichen"],
-                        ["flag_on", "Merker EIN"],
-                        ["flag_off", "Merker AUS"],
+                        ["flag_on", "Merker Ein"],
+                        ["flag_off", "Merker Aus"],
                       ].map(([v, l]) => h("option", { value: v, selected: cl.kind === v }, l)),
                     ),
                     cl.kind === "variable_cmp"
@@ -3841,7 +3966,9 @@ function renderRuleEditorCard(ctrl, rule, idxInVisible, totalVisible) {
                       "button",
                       {
                         type: "button",
-                        class: "sm danger ghost",
+                        class: "sm danger ghost btn-icon-sq",
+                        "aria-label": "Bedingung entfernen",
+                        title: "Bedingung entfernen",
                         onclick: () => {
                           rule.compound_condition.clauses.splice(cIdx, 1);
                           if (!rule.compound_condition.clauses.length) delete rule.compound_condition;
@@ -3874,12 +4001,12 @@ function renderRuleEditorCard(ctrl, rule, idxInVisible, totalVisible) {
                     },
                     [
                       ["always", "Immer ausführen"],
-                      ["target_on", "Nur wenn Ziel-LED EIN ist"],
-                      ["target_off", "Nur wenn Ziel-LED AUS ist"],
+                      ["target_on", "Nur wenn Ziel-LED Ein ist"],
+                      ["target_off", "Nur wenn Ziel-LED Aus ist"],
                       ["encoder_mode_is", "Nur bei bestimmtem Drehgeber-Modus"],
                       ["layer_active", "Nur wenn Ebene aktiv ist"],
-                      ["flag_on", "Nur wenn Merker (Flag) EIN ist"],
-                      ["flag_off", "Nur wenn Merker (Flag) AUS ist"],
+                      ["flag_on", "Nur wenn Merker Ein ist"],
+                      ["flag_off", "Nur wenn Merker Aus ist"],
                       ["smarthome_connected", "Nur wenn SmartHome verbunden ist"],
                     ].map(([v, l]) => h("option", { value: v, selected: (rule.condition?.kind || "always") === v }, l)),
                   ),
@@ -5215,6 +5342,7 @@ function renderModal() {
 
 function renderConfirmModal(root) {
   if (!confirmDialogData) return;
+  const isAction = confirmDialogData.mode === "action";
   setChildren(
     root,
     h(
@@ -5227,23 +5355,33 @@ function renderConfirmModal(root) {
           "div",
           { class: "setup-head" },
           h("h2", {}, confirmDialogData.title),
-          h("button", { type: "button", class: "sm ghost", onclick: closeModal }, "Abbrechen"),
+          h("button", { type: "button", class: "sm ghost", "aria-label": "Dialog schließen", onclick: closeModal }, "Abbrechen"),
         ),
         h(
           "div",
           { class: "setup-body" },
-          h("div", { class: "status-banner warn" }, confirmDialogData.description),
+          h("div", { class: `status-banner ${confirmDialogData.danger ? "err" : "warn"}` }, confirmDialogData.description),
         ),
         h(
           "div",
           { class: "setup-foot" },
-          h("button", { type: "button", class: "sm ghost", onclick: closeModal }, "Zurück"),
-          h(
-            "div",
-            { class: "row-inline" },
-            h("button", { type: "button", class: "sm danger", onclick: confirmDialogData.onDiscardAndProceed }, "Ohne Speichern fortfahren"),
-            h("button", { type: "button", class: "sm primary", onclick: confirmDialogData.onSaveAndProceed }, "Speichern & fortfahren"),
-          ),
+          h("button", { type: "button", class: "sm ghost", onclick: closeModal }, "Abbrechen"),
+          isAction
+            ? h(
+                "button",
+                {
+                  type: "button",
+                  class: `sm ${confirmDialogData.danger ? "danger" : "primary"}`,
+                  onclick: confirmDialogData.onConfirm,
+                },
+                confirmDialogData.confirmLabel || "Bestätigen",
+              )
+            : h(
+                "div",
+                { class: "row-inline" },
+                h("button", { type: "button", class: "sm danger", onclick: confirmDialogData.onDiscardAndProceed }, "Ohne Speichern fortfahren"),
+                h("button", { type: "button", class: "sm primary", onclick: confirmDialogData.onSaveAndProceed }, "Speichern & fortfahren"),
+              ),
         ),
       ),
     ),
@@ -5277,7 +5415,7 @@ function renderFlashModal(root) {
         "div",
         { class: "setup-head" },
         h("h2", {}, "Firmware direkt auf den ESP32 flashen"),
-        h("button", { type: "button", class: "sm ghost", onclick: closeModal }, "Schließen"),
+        h("button", { type: "button", class: "sm ghost", "aria-label": "Dialog schließen", onclick: closeModal }, "Schließen"),
       ),
       h(
         "div",
@@ -5334,13 +5472,15 @@ function renderFlashModal(root) {
                   }),
                 ),
                 h(
-                  "label",
+                  "div",
                   { class: "field" },
-                  "WLAN-Passwort",
-                  h("input", {
-                    type: "password",
+                  h("span", {}, "WLAN-Passwort"),
+                  createPasswordField({
                     value: flashWifiPass,
                     placeholder: "WLAN-Passwort",
+                    ariaLabel: "WLAN-Passwort",
+                    showLabel: "WLAN-Passwort anzeigen",
+                    hideLabel: "WLAN-Passwort verbergen",
                     oninput: (e) => {
                       flashWifiPass = e.target.value;
                     },
@@ -6148,7 +6288,13 @@ function renderHardwareModal(root) {
               { class: "row-inline" },
               h("strong", {}, t.name),
               bleBadge ? h("span", { class: bleBadge.cls }, bleBadge.text) : null,
-              t.transport === "ble_gatt" ? renderBleRssiMeter(pairedRec || { status: "paired_idle", lastRssi: null }, { compact: true }) : null,
+              t.transport === "ble_gatt" &&
+              pairedRec &&
+              pairedRec.status !== "out_of_range" &&
+              typeof pairedRec.lastRssi === "number" &&
+              pairedRec.lastRssi < 0
+                ? renderBleRssiMeter(pairedRec, { compact: true })
+                : null,
             ),
             h(
               "button",
@@ -6290,12 +6436,15 @@ function renderHardwareModal(root) {
         }),
       ),
       h(
-        "label",
+        "div",
         { class: "field" },
-        "Plugin-Schlüssel",
-        h("input", {
-          type: "password",
+        h("span", {}, "Plugin-Schlüssel"),
+        createPasswordField({
           value: project.smarthome_plugin_key || "",
+          placeholder: "Plugin-Schlüssel (optional)",
+          ariaLabel: "Plugin-Schlüssel",
+          showLabel: "Plugin-Schlüssel anzeigen",
+          hideLabel: "Plugin-Schlüssel verbergen",
           oninput: (e) => {
             project.smarthome_plugin_key = e.target.value;
             markDirty();
@@ -6350,7 +6499,7 @@ function renderHardwareModal(root) {
           "div",
           { class: "setup-head" },
           h("h2", {}, "Hardware-Pins & LED-Ziele"),
-          h("button", { type: "button", class: "sm ghost", onclick: closeModal }, "Schließen"),
+          h("button", { type: "button", class: "sm ghost", "aria-label": "Dialog schließen", onclick: closeModal }, "Schließen"),
         ),
         h(
           "div",
@@ -6759,12 +6908,15 @@ function renderWizardModal(root) {
             }),
           ),
           h(
-            "label",
+            "div",
             { class: "field" },
-            "Plugin-Schlüssel (optional)",
-            h("input", {
-              type: "password",
+            h("span", {}, "Plugin-Schlüssel (optional)"),
+            createPasswordField({
               value: d.smarthome_plugin_key || "",
+              placeholder: "Plugin-Schlüssel eingeben",
+              ariaLabel: "Plugin-Schlüssel",
+              showLabel: "Plugin-Schlüssel anzeigen",
+              hideLabel: "Plugin-Schlüssel verbergen",
               oninput: (e) => {
                 d.smarthome_plugin_key = e.target.value;
               },
@@ -7596,7 +7748,9 @@ function renderWizardModal(root) {
                 "button",
                 {
                   type: "button",
-                  class: "sm danger",
+                  class: "sm danger btn-icon-sq",
+                  "aria-label": `LED-Ziel ${t.name || idx + 1} entfernen`,
+                  title: "LED-Ziel entfernen",
                   onclick: () => {
                     d.direct_targets.splice(idx, 1);
                     renderModal();
@@ -7725,13 +7879,15 @@ function renderWizardModal(root) {
                     }),
                   ),
                   h(
-                    "label",
+                    "div",
                     { class: "field" },
-                    "WLAN-Passwort",
-                    h("input", {
-                      type: "password",
+                    h("span", {}, "WLAN-Passwort"),
+                    createPasswordField({
                       value: flashWifiPass,
                       placeholder: "WLAN-Passwort",
+                      ariaLabel: "WLAN-Passwort",
+                      showLabel: "WLAN-Passwort anzeigen",
+                      hideLabel: "WLAN-Passwort verbergen",
                       oninput: (e) => {
                         flashWifiPass = e.target.value;
                       },
@@ -7980,12 +8136,24 @@ window.addEventListener("beforeunload", (e) => {
 });
 
 window.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && activeModal && !(wizardState && wizardState.isOnboarding && activeModal === "wizard")) {
+    closeModal();
+    return;
+  }
   if (e.target && e.target.dataset && e.target.dataset.hotkeyRecorder === "1") return;
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
     e.preventDefault();
     saveProject(false).catch((err) => toast(err.message));
   }
 });
+
+{
+  const saveBtn = $("#saveProjectBtn");
+  if (saveBtn) {
+    const isMac = typeof navigator !== "undefined" && /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent || "");
+    saveBtn.title = isMac ? "Änderungen lokal speichern (⌘+S)" : "Änderungen lokal speichern (Strg+S)";
+  }
+}
 
 $("#projNameInput").addEventListener("input", (e) => {
   if (!project) return;
@@ -8006,6 +8174,7 @@ $("#saveProjectBtn").addEventListener("click", () => saveProject(false).catch((e
 $("#themeToggleBtn").addEventListener("click", () => {
   applyTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark");
 });
+syncThemeToggleUi();
 $("#exitAppBtn").addEventListener("click", () => {
   const performExit = async () => {
     dirty = false;

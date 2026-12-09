@@ -112,6 +112,7 @@
     if (!allProjects.some((p) => p.id === project.id)) {
       allProjects.unshift(project);
     }
+    sel.hidden = allProjects.length <= 1;
     setChildren(
       sel,
       allProjects.map((mp) => h("option", { value: mp.id, selected: mp.id === project.id }, mp.name || mp.id)),
@@ -537,19 +538,32 @@
                 {
                   type: "button",
                   class: "sm danger",
-                  onclick: async () => {
-                    try {
-                      await api(`/api/macropads/${encodeURIComponent(mp.id)}`, "DELETE");
-                      allProjects = allProjects.filter((x) => x.id !== mp.id);
-                      if (project.id === mp.id) {
-                        project = allProjects[0];
-                        selectedControlId = project?.controls?.[0]?.id || null;
+                  onclick: () => {
+                    const doDelete = async () => {
+                      try {
+                        await api(`/api/macropads/${encodeURIComponent(mp.id)}`, "DELETE");
+                        allProjects = allProjects.filter((x) => x.id !== mp.id);
+                        if (project.id === mp.id) {
+                          project = allProjects[0];
+                          selectedControlId = project?.controls?.[0]?.id || null;
+                        }
+                        await refreshValidation();
+                        renderAll();
+                        toast("Controller entfernt.");
+                      } catch (err) {
+                        toast(err.message);
                       }
-                      await refreshValidation();
-                      renderAll();
-                      toast("Controller entfernt.");
-                    } catch (err) {
-                      toast(err.message);
+                    };
+                    if (window.MacropadShared?.confirmAction) {
+                      window.MacropadShared.confirmAction({
+                        title: "Controller löschen",
+                        description: `Möchtest du den Controller „${mp.name || mp.id}“ wirklich unwiderruflich entfernen?`,
+                        confirmLabel: "Controller löschen",
+                        danger: true,
+                        onConfirm: doDelete,
+                      });
+                    } else {
+                      doDelete();
                     }
                   },
                 },
@@ -590,7 +604,7 @@
     const pairedBleItems = Array.isArray(shared.getPairedBleList?.()) ? shared.getPairedBleList() : [];
     const bleStatusBadgeForRec = (rec) => {
       if (rec.status === "connected") return { text: "✓ Verbunden", cls: "diag-tag ok" };
-      if (rec.status === "reconnecting") return { text: "↻ Verbinde...", cls: "diag-tag sim" };
+      if (rec.status === "reconnecting") return { text: "↻ Verbindet…", cls: "diag-tag sim" };
       if (rec.status === "out_of_range") return { text: "Außer Reichweite", cls: "diag-tag err" };
       return { text: "Gekoppelt", cls: "diag-tag" };
     };
@@ -618,8 +632,8 @@
         h(
           "div",
           { class: "row-inline" },
-          h("strong", {}, `Gekoppelte BLE-Geräte & Live-Signalstärke (${pairedBleItems.length})`),
-          h("span", { class: "diag-tag ok" }, "Live · RSSI"),
+          h("strong", {}, `Gekoppelte BLE-Geräte & Signalstatus (${pairedBleItems.length})`),
+          activeRssiReadings.length > 0 ? h("span", { class: "diag-tag ok" }, "Live · RSSI") : null,
         ),
         h(
           "div",
@@ -668,6 +682,8 @@
             "div",
             { class: "ble-rssi-grid" },
             pairedBleItems.map((rec) => {
+              const hasLiveRssi =
+                rec.status !== "out_of_range" && typeof rec.lastRssi === "number" && rec.lastRssi < 0;
               const sig = rec.signal || shared.classifyBleRssi?.(rec.lastRssi, rec.status) || {
                 bars: 0,
                 tier: "none",
@@ -689,20 +705,30 @@
                     h(
                       "div",
                       { class: "ble-rssi-card-meta" },
-                      h("span", { class: "mono" }, rec.bleMac || "Auto-Erkennung per Name"),
+                      h("span", { class: rec.bleMac ? "mono" : "" }, rec.bleMac || "Auto-Erkennung per Name"),
                       rec.bleProtocol ? h("span", {}, rec.bleProtocol) : null,
                     ),
                   ),
                   h("span", { class: st.cls }, st.text),
                 ),
-                shared.renderBleRssiMeter
-                  ? shared.renderBleRssiMeter(rec, { testId: `dashboard-rssi-meter-${rec.targetId || rec.key}` })
-                  : h("div", { class: "mono" }, sig.dbmText),
-                h(
-                  "div",
-                  { class: "ble-rssi-track", "aria-hidden": "true" },
-                  h("div", { class: `ble-rssi-fill tier-${sig.tier}`, style: `width:${sig.percent}%` }),
-                ),
+                hasLiveRssi
+                  ? [
+                      shared.renderBleRssiMeter
+                        ? shared.renderBleRssiMeter(rec, { testId: `dashboard-rssi-meter-${rec.targetId || rec.key}` })
+                        : h("div", { class: "mono" }, sig.dbmText),
+                      h(
+                        "div",
+                        { class: "ble-rssi-track", "aria-hidden": "true" },
+                        h("div", { class: `ble-rssi-fill tier-${sig.tier}`, style: `width:${sig.percent}%` }),
+                      ),
+                    ]
+                  : h(
+                      "div",
+                      { class: "meta-line" },
+                      rec.status === "out_of_range"
+                        ? "Außer Reichweite – aktuell kein BLE-Signal."
+                        : "Noch kein Live-Signal gemessen – klicke oben auf „Live-Signal prüfen“.",
+                    ),
                 h(
                   "div",
                   { class: "ble-rssi-card-meta" },
@@ -723,7 +749,7 @@
         h(
           "div",
           { class: "studio-card-head" },
-          h("h2", { style: "margin:0;font-size:18px;" }, "Multi-Macropad Übersicht & Systemdiagnose"),
+          h("h2", { style: "margin:0;font-size:18px;" }, "Macropad-Übersicht & Systemdiagnose"),
           h(
             "div",
             { class: "row-inline" },
@@ -754,9 +780,7 @@
               },
               "+ Weiteren Controller hinzufügen",
             ),
-            h("button", { type: "button", class: "sm", onclick: () => openSetupWizard() }, "Setup-Assistent"),
             h("button", { type: "button", class: "sm", onclick: () => overviewFileInput?.click() }, "Import (.json)"),
-            h("button", { type: "button", class: "sm", onclick: () => openHardwareModal("pins") }, "Pins & LEDs"),
           ),
         ),
         h(
@@ -793,7 +817,7 @@
           h(
             "div",
             { class: "card-box", "data-testid": "dashboard-ble-kpi" },
-            h("strong", {}, "Bluetooth-Signal (RSSI)"),
+            h("strong", {}, bestRssi !== null ? "Bluetooth-Signal (RSSI)" : "Bluetooth-LE-Geräte"),
             h(
               "div",
               { class: "meta-line" },
@@ -801,7 +825,7 @@
                 ? "Keine BLE-Geräte gekoppelt"
                 : bestRssi !== null
                   ? `${connectedBleCount}/${pairedBleItems.length} verbunden · Stärkstes: ${bestRssi} dBm`
-                  : `${pairedBleItems.length} gekoppelt · Kein Live-RSSI`,
+                  : `${pairedBleItems.length} gekoppelt · Noch keine Live-Messung`,
             ),
           ),
         ),
@@ -922,6 +946,25 @@
     };
   }
 
+  function flowKindLabel(kind) {
+    const map = {
+      action: "Aktion",
+      condition: "Bedingung",
+      delay: "Pause",
+      loop: "Schleife",
+      repeat: "Schleife",
+      parallel: "Parallel",
+      value_change: "Wertänderung",
+      variable: "Variable",
+      led: "LED",
+      error_handler: "Fehlerbehandlung",
+      smarthome: "SmartHome",
+      event: "Ereignis",
+      profile_layer: "Ebene/Profil",
+    };
+    return map[kind] || kind || "Schritt";
+  }
+
   function renderConditionClauseRow(clause, onChange, onRemove) {
     return h(
       "div",
@@ -935,14 +978,14 @@
           },
         },
         [
-          ["flag_on", "Flag ist EIN"],
-          ["flag_off", "Flag ist AUS"],
+          ["flag_on", "Merker ist Ein"],
+          ["flag_off", "Merker ist Aus"],
           ["variable_cmp", "Variable vergleichen"],
-          ["target_on", "Ziel ist EIN"],
-          ["target_off", "Ziel ist AUS"],
+          ["target_on", "Ziel ist Ein"],
+          ["target_off", "Ziel ist Aus"],
           ["layer_active", "Ebene aktiv"],
           ["profile_is", "Profil aktiv"],
-          ["encoder_mode_is", "Encoder-Modus ist"],
+          ["encoder_mode_is", "Drehgeber-Modus ist"],
           ["smarthome_connected", "SmartHome verbunden"],
         ].map(([v, l]) => h("option", { value: v, selected: clause.kind === v }, l)),
       ),
@@ -955,7 +998,7 @@
                 onChange();
               },
             },
-            [0, 1, 2, 3, 4, 5, 6, 7].map((i) => h("option", { value: String(i), selected: Number(clause.flag_index || 0) === i }, `Flag ${i + 1}`)),
+            [0, 1, 2, 3, 4, 5, 6, 7].map((i) => h("option", { value: String(i), selected: Number(clause.flag_index || 0) === i }, `Merker ${i + 1}`)),
           )
         : null,
       clause.kind === "variable_cmp"
@@ -979,7 +1022,7 @@
                 },
               },
               ["==", "!=", ">", ">=", "<", "<=", "contains"].map((op) =>
-                h("option", { value: op, selected: (clause.op || "==") === op }, op),
+                h("option", { value: op, selected: (clause.op || "==") === op }, op === "contains" ? "enthält" : op),
               ),
             ),
             h("input", {
@@ -997,7 +1040,7 @@
       clause.kind === "layer_active"
         ? h("input", {
             type: "text",
-            placeholder: "layer_id (z. B. layer_1)",
+            placeholder: "Ebenen-ID (z. B. layer_1)",
             value: clause.layer_id || "",
             style: "width:120px;",
             oninput: (e) => {
@@ -1030,7 +1073,17 @@
             },
           })
         : null,
-      h("button", { type: "button", class: "sm danger", onclick: onRemove }, "×"),
+      h(
+        "button",
+        {
+          type: "button",
+          class: "sm danger btn-icon-sq",
+          "aria-label": "Bedingung entfernen",
+          title: "Bedingung entfernen",
+          onclick: onRemove,
+        },
+        "×",
+      ),
     );
   }
 
@@ -1082,10 +1135,10 @@
             h(
               "div",
               { class: "row-inline" },
-              h("span", { class: "diag-tag" }, blk.kind),
+              h("span", { class: "diag-tag" }, flowKindLabel(blk.kind)),
               h("input", {
                 type: "text",
-                value: blk.label || blk.kind,
+                value: blk.label || flowKindLabel(blk.kind),
                 style: "width:210px;font-weight:600;",
                 oninput: (e) => {
                   blk.label = e.target.value;
@@ -1101,6 +1154,8 @@
                 {
                   type: "button",
                   class: "sm",
+                  "aria-label": "Baustein nach oben verschieben",
+                  title: "Nach oben",
                   disabled: idx === 0,
                   onclick: () => {
                     [list[idx - 1], list[idx]] = [list[idx], list[idx - 1]];
@@ -1115,6 +1170,8 @@
                 {
                   type: "button",
                   class: "sm",
+                  "aria-label": "Baustein nach unten verschieben",
+                  title: "Nach unten",
                   disabled: idx === list.length - 1,
                   onclick: () => {
                     [list[idx], list[idx + 1]] = [list[idx + 1], list[idx]];
@@ -1192,8 +1249,14 @@
                           markDirty();
                         },
                       },
-                      ["set", "add", "sub", "toggle", "reset"].map((op) =>
-                        h("option", { value: op, selected: (blk.variable_op?.op || "set") === op }, op),
+                      [
+                        ["set", "Setzen (=)"],
+                        ["add", "Addieren (+)"],
+                        ["sub", "Subtrahieren (−)"],
+                        ["toggle", "Umschalten"],
+                        ["reset", "Zurücksetzen"],
+                      ].map(([op, lbl]) =>
+                        h("option", { value: op, selected: (blk.variable_op?.op || "set") === op }, lbl),
                       ),
                     ),
                     h("input", {
@@ -1231,8 +1294,16 @@
                           markDirty();
                         },
                       },
-                      ["brightness", "hue", "white", "saturation", "color_temp", "volume", "value"].map((p) =>
-                        h("option", { value: p, selected: (blk.value_change?.property || "brightness") === p }, p),
+                      [
+                        ["brightness", "Helligkeit"],
+                        ["hue", "Farbton"],
+                        ["white", "Weiß"],
+                        ["saturation", "Sättigung"],
+                        ["color_temp", "Farbtemperatur"],
+                        ["volume", "Lautstärke"],
+                        ["value", "Wert"],
+                      ].map(([p, lbl]) =>
+                        h("option", { value: p, selected: (blk.value_change?.property || "brightness") === p }, lbl),
                       ),
                     ),
                     h(
@@ -1244,7 +1315,7 @@
                           markDirty();
                         },
                       },
-                      [["clamp", "Clamp"], ["wrap", "Wrap"], ["bounce", "Bounce"]].map(([v, l]) =>
+                      [["clamp", "Bei Min/Max stoppen"], ["wrap", "Umlauf (Wrap)"], ["bounce", "Umkehren (Bounce)"]].map(([v, l]) =>
                         h("option", { value: v, selected: (blk.value_change?.bounds || "clamp") === v }, l),
                       ),
                     ),
@@ -1325,8 +1396,15 @@
                           markDirty();
                         },
                       },
-                      ["on", "off", "toggle", "color", "effect", "stop_effect"].map((m) =>
-                        h("option", { value: m, selected: (blk.led_group_op?.mode || "color") === m }, m),
+                      [
+                        ["on", "Einschalten"],
+                        ["off", "Ausschalten"],
+                        ["toggle", "Umschalten"],
+                        ["color", "Farbe setzen"],
+                        ["effect", "Effekt starten"],
+                        ["stop_effect", "Effekt stoppen"],
+                      ].map(([m, lbl]) =>
+                        h("option", { value: m, selected: (blk.led_group_op?.mode || "color") === m }, lbl),
                       ),
                     ),
                   ),
@@ -1528,7 +1606,7 @@
 
           blk.kind === "error_handler"
             ? [
-                h("strong", { class: "meta-line" }, "Try-Block:"),
+                h("strong", { class: "meta-line" }, "Standard-Ablauf:"),
                 h(
                   "div",
                   { class: "flow-nested" },
@@ -1544,10 +1622,10 @@
                         onMutate();
                       },
                     },
-                    "+ Try-Schritt",
+                    "+ Ablaufschritt",
                   ),
                 ),
-                h("strong", { class: "meta-line" }, "On-Error Fallback:"),
+                h("strong", { class: "meta-line" }, "Bei Fehler (Fallback):"),
                 h(
                   "div",
                   { class: "flow-nested" },
@@ -1563,7 +1641,7 @@
                         onMutate();
                       },
                     },
-                    "+ Fallback-Schritt",
+                    "+ Ausweich-Schritt",
                   ),
                 ),
               ]
@@ -1645,12 +1723,12 @@
         h(
           "div",
           {},
-          h("strong", {}, simDryRun ? "Modus: SIMULATION (Dry-Run)" : "Modus: LIVE-AUSFÜHRUNG"),
+          h("strong", {}, simDryRun ? "Simulationsmodus (ohne Hardware-Ausführung)" : "Live-Ausführung aktiv"),
           h(
             "div",
             { class: "meta-line" },
             simDryRun
-              ? "Makros und Flows testen ohne reale SmartHome-/System-Aktionen auszulösen."
+              ? "Makros und Flows testen, ohne echte SmartHome- oder System-Aktionen auszulösen."
               : "Achtung: Tests lösen echte verknüpfte Aktionen aus.",
           ),
         ),
@@ -1667,7 +1745,7 @@
                 renderActiveStudioView();
               },
             },
-            simDryRun ? "Auf LIVE umschalten" : "Auf SIMULATION umschalten",
+            simDryRun ? "Auf Live-Modus umschalten" : "Auf Simulation umschalten",
           ),
           h("button", { type: "button", class: "sm primary", onclick: createFlowOnSelectedControl }, "+ Neuer Flow auf gewählter Taste"),
         ),
@@ -1945,7 +2023,9 @@
                   "button",
                   {
                     type: "button",
-                    class: "sm danger",
+                    class: "sm danger btn-icon-sq",
+                    "aria-label": `LED-Gruppe ${grp.name || idx + 1} entfernen`,
+                    title: "LED-Gruppe entfernen",
                     onclick: () => {
                       project.led_groups.splice(idx, 1);
                       markDirty();
@@ -2153,7 +2233,9 @@
                   "button",
                   {
                     type: "button",
-                    class: "sm danger",
+                    class: "sm danger btn-icon-sq",
+                    "aria-label": `LED-Effekt ${fx.name || idx + 1} entfernen`,
+                    title: "LED-Effekt entfernen",
                     onclick: () => {
                       project.led_effects.splice(idx, 1);
                       markDirty();
@@ -2179,7 +2261,7 @@
                     ["static", "Statisch"],
                     ["blink", "Blinken"],
                     ["pulse", "Pulsieren"],
-                    ["fade", "Fade"],
+                    ["fade", "Weicher Übergang"],
                     ["rainbow", "Regenbogen"],
                     ["chase", "Lauflicht (Chase)"],
                     ["gradient", "Farbverlauf"],
@@ -2240,7 +2322,9 @@
                   "button",
                   {
                     type: "button",
-                    class: "sm danger",
+                    class: "sm danger btn-icon-sq",
+                    "aria-label": `Zusatz-LED ${xl.label || idx + 1} entfernen`,
+                    title: "Zusatz-LED entfernen",
                     onclick: async () => {
                       project.extra_leds.splice(idx, 1);
                       markDirty();
@@ -2362,7 +2446,9 @@
                       "button",
                       {
                         type: "button",
-                        class: "sm danger",
+                        class: "sm danger btn-icon-sq",
+                        "aria-label": `Ebene ${lay.name || idx + 1} entfernen`,
+                        title: "Ebene entfernen",
                         onclick: () => {
                           project.layers_config.splice(idx, 1);
                           markDirty();
@@ -2625,7 +2711,9 @@
                   "button",
                   {
                     type: "button",
-                    class: "sm danger",
+                    class: "sm danger btn-icon-sq",
+                    "aria-label": `Variable ${v.name || idx + 1} entfernen`,
+                    title: "Variable entfernen",
                     onclick: () => {
                       project.variables.splice(idx, 1);
                       markDirty();
@@ -2647,9 +2735,9 @@
                     },
                   },
                   [
-                    ["controller", "Scope: Controller"],
-                    ["global", "Scope: Global (alle Pads)"],
-                    ["profile", "Scope: Profil"],
+                    ["controller", "Bereich: Controller"],
+                    ["global", "Bereich: Global (alle Pads)"],
+                    ["profile", "Bereich: Profil"],
                   ].map(([val, lbl]) => h("option", { value: val, selected: v.scope === val }, lbl)),
                 ),
                 h(
@@ -2660,9 +2748,14 @@
                       markDirty();
                     },
                   },
-                  ["number", "counter", "boolean", "string", "timer", "state"].map((t) =>
-                    h("option", { value: t, selected: v.type === t }, `Typ: ${t}`),
-                  ),
+                  [
+                    ["number", "Typ: Zahl"],
+                    ["counter", "Typ: Zähler"],
+                    ["boolean", "Typ: Schalter (Ein/Aus)"],
+                    ["string", "Typ: Text"],
+                    ["timer", "Typ: Timer"],
+                    ["state", "Typ: Zustand"],
+                  ].map(([t, lbl]) => h("option", { value: t, selected: v.type === t }, lbl)),
                 ),
               ),
               h(
@@ -2763,7 +2856,9 @@
                   "button",
                   {
                     type: "button",
-                    class: "sm danger",
+                    class: "sm danger btn-icon-sq",
+                    "aria-label": `Automation ${rule.name || idx + 1} entfernen`,
+                    title: "Automation entfernen",
                     onclick: () => {
                       project.automations.splice(idx, 1);
                       markDirty();
@@ -2884,13 +2979,13 @@
           h(
             "strong",
             {},
-            simDryRun ? "SIMULATIONSMODUS (Dry-Run) AKTIV" : "LIVE-MODUS AKTIV",
+            simDryRun ? "Simulationsmodus aktiv (ohne Hardware-Ausführung)" : "Live-Modus aktiv",
           ),
           h(
             "div",
             { class: "meta-line" },
             simDryRun
-              ? "Eingaben werden gegen isolierte virtuelle Zustände getestet — keine echten Geräte oder OS-Programme werden verändert."
+              ? "Eingaben werden gegen isolierte virtuelle Zustände getestet — keine echten Geräte oder System-Programme werden verändert."
               : "Eingaben werden an verknüpfte SmartHome-Ziele und Laufzeit-Handler weitergeleitet.",
           ),
         ),
@@ -2907,7 +3002,7 @@
                 renderSimulatorBody(pane);
               },
             },
-            simDryRun ? "Auf LIVE umschalten" : "Auf SIMULATION umschalten",
+            simDryRun ? "Auf Live-Modus umschalten" : "Auf Simulation umschalten",
           ),
           h(
             "button",
@@ -2952,7 +3047,7 @@
                 "div",
                 { class: "card-box" },
                 h("strong", {}, ctrl.label),
-                h("div", { class: "meta-line mono" }, `${ctrl.kind} · ${(ctrl.bindings || []).length} Regeln`),
+                h("div", { class: "meta-line" }, `${ctrl.kind === "encoder" ? "Drehgeber" : "Taste"} · ${(ctrl.bindings || []).length} Regeln`),
                 ctrl.kind === "encoder"
                   ? h(
                       "div",
@@ -3019,8 +3114,8 @@
                     h(
                       "tr",
                       {},
-                      h("td", { class: "mono" }, st.name || tid),
-                      h("td", {}, st.on ? "EIN" : "AUS"),
+                      h("td", {}, st.name || tid),
+                      h("td", {}, st.on ? "Ein" : "Aus"),
                       h("td", {}, `${st.brightness}%`),
                       h("td", { class: "mono" }, st.color),
                     ),
@@ -3035,7 +3130,7 @@
         ? h(
             "div",
             { class: "studio-card" },
-            h("div", { class: "studio-card-head" }, h("strong", {}, "Makro-Läufe (Steuerung: Pause / Fortsetzen / Stop)")),
+            h("div", { class: "studio-card-head" }, h("strong", {}, "Makro-Läufe (Steuerung: Pause / Fortsetzen / Stopp)")),
             h(
               "table",
               { class: "diag-table" },
@@ -3048,8 +3143,8 @@
                     "tr",
                     {},
                     h("td", {}, r.label),
-                    h("td", {}, h("span", { class: `diag-tag ${r.simulated ? "sim" : "live"}` }, r.simulated ? "SIM" : "LIVE")),
-                    h("td", {}, r.status),
+                    h("td", {}, h("span", { class: `diag-tag ${r.simulated ? "sim" : "live"}` }, r.simulated ? "Simulation" : "Live")),
+                    h("td", {}, { running: "Läuft", paused: "Pausiert", completed: "Abgeschlossen", stopped: "Gestoppt", failed: "Fehlgeschlagen" }[r.status] || r.status),
                     h("td", { class: "mono" }, String(r.steps_executed)),
                     h(
                       "td",
@@ -3084,7 +3179,8 @@
                                     },
                                   },
                                   "Fortsetzen",
-                                ),
+                                )
+                            ,
                             h(
                               "button",
                               {
@@ -3096,7 +3192,7 @@
                                   renderSimulatorBody(pane);
                                 },
                               },
-                              "Stop",
+                              "Stopp",
                             ),
                           )
                         : h("span", { class: "meta-line" }, "Beendet"),
@@ -3114,7 +3210,7 @@
         h(
           "div",
           { class: "studio-card" },
-          h("div", { class: "studio-card-head" }, h("strong", {}, "Befehls-Lebenszyklus (Created → Executed / Failed)")),
+          h("div", { class: "studio-card-head" }, h("strong", {}, "Befehls-Lebenszyklus")),
           h(
             "table",
             { class: "diag-table" },
@@ -3122,16 +3218,22 @@
             h(
               "tbody",
               {},
-              (runtimeSnapshot.commands || []).slice(0, 12).map((c) =>
-                h(
+              (runtimeSnapshot.commands || []).slice(0, 12).map((c) => {
+                const stageMap = {
+                  created: "Erstellt",
+                  processed: "Verarbeitet",
+                  executed: "Ausgeführt",
+                  failed: "Fehlgeschlagen",
+                };
+                return h(
                   "tr",
                   {},
                   h("td", { class: "mono" }, `${c.control_id}:${c.trigger}`),
-                  h("td", {}, h("span", { class: `diag-tag ${c.simulated ? "sim" : "live"}` }, c.simulated ? "SIM" : "LIVE")),
-                  h("td", {}, h("span", { class: `diag-tag ${c.stage === "failed" ? "err" : "ok"}` }, c.stage)),
+                  h("td", {}, h("span", { class: `diag-tag ${c.simulated ? "sim" : "live"}` }, c.simulated ? "Simulation" : "Live")),
+                  h("td", {}, h("span", { class: `diag-tag ${c.stage === "failed" ? "err" : "ok"}` }, stageMap[c.stage] || c.stage)),
                   h("td", {}, c.error || c.summary || "–"),
-                ),
-              ),
+                );
+              }),
             ),
           ),
         ),
@@ -3155,7 +3257,7 @@
                   "tr",
                   {},
                   h("td", { class: "mono" }, `${item.control_id} · ${item.action}`),
-                  h("td", {}, h("span", { class: `diag-tag ${item.simulated ? "sim" : "live"}` }, item.simulated ? "SIM" : "LIVE")),
+                  h("td", {}, h("span", { class: `diag-tag ${item.simulated ? "sim" : "live"}` }, item.simulated ? "Simulation" : "Live")),
                   h("td", {}, `${item.ok ? "✓" : "✗"} ${item.summary}`),
                 ),
               ),

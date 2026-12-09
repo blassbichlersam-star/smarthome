@@ -1947,7 +1947,7 @@ export class MacroRuntimeCoordinator {
         active_layers: this.getActiveLayers(ctrl.id),
         active_encoder_mode: ctrl.active_encoder_mode,
         runs: [],
-        message: "Doppelter Befehl dedupliziert.",
+        message: "Doppelter Befehl erkannt und ignoriert (Idempotenz-Schutz).",
       };
     }
 

@@ -35,6 +35,7 @@ async function build() {
   console.log("2/3 Kopiere Boards & Web-UI Assets...");
   fs.cpSync(path.resolve(ROOT, "boards"), path.join(STAGE_DIR, "boards"), { recursive: true });
   fs.cpSync(path.resolve(ROOT, "macropad-app", "public"), path.join(STAGE_DIR, "public"), { recursive: true });
+  fs.copyFileSync(path.resolve(ROOT, "shared", "tokens.css"), path.join(STAGE_DIR, "public", "tokens.css"));
 
   fs.writeFileSync(
     path.join(STAGE_DIR, "package.json"),

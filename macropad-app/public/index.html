@@ -8,6 +8,7 @@
       name="description"
       content="Eigenständiger Macropad-Konfigurator mit Setup-Assistent, flexibler Hardware- und Pin-Konfiguration, Direkt-LED- und SmartHome-Steuerung sowie virtuellem Simulator."
     />
+    <link rel="stylesheet" href="/tokens.css" />
     <link rel="stylesheet" href="/style.css" />
   </head>
   <body>
@@ -39,7 +40,7 @@
               title="Projektname bearbeiten"
             />
             <select id="controllerSwitchSelect" class="ctrl-switch-select" aria-label="Aktives Macropad auswählen" title="Zwischen mehreren Makropads wechseln"></select>
-            <span id="boardChipBadge" class="board-meta mono" title="Ausgewählter Mikrocontroller">Controller</span>
+            <span id="boardChipBadge" class="board-meta" title="Ausgewählter Mikrocontroller">Controller</span>
             <span id="saveStatus" class="save-status saved" role="status" aria-live="polite">✓ Gespeichert</span>
           </div>
         </div>
@@ -90,10 +91,13 @@
             type="button"
             id="themeToggleBtn"
             class="ghost icon-btn"
-            title="Helles oder dunkles Design umschalten"
-            aria-label="Design umschalten"
+            title="Design umschalten"
+            aria-label="Dunkles Design aktivieren"
+            aria-pressed="false"
           >
-            ◐
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+            </svg>
           </button>
           <button
             type="button"
