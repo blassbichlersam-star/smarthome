@@ -1,10 +1,30 @@
-export type BundleType = "switch" | "dimmer" | "rgb" | "rgbw" | "sensor" | "button";
+export type BundleType =
+  | "switch"
+  | "dimmer"
+  | "rgb"
+  | "rgbw"
+  | "sensor"
+  | "button"
+  | "thermostat"
+  | "cover"
+  | "lock"
+  | "fan"
+  | "camera"
+  | "alarm"
+  | "energy_meter";
 
 export interface BundleOptions {
   invert?: boolean;
   gamma?: number;
   fade_ms?: number;
   order?: string;
+  sensor_driver?: string;
+  bus?: "gpio" | "i2c" | "spi" | "adc" | "uart";
+  i2c_addr?: string;
+  unit?: string;
+  stream_url?: string;
+  min_temp?: number;
+  max_temp?: number;
 }
 
 export interface BundleState {
@@ -14,6 +34,29 @@ export interface BundleState {
   white?: number;
   value?: number | string | boolean | null;
   pressed?: boolean;
+  // Thermostat
+  target_temp?: number;
+  current_temp?: number | null;
+  mode?: string;
+  // Cover
+  position?: number;
+  action?: "open" | "close" | "stop";
+  // Lock
+  locked?: boolean;
+  // Fan
+  speed?: number;
+  // Camera
+  motion?: boolean;
+  stream_url?: string;
+  // Alarm
+  armed?: boolean;
+  triggered?: boolean;
+  // Energy meter / Multi-metric sensor
+  power_w?: number | null;
+  voltage_v?: number | null;
+  current_a?: number | null;
+  energy_kwh?: number | null;
+  metrics?: Record<string, number | boolean | string>;
 }
 
 export const NEED: Record<BundleType, number> = {
@@ -23,9 +66,27 @@ export const NEED: Record<BundleType, number> = {
   rgbw: 4,
   sensor: 1,
   button: 1,
+  thermostat: 1,
+  cover: 1,
+  lock: 1,
+  fan: 1,
+  camera: 1,
+  alarm: 1,
+  energy_meter: 1,
 };
 
-export const CONTROL = new Set<BundleType>(["switch", "dimmer", "rgb", "rgbw"]);
+export const CONTROL = new Set<BundleType>([
+  "switch",
+  "dimmer",
+  "rgb",
+  "rgbw",
+  "thermostat",
+  "cover",
+  "lock",
+  "fan",
+  "camera",
+  "alarm",
+]);
 const HEX = /^#[0-9a-fA-F]{6}$/;
 
 export function defaultState(t: BundleType): BundleState {
@@ -42,6 +103,20 @@ export function defaultState(t: BundleType): BundleState {
       return { value: null };
     case "button":
       return { pressed: false };
+    case "thermostat":
+      return { on: false, target_temp: 21, current_temp: null, mode: "heat" };
+    case "cover":
+      return { on: false, position: 0, action: "stop" };
+    case "lock":
+      return { on: false, locked: true };
+    case "fan":
+      return { on: false, speed: 50 };
+    case "camera":
+      return { on: true, motion: false };
+    case "alarm":
+      return { on: false, armed: false, triggered: false, mode: "disarmed" };
+    case "energy_meter":
+      return { value: 0, power_w: 0, voltage_v: 230, current_a: 0, energy_kwh: 0 };
   }
 }
 
@@ -56,10 +131,72 @@ export function clean(t: BundleType, value: unknown, old: BundleState): BundleSt
   for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
     if (k === "on" && typeof v === "boolean") {
       s.on = v;
+      if (t === "lock") s.locked = !v;
+      if (t === "alarm" && v === false) {
+        s.armed = false;
+        s.triggered = false;
+        s.mode = "disarmed";
+      } else if (t === "alarm" && v === true && !s.armed) {
+        s.armed = true;
+        s.mode = "armed_away";
+      }
+      if (t === "cover" && !("position" in (value as Record<string, unknown>))) {
+        s.position = v ? 100 : 0;
+        s.action = v ? "open" : "close";
+      }
     } else if ((k === "brightness" || k === "white") && k in s && typeof v === "number" && Number.isFinite(v)) {
       s[k] = Math.max(0, Math.min(100, Math.trunc(v)));
     } else if (k === "color" && "color" in s && typeof v === "string" && HEX.test(v)) {
       s.color = v.toLowerCase();
+    } else if (t === "thermostat" && k === "target_temp" && typeof v === "number" && Number.isFinite(v)) {
+      s.target_temp = Math.max(5, Math.min(35, Math.round(v * 2) / 2));
+    } else if (t === "thermostat" && k === "mode" && typeof v === "string" && ["heat", "cool", "auto", "off"].includes(v)) {
+      s.mode = v;
+      s.on = v !== "off";
+    } else if (t === "cover" && k === "position" && typeof v === "number" && Number.isFinite(v)) {
+      s.position = Math.max(0, Math.min(100, Math.round(v)));
+      s.on = s.position > 0;
+    } else if (t === "cover" && k === "action" && typeof v === "string" && ["open", "close", "stop"].includes(v)) {
+      s.action = v as "open" | "close" | "stop";
+      if (v === "open") {
+        s.position = 100;
+        s.on = true;
+      } else if (v === "close") {
+        s.position = 0;
+        s.on = false;
+      }
+    } else if (t === "lock" && k === "locked" && typeof v === "boolean") {
+      s.locked = v;
+      s.on = !v;
+    } else if (t === "fan" && k === "speed" && typeof v === "number" && Number.isFinite(v)) {
+      s.speed = Math.max(0, Math.min(100, Math.round(v)));
+      if (s.speed === 0) s.on = false;
+    } else if (t === "alarm" && k === "armed" && typeof v === "boolean") {
+      s.armed = v;
+      s.on = v || Boolean(s.triggered);
+      if (!v) {
+        s.triggered = false;
+        s.mode = "disarmed";
+      } else if (s.mode === "disarmed") {
+        s.mode = "armed_away";
+      }
+    } else if (t === "alarm" && k === "triggered" && typeof v === "boolean") {
+      s.triggered = v;
+      if (v) {
+        s.armed = true;
+        s.on = true;
+        s.mode = "triggered";
+      }
+    } else if (
+      t === "alarm" &&
+      k === "mode" &&
+      typeof v === "string" &&
+      ["disarmed", "armed_home", "armed_away", "triggered"].includes(v)
+    ) {
+      s.mode = v;
+      s.armed = v !== "disarmed";
+      s.triggered = v === "triggered";
+      s.on = s.armed;
     } else {
       throw new Error(`Ungültiges Feld: ${k}`);
     }
@@ -98,6 +235,21 @@ export function validOptions(t: BundleType, o: unknown): BundleOptions {
     }
     out.order = order;
   }
+  if (typeof raw.sensor_driver === "string" && raw.sensor_driver.trim()) {
+    out.sensor_driver = raw.sensor_driver.trim().slice(0, 40);
+  }
+  if (typeof raw.bus === "string" && ["gpio", "i2c", "spi", "adc", "uart"].includes(raw.bus)) {
+    out.bus = raw.bus as BundleOptions["bus"];
+  }
+  if (typeof raw.i2c_addr === "string" && raw.i2c_addr.trim()) {
+    out.i2c_addr = raw.i2c_addr.trim().slice(0, 12);
+  }
+  if (typeof raw.unit === "string" && raw.unit.trim()) {
+    out.unit = raw.unit.trim().slice(0, 16);
+  }
+  if (typeof raw.stream_url === "string" && raw.stream_url.trim()) {
+    out.stream_url = raw.stream_url.trim().slice(0, 256);
+  }
   return out;
 }
 
@@ -117,11 +269,32 @@ export function toPins(
   s: BundleState,
 ): Record<number, number> {
   const br = s.on ? (s.brightness ?? 100) / 100 : 0;
-  if (t === "switch") {
+  if (t === "switch" || t === "camera") {
     return { [pins[0]]: duty(s.on ? 1 : 0, o) };
   }
   if (t === "dimmer") {
     return { [pins[0]]: duty(br, o) };
+  }
+  if (t === "thermostat") {
+    const heatActive = Boolean(s.on) && (s.current_temp == null || (s.target_temp ?? 21) > s.current_temp);
+    return { [pins[0]]: duty(heatActive ? 1 : 0, o) };
+  }
+  if (t === "cover") {
+    return { [pins[0]]: duty((s.position ?? (s.on ? 100 : 0)) / 100, o) };
+  }
+  if (t === "lock") {
+    const unlocked = s.locked !== undefined ? !s.locked : Boolean(s.on);
+    return { [pins[0]]: duty(unlocked ? 1 : 0, o) };
+  }
+  if (t === "fan") {
+    const spd = s.on ? (s.speed ?? 100) / 100 : 0;
+    return { [pins[0]]: duty(spd, o) };
+  }
+  if (t === "alarm") {
+    return { [pins[0]]: duty(s.triggered || s.armed || s.on ? 1 : 0, o) };
+  }
+  if (t === "sensor" || t === "button" || t === "energy_meter") {
+    return {};
   }
   const c = s.color || "#ffffff";
   const ch: Record<string, number> = {

@@ -1,0 +1,512 @@
+{
+  "id": "teensy-40",
+  "name": "Teensy 4.0",
+  "chip": "imxrt1062",
+  "manufacturer": "PJRC",
+  "architecture": "ARM Cortex-M7 (i.MX RT1062, 600 MHz)",
+  "supported_protocols": [
+    "usb",
+    "serial",
+    "gpio",
+    "pwm",
+    "adc",
+    "i2c",
+    "spi",
+    "uart",
+    "can"
+  ],
+  "variants": [
+    {
+      "id": "a",
+      "name": "Teensy 4.0",
+      "diff": "600 MHz Cortex-M7, 2 MB Flash, 1 MB RAM, 3,3V Logik"
+    }
+  ],
+  "size": {
+    "w": 230,
+    "h": 432
+  },
+  "usb_edge": "top",
+  "pins": [
+    {
+      "gpio": null,
+      "label": "GND",
+      "x": 26,
+      "y": 64,
+      "side": "left",
+      "capabilities": [],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 0,
+      "label": "0/RX1",
+      "x": 26,
+      "y": 88,
+      "side": "left",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "i2c",
+        "spi",
+        "uart"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 1,
+      "label": "1/TX1",
+      "x": 26,
+      "y": 112,
+      "side": "left",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "i2c",
+        "spi",
+        "uart"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 2,
+      "label": "Pin 2",
+      "x": 26,
+      "y": 136,
+      "side": "left",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "i2c",
+        "spi",
+        "uart"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 3,
+      "label": "Pin 3",
+      "x": 26,
+      "y": 160,
+      "side": "left",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "i2c",
+        "spi",
+        "uart"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 4,
+      "label": "Pin 4",
+      "x": 26,
+      "y": 184,
+      "side": "left",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "i2c",
+        "spi",
+        "uart"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 5,
+      "label": "Pin 5",
+      "x": 26,
+      "y": 208,
+      "side": "left",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "i2c",
+        "spi",
+        "uart"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 6,
+      "label": "Pin 6",
+      "x": 26,
+      "y": 232,
+      "side": "left",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "i2c",
+        "spi",
+        "uart"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 7,
+      "label": "Pin 7",
+      "x": 26,
+      "y": 256,
+      "side": "left",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "i2c",
+        "spi",
+        "uart"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 8,
+      "label": "Pin 8",
+      "x": 26,
+      "y": 280,
+      "side": "left",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "i2c",
+        "spi",
+        "uart"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 9,
+      "label": "Pin 9",
+      "x": 26,
+      "y": 304,
+      "side": "left",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "i2c",
+        "spi",
+        "uart"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 10,
+      "label": "10/CS",
+      "x": 26,
+      "y": 328,
+      "side": "left",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "i2c",
+        "spi",
+        "uart"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 11,
+      "label": "11/MOSI",
+      "x": 26,
+      "y": 352,
+      "side": "left",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "i2c",
+        "spi",
+        "uart"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 12,
+      "label": "12/MISO",
+      "x": 26,
+      "y": 376,
+      "side": "left",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "i2c",
+        "spi",
+        "uart"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": null,
+      "label": "5V/VIN",
+      "x": 204,
+      "y": 64,
+      "side": "right",
+      "capabilities": [],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": null,
+      "label": "3V3",
+      "x": 204,
+      "y": 88,
+      "side": "right",
+      "capabilities": [],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 23,
+      "label": "Pin 23/A9",
+      "x": 204,
+      "y": 112,
+      "side": "right",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "adc",
+        "i2c",
+        "spi",
+        "uart"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 22,
+      "label": "Pin 22/A8",
+      "x": 204,
+      "y": 136,
+      "side": "right",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "adc",
+        "i2c",
+        "spi",
+        "uart"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 21,
+      "label": "Pin 21/A7",
+      "x": 204,
+      "y": 160,
+      "side": "right",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "adc",
+        "i2c",
+        "spi",
+        "uart"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 20,
+      "label": "Pin 20/A6",
+      "x": 204,
+      "y": 184,
+      "side": "right",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "adc",
+        "i2c",
+        "spi",
+        "uart"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 19,
+      "label": "19/SCL",
+      "x": 204,
+      "y": 208,
+      "side": "right",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "adc",
+        "i2c",
+        "spi",
+        "uart"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 18,
+      "label": "18/SDA",
+      "x": 204,
+      "y": 232,
+      "side": "right",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "adc",
+        "i2c",
+        "spi",
+        "uart"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 17,
+      "label": "Pin 17/A3",
+      "x": 204,
+      "y": 256,
+      "side": "right",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "adc",
+        "i2c",
+        "spi",
+        "uart"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 16,
+      "label": "Pin 16/A2",
+      "x": 204,
+      "y": 280,
+      "side": "right",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "adc",
+        "i2c",
+        "spi",
+        "uart"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 15,
+      "label": "Pin 15/A1",
+      "x": 204,
+      "y": 304,
+      "side": "right",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "adc",
+        "i2c",
+        "spi",
+        "uart"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 14,
+      "label": "Pin 14/A0",
+      "x": 204,
+      "y": 328,
+      "side": "right",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "adc",
+        "i2c",
+        "spi",
+        "uart"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 13,
+      "label": "13/LED",
+      "x": 204,
+      "y": 352,
+      "side": "right",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "spi"
+      ],
+      "flags": [
+        "onboard_led"
+      ],
+      "notes": "",
+      "verified": true
+    }
+  ],
+  "notes": "Teensy 4.0 unterstützt USB-Seriell, PWM, 12-Bit ADC, I²C, SPI, UART & CAN (kein WLAN/BLE).",
+  "sources": [
+    "https://www.pjrc.com/store/teensy40.html"
+  ],
+  "verified": true
+}

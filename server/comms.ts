@@ -22,6 +22,10 @@ import {
   TechnicalErrorDetails,
 } from "./devices.js";
 import { bus } from "./flasher.js";
+import { probeHttpEndpoint, sendHttpDeviceCommand } from "./protocols/http-transport.js";
+import { MqttClient } from "./protocols/mqtt-client.js";
+import { sendSerialDeviceCommand } from "./protocols/serial-transport.js";
+import { decodeSensorReading } from "./sensors.js";
 import { Bundle, Device, Store } from "./store.js";
 
 export interface CommandExecutionResult {
@@ -67,9 +71,21 @@ export interface CommsLogEntry {
   details?: TechnicalErrorDetails;
 }
 
+export interface DomainEvent {
+  type: "device.online" | "device.offline" | "sensor.reading" | "water_leak" | "alarm" | "ota.error" | "button.pressed";
+  device_id?: number;
+  bundle_id?: number;
+  metric?: string;
+  value?: number | string | boolean | null;
+  unit?: string;
+  message?: string;
+  data?: Record<string, unknown>;
+}
+
 export interface CommsCallbacks {
   publishBundle: (bundleId: number) => void;
   refreshUi: (uid?: number) => void;
+  onDomainEvent?: (event: DomainEvent) => void;
   emitCommandStatus: (payload: {
     command_id: string;
     bundle_id: number;
@@ -105,6 +121,7 @@ export class DeviceCommsManager {
   private heldBleConnections = new Map<number, HeldBleConnection>();
   private healthTimer: NodeJS.Timeout | null = null;
   public logs: CommsLogEntry[] = [];
+  public readonly mqtt = new MqttClient();
 
   constructor(
     private readonly store: Store,
@@ -113,6 +130,209 @@ export class DeviceCommsManager {
     private readonly callbacks: CommsCallbacks,
   ) {
     setBluezCacheMaxEntries(this.getBlePoolLimits().maxConnections);
+    this.setupMqttHandlers();
+    this.configureMqttFromStore();
+  }
+
+  private setupMqttHandlers() {
+    this.mqtt.on("message", ({ topic, payload }: { topic: string; payload: string }) => {
+      let parsed: unknown = payload;
+      try {
+        parsed = JSON.parse(payload);
+      } catch {
+        // plain scalar
+      }
+
+      for (const dev of this.store.devices.values()) {
+        if (dev.connection_type !== "mqtt") continue;
+        const baseTopic = (dev.connection.mqtt_topic || `smarthome/${dev.id}`).replace(/\/+$/, "");
+        if (topic === `${baseTopic}/availability` || topic === `${baseTopic}/LWT`) {
+          const online = /^(online|1|true)$/i.test(payload.trim());
+          if (online) {
+            this.applyHealthSuccess(dev, 5);
+          } else {
+            this.applyHealthMiss(
+              dev,
+              {
+                cause: "MQTT-Verfügbarkeit meldet offline (LWT).",
+                code: "MQTT_LWT_OFFLINE",
+                timestamp: new Date().toISOString(),
+                protocol: "mqtt",
+                device_id: dev.id,
+                address: baseTopic,
+              },
+              true,
+            );
+          }
+          continue;
+        }
+        if (topic === `${baseTopic}/state` || topic === `${baseTopic}/telemetry` || topic === baseTopic) {
+          this.applyHealthSuccess(dev, 5);
+          this.ingestDeviceTelemetry(dev, parsed);
+        }
+      }
+    });
+  }
+
+  public configureMqttFromStore() {
+    const brokerUrl = this.store.settings.get("mqtt_broker") || process.env.SMARTHOME_MQTT_BROKER || "";
+    const enabled = this.store.settings.get("mqtt_enabled") === "1" || Boolean(process.env.SMARTHOME_MQTT_BROKER);
+    const username = this.store.settings.get("mqtt_user") || process.env.SMARTHOME_MQTT_USER || "";
+    const password = this.store.getSecretSetting("mqtt_pass") || process.env.SMARTHOME_MQTT_PASS || "";
+    const tlsInsecure = this.store.settings.get("mqtt_tls_insecure") === "1";
+    const discoveryPrefix = this.store.settings.get("mqtt_discovery_prefix") || "homeassistant";
+    const baseTopic = this.store.settings.get("mqtt_base_topic") || "smarthome";
+
+    this.mqtt.configure({
+      enabled: Boolean(enabled && brokerUrl),
+      brokerUrl,
+      username: username || undefined,
+      password: password || undefined,
+      tlsInsecure,
+      discoveryPrefix,
+      baseTopic,
+    });
+  }
+
+  public async publishHomeAssistantDiscovery(dev: Device): Promise<{ ok: boolean; published: number; error?: string }> {
+    if (!this.mqtt.connected) {
+      return { ok: false, published: 0, error: "MQTT-Broker ist nicht verbunden." };
+    }
+    const prefix = (this.store.settings.get("mqtt_discovery_prefix") || "homeassistant").replace(/\/+$/, "");
+    const baseTopic = (dev.connection.mqtt_topic || `${this.store.settings.get("mqtt_base_topic") || "smarthome"}/${dev.id}`).replace(/\/+$/, "");
+    let published = 0;
+
+    for (const b of this.store.bundles.values()) {
+      if (b.device_id !== dev.id) continue;
+      const compMap: Record<string, string> = {
+        switch: "switch",
+        dimmer: "light",
+        rgb: "light",
+        rgbw: "light",
+        thermostat: "climate",
+        cover: "cover",
+        lock: "lock",
+        fan: "fan",
+        alarm: "alarm_control_panel",
+        sensor: "sensor",
+        energy_meter: "sensor",
+        button: "binary_sensor",
+        camera: "switch",
+      };
+      const component = compMap[b.type] || "sensor";
+      const objectId = `bundle_${b.id}`;
+      const nodeId = `smarthome_dev_${dev.id}`;
+      const topic = `${prefix}/${component}/${nodeId}/${objectId}/config`;
+      const payload = {
+        name: b.name,
+        unique_id: `${nodeId}_${objectId}`,
+        state_topic: `${baseTopic}/bundle/${b.id}/state`,
+        command_topic: CONTROL.has(b.type) ? `${baseTopic}/bundle/${b.id}/set` : undefined,
+        availability_topic: `${baseTopic}/availability`,
+        device: {
+          identifiers: [dev.device_uid],
+          name: dev.name,
+          manufacturer: dev.manufacturer,
+          model: dev.model,
+        },
+      };
+      const res = await this.mqtt.publish(topic, payload, { retain: true, qos: 1 });
+      if (res.ok) published++;
+    }
+    return { ok: true, published };
+  }
+
+  public ingestDeviceTelemetry(dev: Device, payload: unknown, bundleId?: number) {
+    const bundles = Array.from(this.store.bundles.values()).filter((b) =>
+      bundleId ? b.id === bundleId : b.device_id === dev.id,
+    );
+    const dataObj = (payload && typeof payload === "object" ? payload : { value: payload }) as Record<string, unknown>;
+
+    for (const b of bundles) {
+      if (b.type === "sensor") {
+        const driverId = b.options.sensor_driver || "";
+        const metrics = driverId ? decodeSensorReading(driverId, dataObj) : decodeSensorReading("", dataObj);
+        const primaryMetric = Object.entries(metrics)[0];
+        const primaryVal = primaryMetric ? primaryMetric[1] : (dataObj.value as number | string | boolean | null) ?? null;
+        b.state = {
+          ...b.state,
+          value: primaryVal,
+          metrics: Object.keys(metrics).length ? metrics : b.state.metrics,
+        };
+        b.assumed = false;
+        for (const [metric, val] of Object.entries(metrics)) {
+          this.store.db.insertSensorReading({
+            device_id: dev.id,
+            bundle_id: b.id,
+            metric,
+            value_num: typeof val === "number" ? val : typeof val === "boolean" ? (val ? 1 : 0) : null,
+            value_text: typeof val === "boolean" ? String(val) : null,
+            unit: b.options.unit || null,
+          });
+          this.callbacks.onDomainEvent?.({
+            type: metric === "water_leak" && val === true ? "water_leak" : "sensor.reading",
+            device_id: dev.id,
+            bundle_id: b.id,
+            metric,
+            value: val,
+            unit: b.options.unit,
+          });
+        }
+        this.callbacks.publishBundle(b.id);
+      } else if (b.type === "energy_meter") {
+        const decoded = decodeSensorReading("pzem_004t", dataObj);
+        const power_w = typeof decoded.power_w === "number" ? decoded.power_w : Number(dataObj.power_w ?? dataObj.value ?? 0);
+        const voltage_v = typeof decoded.voltage_v === "number" ? decoded.voltage_v : null;
+        const current_a = typeof decoded.current_a === "number" ? decoded.current_a : null;
+        const energy_kwh = typeof decoded.energy_kwh === "number" ? decoded.energy_kwh : null;
+        b.state = {
+          ...b.state,
+          value: power_w,
+          power_w,
+          voltage_v,
+          current_a,
+          energy_kwh,
+        };
+        b.assumed = false;
+        this.store.db.insertEnergyReading({
+          device_id: dev.id,
+          bundle_id: b.id,
+          power_w,
+          voltage_v,
+          current_a,
+          energy_kwh,
+        });
+        this.store.db.insertSensorReading({
+          device_id: dev.id,
+          bundle_id: b.id,
+          metric: "power_w",
+          value_num: power_w,
+          unit: "W",
+        });
+        this.callbacks.onDomainEvent?.({
+          type: "sensor.reading",
+          device_id: dev.id,
+          bundle_id: b.id,
+          metric: "power_w",
+          value: power_w,
+          unit: "W",
+        });
+        this.callbacks.publishBundle(b.id);
+      } else if (b.type === "thermostat" && typeof dataObj.temperature === "number") {
+        b.state = { ...b.state, current_temp: dataObj.temperature };
+        this.callbacks.publishBundle(b.id);
+      } else if (b.type === "alarm" && (dataObj.triggered === true || dataObj.alarm === true)) {
+        b.state = { ...b.state, triggered: true, mode: "triggered", on: true };
+        this.callbacks.publishBundle(b.id);
+        this.callbacks.onDomainEvent?.({
+          type: "alarm",
+          device_id: dev.id,
+          bundle_id: b.id,
+          message: `Alarm ausgelöst bei ${b.name} (${dev.name}).`,
+        });
+      }
+    }
+    this.store.save();
   }
 
   private getBlePoolLimits() {
@@ -421,6 +641,11 @@ export class DeviceCommsManager {
         this.store.save();
         bus.publish("device.offline", { id: dev.id, reason: errorDetails.cause });
         this.publishDeviceBundles(dev.id);
+        this.callbacks.onDomainEvent?.({
+          type: "device.offline",
+          device_id: dev.id,
+          message: `${dev.name} ist offline (${errorDetails.cause}).`,
+        });
       }
     } else if (dev.missed_heartbeats >= cfg.unstable_threshold) {
       dev.status = "unstable";
@@ -465,6 +690,11 @@ export class DeviceCommsManager {
       this.store.save();
       bus.publish("device.online", { id: dev.id, reconnected });
       this.publishDeviceBundles(dev.id);
+      this.callbacks.onDomainEvent?.({
+        type: "device.online",
+        device_id: dev.id,
+        message: `${dev.name} ist wieder online.`,
+      });
     }
 
     return {
@@ -701,10 +931,58 @@ export class DeviceCommsManager {
         return this.applyHealthSuccess(dev, Math.min(age, 50));
       }
 
+      // MQTT devices: verify active MQTT broker session (or broker host TCP)
+      if (dev.connection_type === "mqtt") {
+        if (this.mqtt.connected) {
+          return this.applyHealthSuccess(dev, 5);
+        }
+        const brokerStr = dev.connection.mqtt_broker || this.store.settings.get("mqtt_broker") || "";
+        if (!brokerStr) {
+          return this.applyHealthMiss(
+            dev,
+            {
+              cause: "Kein MQTT-Broker konfiguriert oder verbunden.",
+              code: "MQTT_DISCONNECTED",
+              timestamp: new Date().toISOString(),
+              protocol: "mqtt",
+              device_id: dev.id,
+              address: dev.address,
+            },
+            !opts.isBackgroundSweep,
+          );
+        }
+      }
+
+      // HTTP devices: probe HTTP endpoint rather than generic TCP
+      if (dev.connection_type === "http" && (dev.connection.http_endpoint || dev.connection.host || dev.address)) {
+        const host = dev.connection.host || dev.address;
+        const port = dev.connection.port || 80;
+        const url = dev.connection.http_endpoint?.startsWith("http")
+          ? dev.connection.http_endpoint
+          : `http://${host}${port === 80 ? "" : `:${port}`}/`;
+        const hProbe = await probeHttpEndpoint(url, Math.min(cfg.heartbeat_timeout_ms, 2000));
+        if (hProbe.reachable) {
+          return this.applyHealthSuccess(dev, hProbe.rtt_ms);
+        }
+        return this.applyHealthMiss(
+          dev,
+          {
+            cause: hProbe.error || `HTTP-Gerät ${url} nicht erreichbar.`,
+            code: hProbe.code || "HTTP_UNREACHABLE",
+            timestamp: new Date().toISOString(),
+            protocol: "http",
+            timeout_ms: Math.min(cfg.heartbeat_timeout_ms, 2000),
+            device_id: dev.id,
+            address: url,
+          },
+          !opts.isBackgroundSweep,
+        );
+      }
+
       // No active WS socket -> probe TCP if host exists
       const host = dev.connection.host || (dev.connection_type !== "mqtt" ? dev.address : "");
       const port = dev.connection.port || defaultPortForProtocol(dev.connection_type) || 81;
-      if (host && (dev.connection_type === "http" || dev.connection_type === "mqtt" || !opts.isBackgroundSweep)) {
+      if (host && (dev.connection_type === "mqtt" || !opts.isBackgroundSweep)) {
         const probe = await probeTcpEndpoint(host, port, Math.min(cfg.heartbeat_timeout_ms, 2000));
         if (probe.reachable) {
           return this.applyHealthSuccess(dev, probe.rtt_ms);
@@ -1316,52 +1594,212 @@ export class DeviceCommsManager {
       });
     }
 
-    // --- Non-WebSocket Microcontroller (USB / Serial / HTTP / MQTT) ---
-    const connCheck = await this.checkDeviceConnection(dev);
-    if (!connCheck.reachable) {
-      const errDetails = connCheck.error_details || {
-        cause: "Gerät nicht erreichbar.",
-        code: "UNREACHABLE",
-        timestamp: new Date().toISOString(),
-        protocol: dev.connection_type,
+    // --- Real Non-WebSocket Microcontroller Transports (MQTT / HTTP / USB / Serial) ---
+    if (dev.connection_type === "mqtt") {
+      const baseTopic = (
+        dev.connection.mqtt_topic ||
+        `${this.store.settings.get("mqtt_base_topic") || "smarthome"}/${dev.id}`
+      ).replace(/\/+$/, "");
+      const cmdTopic = baseTopic.endsWith("/set") || baseTopic.endsWith("/cmd") ? baseTopic : `${baseTopic}/set`;
+      const pubRes = await this.mqtt.publish(
+        cmdTopic,
+        {
+          cmd_id: commandId,
+          bundle_id: bundle.id,
+          type: bundle.type,
+          state: nextState,
+          pins: Object.entries(pins).map(([pin, v]) => ({ pin: Number(pin), v })),
+        },
+        { qos: 1, timeoutMs: cfg.command_timeout_ms },
+      );
+      if (!pubRes.ok) {
+        const errDetails: TechnicalErrorDetails = {
+          cause: pubRes.error || "MQTT-Befehl konnte nicht an Broker gesendet werden.",
+          code: pubRes.code || "MQTT_PUBLISH_FAILED",
+          timestamp: new Date().toISOString(),
+          protocol: "mqtt",
+          device_id: dev.id,
+          address: cmdTopic,
+        };
+        this.applyHealthMiss(dev, errDetails, true);
+        this.callbacks.publishBundle(bundle.id);
+        return finalize({
+          ok: false,
+          command_id: commandId,
+          stage: "failed",
+          bundle_id: bundle.id,
+          device_id: dev.id,
+          attempts: 1,
+          assumed: false,
+          feedback_confirmed: false,
+          message: errDetails.cause,
+          error_details: errDetails,
+        });
+      }
+      const current = this.store.pinStates.get(dev.id) || {};
+      this.store.pinStates.set(dev.id, { ...current, ...pins });
+      bundle.state = nextState;
+      bundle.assumed = true;
+      dev.no_status_feedback = false;
+      dev.warning_fingerprint = null;
+      this.applyHealthSuccess(dev);
+      this.store.save();
+      this.callbacks.publishBundle(bundle.id);
+      this.logEvent({
         device_id: dev.id,
-        address: dev.address,
-      };
+        command_id: commandId,
+        level: "ok",
+        protocol: "mqtt",
+        message: `MQTT-Publish an '${cmdTopic}' per PUBACK bestätigt.`,
+      });
+      return finalize({
+        ok: true,
+        command_id: commandId,
+        stage: "sent",
+        bundle_id: bundle.id,
+        device_id: dev.id,
+        attempts: 1,
+        assumed: true,
+        feedback_confirmed: false,
+        message: `Befehl über MQTT (${cmdTopic}) gesendet`,
+      });
+    }
+
+    if (dev.connection_type === "http" || ((dev.connection_type === "wifi" || dev.connection_type === "websocket") && dev.connection.http_endpoint)) {
+      const httpRes = await sendHttpDeviceCommand(dev, bundle, pins, nextState as Record<string, unknown>, {
+        timeoutMs: cfg.command_timeout_ms,
+      });
+      if (!httpRes.ok) {
+        const errDetails: TechnicalErrorDetails = {
+          cause: httpRes.error || "HTTP-Befehl fehlgeschlagen.",
+          code: httpRes.code || "HTTP_ERROR",
+          timestamp: new Date().toISOString(),
+          protocol: "http",
+          device_id: dev.id,
+          address: dev.connection.http_endpoint || dev.address,
+        };
+        this.applyHealthMiss(dev, errDetails, true);
+        this.callbacks.publishBundle(bundle.id);
+        return finalize({
+          ok: false,
+          command_id: commandId,
+          stage: httpRes.code === "HTTP_TIMEOUT" ? "no_response" : "failed",
+          bundle_id: bundle.id,
+          device_id: dev.id,
+          attempts: 1,
+          assumed: false,
+          feedback_confirmed: false,
+          message: errDetails.cause,
+          error_details: errDetails,
+        });
+      }
+      const current = this.store.pinStates.get(dev.id) || {};
+      this.store.pinStates.set(dev.id, { ...current, ...pins });
+      bundle.state = nextState;
+      bundle.assumed = false;
+      dev.no_status_feedback = false;
+      dev.warning_fingerprint = null;
+      this.applyHealthSuccess(dev);
+      this.store.save();
       this.callbacks.publishBundle(bundle.id);
       return finalize({
-        ok: false,
+        ok: true,
         command_id: commandId,
-        stage: "failed",
+        stage: "executed",
         bundle_id: bundle.id,
         device_id: dev.id,
         attempts: 1,
         assumed: false,
-        feedback_confirmed: false,
-        message: errDetails.cause,
-        error_details: errDetails,
+        feedback_confirmed: true,
+        message: `HTTP-Befehl ausgeführt (Status ${httpRes.status})`,
       });
     }
 
-    // Unidirectional transport verified reachable, but no execution feedback channel active
-    const current = this.store.pinStates.get(dev.id) || {};
-    this.store.pinStates.set(dev.id, { ...current, ...pins });
-    bundle.state = nextState;
-    bundle.assumed = true;
-    dev.no_status_feedback = true;
-    dev.warning_fingerprint = `no_status_feedback:${dev.connection_type}:unidirectional`;
-    this.store.save();
-    this.callbacks.publishBundle(bundle.id);
+    if (dev.connection_type === "usb" || dev.connection_type === "serial") {
+      const port = (dev.connection.serial_port || dev.address || "").trim();
+      const bridgeMcu = this.isTestInstance
+        ? Array.from(testBridge.mcuDevices.values()).find((m) => m.address === port)
+        : undefined;
+      const serialRes = await sendSerialDeviceCommand({
+        dev,
+        bundle,
+        pins,
+        nextState: nextState as Record<string, unknown>,
+        commandId,
+        isTestInstance: this.isTestInstance,
+        testOnline: bridgeMcu ? bridgeMcu.online : undefined,
+      });
+      if (!serialRes.ok) {
+        const errDetails: TechnicalErrorDetails = {
+          cause: serialRes.error || "Serieller Befehl konnte nicht gesendet werden.",
+          code: serialRes.code || "SERIAL_WRITE_FAILED",
+          timestamp: new Date().toISOString(),
+          protocol: dev.connection_type,
+          device_id: dev.id,
+          address: port,
+        };
+        this.applyHealthMiss(dev, errDetails, true);
+        this.callbacks.publishBundle(bundle.id);
+        return finalize({
+          ok: false,
+          command_id: commandId,
+          stage: "failed",
+          bundle_id: bundle.id,
+          device_id: dev.id,
+          attempts: 1,
+          assumed: false,
+          feedback_confirmed: false,
+          message: errDetails.cause,
+          error_details: errDetails,
+        });
+      }
+      const current = this.store.pinStates.get(dev.id) || {};
+      this.store.pinStates.set(dev.id, { ...current, ...pins });
+      bundle.state = nextState;
+      const confirmed = Boolean(serialRes.ackReceived);
+      bundle.assumed = !confirmed;
+      dev.no_status_feedback = !confirmed;
+      dev.warning_fingerprint = confirmed ? null : `no_status_feedback:${dev.connection_type}:serial_unconfirmed`;
+      this.applyHealthSuccess(dev);
+      this.store.save();
+      this.callbacks.publishBundle(bundle.id);
+      return finalize({
+        ok: true,
+        command_id: commandId,
+        stage: confirmed ? "executed" : "sent",
+        bundle_id: bundle.id,
+        device_id: dev.id,
+        attempts: 1,
+        assumed: !confirmed,
+        feedback_confirmed: confirmed,
+        message: confirmed
+          ? `Serieller Befehl auf ${port} bestätigt (${serialRes.bytesWritten} B)`
+          : `Serieller Befehl auf ${port} geschrieben (${serialRes.bytesWritten} B, keine ACK-Rückmeldung)`,
+      });
+    }
 
+    // WebSocket / Wi-Fi device with no active WebSocket session and no HTTP endpoint configured
+    const errDetails: TechnicalErrorDetails = {
+      cause: "Gerät hat keine aktive WebSocket-Verbindung (/ws/device) und keinen HTTP-/MQTT-Endpunkt.",
+      code: "NO_ACTIVE_SESSION",
+      timestamp: new Date().toISOString(),
+      protocol: dev.connection_type,
+      device_id: dev.id,
+      address: dev.address,
+    };
+    this.applyHealthMiss(dev, errDetails, true);
+    this.callbacks.publishBundle(bundle.id);
     return finalize({
-      ok: true,
+      ok: false,
       command_id: commandId,
-      stage: "sent",
+      stage: "failed",
       bundle_id: bundle.id,
       device_id: dev.id,
       attempts: 1,
-      assumed: true,
+      assumed: false,
       feedback_confirmed: false,
-      message: "Befehl gesendet (keine Statusrückmeldung)",
+      message: errDetails.cause,
+      error_details: errDetails,
     });
   }
 }

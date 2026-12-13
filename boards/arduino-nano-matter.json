@@ -1,0 +1,317 @@
+{
+  "id": "arduino-nano-matter",
+  "name": "Arduino Nano Matter",
+  "chip": "mgm240s",
+  "manufacturer": "Arduino / Silicon Labs",
+  "architecture": "ARM Cortex-M33 (MGM240S)",
+  "supported_protocols": [
+    "ble",
+    "thread",
+    "usb",
+    "serial",
+    "gpio",
+    "pwm",
+    "adc",
+    "i2c",
+    "spi",
+    "uart"
+  ],
+  "variants": [
+    {
+      "id": "a",
+      "name": "Nano Matter (MGM240S)",
+      "diff": "BLE 5.3 + Thread / Matter over Thread (kein WLAN)"
+    }
+  ],
+  "size": {
+    "w": 220,
+    "h": 360
+  },
+  "usb_edge": "top",
+  "pins": [
+    {
+      "gpio": null,
+      "label": "3V3",
+      "x": 26,
+      "y": 64,
+      "side": "left",
+      "capabilities": [],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": null,
+      "label": "GND",
+      "x": 26,
+      "y": 88,
+      "side": "left",
+      "capabilities": [],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 14,
+      "label": "A0",
+      "x": 26,
+      "y": 112,
+      "side": "left",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "adc"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 15,
+      "label": "A1",
+      "x": 26,
+      "y": 136,
+      "side": "left",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "adc"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 16,
+      "label": "A2",
+      "x": 26,
+      "y": 160,
+      "side": "left",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "adc"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 17,
+      "label": "A3",
+      "x": 26,
+      "y": 184,
+      "side": "left",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "adc"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 18,
+      "label": "A4/SDA",
+      "x": 26,
+      "y": 208,
+      "side": "left",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "adc",
+        "i2c"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 19,
+      "label": "A5/SCL",
+      "x": 26,
+      "y": 232,
+      "side": "left",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "adc",
+        "i2c"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": null,
+      "label": "VIN",
+      "x": 194,
+      "y": 64,
+      "side": "right",
+      "capabilities": [],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 0,
+      "label": "D0/RX",
+      "x": 194,
+      "y": 88,
+      "side": "right",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "uart"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 1,
+      "label": "D1/TX",
+      "x": 194,
+      "y": 112,
+      "side": "right",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "uart"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 2,
+      "label": "D2",
+      "x": 194,
+      "y": 136,
+      "side": "right",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 3,
+      "label": "D3",
+      "x": 194,
+      "y": 160,
+      "side": "right",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 4,
+      "label": "D4",
+      "x": 194,
+      "y": 184,
+      "side": "right",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 5,
+      "label": "D5",
+      "x": 194,
+      "y": 208,
+      "side": "right",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 10,
+      "label": "D10/CS",
+      "x": 194,
+      "y": 232,
+      "side": "right",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "spi"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 11,
+      "label": "D11/COPI",
+      "x": 194,
+      "y": 256,
+      "side": "right",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "spi"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 12,
+      "label": "D12/CIPO",
+      "x": 194,
+      "y": 280,
+      "side": "right",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "spi"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 13,
+      "label": "D13/SCK",
+      "x": 194,
+      "y": 304,
+      "side": "right",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "spi"
+      ],
+      "flags": [
+        "onboard_led"
+      ],
+      "notes": "",
+      "verified": true
+    }
+  ],
+  "notes": "Arduino Nano Matter nutzt Silicon Labs MGM240S (Thread/Matter & BLE, kein WLAN). 3,3V Logik.",
+  "sources": [
+    "https://docs.arduino.cc/hardware/nano-matter/"
+  ],
+  "verified": true
+}

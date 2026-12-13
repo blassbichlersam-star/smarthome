@@ -1,0 +1,51 @@
+services:
+  smarthome:
+    build: .
+    container_name: smarthome
+    restart: unless-stopped
+    ports:
+      - "${SMARTHOME_PORT:-3000}:3000"
+      - "${SMARTHOME_HTTPS_PORT:-3443}:3443"
+    environment:
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      PORT: 3000
+      SMARTHOME_PORT: 3000
+      SMARTHOME_HTTPS_PORT: 3443
+      SMARTHOME_DATA_DIR: /data
+      SMARTHOME_TLS_CERT: /data/tls/cert.pem
+      SMARTHOME_TLS_KEY: /data/tls/key.pem
+      # Optional: vorab setzen oder im Browser über Ersteinrichtung festlegen
+      # SMARTHOME_ADMIN_PASSWORD: ""
+      # SMARTHOME_SECRET_KEY: ""
+    volumes:
+      - smarthome_data:/data
+
+  mosquitto:
+    image: eclipse-mosquitto:2
+    container_name: smarthome-mosquitto
+    profiles: ["mqtt"]
+    restart: unless-stopped
+    ports:
+      - "1883:1883"
+    volumes:
+      - mosquitto_data:/mosquitto/data
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: smarthome-caddy
+    profiles: ["proxy"]
+    restart: unless-stopped
+    depends_on:
+      - smarthome
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/Caddyfile.example:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+
+volumes:
+  smarthome_data:
+  mosquitto_data:
+  caddy_data:

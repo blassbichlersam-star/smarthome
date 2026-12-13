@@ -1,0 +1,102 @@
+const CACHE_NAME = "smarthome-shell-v2";
+const SHELL_ASSETS = [
+  "/",
+  "/index.html",
+  "/style.css",
+  "/tokens.css",
+  "/icons.js",
+  "/i18n.js",
+  "/board-editor.js",
+  "/views-extra.js",
+  "/app.js",
+  "/icon.svg",
+  "/manifest.webmanifest",
+  "/pwa-192x192.png"
+];
+
+self.addEventListener("install", (event) => {
+  event.waitUntil(
+    caches.open(CACHE_NAME).then((cache) => cache.addAll(SHELL_ASSETS)).then(() => self.skipWaiting()),
+  );
+});
+
+self.addEventListener("activate", (event) => {
+  event.waitUntil(
+    caches
+      .keys()
+      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k))))
+      .then(() => self.clients.claim()),
+  );
+});
+
+self.addEventListener("fetch", (event) => {
+  const req = event.request;
+  if (req.method !== "GET") return;
+  const url = new URL(req.url);
+  if (url.origin !== self.location.origin) return;
+  if (url.pathname.startsWith("/api/") || url.pathname.startsWith("/ws/") || url.pathname === "/install.sh") {
+    return;
+  }
+
+  if (req.mode === "navigate") {
+    event.respondWith(
+      fetch(req)
+        .then((resp) => {
+          const clone = resp.clone();
+          caches.open(CACHE_NAME).then((c) => c.put("/index.html", clone)).catch(() => {});
+          return resp;
+        })
+        .catch(() => caches.match("/index.html")),
+    );
+    return;
+  }
+
+  event.respondWith(
+    caches.match(req).then((cached) => {
+      const net = fetch(req)
+        .then((resp) => {
+          if (resp.ok) {
+            const clone = resp.clone();
+            caches.open(CACHE_NAME).then((c) => c.put(req, clone)).catch(() => {});
+          }
+          return resp;
+        })
+        .catch(() => cached);
+      return cached || net;
+    }),
+  );
+});
+
+self.addEventListener("push", (event) => {
+  let data = { title: "Smarthome", body: "Neue Systemmeldung", url: "/" };
+  try {
+    if (event.data) {
+      const parsed = event.data.json();
+      data = { ...data, ...parsed };
+    }
+  } catch {
+    const txt = event.data ? event.data.text() : "";
+    if (txt) data.body = txt;
+  }
+  event.waitUntil(
+    self.registration.showNotification(data.title || "Smarthome", {
+      body: data.body || "",
+      icon: "/pwa-192x192.png",
+      badge: "/pwa-192x192.png",
+      data: { url: data.url || "/" },
+    }),
+  );
+});
+
+self.addEventListener("notificationclick", (event) => {
+  event.notification.close();
+  const targetUrl = event.notification.data?.url || "/";
+  event.waitUntil(
+    self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((clients) => {
+      for (const c of clients) {
+        if ("focus" in c) return c.focus();
+      }
+      if (self.clients.openWindow) return self.clients.openWindow(targetUrl);
+    }),
+  );
+});

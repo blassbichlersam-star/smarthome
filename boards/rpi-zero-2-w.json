@@ -1,0 +1,462 @@
+{
+  "id": "rpi-zero-2-w",
+  "name": "Raspberry Pi Zero 2 W",
+  "chip": "bcm2710",
+  "manufacturer": "Raspberry Pi",
+  "architecture": "ARM Cortex-A53 Quad-Core (BCM2710A1)",
+  "supported_protocols": [
+    "wifi",
+    "ble",
+    "mqtt",
+    "http",
+    "websocket",
+    "usb",
+    "serial",
+    "gpio",
+    "pwm",
+    "i2c",
+    "spi",
+    "uart",
+    "onewire"
+  ],
+  "variants": [
+    {
+      "id": "a",
+      "name": "40-Pin GPIO Header",
+      "diff": "WLAN 2,4 GHz + BLE 4.2, 512 MB RAM"
+    }
+  ],
+  "size": {
+    "w": 240,
+    "h": 480
+  },
+  "usb_edge": "top",
+  "pins": [
+    {
+      "gpio": null,
+      "label": "3V3",
+      "x": 26,
+      "y": 64,
+      "side": "left",
+      "capabilities": [],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": null,
+      "label": "GND",
+      "x": 26,
+      "y": 88,
+      "side": "left",
+      "capabilities": [],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 2,
+      "label": "GP2/SDA1",
+      "x": 26,
+      "y": 112,
+      "side": "left",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "i2c"
+      ],
+      "flags": [],
+      "notes": "Hardware I²C1 SDA (1.8k Pull-up).",
+      "verified": true
+    },
+    {
+      "gpio": 3,
+      "label": "GP3/SCL1",
+      "x": 26,
+      "y": 136,
+      "side": "left",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "i2c"
+      ],
+      "flags": [],
+      "notes": "Hardware I²C1 SCL (1.8k Pull-up).",
+      "verified": true
+    },
+    {
+      "gpio": 4,
+      "label": "GP4",
+      "x": 26,
+      "y": 160,
+      "side": "left",
+      "capabilities": [
+        "digital_in",
+        "digital_out"
+      ],
+      "flags": [],
+      "notes": "1-Wire Standard-Pin.",
+      "verified": true
+    },
+    {
+      "gpio": 17,
+      "label": "GP17",
+      "x": 26,
+      "y": 184,
+      "side": "left",
+      "capabilities": [
+        "digital_in",
+        "digital_out"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 27,
+      "label": "GP27",
+      "x": 26,
+      "y": 208,
+      "side": "left",
+      "capabilities": [
+        "digital_in",
+        "digital_out"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 22,
+      "label": "GP22",
+      "x": 26,
+      "y": 232,
+      "side": "left",
+      "capabilities": [
+        "digital_in",
+        "digital_out"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 10,
+      "label": "GP10/MOSI",
+      "x": 26,
+      "y": 256,
+      "side": "left",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "spi"
+      ],
+      "flags": [],
+      "notes": "SPI0 MOSI.",
+      "verified": true
+    },
+    {
+      "gpio": 9,
+      "label": "GP9/MISO",
+      "x": 26,
+      "y": 280,
+      "side": "left",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "spi"
+      ],
+      "flags": [],
+      "notes": "SPI0 MISO.",
+      "verified": true
+    },
+    {
+      "gpio": 11,
+      "label": "GP11/SCLK",
+      "x": 26,
+      "y": 304,
+      "side": "left",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "spi"
+      ],
+      "flags": [],
+      "notes": "SPI0 SCLK.",
+      "verified": true
+    },
+    {
+      "gpio": 5,
+      "label": "GP5",
+      "x": 26,
+      "y": 328,
+      "side": "left",
+      "capabilities": [
+        "digital_in",
+        "digital_out"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 6,
+      "label": "GP6",
+      "x": 26,
+      "y": 352,
+      "side": "left",
+      "capabilities": [
+        "digital_in",
+        "digital_out"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 13,
+      "label": "GP13/PWM1",
+      "x": 26,
+      "y": 376,
+      "side": "left",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm"
+      ],
+      "flags": [],
+      "notes": "Hardware PWM1.",
+      "verified": true
+    },
+    {
+      "gpio": 19,
+      "label": "GP19/PWM1",
+      "x": 26,
+      "y": 400,
+      "side": "left",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm"
+      ],
+      "flags": [],
+      "notes": "Hardware PWM1 / PCM.",
+      "verified": true
+    },
+    {
+      "gpio": 26,
+      "label": "GP26",
+      "x": 26,
+      "y": 424,
+      "side": "left",
+      "capabilities": [
+        "digital_in",
+        "digital_out"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": null,
+      "label": "5V",
+      "x": 214,
+      "y": 64,
+      "side": "right",
+      "capabilities": [],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": null,
+      "label": "GND",
+      "x": 214,
+      "y": 88,
+      "side": "right",
+      "capabilities": [],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 14,
+      "label": "GP14/TXD",
+      "x": 214,
+      "y": 112,
+      "side": "right",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "uart"
+      ],
+      "flags": [],
+      "notes": "UART0 TX.",
+      "verified": true
+    },
+    {
+      "gpio": 15,
+      "label": "GP15/RXD",
+      "x": 214,
+      "y": 136,
+      "side": "right",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "uart"
+      ],
+      "flags": [],
+      "notes": "UART0 RX.",
+      "verified": true
+    },
+    {
+      "gpio": 18,
+      "label": "GP18/PWM0",
+      "x": 214,
+      "y": 160,
+      "side": "right",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm"
+      ],
+      "flags": [],
+      "notes": "Hardware PWM0.",
+      "verified": true
+    },
+    {
+      "gpio": 23,
+      "label": "GP23",
+      "x": 214,
+      "y": 184,
+      "side": "right",
+      "capabilities": [
+        "digital_in",
+        "digital_out"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 24,
+      "label": "GP24",
+      "x": 214,
+      "y": 208,
+      "side": "right",
+      "capabilities": [
+        "digital_in",
+        "digital_out"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 25,
+      "label": "GP25",
+      "x": 214,
+      "y": 232,
+      "side": "right",
+      "capabilities": [
+        "digital_in",
+        "digital_out"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 8,
+      "label": "GP8/CE0",
+      "x": 214,
+      "y": 256,
+      "side": "right",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "spi"
+      ],
+      "flags": [],
+      "notes": "SPI0 CE0.",
+      "verified": true
+    },
+    {
+      "gpio": 7,
+      "label": "GP7/CE1",
+      "x": 214,
+      "y": 280,
+      "side": "right",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "spi"
+      ],
+      "flags": [],
+      "notes": "SPI0 CE1.",
+      "verified": true
+    },
+    {
+      "gpio": 12,
+      "label": "GP12/PWM0",
+      "x": 214,
+      "y": 304,
+      "side": "right",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm"
+      ],
+      "flags": [],
+      "notes": "Hardware PWM0.",
+      "verified": true
+    },
+    {
+      "gpio": 16,
+      "label": "GP16",
+      "x": 214,
+      "y": 328,
+      "side": "right",
+      "capabilities": [
+        "digital_in",
+        "digital_out"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 20,
+      "label": "GP20",
+      "x": 214,
+      "y": 352,
+      "side": "right",
+      "capabilities": [
+        "digital_in",
+        "digital_out"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 21,
+      "label": "GP21",
+      "x": 214,
+      "y": 376,
+      "side": "right",
+      "capabilities": [
+        "digital_in",
+        "digital_out"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    }
+  ],
+  "notes": "Raspberry Pi Zero 2 W: 3,3V Logik auf dem 40-Pin BCM-Header. Kein nativer ADC integriert.",
+  "sources": [
+    "https://www.raspberrypi.com/documentation/computers/raspberry-pi.html#gpio-and-the-40-pin-header"
+  ],
+  "verified": true
+}

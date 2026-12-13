@@ -128,6 +128,13 @@
                 <option value="switch">Schalter (1 Pin)</option>
                 <option value="sensor">Sensor (1 Pin)</option>
                 <option value="button">Taster (1 Pin)</option>
+                <option value="thermostat">Thermostat (1 Pin)</option>
+                <option value="cover">Rollladen / Cover (1 Pin)</option>
+                <option value="lock">Schloss (1 Pin)</option>
+                <option value="fan">Lüfter (1 Pin)</option>
+                <option value="camera">Kamera (1 Pin)</option>
+                <option value="alarm">Alarm (1 Pin)</option>
+                <option value="energy_meter">Stromzähler (1 Pin)</option>
               </select></label>
               <label>Kanalreihenfolge (RGB/RGBW) <input name="order" value="RGB" class="mono"></label>
               <label class="check"><input type="checkbox" name="invert"> Ausgänge invertieren</label>

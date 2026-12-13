@@ -1,0 +1,286 @@
+{
+  "id": "esp32-cam-ai-thinker",
+  "name": "ESP32-CAM AI-Thinker",
+  "chip": "esp32",
+  "manufacturer": "AI-Thinker / Espressif",
+  "architecture": "ESP32-S (Xtensa LX6 + OV2640)",
+  "supported_protocols": [
+    "wifi",
+    "ble",
+    "mqtt",
+    "http",
+    "websocket",
+    "serial",
+    "gpio",
+    "pwm",
+    "adc",
+    "i2c",
+    "spi",
+    "uart"
+  ],
+  "variants": [
+    {
+      "id": "a",
+      "name": "AI-Thinker ESP32-CAM",
+      "diff": "OV2640 Kamera, microSD, kein USB-UART on-board"
+    }
+  ],
+  "size": {
+    "w": 240,
+    "h": 288
+  },
+  "usb_edge": "bottom",
+  "pins": [
+    {
+      "gpio": null,
+      "label": "5V",
+      "x": 26,
+      "y": 64,
+      "side": "left",
+      "capabilities": [],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": null,
+      "label": "GND",
+      "x": 26,
+      "y": 88,
+      "side": "left",
+      "capabilities": [],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 12,
+      "label": "GPIO12",
+      "x": 26,
+      "y": 112,
+      "side": "left",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "adc",
+        "i2c",
+        "spi",
+        "uart"
+      ],
+      "flags": [
+        "strapping"
+      ],
+      "notes": "SD DATA2 / HSPI MISO; Strapping (Flash 3.3V).",
+      "verified": true
+    },
+    {
+      "gpio": 13,
+      "label": "GPIO13",
+      "x": 26,
+      "y": 136,
+      "side": "left",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "adc",
+        "i2c",
+        "spi",
+        "uart"
+      ],
+      "flags": [],
+      "notes": "SD DATA3 / HSPI MOSI.",
+      "verified": true
+    },
+    {
+      "gpio": 15,
+      "label": "GPIO15",
+      "x": 26,
+      "y": 160,
+      "side": "left",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "adc",
+        "i2c",
+        "spi",
+        "uart"
+      ],
+      "flags": [
+        "strapping"
+      ],
+      "notes": "SD CMD / HSPI CS.",
+      "verified": true
+    },
+    {
+      "gpio": 14,
+      "label": "GPIO14",
+      "x": 26,
+      "y": 184,
+      "side": "left",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "adc",
+        "i2c",
+        "spi",
+        "uart"
+      ],
+      "flags": [],
+      "notes": "SD CLK / HSPI CLK.",
+      "verified": true
+    },
+    {
+      "gpio": 2,
+      "label": "GPIO2",
+      "x": 26,
+      "y": 208,
+      "side": "left",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "adc",
+        "i2c",
+        "spi",
+        "uart"
+      ],
+      "flags": [
+        "strapping"
+      ],
+      "notes": "SD DATA0.",
+      "verified": true
+    },
+    {
+      "gpio": 4,
+      "label": "GPIO4/LED",
+      "x": 26,
+      "y": 232,
+      "side": "left",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "adc",
+        "i2c",
+        "spi",
+        "uart"
+      ],
+      "flags": [
+        "onboard_led"
+      ],
+      "notes": "Flash-LED + SD DATA1.",
+      "verified": true
+    },
+    {
+      "gpio": null,
+      "label": "3V3",
+      "x": 214,
+      "y": 64,
+      "side": "right",
+      "capabilities": [],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 16,
+      "label": "GPIO16/U2RX",
+      "x": 214,
+      "y": 88,
+      "side": "right",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "i2c",
+        "spi",
+        "uart"
+      ],
+      "flags": [
+        "flash"
+      ],
+      "notes": "PSRAM CS belegt wenn PSRAM aktiv / UART2 RX.",
+      "verified": true
+    },
+    {
+      "gpio": 0,
+      "label": "GPIO0/BOOT",
+      "x": 214,
+      "y": 112,
+      "side": "right",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "adc",
+        "i2c",
+        "spi",
+        "uart"
+      ],
+      "flags": [
+        "strapping"
+      ],
+      "notes": "OV2640 XCLK / LOW beim Reset = Flash-Modus.",
+      "verified": true
+    },
+    {
+      "gpio": 3,
+      "label": "U0RXD",
+      "x": 214,
+      "y": 136,
+      "side": "right",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "uart"
+      ],
+      "flags": [
+        "usb"
+      ],
+      "notes": "UART0 RX (FTDI-Flasher).",
+      "verified": true
+    },
+    {
+      "gpio": 1,
+      "label": "U0TXD",
+      "x": 214,
+      "y": 160,
+      "side": "right",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "uart"
+      ],
+      "flags": [
+        "usb"
+      ],
+      "notes": "UART0 TX (FTDI-Flasher).",
+      "verified": true
+    },
+    {
+      "gpio": 33,
+      "label": "GPIO33",
+      "x": 214,
+      "y": 184,
+      "side": "right",
+      "capabilities": [
+        "digital_out"
+      ],
+      "flags": [
+        "onboard_led"
+      ],
+      "notes": "Interne rote Status-LED (Active LOW).",
+      "verified": true
+    }
+  ],
+  "notes": "Flashen über externen USB-UART-Adapter (U0TXD/U0RXD, GPIO0 auf GND). Blitz-LED auf GPIO4.",
+  "sources": [
+    "https://docs.ai-thinker.com/en/esp32-cam",
+    "https://randomnerdtutorials.com/esp32-cam-ai-thinker-pinout/"
+  ],
+  "verified": true
+}

@@ -1,0 +1,131 @@
+{
+  "id": "esp-01s",
+  "name": "ESP-01S (ESP8266 1 MB)",
+  "chip": "esp8266",
+  "manufacturer": "AI-Thinker / Espressif",
+  "architecture": "ESP8266EX (Xtensa L106)",
+  "supported_protocols": [
+    "wifi",
+    "mqtt",
+    "http",
+    "websocket",
+    "serial",
+    "gpio",
+    "pwm",
+    "i2c",
+    "uart"
+  ],
+  "variants": [
+    {
+      "id": "a",
+      "name": "ESP-01S (1 MB Flash)",
+      "diff": "4 herausgeführte GPIOs (0, 1, 2, 3), kein USB-Port"
+    }
+  ],
+  "size": {
+    "w": 200,
+    "h": 280
+  },
+  "usb_edge": "bottom",
+  "pins": [
+    {
+      "gpio": null,
+      "label": "3V3",
+      "x": 26,
+      "y": 64,
+      "side": "left",
+      "capabilities": [],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": null,
+      "label": "GND",
+      "x": 26,
+      "y": 88,
+      "side": "left",
+      "capabilities": [],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 0,
+      "label": "GPIO0",
+      "x": 26,
+      "y": 112,
+      "side": "left",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "i2c"
+      ],
+      "flags": [
+        "strapping"
+      ],
+      "notes": "Strapping: LOW = Flash-Modus.",
+      "verified": true
+    },
+    {
+      "gpio": 2,
+      "label": "GPIO2/LED",
+      "x": 26,
+      "y": 136,
+      "side": "left",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "i2c",
+        "uart"
+      ],
+      "flags": [
+        "strapping",
+        "onboard_led"
+      ],
+      "notes": "Onboard-LED (Active LOW); HIGH beim Boot.",
+      "verified": true
+    },
+    {
+      "gpio": 3,
+      "label": "GPIO3/RX",
+      "x": 174,
+      "y": 64,
+      "side": "right",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "uart"
+      ],
+      "flags": [
+        "usb"
+      ],
+      "notes": "UART0 RX.",
+      "verified": true
+    },
+    {
+      "gpio": 1,
+      "label": "GPIO1/TX",
+      "x": 174,
+      "y": 88,
+      "side": "right",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "uart"
+      ],
+      "flags": [
+        "usb"
+      ],
+      "notes": "UART0 TX.",
+      "verified": true
+    }
+  ],
+  "notes": "Sehr kompaktes Relais-/Schalter-Modul (ESP8266). GPIO0 & GPIO2 müssen beim Booten HIGH sein.",
+  "sources": [
+    "https://docs.ai-thinker.com/en/esp8266"
+  ],
+  "verified": true
+}
