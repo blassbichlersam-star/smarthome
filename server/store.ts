@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { BundleOptions, BundleState, BundleType, defaultState } from "./bundles.js";
 import { HardwareProtocol, PinAssignment } from "./boards.js";
+import { MacropadController, normalizeMacropadController } from "./macropad.js";
 import {
   AddressType,
   BleDeviceConfig,
@@ -160,9 +161,7 @@ export function resolveStartupAdminPassword(env: NodeJS.ProcessEnv = process.env
   const raw = env.SMARTHOME_ADMIN_PASSWORD?.trim() || "";
   if (isProductionEnv(env) && getInstanceMode(env) === "production") {
     if (!raw) {
-      throw new Error(
-        "SICHERHEITSFEHLER: Im Produktionsbetrieb muss SMARTHOME_ADMIN_PASSWORD gesetzt sein. Serverstart abgebrochen.",
-      );
+      return null;
     }
     if (raw.length < 10) {
       throw new Error(
@@ -200,8 +199,16 @@ interface PersistedSnapshot {
   bundles: Bundle[];
   layouts: Array<[number, LayoutWidget[]]>;
   settings: Array<[string, string]>;
-  bleConfig: { enabled: boolean; interval_s: number; duration_s: number; adapter: string };
+  bleConfig: {
+    enabled: boolean;
+    interval_s: number;
+    duration_s: number;
+    adapter: string;
+    max_connections?: number;
+    hold_ms?: number;
+  };
   bleIgnored: string[];
+  macropads?: MacropadController[];
 }
 
 export class Store {
@@ -220,9 +227,11 @@ export class Store {
   devices = new Map<number, Device>();
   bundles = new Map<number, Bundle>();
   layouts = new Map<number, LayoutWidget[]>();
+  macropads = new Map<string, MacropadController>();
   settings = new Map<string, string>([
     ["buffer_offline", "0"],
     ["usb_detect", "1"],
+    ["macropad_plugin_enabled", "0"],
     ["health_check_interval_ms", "15000"],
     ["heartbeat_timeout_ms", "10000"],
     ["unstable_threshold", "1"],
@@ -233,7 +242,14 @@ export class Store {
   pinStates = new Map<number, Record<number, number>>();
   fails = new Map<string, { count: number; lockedUntil: number; lastAt: number }>();
 
-  bleConfig = { enabled: false, interval_s: 30, duration_s: 5, adapter: "" };
+  bleConfig = {
+    enabled: false,
+    interval_s: 30,
+    duration_s: 6,
+    adapter: "",
+    max_connections: 5,
+    hold_ms: 3_600_000,
+  };
   bleStatus: "idle" | "scanning" | "no_bluetooth" | "no_permission" | "error" = "no_bluetooth";
   bleDiscovered = new Map<
     string,
@@ -329,8 +345,23 @@ export class Store {
       if (raw.settings) {
         for (const [k, v] of raw.settings) this.settings.set(k, v);
       }
-      if (raw.bleConfig) this.bleConfig = raw.bleConfig;
+      if (raw.bleConfig) {
+        this.bleConfig = {
+          ...this.bleConfig,
+          ...raw.bleConfig,
+          max_connections: Math.max(1, Math.min(20, Math.round(raw.bleConfig.max_connections ?? this.bleConfig.max_connections))),
+          hold_ms: Math.max(0, Math.round(raw.bleConfig.hold_ms ?? this.bleConfig.hold_ms)),
+        };
+      }
       if (raw.bleIgnored) this.bleIgnored = new Set(raw.bleIgnored);
+      if (Array.isArray(raw.macropads)) {
+        this.macropads = new Map(
+          raw.macropads.map((m) => {
+            const normalized = normalizeMacropadController(m);
+            return [normalized.id, normalized];
+          }),
+        );
+      }
       return true;
     } catch {
       return false;
@@ -355,6 +386,7 @@ export class Store {
       settings: Array.from(this.settings.entries()),
       bleConfig: this.bleConfig,
       bleIgnored: Array.from(this.bleIgnored.values()),
+      macropads: Array.from(this.macropads.values()),
     };
     const tmp = `${this.dbPath}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(snap, null, 2), "utf8");
@@ -496,6 +528,27 @@ export class Store {
       command_timeout_ms: num("command_timeout_ms", 4000, 200, 30000),
       command_max_retries: num("command_max_retries", 2, 0, 5),
     };
+  }
+
+  isMacropadPluginEnabled(): boolean {
+    return this.settings.get("macropad_plugin_enabled") === "1";
+  }
+
+  ensureMacropadPluginKey(): string {
+    let key = this.settings.get("macropad_plugin_key") || "";
+    if (!key) {
+      key = crypto.randomBytes(24).toString("base64url");
+      this.settings.set("macropad_plugin_key", key);
+      this.save();
+    }
+    return key;
+  }
+
+  rotateMacropadPluginKey(): string {
+    const key = crypto.randomBytes(24).toString("base64url");
+    this.settings.set("macropad_plugin_key", key);
+    this.save();
+    return key;
   }
 
   findDuplicateDevice(input: {

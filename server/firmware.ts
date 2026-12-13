@@ -97,7 +97,7 @@ String wsPath   = "${escapeCString(parsed.path)}";
 bool wsSsl      = ${parsed.ssl ? "true" : "false"};
 String devToken = "${escapeCString(token)}";
 const char* DEVICE_CHIP = "${escapeCString(chip)}";
-const char* FW_VERSION  = "1.2.0";
+const char* FW_VERSION  = "1.3.0";
 
 WebSocketsClient webSocket;
 
@@ -112,6 +112,34 @@ PinSlot slots[MAX_SLOTS];
 int slotCount = 0;
 unsigned long lastTelemetryMs = 0;
 String serialLine;
+String recentCmdIds[16];
+int recentCmdHead = 0;
+
+bool isDuplicateCmdId(const String& cid) {
+  if (cid.length() == 0) return false;
+  for (int i = 0; i < 16; i++) {
+    if (recentCmdIds[i] == cid) return true;
+  }
+  return false;
+}
+
+void rememberCmdId(const String& cid) {
+  if (cid.length() == 0) return;
+  recentCmdIds[recentCmdHead] = cid;
+  recentCmdHead = (recentCmdHead + 1) % 16;
+}
+
+void sendCmdAck(const String& cmdId, const char* stage, bool ok) {
+  if (cmdId.length() == 0) return;
+  StaticJsonDocument<256> ack;
+  ack["t"] = "ack";
+  ack["cmd_id"] = cmdId;
+  ack["stage"] = stage;
+  ack["ok"] = ok;
+  String out;
+  serializeJson(ack, out);
+  webSocket.sendTXT(out);
+}
 
 void applyPinValue(int pin, int val) {
   for (int i = 0; i < slotCount; i++) {
@@ -181,19 +209,34 @@ void onWsEvent(WStype_t type, uint8_t * payload, size_t length) {
   if (err) return;
 
   const char* msgType = doc["t"] | "";
+  if (strcmp(msgType, "ping") == 0) {
+    StaticJsonDocument<160> pong;
+    pong["t"] = "pong";
+    if (doc["ts"].is<long>()) pong["ts"] = doc["ts"].as<long>();
+    String out;
+    serializeJson(pong, out);
+    webSocket.sendTXT(out);
+    return;
+  }
   if (strcmp(msgType, "config") == 0) {
     if (doc["pins"].is<JsonArray>()) {
       configurePins(doc["pins"].as<JsonArray>());
       Serial.printf("[SmartHome] %d Pins vom Editor uebernommen\\n", slotCount);
     }
   } else if (strcmp(msgType, "set") == 0) {
-    if (doc["bundle"].is<JsonArray>()) {
-      for (JsonObject item : doc["bundle"].as<JsonArray>()) {
-        int pin = item["pin"] | -1;
-        int v = item["v"] | 0;
-        if (pin >= 0) applyPinValue(pin, v);
+    String cmdId = String((const char*)(doc["cmd_id"] | ""));
+    sendCmdAck(cmdId, "received", true);
+    if (!isDuplicateCmdId(cmdId)) {
+      if (doc["bundle"].is<JsonArray>()) {
+        for (JsonObject item : doc["bundle"].as<JsonArray>()) {
+          int pin = item["pin"] | -1;
+          int v = item["v"] | 0;
+          if (pin >= 0) applyPinValue(pin, v);
+        }
       }
+      rememberCmdId(cmdId);
     }
+    sendCmdAck(cmdId, "executed", true);
   }
 }
 

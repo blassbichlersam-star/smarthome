@@ -10,6 +10,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Outfit:wght@500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/tokens.css">
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
@@ -25,8 +26,21 @@
         <p class="muted">Erstes Administratorkonto für dieses produktive SmartHome-System anlegen.</p>
       </div>
       <label>Administratorname<input name="name" autocomplete="username" value="admin" maxlength="40" required></label>
-      <label>Passwort (mind. 10 Zeichen)<input name="password" type="password" autocomplete="new-password" minlength="10" placeholder="••••••••••" required></label>
-      <label>Passwort wiederholen<input name="confirm" type="password" autocomplete="new-password" minlength="10" placeholder="••••••••••" required></label>
+      <div class="field-group">
+        <label for="setup-pass">Passwort</label>
+        <div class="pw-wrap">
+          <input id="setup-pass" name="password" type="password" autocomplete="new-password" minlength="10" placeholder="Neues Passwort eingeben" aria-describedby="setup-pass-hint" required>
+          <button type="button" class="ghost pw-toggle" aria-pressed="false" aria-label="Passwort anzeigen"></button>
+        </div>
+        <span id="setup-pass-hint" class="field-hint">Mindestens 10 Zeichen</span>
+      </div>
+      <div class="field-group">
+        <label for="setup-confirm">Passwort wiederholen</label>
+        <div class="pw-wrap">
+          <input id="setup-confirm" name="confirm" type="password" autocomplete="new-password" minlength="10" placeholder="Passwort nochmals eingeben" required>
+          <button type="button" class="ghost pw-toggle" aria-pressed="false" aria-label="Passwort anzeigen"></button>
+        </div>
+      </div>
       <p id="setupErr" class="err" role="alert"></p>
       <button class="primary full" type="submit">Administrator einrichten</button>
     </form>
@@ -45,7 +59,13 @@
         <p class="muted">Steuerzentrale für Mikrocontroller und BLE-Geräte.</p>
       </div>
       <label>Benutzername<input name="name" autocomplete="username" placeholder="Benutzername" required></label>
-      <label>Passwort<input name="password" type="password" autocomplete="current-password" placeholder="••••••••••" required></label>
+      <div class="field-group">
+        <label for="login-pass">Passwort</label>
+        <div class="pw-wrap">
+          <input id="login-pass" name="password" type="password" autocomplete="current-password" placeholder="Passwort eingeben" required>
+          <button type="button" class="ghost pw-toggle" aria-pressed="false" aria-label="Passwort anzeigen"></button>
+        </div>
+      </div>
       <p id="loginErr" class="err" role="alert"></p>
       <button class="primary full" type="submit">Anmelden</button>
     </form>

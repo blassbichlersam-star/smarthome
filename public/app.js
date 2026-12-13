@@ -54,24 +54,47 @@ function setTok(t) {
   }
 }
 
+function formatUiError(rawMsg, status = 0, fallback = "") {
+  const msg = String(rawMsg || "").trim();
+  if (msg && !/^Fehler\s+\d+$/i.test(msg) && msg !== "Unbekannter Fehler" && msg !== "Failed to fetch") {
+    return msg;
+  }
+  if (msg === "Failed to fetch") {
+    return "Der Server ist momentan nicht erreichbar. Prüfe die Netzwerkverbindung und versuche es erneut.";
+  }
+  if (status === 401) return "Sitzung abgelaufen. Bitte melde dich erneut an.";
+  if (status === 403) return "Für diese Aktion fehlen Administratorrechte. Melde dich mit einem Admin-Konto an.";
+  if (status === 404) return "Das ausgewählte Element wurde nicht gefunden. Aktualisiere die Ansicht.";
+  if (status === 409) return "Dieser Name oder diese Adresse wird bereits verwendet. Bitte wähle einen anderen Wert.";
+  if (status === 429) return "Zu viele Anfragen in kurzer Zeit. Warte einen Moment und versuche es erneut.";
+  if (status >= 500) return "Auf dem Server ist ein Fehler aufgetreten. Prüfe die Eingaben und versuche es erneut.";
+  return fallback || "Aktion konnte nicht ausgeführt werden. Prüfe Eingaben und Gerätestatus und versuche es erneut.";
+}
+
 async function api(path, method = "GET", body) {
   const headers = {};
   if (body) headers["Content-Type"] = "application/json";
   const tok = getTok();
   if (tok) headers["Authorization"] = `Bearer ${tok}`;
-  const r = await fetch(path, {
-    method,
-    headers,
-    body: body ? JSON.stringify(body) : undefined,
-  });
+  let r;
+  try {
+    r = await fetch(path, {
+      method,
+      headers,
+      body: body ? JSON.stringify(body) : undefined,
+    });
+  } catch (netErr) {
+    throw new Error(formatUiError(netErr?.message || "Failed to fetch", 0));
+  }
   const d = await r.json().catch(() => ({}));
   if (r.status === 401 && path !== "/api/login") {
     setTok("");
     showLogin();
-    throw new Error("Bitte anmelden.");
+    throw new Error("Sitzung abgelaufen. Bitte erneut anmelden.");
   }
   if (!r.ok) {
-    const err = new Error(typeof d.detail === "string" ? d.detail : d.detail?.message || "Fehler " + r.status);
+    const raw = typeof d.detail === "string" ? d.detail : d.detail?.message || "";
+    const err = new Error(formatUiError(raw, r.status));
     err.status = r.status;
     err.detail = d.detail;
     err.code = d.code || d.error_details?.code || null;
@@ -192,20 +215,19 @@ function createModalMessageCenter() {
             "div",
             { class: "modal-msg-head" },
             h("span", {}, titleMap[entry.kind] || "Meldung"),
-            h(
-              "button",
-              {
-                type: "button",
-                class: "ghost sm",
-                style: "min-height:22px;padding:0 6px",
-                "aria-label": "Meldung schließen",
-                onclick: () => {
-                  entries.splice(idx, 1);
-                  render();
+              h(
+                "button",
+                {
+                  type: "button",
+                  class: "ghost sm modal-msg-close",
+                  "aria-label": "Meldung schließen",
+                  onclick: () => {
+                    entries.splice(idx, 1);
+                    render();
+                  },
                 },
-              },
-              svgIcon("close", 13),
-            ),
+                svgIcon("close", 14),
+              ),
           ),
           h("div", { class: "modal-msg-text" }, entry.message),
           techText
@@ -229,14 +251,18 @@ function createModalMessageCenter() {
       render();
     },
     add(kind, message, details = null) {
-      entries.unshift({ kind, message: String(message || "Unbekannter Fehler"), details });
+      entries.unshift({
+        kind,
+        message: formatUiError(message, 0, "Vorgang fehlgeschlagen. Bitte Eingaben und Gerät prüfen."),
+        details,
+      });
       if (entries.length > 15) entries.pop();
       render();
       listEl.scrollIntoView?.({ block: "nearest" });
     },
     bindAsActiveSink() {
       activeModalErrorSink = (err) => {
-        this.add("error", err?.message || "Unbekannter Fehler", err?.error_details || null);
+        this.add("error", err?.message, err?.error_details || null);
       };
     },
   };
@@ -328,6 +354,31 @@ function formatOfflineSince(iso) {
     : d.toLocaleString("de-DE", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
 }
 
+function bindPasswordToggle(input, btn) {
+  if (!input || !btn || btn.dataset.pwBound) return;
+  btn.dataset.pwBound = "1";
+  const sync = () => {
+    const shown = input.type === "text";
+    btn.setAttribute("aria-pressed", String(shown));
+    btn.setAttribute("aria-label", shown ? "Passwort verbergen" : "Passwort anzeigen");
+    btn.title = shown ? "Passwort verbergen" : "Passwort anzeigen";
+    setChildren(btn, svgIcon(shown ? "eyeOff" : "eye", 16));
+  };
+  btn.addEventListener("click", () => {
+    input.type = input.type === "password" ? "text" : "password";
+    sync();
+    input.focus();
+  });
+  sync();
+}
+
+function createPasswordInput(attrs = {}) {
+  const input = h("input", { type: "password", ...attrs });
+  const btn = h("button", { type: "button", class: "ghost pw-toggle", "aria-pressed": "false", "aria-label": "Passwort anzeigen" });
+  bindPasswordToggle(input, btn);
+  return { input, wrap: h("div", { class: "pw-wrap" }, input, btn) };
+}
+
 function initStaticBrandAndTheme() {
   setChildren($("#setupBrand"), logoSvg(24), h("span", {}, "Smarthome"));
   setChildren($("#loginBrand"), logoSvg(24), h("span", {}, "Smarthome"));
@@ -336,6 +387,9 @@ function initStaticBrandAndTheme() {
   $("#setupTheme").addEventListener("click", toggleTheme);
   $("#loginTheme").addEventListener("click", toggleTheme);
   $("#themeToggle").addEventListener("click", toggleTheme);
+  for (const wrap of document.querySelectorAll(".pw-wrap")) {
+    bindPasswordToggle(wrap.querySelector("input"), wrap.querySelector(".pw-toggle"));
+  }
   syncThemeButtons();
 }
 
@@ -405,6 +459,7 @@ function initialRouteForUser() {
     return { type: "boards", deviceId: boardMatch?.[1] ? Number(boardMatch[1]) : null };
   }
   if (location.hash === "#/devices" && me.role === "admin") return { type: "devices" };
+  if (location.hash === "#/macropad" && me.role === "admin" && me.features?.macropad_plugin) return { type: "macropad" };
   if (location.hash === "#/admin" && me.role === "admin") return { type: "admin" };
   return me.groups[0]
     ? { type: "group", gid: me.groups[0].id }
@@ -552,11 +607,13 @@ function syncLocationHash(v) {
         : "#/boards"
       : v.type === "devices"
         ? "#/devices"
-        : v.type === "admin"
-          ? "#/admin"
-          : v.type === "group" && v.gid
-            ? `#/group/${v.gid}`
-            : "#/";
+        : v.type === "macropad"
+          ? "#/macropad"
+          : v.type === "admin"
+            ? "#/admin"
+            : v.type === "group" && v.gid
+              ? `#/group/${v.gid}`
+              : "#/";
   if (location.pathname.startsWith("/boards") && v.type !== "boards") {
     history.replaceState(null, "", "/" + nextHash);
   } else if (location.hash !== nextHash) {
@@ -578,6 +635,7 @@ function go(v) {
   renderOptionsDock();
   if (v.type === "group") loadGroup();
   else if (v.type === "devices") loadDevicesView();
+  else if (v.type === "macropad") loadMacropadPluginView();
   else if (v.type === "admin") loadAdmin();
   else if (v.type === "boards") loadBoardEditorView();
   else {
@@ -591,33 +649,46 @@ function go(v) {
 function renderTopbarContext() {
   const crumb =
     view.type === "devices"
-      ? "/ Geräte"
-      : view.type === "admin"
-        ? "/ Verwaltung"
-        : view.type === "boards"
-          ? "/ Platinen-Editor"
-          : view.type === "group" && view.name
-            ? `/ ${view.name}`
-            : "";
+      ? "Geräte"
+      : view.type === "macropad"
+        ? "Macropad-Plugin"
+        : view.type === "admin"
+          ? "Verwaltung"
+          : view.type === "boards"
+            ? "Platinen-Editor"
+            : view.type === "group" && view.name
+              ? view.name
+              : "";
   $("#topbarCrumb").textContent = crumb;
-  $("#topbarUser").textContent = me ? `${me.name} · ${me.role === "admin" ? "Admin" : "Benutzer"}` : "";
+  let userLabel = "";
+  if (me) {
+    if (me.role === "admin") {
+      userLabel = String(me.name || "").trim().toLowerCase() === "admin" ? "Admin" : `${me.name} · Admin`;
+    } else {
+      userLabel = `${me.name} · Benutzer`;
+    }
+  }
+  $("#topbarUser").textContent = userLabel;
 }
 
 function passwordDialog() {
-  const cur = h("input", { type: "password", autocomplete: "current-password", required: true });
-  const nw = h("input", { type: "password", minlength: 10, required: true });
-  const rep = h("input", { type: "password", minlength: 10, required: true });
+  const curId = "pw-dlg-cur";
+  const nwId = "pw-dlg-nw";
+  const repId = "pw-dlg-rep";
+  const cur = createPasswordInput({ id: curId, autocomplete: "current-password", placeholder: "Aktuelles Passwort", required: true });
+  const nw = createPasswordInput({ id: nwId, autocomplete: "new-password", minlength: 10, placeholder: "Neues Passwort", "aria-describedby": "pw-dlg-hint", required: true });
+  const rep = createPasswordInput({ id: repId, autocomplete: "new-password", minlength: 10, placeholder: "Passwort nochmals eingeben", required: true });
   openDialog(
     "Passwort ändern",
     [
-      h("label", {}, "Aktuelles Passwort", cur),
-      h("label", {}, "Neues Passwort (mind. 10 Zeichen)", nw),
-      h("label", {}, "Wiederholen", rep),
+      h("div", { class: "field-group" }, h("label", { for: curId }, "Aktuelles Passwort"), cur.wrap),
+      h("div", { class: "field-group" }, h("label", { for: nwId }, "Neues Passwort"), nw.wrap, h("span", { id: "pw-dlg-hint", class: "field-hint" }, "Mindestens 10 Zeichen")),
+      h("div", { class: "field-group" }, h("label", { for: repId }, "Neues Passwort wiederholen"), rep.wrap),
     ],
     "Passwort ändern",
     async () => {
-      if (nw.value !== rep.value) throw new Error("Die Passwörter stimmen nicht überein.");
-      await api("/api/auth/password", "POST", { current_password: cur.value, new_password: nw.value });
+      if (nw.input.value !== rep.input.value) throw new Error("Die Passwörter stimmen nicht überein.");
+      await api("/api/auth/password", "POST", { current_password: cur.input.value, new_password: nw.input.value });
       toast("Passwort geändert. Bitte neu anmelden.");
       showLogin();
     },
@@ -663,6 +734,17 @@ function renderNav() {
           "Platinen-Editor",
         )
       : null,
+    me.role === "admin" && me.features?.macropad_plugin
+      ? h(
+          "button",
+          {
+            type: "button",
+            "aria-current": view.type === "macropad" ? "page" : null,
+            onclick: () => go({ type: "macropad" }),
+          },
+          "Macropad-Plugin",
+        )
+      : null,
     me.role === "admin"
       ? h(
           "button",
@@ -687,58 +769,10 @@ function renderOptionsDock() {
   dock.hidden = false;
 
   const pageActions = [];
-  if (view.type === "group" && me.role === "admin") {
-    if (view.editing) {
-      pageActions.push(
-        h(
-          "button",
-          {
-            type: "button",
-            onclick: () => {
-              view.editing = false;
-              loadGroup();
-            },
-          },
-          "Abbrechen",
-        ),
-        h("button", { type: "button", class: "primary", onclick: saveLayout }, "Layout speichern"),
-      );
-    } else {
-      pageActions.push(
-        h(
-          "button",
-          {
-            type: "button",
-            onclick: () => {
-              view.editing = true;
-              draw();
-              renderOptionsDock();
-            },
-          },
-          "Layout bearbeiten",
-        ),
-      );
-    }
-  } else if (view.type === "devices") {
+  if (view.type === "boards" && boardApi?.hasDevice()) {
     pageActions.push(
-      h("button", { type: "button", onclick: () => loadDevicesView() }, "Aktualisieren"),
-      h("button", { type: "button", class: "primary", onclick: () => go({ type: "boards" }) }, "Platinen-Editor"),
+      h("button", { type: "button", onclick: () => boardApi.fit() }, svgIcon("fit", 16), "Einpassen"),
     );
-  } else if (view.type === "admin") {
-    pageActions.push(
-      h("button", { type: "button", onclick: () => loadAdmin() }, "Aktualisieren"),
-      h("button", { type: "button", class: "primary", onclick: () => go({ type: "devices" }) }, "Geräte"),
-    );
-  } else if (view.type === "boards") {
-    pageActions.push(
-      h("button", { type: "button", onclick: () => go({ type: "devices" }) }, svgIcon("back", 16), "Alle Geräte"),
-      h("button", { type: "button", onclick: goHomeDashboard }, "Dashboard"),
-    );
-    if (boardApi?.hasDevice()) {
-      pageActions.push(
-        h("button", { type: "button", onclick: () => boardApi.fit() }, svgIcon("fit", 16), "Einpassen"),
-      );
-    }
   }
 
   const menu = optionsOpen
@@ -974,12 +1008,12 @@ function moveWidgetStep(it, dx, dy, gripEl) {
 
 function statusMeta(item) {
   const cs = item.connectivity_status || (item.online ? "online" : item.status === "error" ? "offline" : item.status || "unknown");
-  if (item.online || cs === "online") return { cls: "online", label: "Online" };
-  if (cs === "checking") return { cls: "checking", label: "Prüft…" };
-  if (cs === "unstable") return { cls: "unstable", label: "Instabil" };
-  if (cs === "unknown") return { cls: "unknown", label: "Unbekannt" };
-  if (item.status === "error") return { cls: "error", label: "Fehler" };
-  return { cls: "offline", label: "Offline" };
+  if (item.online || cs === "online") return { cls: "online", label: "Online", icon: "check" };
+  if (cs === "checking") return { cls: "checking", label: "Verbindet", icon: "refresh" };
+  if (cs === "unstable") return { cls: "unstable", label: "Instabil", icon: "warn" };
+  if (cs === "unknown") return { cls: "unknown", label: "Unbekannt", icon: "question" };
+  if (item.status === "error") return { cls: "error", label: "Fehler", icon: "warn" };
+  return { cls: "offline", label: "Offline", icon: "offline" };
 }
 
 function renderWidgetHeaderStatus(b) {
@@ -991,9 +1025,9 @@ function renderWidgetHeaderStatus(b) {
     return h("span", { class: "meta-amber" }, svgIcon("warn", 14), sm.label);
   }
   if (sm.cls === "checking" || sm.cls === "unknown") {
-    return h("span", { class: "meta-inline" }, sm.label);
+    return h("span", { class: "meta-inline" }, svgIcon(sm.icon, 13), " ", sm.label);
   }
-  return h("span", { class: "meta-warn" }, svgIcon("warn", 15), sm.label);
+  return h("span", { class: "meta-warn" }, svgIcon("offline", 14), sm.label);
 }
 
 function openWarningPopover(info, deviceId, deviceName, onChanged) {
@@ -1015,7 +1049,7 @@ function openWarningPopover(info, deviceId, deviceName, onChanged) {
       "div",
       { class: "dlg-head" },
       h("h2", {}, deviceName ? `Statushinweis: ${deviceName}` : "Statushinweis"),
-      h("button", { type: "button", class: "ghost sm", onclick: () => dlg.close() }, svgIcon("close", 18)),
+      h("button", { type: "button", class: "ghost sm", "aria-label": "Dialog schließen", onclick: () => dlg.close() }, svgIcon("close", 18)),
     ),
     h(
       "div",
@@ -1412,7 +1446,7 @@ function push(id, value, immediate = false) {
     p.timer = setTimeout(() => {
       p.timer = 0;
       flush(id);
-    }, 120);
+    }, 60);
   }
 }
 
@@ -1543,8 +1577,7 @@ const loadAdmin = act(async () => {
       h(
         "div",
         { class: "bar-actions" },
-        h("button", { type: "button", onclick: () => go({ type: "devices" }) }, "Geräte verwalten"),
-        h("button", { type: "button", class: "primary", onclick: () => go({ type: "boards" }) }, "Platinen-Editor öffnen"),
+        h("button", { type: "button", onclick: () => loadAdmin() }, svgIcon("refresh", 15), "Aktualisieren"),
       ),
     ),
     h("div", { class: "tabs", role: "tablist", "aria-label": "Verwaltungsbereiche" }, tabBtns),
@@ -1563,8 +1596,8 @@ async function renderAdminUsersGroups(body) {
     await loadAdmin();
   });
 
-  const nu = h("input", { required: true });
-  const np = h("input", { type: "password", minlength: 10, required: true });
+  const nu = h("input", { placeholder: "Benutzername", required: true });
+  const np = createPasswordInput({ id: "admin-new-user-pw", autocomplete: "new-password", minlength: 10, placeholder: "Mind. 10 Zeichen", required: true });
   const nr = sel(
     [
       ["user", "Benutzer"],
@@ -1641,13 +1674,13 @@ async function renderAdminUsersGroups(body) {
                     {
                       type: "button",
                       onclick: () => {
-                        const pw = h("input", { type: "password", minlength: 10, required: true });
+                        const pw = createPasswordInput({ id: "admin-reset-user-pw", autocomplete: "new-password", minlength: 10, placeholder: "Neues Passwort", "aria-describedby": "admin-reset-pw-hint", required: true });
                         openDialog(
                           `Passwort für „${u.name}“ setzen`,
-                          [field("Neues Passwort (mind. 10 Zeichen)", pw)],
+                          [h("div", { class: "field-group" }, h("label", { for: "admin-reset-user-pw" }, "Neues Passwort"), pw.wrap, h("span", { id: "admin-reset-pw-hint", class: "field-hint" }, "Mindestens 10 Zeichen"))],
                           "Passwort setzen",
                           async () => {
-                            await api(`/api/admin/users/${u.id}/password`, "POST", { password: pw.value });
+                            await api(`/api/admin/users/${u.id}/password`, "POST", { password: pw.input.value });
                             toast("Passwort gesetzt, Sitzungen beendet.");
                             await loadAdmin();
                           },
@@ -1675,8 +1708,15 @@ async function renderAdminUsersGroups(body) {
                       class: "danger",
                       onclick: () =>
                         reload(async () => {
+                          const ok = await confirmDialog(
+                            `Benutzer „${u.name}“ löschen?`,
+                            "Das Konto sowie alle zugehörigen Gruppenberechtigungen und aktiven Sitzungen werden unwiderruflich entfernt.",
+                            "Benutzer löschen",
+                            true,
+                          );
+                          if (!ok) return;
                           await api(`/api/admin/users/${u.id}`, "DELETE");
-                          toast("Benutzer gelöscht.");
+                          toast(`Benutzer „${u.name}“ gelöscht.`);
                         }),
                     },
                     "Löschen",
@@ -1693,11 +1733,11 @@ async function renderAdminUsersGroups(body) {
           class: "inline",
           onsubmit: (e) => {
             e.preventDefault();
-            reload(() => api("/api/admin/users", "POST", { name: nu.value, password: np.value, role: nr.value }));
+            reload(() => api("/api/admin/users", "POST", { name: nu.value, password: np.input.value, role: nr.value }));
           },
         },
         field("Neuer Benutzer", nu),
-        field("Passwort (mind. 10 Zeichen)", np),
+        h("div", { class: "field-group" }, h("label", { for: "admin-new-user-pw" }, "Passwort (mind. 10 Zeichen)"), np.wrap),
         field("Rolle", nr),
         h("button", { class: "primary" }, "Benutzer anlegen"),
       ),
@@ -1757,6 +1797,13 @@ async function renderAdminUsersGroups(body) {
                           class: "danger",
                           onclick: () =>
                             reload(async () => {
+                              const ok = await confirmDialog(
+                                `Gruppe „${g.name}“ löschen?`,
+                                "Alle Geräte und Bündel dieser Gruppe werden in „Unzugeordnet“ verschoben. Bestehende Dashboard-Layouts der Gruppe werden unwiderruflich entfernt.",
+                                "Gruppe löschen",
+                                true,
+                              );
+                              if (!ok) return;
                               await api(`/api/admin/groups/${g.id}`, "DELETE");
                               toast("Gruppe gelöscht; Geräte nach „Unzugeordnet“ verschoben.");
                             }),
@@ -1893,13 +1940,21 @@ async function renderAdminBundles(body) {
                   {},
                   d.bundles
                     .filter((b) => b.device_id === x.id)
-                    .map((b) =>
-                      h(
+                    .map((b) => {
+                      const typeLabels = {
+                        rgb: "RGB",
+                        rgbw: "RGBW",
+                        dimmer: "Dimmer",
+                        switch: "Schalter",
+                        sensor: "Sensor",
+                        button: "Taster",
+                      };
+                      return h(
                         "tr",
                         {},
                         h("td", {}, b.name, b.assumed ? h("span", { class: "meta-inline" }, " · angenommen") : null),
-                        h("td", { class: "mono" }, b.type),
-                        h("td", { class: "mono" }, x.kind === "ble" ? "BLE" : "Pin " + b.pins.join(", ")),
+                        h("td", {}, typeLabels[b.type] || b.type),
+                        h("td", { class: x.kind === "ble" ? "" : "mono" }, x.kind === "ble" ? "BLE" : "Pin " + b.pins.join(", ")),
                         h(
                           "td",
                           {},
@@ -1918,14 +1973,25 @@ async function renderAdminBundles(body) {
                               {
                                 type: "button",
                                 class: "danger",
-                                onclick: () => reload(() => api(`/api/admin/bundles/${b.id}`, "DELETE")),
+                                onclick: () =>
+                                  reload(async () => {
+                                    const ok = await confirmDialog(
+                                      `Bündel „${b.name}“ entfernen?`,
+                                      "Das Bündel wird aus dem Dashboard und der Gruppenübersicht entfernt. Diese Aktion kann nicht rückgängig gemacht werden.",
+                                      "Bündel entfernen",
+                                      true,
+                                    );
+                                    if (!ok) return;
+                                    await api(`/api/admin/bundles/${b.id}`, "DELETE");
+                                    toast(`Bündel „${b.name}“ entfernt.`);
+                                  }),
                               },
                               "Entfernen",
                             ),
                           ),
                         ),
-                      ),
-                    ),
+                      );
+                    }),
                 ),
               ),
             ),
@@ -1981,6 +2047,14 @@ async function renderAdminBundles(body) {
         const offIn = h("input", { type: "number", min: 1, max: 20, value: d.settings.offline_threshold ?? 3 });
         const cmdToIn = h("input", { type: "number", min: 200, max: 30000, value: d.settings.command_timeout_ms ?? 4000 });
         const retryIn = h("input", { type: "number", min: 0, max: 5, value: d.settings.command_max_retries ?? 2 });
+        const bleMaxIn = h("input", { type: "number", min: 1, max: 20, value: d.settings.ble_max_connections ?? 5 });
+        const bleHoldMinIn = h("input", {
+          type: "number",
+          min: 0,
+          max: 1440,
+          value: Math.round((d.settings.ble_hold_ms ?? 3600000) / 60000),
+        });
+        const bleScanSecIn = h("input", { type: "number", min: 2, max: 30, value: d.settings.ble_scan_duration_s ?? 6 });
         return h(
           "form",
           {
@@ -1995,8 +2069,11 @@ async function renderAdminBundles(body) {
                   offline_threshold: +offIn.value,
                   command_timeout_ms: +cmdToIn.value,
                   command_max_retries: +retryIn.value,
+                  ble_max_connections: +bleMaxIn.value,
+                  ble_hold_ms: Math.max(0, +bleHoldMinIn.value) * 60000,
+                  ble_scan_duration_s: +bleScanSecIn.value,
                 });
-                toast("Überwachungs- & Timeout-Einstellungen gespeichert.");
+                toast("Überwachungs-, Timeout- & BLE-Einstellungen gespeichert.");
               });
             },
           },
@@ -2006,9 +2083,115 @@ async function renderAdminBundles(body) {
           field("Schwelle Offline", offIn),
           field("Befehls-Timeout (ms)", cmdToIn),
           field("Max. Wiederholungen", retryIn),
+          field("Max. aktive BLE-Geräte", bleMaxIn),
+          field("BLE-Haltezeit (Min, 0=unbegrenzt)", bleHoldMinIn),
+          field("BLE-Scan-Dauer (s)", bleScanSecIn),
           h("button", { class: "primary", type: "submit" }, "Parameter speichern"),
         );
       })(),
+    ),
+    h(
+      "section",
+      { class: "panel" },
+      h("h2", {}, "Optionale Erweiterungen & Plugins"),
+      h(
+        "p",
+        { class: "muted small" },
+        "Erweiterungen sind standardmäßig deaktiviert und werden nur geladen, wenn sie hier ausdrücklich freigeschaltet werden.",
+      ),
+      h(
+        "div",
+        { class: "plugin-box", id: "macropadAppDownloadsBox" },
+        h("div", { class: "small" }, h("strong", {}, "Eigenständige Macropad Studio App (ohne Node / Terminal)")),
+        h(
+          "div",
+          { class: "small muted" },
+          "Direkt per Doppelklick starten – alle Boards & die Programmier-Oberfläche sind bereits eingebaut.",
+        ),
+        renderMacropadDownloadsButtons(d.macropad_app_downloads || [], d.server_dir, () => loadAdmin()),
+      ),
+      h(
+        "label",
+        { class: "check" },
+        h("input", {
+          type: "checkbox",
+          id: "macropadPluginToggle",
+          checked: Boolean(d.settings.macropad_plugin_enabled),
+          onchange: act(async (e) => {
+            const enabled = Boolean(e.target.checked);
+            const updated = await api("/api/admin/settings", "PUT", { macropad_plugin_enabled: enabled });
+            me.features = { ...(me.features || {}), macropad_plugin: Boolean(updated.macropad_plugin_enabled) };
+            renderNav();
+            toast(enabled ? "Macropad-Plugin aktiviert." : "Macropad-Plugin deaktiviert.");
+            await loadAdmin();
+          }),
+        }),
+        "Macropad-Plugin aktivieren (Verbindung mit eigenständiger Macropad-App & ESP32-Direktsteuerung)",
+      ),
+      d.settings.macropad_plugin_enabled
+        ? h(
+            "div",
+            { class: "plugin-box" },
+            h(
+              "div",
+              { class: "plugin-kv" },
+              h("span", { class: "small muted" }, "Server-URL für Macropad-App:"),
+              h("code", { class: "mono" }, location.origin),
+            ),
+            h(
+              "div",
+              { class: "plugin-kv" },
+              h("span", { class: "small muted" }, "Plugin-Verbindungsschlüssel:"),
+              h("code", { class: "mono", id: "macropadPluginKey" }, d.settings.macropad_plugin_key || "–"),
+            ),
+            h(
+              "div",
+              { class: "btns" },
+              h(
+                "button",
+                {
+                  type: "button",
+                  class: "sm",
+                  onclick: async () => {
+                    const key = d.settings.macropad_plugin_key || "";
+                    if (key && navigator.clipboard) {
+                      await navigator.clipboard.writeText(key).catch(() => {});
+                      toast("Plugin-Schlüssel kopiert.");
+                    }
+                  },
+                },
+                svgIcon("copy", 14),
+                "Schlüssel kopieren",
+              ),
+              h(
+                "button",
+                {
+                  type: "button",
+                  class: "sm",
+                  onclick: act(async () => {
+                    const r = await api("/api/admin/plugins/macropad/key", "POST");
+                    if (r.macropad_plugin_key) {
+                      toast("Neuer Plugin-Schlüssel erzeugt.");
+                      await loadAdmin();
+                    }
+                  }),
+                },
+                svgIcon("refresh", 14),
+                "Schlüssel neu erzeugen",
+              ),
+              h(
+                "button",
+                {
+                  type: "button",
+                  class: "sm primary",
+                  onclick: () => go({ type: "macropad" }),
+                },
+                svgIcon("keypad", 14),
+                "Synchronisierte Macropads anzeigen",
+              ),
+            ),
+          )
+        : null,
     ),
   );
 }
@@ -2146,7 +2329,7 @@ const loadDevicesView = act(async () => {
         h(
           "div",
           { class: "dt-row1" },
-          h("span", { class: `dt-status-pill ${sm.cls}` }, sm.label),
+          h("span", { class: `dt-status-pill ${sm.cls}` }, svgIcon(sm.icon, 13), sm.label),
           h("span", { class: "dt-name" }, d.name),
         ),
         h("div", { class: "dt-row2" }, `Gruppe: ${grpText}`),
@@ -2322,6 +2505,7 @@ const loadDevicesView = act(async () => {
     let probeResult = null;
     let scanMsg = "";
     let isScanning = false;
+    let filterText = "";
 
     const body = h("div", { style: "display:grid;gap:14px" });
     const msgCenter = createModalMessageCenter();
@@ -2363,10 +2547,34 @@ const loadDevicesView = act(async () => {
 
       if (tab === "scan") {
         const listBox = h("div", { class: "scan-list" });
-        if (foundList.length) {
+        const countEl = h("div", { class: "small muted" });
+
+        function renderScanItems() {
+          const q = filterText.trim().toLowerCase();
+          const filtered = q
+            ? foundList.filter((item) =>
+                `${item.name || ""} ${item.address || ""} ${item.plugin_label || ""}`.toLowerCase().includes(q),
+              )
+            : foundList;
+          countEl.textContent = foundList.length
+            ? q
+              ? `${filtered.length} von ${foundList.length} BLE-Geräten angezeigt`
+              : `${foundList.length} BLE-Gerät(e) in der Liste`
+            : "";
+
+          if (!filtered.length) {
+            setChildren(
+              listBox,
+              foundList.length
+                ? h("p", { class: "muted small", style: "padding:8px" }, "Kein BLE-Gerät entspricht dem Filter.")
+                : null,
+            );
+            return;
+          }
+
           setChildren(
             listBox,
-            foundList.map((item) =>
+            filtered.map((item) =>
               h(
                 "div",
                 { class: "scan-item" + (selectedAdv?.address === item.address ? " selected" : "") },
@@ -2374,7 +2582,11 @@ const loadDevicesView = act(async () => {
                   "div",
                   {},
                   h("strong", {}, item.name || item.address),
-                  h("div", { class: "mono small muted" }, `${item.address} · ${item.rssi} dBm · ${item.plugin_label}`),
+                  h(
+                    "div",
+                    { class: "mono small muted" },
+                    `${item.address}${typeof item.rssi === "number" && item.rssi < 0 ? ` · ${item.rssi} dBm` : ""} · ${item.plugin_label}`,
+                  ),
                 ),
                 h(
                   "button",
@@ -2398,6 +2610,19 @@ const loadDevicesView = act(async () => {
             ),
           );
         }
+        renderScanItems();
+
+        const filterInput = foundList.length
+          ? h("input", {
+              type: "search",
+              value: filterText,
+              placeholder: "Gefundene BLE-Geräte filtern (Name, MAC, Profil)…",
+              oninput: (e) => {
+                filterText = e.target.value;
+                renderScanItems();
+              },
+            })
+          : null;
 
         let configForm = null;
         if (selectedAdv && probeResult) {
@@ -2468,7 +2693,7 @@ const loadDevicesView = act(async () => {
 
         setChildren(
           body,
-          h("div", { class: "dlg-head" }, h("h2", {}, "BLE-Gerät hinzufügen"), h("button", { type: "button", class: "ghost sm", onclick: () => dlg.close() }, svgIcon("close", 18))),
+          h("div", { class: "dlg-head" }, h("h2", {}, "BLE-Gerät hinzufügen"), h("button", { type: "button", class: "ghost sm", "aria-label": "Dialog schließen", onclick: () => dlg.close() }, svgIcon("close", 18))),
           tabBar,
           msgCenter.el,
           h(
@@ -2515,7 +2740,7 @@ const loadDevicesView = act(async () => {
                         foundList = foundList.concat({
                           address: dev.id || "WEB-BLE",
                           name: dev.name || "Web-Bluetooth-Gerät",
-                          rssi: -60,
+                          rssi: null,
                           plugin: "generic_gatt",
                           plugin_label: "Generisches GATT-Profil",
                         });
@@ -2530,6 +2755,8 @@ const loadDevicesView = act(async () => {
               : null,
           ),
           scanMsg ? h("div", { class: "notice-box" + (foundList.length ? "" : " warn") }, scanMsg) : null,
+          filterInput,
+          foundList.length ? countEl : null,
           listBox,
           configForm,
         );
@@ -2574,7 +2801,7 @@ const loadDevicesView = act(async () => {
 
         setChildren(
           body,
-          h("div", { class: "dlg-head" }, h("h2", {}, "BLE-Gerät manuell hinzufügen"), h("button", { type: "button", class: "ghost sm", onclick: () => dlg.close() }, svgIcon("close", 18))),
+          h("div", { class: "dlg-head" }, h("h2", {}, "BLE-Gerät manuell hinzufügen"), h("button", { type: "button", class: "ghost sm", "aria-label": "Dialog schließen", onclick: () => dlg.close() }, svgIcon("close", 18))),
           tabBar,
           msgCenter.el,
           h(
@@ -2648,7 +2875,7 @@ const loadDevicesView = act(async () => {
           "div",
           { class: "dlg-head" },
           h("h2", {}, `Mikrocontroller „${res.device.name}“ gespeichert`),
-          h("button", { type: "button", class: "ghost sm", onclick: () => dlg.close() }, svgIcon("close", 18)),
+          h("button", { type: "button", class: "ghost sm", "aria-label": "Dialog schließen", onclick: () => dlg.close() }, svgIcon("close", 18)),
         ),
         h(
           "div",
@@ -2868,7 +3095,7 @@ const loadDevicesView = act(async () => {
 
         setChildren(
           body,
-          h("div", { class: "dlg-head" }, h("h2", {}, "Angeschlossenen Microcontroller hinzufügen"), h("button", { type: "button", class: "ghost sm", onclick: () => dlg.close() }, svgIcon("close", 18))),
+          h("div", { class: "dlg-head" }, h("h2", {}, "Angeschlossenen Microcontroller hinzufügen"), h("button", { type: "button", class: "ghost sm", "aria-label": "Dialog schließen", onclick: () => dlg.close() }, svgIcon("close", 18))),
           tabBar,
           msgCenter.el,
           h(
@@ -2926,7 +3153,7 @@ const loadDevicesView = act(async () => {
       } else {
         setChildren(
           body,
-          h("div", { class: "dlg-head" }, h("h2", {}, "Microcontroller manuell konfigurieren"), h("button", { type: "button", class: "ghost sm", onclick: () => dlg.close() }, svgIcon("close", 18))),
+          h("div", { class: "dlg-head" }, h("h2", {}, "Microcontroller manuell konfigurieren"), h("button", { type: "button", class: "ghost sm", "aria-label": "Dialog schließen", onclick: () => dlg.close() }, svgIcon("close", 18))),
           tabBar,
           msgCenter.el,
           buildMcuForm(null),
@@ -2998,6 +3225,7 @@ const loadDevicesView = act(async () => {
     const statusBadge = h(
       "span",
       { class: `dt-status-pill ${sm.cls}` },
+      svgIcon(sm.icon, 13),
       dev.status === "error" && dev.error_message ? `Fehler: ${dev.error_message}` : sm.label,
     );
 
@@ -3049,7 +3277,7 @@ const loadDevicesView = act(async () => {
           "div",
           { class: "dlg-head" },
           h("div", { style: "display:flex;align-items:center;gap:10px;flex-wrap:wrap" }, h("h2", {}, dev.name), statusBadge),
-          h("button", { type: "button", class: "ghost sm", onclick: () => dlg.close() }, svgIcon("close", 18)),
+          h("button", { type: "button", class: "ghost sm", "aria-label": "Dialog schließen", onclick: () => dlg.close() }, svgIcon("close", 18)),
         ),
         msgCenter.el,
         h(
@@ -3218,10 +3446,13 @@ const loadDevicesView = act(async () => {
               type: "button",
               class: "danger",
               onclick: act(async () => {
+                const bundleWarn = devBundles.length
+                  ? ` ${devBundles.length} verknüpfte Bündel werden dabei ebenfalls unwiderruflich entfernt.`
+                  : " Diese Aktion kann nicht rückgängig gemacht werden.";
                 const ok = await confirmDialog(
                   `Gerät „${dev.name}“ löschen?`,
-                  "Das Gerät und alle zugehörigen Bündel werden entfernt.",
-                  "Löschen",
+                  `Das Gerät wird dauerhaft aus SmartHome entfernt.${bundleWarn}`,
+                  "Gerät löschen",
                   true,
                 );
                 if (!ok) return;
@@ -3267,7 +3498,12 @@ const loadDevicesView = act(async () => {
         h("h1", {}, "Geräte"),
         h("span", { class: "bar-meta" }, "Klick auf ein Gerät öffnet die vollständige Konfiguration"),
       ),
-      h("div", { class: "bar-actions" }, addWrap),
+      h(
+        "div",
+        { class: "bar-actions" },
+        h("button", { type: "button", onclick: () => refreshDevices() }, svgIcon("refresh", 15), "Aktualisieren"),
+        addWrap,
+      ),
     ),
     outerBox,
   );
@@ -3278,6 +3514,444 @@ const loadDevicesView = act(async () => {
   sse.addEventListener("device.online", () => refreshDevices());
   sse.addEventListener("device.offline", () => refreshDevices());
 
+  renderOptionsDock();
+});
+
+function renderMacropadDownloadsButtons(downloads, serverDir, onBuilt) {
+  const makeBuildBtn = (label, primary) =>
+    onBuilt
+      ? h(
+          "button",
+          {
+            type: "button",
+            class: primary ? "sm primary" : "sm",
+            onclick: act(async (e) => {
+              const btn = e.currentTarget;
+              const origText = btn.textContent;
+              btn.disabled = true;
+              btn.textContent = "Erstelle App-Dateien (.exe & Linux)...";
+              try {
+                await api("/api/admin/macropad-app/build", "POST");
+                toast("Windows .exe & Linux-App erfolgreich erstellt.");
+                await onBuilt();
+              } finally {
+                btn.disabled = false;
+                btn.textContent = origText;
+              }
+            }),
+          },
+          label,
+        )
+      : null;
+
+  const available = (downloads || []).filter((item) => item.available);
+  if (!available.length) {
+    return h(
+      "div",
+      { class: "dl-missing-box" },
+      h(
+        "div",
+        { class: "small muted" },
+        "Auf diesem Server sind die Desktop-Installationsdateien (.exe & Linux) noch nicht erstellt.",
+      ),
+      makeBuildBtn("Jetzt auf Server erstellen (.exe & Linux)", true),
+    );
+  }
+  return h(
+    "div",
+    { class: "btns" },
+    available.map((item) => {
+      const mb = item.size_bytes ? ` (${(item.size_bytes / (1024 * 1024)).toFixed(1)} MB)` : "";
+      return h(
+        "a",
+        {
+          class: item.id === "win" ? "btn-link sm primary" : "btn-link sm",
+          href: item.url,
+          download: item.file,
+        },
+        `${item.label} herunterladen${mb}`,
+      );
+    }),
+    makeBuildBtn("Neu erstellen (.exe & Linux)", false),
+  );
+}
+
+// --- Optionales Macropad-Plugin Übersicht & Live-Test ---
+let activeMacropadPluginId = "";
+
+const loadMacropadPluginView = act(async () => {
+  if (me.role !== "admin") {
+    setChildren($("#view"), h("p", { class: "empty" }, "Nur für Administratoren verfügbar."));
+    return;
+  }
+  if (!me.features?.macropad_plugin) {
+    setChildren(
+      $("#view"),
+      h(
+        "section",
+        { class: "panel" },
+        h("h1", {}, "Macropad-Plugin ist deaktiviert"),
+        h(
+          "p",
+          { class: "muted" },
+          "Das Macropad-Plugin ist ein optionales Server-Feature. Aktiviere es in der Verwaltung unter „Bündel & Geräte → Optionale Erweiterungen & Plugins“.",
+        ),
+        h(
+          "div",
+          { class: "btns" },
+          h(
+            "button",
+            {
+              type: "button",
+              class: "primary",
+              onclick: () => {
+                adminTab = "bundles";
+                go({ type: "admin" });
+              },
+            },
+            "In Verwaltung öffnen",
+          ),
+        ),
+      ),
+    );
+    return;
+  }
+
+  const [data, targets, dlData] = await Promise.all([
+    api("/api/plugins/macropad/controllers"),
+    api("/api/plugins/macropad/targets"),
+    api("/api/admin/macropad-app/downloads").catch(() => ({ downloads: [] })),
+  ]);
+  const bundleNames = new Map((targets.bundles || []).map((b) => [b.id, `${b.name} (${b.group_name})`]));
+  const groupNames = new Map((targets.groups || []).map((g) => [g.id, g.name]));
+
+  const controllers = data.controllers || [];
+  const logs = data.logs || [];
+
+  if (controllers.length && !controllers.some((c) => c.id === activeMacropadPluginId)) {
+    activeMacropadPluginId = controllers[0].id;
+  }
+  const activeCtrl = controllers.find((c) => c.id === activeMacropadPluginId) || controllers[0] || null;
+
+  const MP_TRIGGER_LABELS = {
+    click: "Einzelklick",
+    double_click: "Doppelklick",
+    triple_click: "Dreifachklick",
+    hold: "Gedrückt halten",
+    release: "Loslassen",
+    rotate_cw: "Drehen +",
+    rotate_ccw: "Drehen −",
+  };
+  const MP_ACTION_LABELS = {
+    toggle: "Umschalten",
+    on: "Einschalten",
+    off: "Ausschalten",
+    dim: "Helligkeit anpassen",
+    color: "Farbe ändern",
+    effect: "Effekt starten",
+    stop_effect: "Effekt stoppen",
+    next_profile: "Nächstes Profil",
+    set_profile: "Profil wechseln",
+  };
+
+  const actionSummary = (ctrl, bind) => {
+    const profTag =
+      bind.profile_index !== null && bind.profile_index !== undefined
+        ? `[${ctrl.profiles?.[bind.profile_index]?.name || `Profil ${Number(bind.profile_index) + 1}`}] `
+        : "";
+    const trigLabel = MP_TRIGGER_LABELS[bind.trigger] || bind.trigger;
+    const actLabel = MP_ACTION_LABELS[bind.action] || bind.action;
+    if (bind.action === "next_profile") {
+      return `${profTag}${trigLabel} → Nächstes Profil`;
+    }
+    if (bind.action === "set_profile") {
+      const tp = ctrl.profiles?.[bind.target_profile_index ?? 0];
+      return `${profTag}${trigLabel} → Profil: ${tp?.name || `#${Number(bind.target_profile_index ?? 0) + 1}`}`;
+    }
+    if (bind.target_kind === "direct_led" && bind.direct_target_id) {
+      const dt = (ctrl.direct_targets || []).find((t) => t.id === bind.direct_target_id);
+      return `${profTag}${trigLabel} → Direkt-LED: ${dt?.name || bind.direct_target_id} (${actLabel})`;
+    }
+    const target =
+      bind.bundle_id != null
+        ? bundleNames.get(bind.bundle_id) || `Bündel #${bind.bundle_id}`
+        : bind.group_id != null
+          ? groupNames.get(bind.group_id) || `Gruppe #${bind.group_id}`
+          : "–";
+    return `${profTag}${trigLabel} → ${actLabel} (${target})`;
+  };
+
+  const renderControllerPanel = (ctrl) => {
+    const activeProf = ctrl.profiles?.[ctrl.active_profile ?? 0];
+    const sledMode =
+      ctrl.status_leds?.mode === "triple_ws2812"
+        ? `3× WS2812 (GPIO ${ctrl.status_leds.ws2812_pin ?? 4})`
+        : ctrl.status_leds?.mode === "triple_gpio"
+          ? `3× Status-LED (${(ctrl.status_leds.pins || []).join("/")})`
+          : ctrl.status_leds?.mode || "Standard";
+    const directTargets = ctrl.direct_targets || [];
+    const profiles = ctrl.profiles || [];
+    const ctrlOnline = Boolean(ctrl.device_online);
+
+    return h(
+      "section",
+      {
+        class: "panel",
+        id: `mp-panel-${ctrl.id}`,
+        role: "tabpanel",
+        "aria-labelledby": `mp-tab-${ctrl.id}`,
+        tabindex: "0",
+      },
+      h(
+        "div",
+        { class: "devices-outer-head" },
+        h(
+          "div",
+          {},
+          h(
+            "div",
+            { style: "display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:4px" },
+            h("h2", {}, ctrl.name),
+            h(
+              "span",
+              { class: `dt-status-pill ${ctrlOnline ? "online" : "offline"}` },
+              svgIcon(ctrlOnline ? "check" : "offline", 13),
+              ctrlOnline ? "Online" : "Offline",
+            ),
+          ),
+          h(
+            "div",
+            { class: "small muted" },
+            `${ctrl.board_id} · ${ctrl.cols}×${ctrl.rows} · ${ctrl.wiring_mode === "matrix" ? "Matrix" : "Direkte GPIOs"} · Profil: ${activeProf?.name || `#${(ctrl.active_profile ?? 0) + 1}`} (${profiles.length || 1} Profile) · LEDs: ${sledMode}`,
+          ),
+        ),
+        h(
+          "div",
+          { class: "btns" },
+          ctrl.smarthome_device_id
+            ? h(
+                "button",
+                {
+                  type: "button",
+                  class: "sm",
+                  onclick: () => go({ type: "boards", deviceId: ctrl.smarthome_device_id }),
+                },
+                "Platinen-Editor",
+              )
+            : null,
+          h(
+            "button",
+            {
+              type: "button",
+              class: "sm danger",
+              onclick: act(async () => {
+                const ok = await confirmDialog(
+                  `Macropad „${ctrl.name}“ vom Server entfernen?`,
+                  "Die gespeicherte Synchronisation dieses Macropads wird vom Server entfernt. Das lokale Projekt in Macropad Studio bleibt davon unberührt.",
+                  "Macropad entfernen",
+                  true,
+                );
+                if (!ok) return;
+                await api(`/api/plugins/macropad/controllers/${encodeURIComponent(ctrl.id)}`, "DELETE");
+                if (activeMacropadPluginId === ctrl.id) activeMacropadPluginId = "";
+                toast("Macropad entfernt.");
+                loadMacropadPluginView();
+              }),
+            },
+            "Entfernen",
+          ),
+        ),
+      ),
+      profiles.length || directTargets.length
+        ? h(
+            "div",
+            { class: "mp-summary-row" },
+            profiles.map((p, idx) =>
+              h(
+                "span",
+                {
+                  class: `mp-summary-tag${idx === (ctrl.active_profile ?? 0) ? " is-active" : ""}`,
+                },
+                `${p.name} (${p.mode === "macro" ? "Makro/HID" : "LED & Geräte"})`,
+              ),
+            ),
+            directTargets.map((dt) =>
+              h(
+                "span",
+                { class: "mp-summary-tag" },
+                `Direkt-LED: ${dt.name} (${dt.ble_protocol || dt.transport})`,
+              ),
+            ),
+          )
+        : null,
+      h(
+        "div",
+        { class: "mp-controls-grid" },
+        (ctrl.controls || []).map((c) =>
+          h(
+            "div",
+            { class: "mp-ctrl-card" },
+            h(
+              "div",
+              { class: "mp-ctrl-head" },
+              h("strong", {}, c.label),
+              h("span", { class: "small muted" }, c.kind === "encoder" ? "Drehgeber" : "Taste"),
+            ),
+            h(
+              "div",
+              { class: "mp-ctrl-binds" },
+              (c.bindings || []).length
+                ? c.bindings.map((b) => h("div", { class: "small" }, actionSummary(ctrl, b)))
+                : h("span", { class: "small muted" }, "Nur lokal / keine SmartHome-Aktion"),
+            ),
+            (c.bindings || []).length
+              ? h(
+                  "div",
+                  { class: "btns" },
+                  c.bindings.map((b) =>
+                    h(
+                      "button",
+                      {
+                        type: "button",
+                        class: "sm",
+                        onclick: act(async () => {
+                          const res = await api(
+                            `/api/plugins/macropad/controllers/${encodeURIComponent(ctrl.id)}/trigger`,
+                            "POST",
+                            { control_id: c.id, trigger: b.trigger, steps: 1 },
+                          );
+                          toast(res.message || "Ausgeführt.");
+                          loadMacropadPluginView();
+                        }),
+                      },
+                      `Test: ${MP_TRIGGER_LABELS[b.trigger] || b.trigger}`,
+                    ),
+                  ),
+                )
+              : null,
+          ),
+        ),
+      ),
+    );
+  };
+
+  setChildren(
+    $("#view"),
+    h(
+      "div",
+      { class: "bar" },
+      h(
+        "div",
+        { class: "bar-title" },
+        h("h1", {}, "Macropad-Plugin"),
+        h("span", { class: "bar-meta" }, "Synchronisierte Macropads aus Macropad Studio & ESP32-Steuerung"),
+      ),
+      h(
+        "div",
+        { class: "bar-actions" },
+        h("button", { type: "button", onclick: () => loadMacropadPluginView() }, svgIcon("refresh", 15), "Aktualisieren"),
+        h(
+          "button",
+          {
+            type: "button",
+            onclick: () => {
+              adminTab = "bundles";
+              go({ type: "admin" });
+            },
+          },
+          "Plugin-Schlüssel & Einstellungen",
+        ),
+      ),
+    ),
+    activeCtrl
+      ? h(
+          "div",
+          { class: "mp-list" },
+          h(
+            "nav",
+            { class: "mp-tabs", role: "tablist", "aria-label": "Synchronisierte Macropads" },
+            controllers.map((ctrl, idx) => {
+              const isSel = ctrl.id === activeCtrl.id;
+              const ctrlOnline = Boolean(ctrl.device_online);
+              return h(
+                "button",
+                {
+                  type: "button",
+                  id: `mp-tab-${ctrl.id}`,
+                  role: "tab",
+                  "aria-selected": isSel ? "true" : "false",
+                  "aria-controls": `mp-panel-${ctrl.id}`,
+                  tabindex: isSel ? "0" : "-1",
+                  class: `mp-tab${isSel ? " active" : ""}`,
+                  onclick: () => {
+                    activeMacropadPluginId = ctrl.id;
+                    loadMacropadPluginView();
+                  },
+                  onkeydown: (e) => {
+                    let next = null;
+                    if (e.key === "ArrowRight") next = (idx + 1) % controllers.length;
+                    else if (e.key === "ArrowLeft") next = (idx - 1 + controllers.length) % controllers.length;
+                    else if (e.key === "Home") next = 0;
+                    else if (e.key === "End") next = controllers.length - 1;
+                    if (next === null) return;
+                    e.preventDefault();
+                    activeMacropadPluginId = controllers[next].id;
+                    loadMacropadPluginView().then(() => {
+                      $(`#mp-tab-${activeMacropadPluginId}`)?.focus();
+                    });
+                  },
+                },
+                svgIcon(ctrlOnline ? "check" : "offline", 14),
+                h("span", {}, ctrl.name),
+                h("span", { class: "small muted" }, `${ctrl.cols}×${ctrl.rows}`),
+              );
+            }),
+          ),
+          renderControllerPanel(activeCtrl),
+        )
+      : h(
+          "section",
+          { class: "panel" },
+          h(
+            "p",
+            { class: "empty" },
+            "Noch kein Macropad synchronisiert. Verbinde Macropad Studio unter „Pins & LEDs → 3. SmartHome“ mit diesem Server.",
+          ),
+        ),
+    logs.length
+      ? h(
+          "section",
+          { class: "panel" },
+          h("h2", {}, "Letzte Macropad-Ereignisse"),
+          h(
+            "div",
+            { class: "table-wrap" },
+            h(
+              "table",
+              {},
+              h("tr", {}, h("th", {}, "Zeit"), h("th", {}, "Quelle"), h("th", {}, "Steuerelement"), h("th", {}, "Ergebnis")),
+              logs.slice(0, 15).map((l) =>
+                h(
+                  "tr",
+                  {},
+                  h("td", { class: "mono small" }, String(l.at || "").slice(11, 19)),
+                  h("td", { class: "mono small" }, String(l.source || "").toUpperCase()),
+                  h("td", { class: "mono small" }, `${l.control_id} (${l.trigger})`),
+                  h("td", {}, l.summary),
+                ),
+              ),
+            ),
+          ),
+        )
+      : null,
+    h(
+      "section",
+      { class: "panel" },
+      h("h2", {}, "Macropad Studio Desktop-App"),
+      h("p", { class: "muted small" }, "Eigenständige Anwendung zum Programmieren und Flashen ohne Browser-Einschränkungen."),
+      renderMacropadDownloadsButtons(dlData?.downloads || [], dlData?.server_dir, () => loadMacropadPluginView()),
+    ),
+  );
   renderOptionsDock();
 });
 

@@ -1,0 +1,2495 @@
+import { execFileSync, spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import express, { Request, Response } from "express";
+import { scanRealBluetoothAsync, scanRealSerialPorts } from "../server/adapters.js";
+import { matchPlugin } from "../server/ble.js";
+import { effectivePins, loadBoards } from "../server/boards.js";
+import {
+  autoAssignMacropadPins,
+  buildMacropadFirmwareFiles,
+  computeStatusLedPreview,
+  createProfileVersionSnapshot,
+  DirectBleLedProtocol,
+  exportLogicalProfile,
+  importLogicalProfileToController,
+  LogicalProfileBundle,
+  MacropadController,
+  MacropadLedHealthState,
+  normalizeMacropadController as baseNormalizeMacropadController,
+  restoreProfileVersionSnapshot,
+  validateMacropadConfig,
+} from "../server/macropad.js";
+import { MacroRuntimeCoordinator } from "../server/macropad-engine.js";
+import {
+  findIncompatibleEsp32DirNames,
+  formatStudioFlashError,
+  getMacropadBuildId,
+  needsEsp32CoreSwitch,
+  parseInstalledArduinoLibs,
+  parseInstalledEsp32CoreVersion,
+  pickCompatibleEsp32CoreVersion,
+  prepareStudioFirmwareFiles,
+  resolveEsp32Fqbn,
+  stripAnsiCodes,
+} from "./firmware-helper.js";
+import {
+  BleScanAdvertisement,
+  buildPairedDeviceKey,
+  classifyBleRssi,
+  markPairedDeviceOutOfRange,
+  normalizeBleMac,
+  normalizeBleRssi,
+  PairedBleDeviceRecord,
+  planReconnectActions,
+  reconcilePairedDevicesWithScan,
+  recordConnectAttemptResult,
+  syncPairedDevicesFromControllers,
+} from "./ble-reconnect.js";
+
+function normalizeMacropadController(input: Partial<MacropadController> & Record<string, unknown>, id?: string): MacropadController {
+  const noSwitchFlags = new Map<string, boolean>();
+  const rawControls = Array.isArray(input?.controls) ? input.controls : [];
+  rawControls.forEach((rawCtrl, idx) => {
+    const c = rawCtrl as { id?: string; kind?: string; encoder_settings?: { has_switch?: boolean } } | null;
+    if (c && c.kind === "encoder" && c.encoder_settings && typeof c.encoder_settings.has_switch === "boolean") {
+      noSwitchFlags.set(String(c.id || `idx_${idx}`), c.encoder_settings.has_switch);
+    }
+  });
+  const targetMeta = new Map<string, { auto_reconnect?: boolean; web_device_id?: string | null }>();
+  const rawTargets = Array.isArray(input?.direct_targets) ? input.direct_targets : [];
+  rawTargets.forEach((rawTgt, idx) => {
+    const t = rawTgt as { id?: string; auto_reconnect?: boolean; web_device_id?: string | null } | null;
+    if (t) {
+      const meta: { auto_reconnect?: boolean; web_device_id?: string | null } = {};
+      if (typeof t.auto_reconnect === "boolean") meta.auto_reconnect = t.auto_reconnect;
+      if (typeof t.web_device_id === "string" && t.web_device_id) meta.web_device_id = t.web_device_id;
+      targetMeta.set(String(t.id || `idx_${idx}`), meta);
+      targetMeta.set(`idx_${idx}`, meta);
+    }
+  });
+  const norm = baseNormalizeMacropadController(input, id);
+  norm.controls.forEach((ctrl, idx) => {
+    if (ctrl.kind === "encoder") {
+      const flag = noSwitchFlags.get(String(ctrl.id)) ?? noSwitchFlags.get(`idx_${idx}`);
+      if (flag === false) {
+        ctrl.pin_sw = null;
+        (ctrl.encoder_settings as { has_switch?: boolean }).has_switch = false;
+      } else if (flag === true) {
+        (ctrl.encoder_settings as { has_switch?: boolean }).has_switch = true;
+      }
+    }
+  });
+  norm.direct_targets.forEach((tgt, idx) => {
+    const meta = targetMeta.get(String(tgt.id)) ?? targetMeta.get(`idx_${idx}`);
+    const ext = tgt as unknown as { auto_reconnect?: boolean; web_device_id?: string | null };
+    ext.auto_reconnect = meta?.auto_reconnect !== false;
+    if (meta?.web_device_id) ext.web_device_id = meta.web_device_id;
+  });
+  return norm;
+}
+
+export interface MacropadAppPaths {
+  isPackaged: boolean;
+  boardsDir: string;
+  publicDir: string;
+  dataDir: string;
+}
+
+export function resolveMacropadPaths(): MacropadAppPaths {
+  const isPackaged = Boolean((process as { pkg?: unknown }).pkg);
+  const baseDir = typeof __dirname !== "undefined" ? __dirname : process.cwd();
+  const boardsDir = isPackaged
+    ? path.join(baseDir, "boards")
+    : path.resolve(process.cwd(), "boards");
+  const publicDir = isPackaged
+    ? path.join(baseDir, "public")
+    : path.resolve(process.cwd(), "macropad-app", "public");
+
+  let dataDir: string;
+  if (process.env.MACROPAD_DATA_DIR) {
+    dataDir = path.resolve(process.env.MACROPAD_DATA_DIR);
+  } else if (isPackaged) {
+    if (process.platform === "win32") {
+      const appData = process.env.APPDATA || path.join(os.homedir(), "AppData", "Roaming");
+      dataDir = path.join(appData, "MacropadStudio");
+    } else if (process.platform === "darwin") {
+      dataDir = path.join(os.homedir(), "Library", "Application Support", "MacropadStudio");
+    } else {
+      const cfgHome = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config");
+      dataDir = path.join(cfgHome, "MacropadStudio");
+    }
+  } else {
+    dataDir = path.resolve(process.cwd(), "data", "macropad");
+  }
+
+  return { isPackaged, boardsDir, publicDir, dataDir };
+}
+
+const APP_PATHS = resolveMacropadPaths();
+const isMemoryOnly = () => process.env.MACROPAD_MEMORY_ONLY === "1";
+const DB_PATH = path.join(APP_PATHS.dataDir, "projects.json");
+const STATE_PATH = path.join(APP_PATHS.dataDir, "studio-state.json");
+const BLE_PAIRED_PATH = path.join(APP_PATHS.dataDir, "ble-paired.json");
+
+export interface StudioAppState {
+  onboarding_completed: boolean;
+  onboarding_completed_at: string | null;
+  last_connection_mode: string | null;
+  last_wifi_ssid?: string | null;
+}
+
+const boards = loadBoards(APP_PATHS.boardsDir);
+const projects = new Map<string, MacropadController>();
+let pairedBleDevices: PairedBleDeviceRecord[] = [];
+let studioState: StudioAppState = {
+  onboarding_completed: false,
+  onboarding_completed_at: null,
+  last_connection_mode: null,
+  last_wifi_ssid: null,
+};
+
+function loadStudioState() {
+  if (isMemoryOnly() || !fs.existsSync(STATE_PATH)) return;
+  try {
+    const raw = JSON.parse(fs.readFileSync(STATE_PATH, "utf8")) as Partial<StudioAppState>;
+    studioState = {
+      onboarding_completed: Boolean(raw.onboarding_completed),
+      onboarding_completed_at: typeof raw.onboarding_completed_at === "string" ? raw.onboarding_completed_at : null,
+      last_connection_mode: typeof raw.last_connection_mode === "string" ? raw.last_connection_mode : null,
+      last_wifi_ssid: typeof raw.last_wifi_ssid === "string" ? raw.last_wifi_ssid : null,
+    };
+  } catch {
+    // ignore corrupt state file
+  }
+}
+
+function saveStudioState() {
+  if (isMemoryOnly()) return;
+  fs.mkdirSync(path.dirname(STATE_PATH), { recursive: true });
+  const tmp = `${STATE_PATH}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(studioState, null, 2), "utf8");
+  fs.renameSync(tmp, STATE_PATH);
+}
+
+export function getPreferredLanIpv4(): string | null {
+  try {
+    const nets = os.networkInterfaces();
+    const candidates: Array<{ address: string; score: number }> = [];
+    for (const [ifName, list] of Object.entries(nets)) {
+      if (!list) continue;
+      const lowerIf = ifName.toLowerCase();
+      for (const info of list) {
+        if (info.family !== "IPv4" || info.internal) continue;
+        const addr = info.address;
+        if (!addr || addr.startsWith("127.") || addr.startsWith("169.254.")) continue;
+        let score = 10;
+        if (/^(192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)/.test(addr)) score += 30;
+        if (/(wi-fi|wifi|wlan|ethernet|lan|en0|eth0)/i.test(lowerIf)) score += 20;
+        if (/(vethernet|vmware|virtualbox|docker|wsl|tailscale|zerotier|loopback)/i.test(lowerIf)) score -= 25;
+        candidates.push({ address: addr, score });
+      }
+    }
+    candidates.sort((a, b) => b.score - a.score);
+    return candidates[0]?.address || null;
+  } catch {
+    return null;
+  }
+}
+
+export function resolveEsp32ServerHost(requestedHost: string | undefined, smarthomeUrl: string | undefined): string {
+  const reqTrim = String(requestedHost || "").trim();
+  if (reqTrim && reqTrim !== "127.0.0.1" && reqTrim.toLowerCase() !== "localhost") {
+    return reqTrim;
+  }
+  if (smarthomeUrl) {
+    try {
+      const parsed = new URL(smarthomeUrl);
+      if (parsed.hostname && parsed.hostname !== "127.0.0.1" && parsed.hostname.toLowerCase() !== "localhost") {
+        return parsed.hostname;
+      }
+    } catch {
+      // ignore invalid URL
+    }
+  }
+  return getPreferredLanIpv4() || "192.168.178.10";
+}
+
+loadStudioState();
+
+function createStarterProject(): MacropadController {
+  return normalizeMacropadController(
+    {
+      id: "mp_studio_1",
+      name: "Schreibtisch-Macropad 3×2 + Encoder",
+      board_id: boards["esp32-devkit-30"] ? "esp32-devkit-30" : Object.keys(boards)[0] || "esp32-devkit-30",
+      variant: "a",
+      cols: 3,
+      rows: 2,
+      wiring_mode: "direct",
+      matrix_row_pins: [16, 17],
+      matrix_col_pins: [18, 19, 21],
+      status_led_pin: 4,
+      status_leds: {
+        mode: "triple_ws2812",
+        ws2812_pin: 4,
+        pins: [4, 22, 23],
+        error_behavior: "all_red",
+        error_color: "#ef4444",
+        connecting_color: "#f59e0b",
+        ok_flash_color: "#22c55e",
+      },
+      profiles: [
+        { id: "prof_led", index: 0, name: "Profil 1 · LED & Geräte", mode: "led", color: "#0284c7", led_slot: 0 },
+        { id: "prof_macro", index: 1, name: "Profil 2 · Normales Macropad", mode: "macro", color: "#10b981", led_slot: 1 },
+      ],
+      active_profile: 0,
+      direct_targets: [
+        {
+          id: "d_led_desk",
+          name: "Schreibtisch-LED (Direkt BLE)",
+          transport: "ble_gatt",
+          ble_mac: "A4:C1:38:00:11:22",
+          ble_protocol: "govee_h617a",
+        },
+      ],
+      plugin_connected: false,
+      smarthome_url: "http://127.0.0.1:3000",
+      active_layer: 0,
+      active_encoder_mode: "brightness",
+      controls: [
+        {
+          id: "btn_1",
+          label: "LED An/Aus",
+          kind: "button",
+          row: 0,
+          col: 0,
+          pin: 13,
+          layers: {
+            "0": { macro: { kind: "none" } },
+            "1": { macro: { kind: "hotkey", keys: ["Ctrl", "Alt", "1"] } },
+          },
+          bindings: [
+            {
+              id: "b_btn1_led",
+              trigger: "click",
+              action: "toggle",
+              target_kind: "direct_led",
+              direct_target_id: "d_led_desk",
+              profile_index: 0,
+            },
+          ],
+        },
+        {
+          id: "btn_2",
+          label: "Warmweiß / Media",
+          kind: "button",
+          row: 0,
+          col: 1,
+          pin: 14,
+          layers: {
+            "0": { macro: { kind: "none" } },
+            "1": { macro: { kind: "media", media: "play_pause" } },
+          },
+          bindings: [
+            {
+              id: "b_btn2_led",
+              trigger: "click",
+              action: "set_color",
+              color: "#ff9b3d",
+              target_kind: "direct_led",
+              direct_target_id: "d_led_desk",
+              profile_index: 0,
+            },
+          ],
+        },
+        {
+          id: "enc_1",
+          label: "Dimmer / Lautstärke",
+          kind: "encoder",
+          row: 0,
+          col: 2,
+          pin_a: 25,
+          pin_b: 26,
+          pin_sw: 27,
+          layers: {
+            "0": { macro: { kind: "none" } },
+            "1": {
+              macro: { kind: "media", media: "mute" },
+              triggers: {
+                cw: { kind: "media", media: "vol_up" },
+                ccw: { kind: "media", media: "vol_down" },
+                enc_press: { kind: "media", media: "mute" },
+              },
+            },
+          },
+          bindings: [
+            {
+              id: "b_enc_cw",
+              trigger: "cw",
+              action: "mode_step",
+              step: 15,
+              target_kind: "direct_led",
+              direct_target_id: "d_led_desk",
+              profile_index: 0,
+            },
+            {
+              id: "b_enc_ccw",
+              trigger: "ccw",
+              action: "mode_step",
+              step: -15,
+              target_kind: "direct_led",
+              direct_target_id: "d_led_desk",
+              profile_index: 0,
+            },
+            {
+              id: "b_enc_press",
+              trigger: "enc_press",
+              action: "cycle_mode",
+              modes: ["brightness", "hue"],
+              target_kind: "direct_led",
+              direct_target_id: "d_led_desk",
+              profile_index: 0,
+            },
+          ],
+        },
+        {
+          id: "btn_3",
+          label: "Szene Abend",
+          kind: "button",
+          row: 1,
+          col: 0,
+          pin: 32,
+          layers: {
+            "0": { macro: { kind: "none" } },
+            "1": { macro: { kind: "text", text: "Guten Abend" } },
+          },
+          bindings: [
+            {
+              id: "b_btn3_led",
+              trigger: "click",
+              action: "set_color",
+              color: "#3b82f6",
+              target_kind: "direct_led",
+              direct_target_id: "d_led_desk",
+              profile_index: 0,
+            },
+          ],
+        },
+        {
+          id: "btn_4",
+          label: "Alles Aus / Mute",
+          kind: "button",
+          row: 1,
+          col: 1,
+          pin: 33,
+          layers: {
+            "0": { macro: { kind: "none" } },
+            "1": { macro: { kind: "hotkey", keys: ["Ctrl", "Shift", "M"] } },
+          },
+          bindings: [
+            {
+              id: "b_btn4_led",
+              trigger: "click",
+              action: "turn_off",
+              target_kind: "direct_led",
+              direct_target_id: "d_led_desk",
+              profile_index: 0,
+            },
+          ],
+        },
+        {
+          id: "btn_profile",
+          label: "Profil 1 / 2",
+          kind: "button",
+          row: 1,
+          col: 2,
+          pin: 18,
+          layers: { "0": { macro: { kind: "none" } } },
+          bindings: [
+            {
+              id: "b_prof_switch",
+              trigger: "click",
+              action: "next_profile",
+              target_kind: "profile",
+            },
+          ],
+        },
+      ],
+    },
+    "mp_studio_1",
+  );
+}
+
+function loadProjects() {
+  if (isMemoryOnly() || !fs.existsSync(DB_PATH)) {
+    const starter = createStarterProject();
+    projects.set(starter.id, starter);
+    saveProjects();
+    return;
+  }
+  try {
+    const raw = JSON.parse(fs.readFileSync(DB_PATH, "utf8")) as MacropadController[];
+    if (Array.isArray(raw)) {
+      for (const item of raw) {
+        const norm = normalizeMacropadController(item);
+        projects.set(norm.id, norm);
+      }
+    }
+  } catch {
+    // ignore corrupt local file
+  }
+  if (projects.size === 0) {
+    const starter = createStarterProject();
+    projects.set(starter.id, starter);
+    saveProjects();
+  }
+}
+
+function loadPairedBleDevices() {
+  if (isMemoryOnly() || !fs.existsSync(BLE_PAIRED_PATH)) return;
+  try {
+    const raw = JSON.parse(fs.readFileSync(BLE_PAIRED_PATH, "utf8")) as PairedBleDeviceRecord[];
+    if (Array.isArray(raw)) {
+      pairedBleDevices = raw;
+    }
+  } catch {
+    // ignore corrupt paired BLE file
+  }
+}
+
+function savePairedBleDevices() {
+  if (isMemoryOnly()) return;
+  fs.mkdirSync(path.dirname(BLE_PAIRED_PATH), { recursive: true });
+  const tmp = `${BLE_PAIRED_PATH}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(pairedBleDevices, null, 2), "utf8");
+  fs.renameSync(tmp, BLE_PAIRED_PATH);
+}
+
+function syncPairedBleRegistry() {
+  pairedBleDevices = syncPairedDevicesFromControllers(
+    pairedBleDevices,
+    Array.from(projects.values()) as unknown as Array<{ id: string; direct_targets?: Array<Record<string, unknown>> }>,
+  );
+  savePairedBleDevices();
+}
+
+function saveProjects() {
+  if (isMemoryOnly()) return;
+  fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
+  const tmp = `${DB_PATH}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(Array.from(projects.values()), null, 2), "utf8");
+  fs.renameSync(tmp, DB_PATH);
+}
+
+loadPairedBleDevices();
+loadProjects();
+syncPairedBleRegistry();
+
+export interface CreateMacropadAppOptions {
+  desktop?: boolean;
+  onShutdown?: () => void;
+}
+
+export const SAFE_SYSTEM_PRESETS = [
+  { id: "calculator", label: "Taschenrechner öffnen" },
+  { id: "notepad", label: "Editor / Notizen öffnen" },
+  { id: "data_folder", label: "Macropad-Datenordner öffnen" },
+  { id: "browser_smarthome", label: "SmartHome Web-Oberfläche öffnen" },
+] as const;
+
+export type SafeSystemPresetId = (typeof SAFE_SYSTEM_PRESETS)[number]["id"];
+
+export function isAllowedSystemPreset(preset: string): preset is SafeSystemPresetId {
+  return SAFE_SYSTEM_PRESETS.some((p) => p.id === preset);
+}
+
+async function launchSafeDesktopPreset(
+  preset: string,
+  args: string[] | undefined,
+  isDesktop: boolean,
+  dataDir: string,
+): Promise<{ ok: boolean; message: string }> {
+  if (!isDesktop) {
+    return { ok: false, message: "System-Programmstart ist aus Sicherheitsgründen nur in der lokalen Desktop-App erlaubt." };
+  }
+  if (!isAllowedSystemPreset(preset)) {
+    return { ok: false, message: `Programm-Preset „${preset}“ steht nicht auf der Sicherheits-Allowlist.` };
+  }
+
+  let cmd = "";
+  let cmdArgs: string[] = [];
+  const plat = process.platform;
+
+  if (preset === "calculator") {
+    if (plat === "win32") {
+      cmd = "calc.exe";
+    } else if (plat === "darwin") {
+      cmd = "open";
+      cmdArgs = ["-a", "Calculator"];
+    } else {
+      cmd = "gnome-calculator";
+    }
+  } else if (preset === "notepad") {
+    if (plat === "win32") {
+      cmd = "notepad.exe";
+    } else if (plat === "darwin") {
+      cmd = "open";
+      cmdArgs = ["-a", "TextEdit"];
+    } else {
+      cmd = "gedit";
+    }
+  } else if (preset === "data_folder") {
+    fs.mkdirSync(dataDir, { recursive: true });
+    if (plat === "win32") {
+      cmd = "explorer.exe";
+      cmdArgs = [dataDir];
+    } else if (plat === "darwin") {
+      cmd = "open";
+      cmdArgs = [dataDir];
+    } else {
+      cmd = "xdg-open";
+      cmdArgs = [dataDir];
+    }
+  } else if (preset === "browser_smarthome") {
+    let targetUrl = "http://127.0.0.1:3000";
+    if (args?.[0]) {
+      try {
+        const parsed = new URL(args[0]);
+        if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+          targetUrl = parsed.toString();
+        }
+      } catch {
+        return { ok: false, message: "Ungültige Ziel-URL für Browser-Preset." };
+      }
+    }
+    if (plat === "win32") {
+      cmd = "explorer.exe";
+      cmdArgs = [targetUrl];
+    } else if (plat === "darwin") {
+      cmd = "open";
+      cmdArgs = [targetUrl];
+    } else {
+      cmd = "xdg-open";
+      cmdArgs = [targetUrl];
+    }
+  }
+
+  return new Promise((resolve) => {
+    try {
+      const child = execFile(cmd, cmdArgs, { windowsHide: false }, (err) => {
+        if (err) {
+          resolve({ ok: false, message: `Start fehlgeschlagen (${cmd}): ${err.message}` });
+        }
+      });
+      child.unref();
+      setTimeout(() => {
+        resolve({ ok: true, message: `Systemaktion „${preset}“ gestartet (${cmd}).` });
+      }, 60);
+    } catch (err) {
+      resolve({ ok: false, message: err instanceof Error ? err.message : "Programmstart fehlgeschlagen." });
+    }
+  });
+}
+
+export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
+  const isDesktop = Boolean(options.desktop ?? (APP_PATHS.isPackaged || process.env.MACROPAD_DESKTOP === "1"));
+  if (isMemoryOnly()) {
+    projects.clear();
+    const starter = createStarterProject();
+    projects.set(starter.id, starter);
+    pairedBleDevices = [];
+    syncPairedBleRegistry();
+  }
+  const app = express();
+  app.disable("x-powered-by");
+  app.use(express.json({ limit: "2mb" }));
+
+  const runtime = new MacroRuntimeCoordinator(
+    {
+      launchProgram: ({ preset, args }) => launchSafeDesktopPreset(preset, args, isDesktop, APP_PATHS.dataDir),
+      executeSmartHomeBundle: async ({ controller, bundleId, value }) => {
+        if (!controller.smarthome_url) {
+          return { ok: true, message: `Lokal simuliert für SmartHome-Bündel #${bundleId}` };
+        }
+        try {
+          const resp = await fetch(
+            `${controller.smarthome_url.replace(/\/+$/, "")}/api/plugins/macropad/controllers/${encodeURIComponent(controller.id)}/trigger`,
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ control_id: "__direct__", trigger: "set_bundle", bundle_id: bundleId, value }),
+            },
+          );
+          const json = (await resp.json().catch(() => ({}))) as { message?: string; ok?: boolean };
+          return { ok: resp.ok && json.ok !== false, message: json.message || `HTTP ${resp.status}` };
+        } catch (err) {
+          return { ok: false, message: err instanceof Error ? err.message : "SmartHome nicht erreichbar." };
+        }
+      },
+    },
+    (ctrl) => {
+      projects.set(ctrl.id, ctrl);
+      saveProjects();
+    },
+  );
+  runtime.syncControllers(Array.from(projects.values()));
+
+  app.get("/api/health", (_req: Request, res: Response) => {
+    res.json({
+      ok: true,
+      app: "macropad-studio",
+      build_id: getMacropadBuildId(),
+      projects: projects.size,
+      desktop: isDesktop,
+      packaged: APP_PATHS.isPackaged,
+      data_dir: APP_PATHS.dataDir,
+    });
+  });
+
+  if (isDesktop) {
+    app.post("/api/app/shutdown", (_req: Request, res: Response) => {
+      res.json({ ok: true });
+      if (options.onShutdown) {
+        options.onShutdown();
+      } else {
+        setTimeout(() => process.exit(0), 150).unref();
+      }
+    });
+  }
+
+  function detectBleAdapterAvailable(): { available: boolean; reason: string | null } {
+    if (process.platform === "linux") {
+      try {
+        if (fs.existsSync("/sys/class/bluetooth")) {
+          const entries = fs.readdirSync("/sys/class/bluetooth").filter((e) => e.startsWith("hci"));
+          if (entries.length > 0) return { available: true, reason: null };
+        }
+      } catch {
+        // ignore sysfs read failure
+      }
+      return { available: false, reason: "Kein aktiver Linux-Bluetooth-Adapter (hci*) gefunden." };
+    }
+    return { available: true, reason: null };
+  }
+
+  function getStudioCapabilities() {
+    const serial = scanRealSerialPorts();
+    const bleAdapter = detectBleAdapterAvailable();
+    const toolchain = detectFlashToolchain();
+    return {
+      auto_discovery: { supported: true, serial_available: serial.available, ble_available: bleAdapter.available },
+      usb_serial: {
+        supported: true,
+        available: serial.available,
+        ports_count: serial.items.length,
+        ports: serial.items,
+        reason: serial.reason || null,
+        toolchain,
+        bridge_supported: process.platform === "win32",
+        bridge_running: serialBridgeState.running,
+        bridge_port: serialBridgeState.port,
+      },
+      ble_scan: {
+        supported: bleAdapter.available,
+        available: bleAdapter.available,
+        native_windows: process.platform === "win32",
+        reason: bleAdapter.reason,
+      },
+      smarthome: {
+        supported: true,
+        default_url: "http://127.0.0.1:3000",
+        lan_ipv4: getPreferredLanIpv4(),
+      },
+      wifi: {
+        last_ssid: studioState.last_wifi_ssid || "",
+      },
+      manual: { supported: true },
+      virtual: { supported: true },
+      import_export: { supported: true },
+      boards_count: Object.keys(boards).length,
+      desktop: isDesktop,
+    };
+  }
+
+  app.get("/api/capabilities", (_req: Request, res: Response) => {
+    res.json(getStudioCapabilities());
+  });
+
+  app.get("/api/onboarding", (_req: Request, res: Response) => {
+    res.json({
+      first_run: !studioState.onboarding_completed,
+      completed: studioState.onboarding_completed,
+      completed_at: studioState.onboarding_completed_at,
+      last_connection_mode: studioState.last_connection_mode,
+      projects_count: projects.size,
+      capabilities: getStudioCapabilities(),
+    });
+  });
+
+  app.post("/api/onboarding/complete", (req: Request, res: Response) => {
+    const completed = req.body?.completed !== false;
+    const mode = req.body?.connection_mode ? String(req.body.connection_mode).trim().slice(0, 40) : studioState.last_connection_mode;
+    studioState = {
+      onboarding_completed: completed,
+      onboarding_completed_at: completed ? new Date().toISOString() : null,
+      last_connection_mode: mode || null,
+    };
+    saveStudioState();
+    res.json({
+      ok: true,
+      first_run: !studioState.onboarding_completed,
+      ...studioState,
+    });
+  });
+
+  app.post("/api/onboarding/reset", (_req: Request, res: Response) => {
+    studioState = {
+      onboarding_completed: false,
+      onboarding_completed_at: null,
+      last_connection_mode: null,
+    };
+    saveStudioState();
+    res.json({ ok: true, first_run: true, ...studioState });
+  });
+
+  app.get("/api/boards", (_req: Request, res: Response) => {
+    const list = Object.values(boards).map((b) => {
+      const chip = String(b.chip || "").toLowerCase();
+      const protos = new Set((b.supported_protocols || []).map((p) => String(p).toLowerCase()));
+      return {
+        id: b.id,
+        name: b.name,
+        chip: b.chip,
+        manufacturer: b.manufacturer || "Generisch",
+        architecture: b.architecture || b.chip,
+        supported_protocols: b.supported_protocols || [],
+        capabilities_summary: {
+          supports_usb_hid: chip === "esp32s2" || chip === "esp32s3" || protos.has("usb-hid"),
+          supports_ble: chip.startsWith("esp32") || protos.has("ble"),
+          supports_wifi: chip.startsWith("esp") || chip === "rp2040w" || chip === "rp2350w" || protos.has("wifi"),
+        },
+        verified: b.verified,
+        variants: b.variants,
+        pins_by_variant: Object.fromEntries(
+          b.variants.map((v) => [
+            v.id,
+            Object.values(effectivePins(b, v.id)).sort((a, c) => (a.gpio ?? 0) - (c.gpio ?? 0)),
+          ]),
+        ),
+      };
+    });
+    res.json(list);
+  });
+
+  app.get("/api/macropads", (_req: Request, res: Response) => {
+    res.json(Array.from(projects.values()));
+  });
+
+  app.post("/api/macropads", (req: Request, res: Response) => {
+    const id = String(req.body?.id || `mp_${Date.now()}`).trim();
+    const ctrl = normalizeMacropadController({ ...req.body, id, updated_at: new Date().toISOString() }, id);
+    projects.set(ctrl.id, ctrl);
+    runtime.registerController(ctrl);
+    saveProjects();
+    syncPairedBleRegistry();
+    res.status(201).json(ctrl);
+  });
+
+  app.post("/api/macropads/replace", (req: Request, res: Response) => {
+    const id = String(req.body?.id || "mp_studio_1").trim();
+    const ctrl = normalizeMacropadController({ ...req.body, id, updated_at: new Date().toISOString() }, id);
+    projects.clear();
+    projects.set(ctrl.id, ctrl);
+    runtime.syncControllers([ctrl]);
+    saveProjects();
+    syncPairedBleRegistry();
+    res.status(200).json(ctrl);
+  });
+
+  app.post("/api/macropads/import", (req: Request, res: Response) => {
+    const rawInput = (req.body?.controller && typeof req.body.controller === "object"
+      ? req.body.controller
+      : req.body) as Record<string, unknown> | undefined;
+    if (!rawInput || typeof rawInput !== "object" || (!Array.isArray(rawInput.controls) && !rawInput.name && !rawInput.board_id)) {
+      res.status(400).json({ detail: "Ungültige Macropad-Konfigurationsdatei (JSON mit controls/board_id erwartet)." });
+      return;
+    }
+    const replaceExisting = req.body?.replace_existing === true;
+    const requestedId = String(rawInput.id || `mp_${Date.now().toString(36)}`).trim() || `mp_${Date.now().toString(36)}`;
+    const id = !replaceExisting && projects.has(requestedId) ? `${requestedId}_${Date.now().toString(36).slice(-4)}` : requestedId;
+    const norm = normalizeMacropadController(
+      {
+        ...rawInput,
+        id,
+        smarthome_device_id: null,
+        device_token: null,
+        plugin_connected: false,
+        updated_at: new Date().toISOString(),
+      },
+      id,
+    );
+    const board = boards[norm.board_id] || boards["esp32-devkit-30"];
+    const validation = board
+      ? validateMacropadConfig(board, norm.variant, norm)
+      : { valid: true, errors: [], warnings: [], usedPins: [], pinIssues: {} };
+    if (replaceExisting) {
+      projects.clear();
+      projects.set(norm.id, norm);
+      runtime.syncControllers([norm]);
+    } else {
+      projects.set(norm.id, norm);
+      runtime.registerController(norm);
+    }
+    saveProjects();
+    syncPairedBleRegistry();
+    studioState = {
+      onboarding_completed: true,
+      onboarding_completed_at: new Date().toISOString(),
+      last_connection_mode: "import",
+    };
+    saveStudioState();
+    res.status(201).json({ ok: true, controller: norm, validation });
+  });
+
+  app.get("/api/macropads/:id/export", (req: Request, res: Response) => {
+    const id = String(req.params.id);
+    const existing = projects.get(id);
+    if (!existing) {
+      res.status(404).json({ detail: "Macropad-Projekt nicht gefunden." });
+      return;
+    }
+    const sanitized = {
+      ...structuredClone(existing),
+      device_token: null,
+      smarthome_plugin_key: "",
+      export_version: 1,
+      exported_at: new Date().toISOString(),
+    };
+    res.json(sanitized);
+  });
+
+  app.put("/api/macropads/:id", (req: Request, res: Response) => {
+    const id = String(req.params.id);
+    const existing = projects.get(id);
+    if (!existing) {
+      res.status(404).json({ detail: "Macropad-Projekt nicht gefunden." });
+      return;
+    }
+    const updated = normalizeMacropadController({
+      ...existing,
+      ...req.body,
+      id,
+      updated_at: new Date().toISOString(),
+    });
+    projects.set(id, updated);
+    runtime.registerController(updated);
+    saveProjects();
+    syncPairedBleRegistry();
+    res.json(updated);
+  });
+
+  app.delete("/api/macropads/:id", (req: Request, res: Response) => {
+    const id = String(req.params.id);
+    if (!projects.has(id)) {
+      res.status(404).json({ detail: "Macropad-Projekt nicht gefunden." });
+      return;
+    }
+    projects.delete(id);
+    runtime.unregisterController(id);
+    saveProjects();
+    syncPairedBleRegistry();
+    res.json({ ok: true });
+  });
+
+  app.post("/api/macropads/:id/clone", (req: Request, res: Response) => {
+    const id = String(req.params.id);
+    const existing = projects.get(id);
+    if (!existing) {
+      res.status(404).json({ detail: "Macropad-Projekt nicht gefunden." });
+      return;
+    }
+    const newId = String(req.body?.new_id || `mp_${Date.now().toString(36)}`).trim();
+    const cloned = normalizeMacropadController(
+      {
+        ...structuredClone(existing),
+        id: newId,
+        name: String(req.body?.name || `${existing.name} (Kopie)`).slice(0, 60),
+        smarthome_device_id: null,
+        device_token: null,
+        plugin_connected: false,
+        updated_at: new Date().toISOString(),
+      },
+      newId,
+    );
+    projects.set(cloned.id, cloned);
+    runtime.registerController(cloned);
+    saveProjects();
+    res.status(201).json(cloned);
+  });
+
+  app.get("/api/macropads/:id/export-logical", (req: Request, res: Response) => {
+    const id = String(req.params.id);
+    const existing = projects.get(id);
+    if (!existing) {
+      res.status(404).json({ detail: "Macropad-Projekt nicht gefunden." });
+      return;
+    }
+    res.json(exportLogicalProfile(existing));
+  });
+
+  app.post("/api/macropads/:id/import-logical", (req: Request, res: Response) => {
+    const id = String(req.params.id);
+    const existing = projects.get(id);
+    if (!existing) {
+      res.status(404).json({ detail: "Macropad-Projekt nicht gefunden." });
+      return;
+    }
+    try {
+      const updated = importLogicalProfileToController(existing, req.body as LogicalProfileBundle);
+      projects.set(id, updated);
+      runtime.registerController(updated);
+      saveProjects();
+      res.json(updated);
+    } catch (err) {
+      res.status(400).json({ detail: err instanceof Error ? err.message : "Logischer Profil-Import fehlgeschlagen." });
+    }
+  });
+
+  app.get("/api/macropads/:id/versions", (req: Request, res: Response) => {
+    const existing = projects.get(String(req.params.id));
+    if (!existing) {
+      res.status(404).json({ detail: "Macropad-Projekt nicht gefunden." });
+      return;
+    }
+    res.json({ versions: existing.profile_versions || [] });
+  });
+
+  app.post("/api/macropads/:id/versions", (req: Request, res: Response) => {
+    const id = String(req.params.id);
+    const existing = projects.get(id);
+    if (!existing) {
+      res.status(404).json({ detail: "Macropad-Projekt nicht gefunden." });
+      return;
+    }
+    const snap = createProfileVersionSnapshot(existing, String(req.body?.note || "Manueller Schnappschuss"));
+    projects.set(id, existing);
+    saveProjects();
+    res.status(201).json({ snapshot: snap, versions: existing.profile_versions || [] });
+  });
+
+  app.post("/api/macropads/:id/versions/restore", (req: Request, res: Response) => {
+    const id = String(req.params.id);
+    const existing = projects.get(id);
+    if (!existing) {
+      res.status(404).json({ detail: "Macropad-Projekt nicht gefunden." });
+      return;
+    }
+    const versionId = String(req.body?.version_id || "");
+    const ok = restoreProfileVersionSnapshot(existing, versionId);
+    if (!ok) {
+      res.status(404).json({ detail: "Version nicht gefunden." });
+      return;
+    }
+    projects.set(id, existing);
+    runtime.registerController(existing);
+    saveProjects();
+    res.json({ ok: true, controller: existing });
+  });
+
+  app.post("/api/macropads/:id/validate", (req: Request, res: Response) => {
+    const id = String(req.params.id);
+    const base = projects.get(id);
+    const ctrl = normalizeMacropadController(req.body?.controller || req.body || base || {}, id);
+    const board = boards[ctrl.board_id];
+    if (!board) {
+      res.status(404).json({ detail: `Board '${ctrl.board_id}' nicht gefunden.` });
+      return;
+    }
+    res.json(validateMacropadConfig(board, ctrl.variant, ctrl));
+  });
+
+  app.post("/api/macropads/:id/led-preview", (req: Request, res: Response) => {
+    const id = String(req.params.id);
+    const base = projects.get(id);
+    const ctrl = normalizeMacropadController(req.body?.controller || base || {}, id);
+    const rawHealth = String(req.body?.health || "ok");
+    const health: MacropadLedHealthState =
+      rawHealth === "error" || rawHealth === "connecting" || rawHealth === "tx" ? rawHealth : "ok";
+    const reason = String(req.body?.reason || "Kommunikations-/Hardwarefehler");
+    res.json({
+      active_profile: ctrl.active_profile,
+      leds: computeStatusLedPreview(ctrl, health, reason),
+    });
+  });
+
+  app.post("/api/macropads/:id/auto-pins", (req: Request, res: Response) => {
+    const id = String(req.params.id);
+    const base = projects.get(id);
+    const rawBody = (req.body?.controller || req.body || base || {}) as Partial<MacropadController>;
+    const disabledSwitchIds = new Set<string>();
+    for (const c of rawBody.controls || []) {
+      if (c && c.kind === "encoder" && c.encoder_settings?.has_switch === false && c.id) {
+        disabledSwitchIds.add(String(c.id));
+      }
+    }
+    const ctrl = normalizeMacropadController(rawBody, id);
+    const board = boards[ctrl.board_id] || boards["esp32-devkit-30"];
+    if (!board) {
+      res.status(404).json({ detail: `Board '${ctrl.board_id}' nicht gefunden.` });
+      return;
+    }
+    const result = autoAssignMacropadPins(board, ctrl.variant, ctrl);
+    if (disabledSwitchIds.size > 0) {
+      for (const c of result.controller.controls) {
+        if (c.kind === "encoder" && disabledSwitchIds.has(c.id)) {
+          c.pin_sw = null;
+          c.encoder_settings = { ...(c.encoder_settings || {}), has_switch: false };
+        }
+      }
+      result.validation = validateMacropadConfig(board, result.controller.variant, result.controller);
+    }
+    res.json(result);
+  });
+
+  app.post("/api/macropads/:id/firmware", (req: Request, res: Response) => {
+    const id = String(req.params.id);
+    const saved = projects.get(id);
+    const ctrl = normalizeMacropadController(req.body?.controller || saved || {}, id);
+    const board = boards[ctrl.board_id];
+    if (!board) {
+      res.status(404).json({ detail: `Board '${ctrl.board_id}' nicht gefunden.` });
+      return;
+    }
+    const validation = validateMacropadConfig(board, ctrl.variant, ctrl);
+    const serverHost = resolveEsp32ServerHost(req.body?.server_host, ctrl.smarthome_url);
+    let serverPort = Number(req.body?.server_port || 0);
+    if (!serverPort && ctrl.smarthome_url) {
+      try {
+        const parsed = new URL(ctrl.smarthome_url);
+        serverPort = Number(parsed.port || (parsed.protocol === "https:" ? 443 : 80));
+      } catch {
+        // fallback below
+      }
+    }
+    const rawFiles = buildMacropadFirmwareFiles(ctrl, {
+      board,
+      wifiSsid: req.body?.wifi_ssid ? String(req.body.wifi_ssid) : "",
+      wifiPass: req.body?.wifi_pass ? String(req.body.wifi_pass) : "",
+      serverHost,
+      serverPort: serverPort || 3000,
+      deviceToken: req.body?.device_token ? String(req.body.device_token) : ctrl.device_token || undefined,
+    });
+    const autoReconnectByTarget = (ctrl.direct_targets || []).map(
+      (t) => (t as unknown as { auto_reconnect?: boolean }).auto_reconnect !== false,
+    );
+    const files = prepareStudioFirmwareFiles(rawFiles, board.chip, { autoReconnectByTarget });
+    res.json({ ...files, validation, resolvedServerHost: serverHost, resolvedServerPort: serverPort || 3000 });
+  });
+
+  const managedToolchainDir = path.join(APP_PATHS.dataDir, "toolchain");
+  const managedArduinoRoot = path.join(APP_PATHS.dataDir, "arduino");
+  const managedArduinoBin = path.join(
+    managedToolchainDir,
+    process.platform === "win32" ? "arduino-cli.exe" : "arduino-cli",
+  );
+
+  function arduinoEnv(): NodeJS.ProcessEnv {
+    return {
+      ...process.env,
+      ARDUINO_DIRECTORIES_DATA: path.join(managedArduinoRoot, "data"),
+      ARDUINO_DIRECTORIES_DOWNLOADS: path.join(managedArduinoRoot, "downloads"),
+      ARDUINO_DIRECTORIES_USER: path.join(managedArduinoRoot, "user"),
+      ARDUINO_BOARD_MANAGER_ADDITIONAL_URLS: "https://espressif.github.io/arduino-esp32/package_esp32_index.json",
+      NO_COLOR: "1",
+      CLICOLOR: "0",
+      CLICOLOR_FORCE: "0",
+    };
+  }
+
+  function resolveArduinoCliBin(): string | null {
+    try {
+      const cmd = process.platform === "win32" ? "where" : "which";
+      execFileSync(cmd, ["arduino-cli"], { stdio: "ignore", timeout: 1500, windowsHide: true });
+      return "arduino-cli";
+    } catch {
+      // check managed location
+    }
+    if (fs.existsSync(managedArduinoBin)) return managedArduinoBin;
+    return null;
+  }
+
+  function hasPlatformIoBin(): boolean {
+    try {
+      const cmd = process.platform === "win32" ? "where" : "which";
+      execFileSync(cmd, ["pio"], { stdio: "ignore", timeout: 1500, windowsHide: true });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function detectFlashToolchain(): { arduino_cli: boolean; platformio: boolean; managed_ready: boolean } {
+    return {
+      arduino_cli: Boolean(resolveArduinoCliBin()),
+      platformio: hasPlatformIoBin(),
+      managed_ready: fs.existsSync(managedArduinoBin),
+    };
+  }
+
+  function killProcessTree(pid: number | undefined): void {
+    if (!pid) return;
+    if (process.platform === "win32") {
+      try {
+        const killer = spawn("taskkill", ["/pid", String(pid), "/T", "/F"], {
+          stdio: "ignore",
+          windowsHide: true,
+        });
+        killer.on("error", () => {});
+        return;
+      } catch {
+        // fallback below
+      }
+    }
+    try {
+      process.kill(pid, "SIGTERM");
+    } catch {
+      // already exited
+    }
+  }
+
+  function runExecDetailed(
+    cmd: string,
+    args: string[],
+    opts: { cwd?: string; timeout?: number; env?: NodeJS.ProcessEnv; timeoutMarker?: string } = {},
+  ): Promise<{ stdout: string; stderr: string; combined: string }> {
+    return new Promise((resolve, reject) => {
+      const timeoutMs = opts.timeout ?? 180_000;
+      const child = spawn(cmd, args, {
+        cwd: opts.cwd,
+        env: opts.env ?? arduinoEnv(),
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+      });
+
+      const outChunks: Buffer[] = [];
+      const errChunks: Buffer[] = [];
+      let totalBytes = 0;
+      const maxBytes = 16 * 1024 * 1024;
+      let timedOut = false;
+      let settled = false;
+
+      const finish = (err: Error | null) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        const cleanOut = stripAnsiCodes(Buffer.concat(outChunks).toString("utf8")).trim();
+        const cleanErr = stripAnsiCodes(Buffer.concat(errChunks).toString("utf8")).trim();
+        const combined = [cleanOut, cleanErr].filter(Boolean).join("\n").trim();
+        if (timedOut) {
+          const marker = opts.timeoutMarker || "FLASH_EXEC_TIMEOUT";
+          reject(new Error([marker, combined].filter(Boolean).join("\n")));
+          return;
+        }
+        if (err) {
+          reject(new Error(combined || `${err.message} (Befehl: ${path.basename(cmd)} ${args.slice(0, 3).join(" ")})`));
+          return;
+        }
+        resolve({ stdout: cleanOut, stderr: cleanErr, combined });
+      };
+
+      const appendChunk = (target: Buffer[], chunk: Buffer | string) => {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        if (totalBytes >= maxBytes) return;
+        totalBytes += buf.length;
+        target.push(buf);
+      };
+
+      child.stdout?.on("data", (d) => appendChunk(outChunks, d));
+      child.stderr?.on("data", (d) => appendChunk(errChunks, d));
+
+      const timer = setTimeout(() => {
+        timedOut = true;
+        killProcessTree(child.pid);
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // ignore
+        }
+      }, timeoutMs);
+
+      child.once("error", (err) => finish(err));
+      child.once("close", (code, signal) => {
+        if (code === 0 && !timedOut) {
+          finish(null);
+        } else {
+          finish(new Error(`Prozess beendet (Code ${code ?? "null"}${signal ? `, Signal ${signal}` : ""})`));
+        }
+      });
+    });
+  }
+
+  function runExec(
+    cmd: string,
+    args: string[],
+    opts: { cwd?: string; timeout?: number; env?: NodeJS.ProcessEnv; timeoutMarker?: string } = {},
+  ): Promise<string> {
+    return runExecDetailed(cmd, args, opts).then((r) => r.combined);
+  }
+
+  function getEsp32HardwareDir(): string {
+    return path.join(managedArduinoRoot, "data", "packages", "esp32", "hardware", "esp32");
+  }
+
+  function listDiskIncompatibleEsp32Dirs(): string[] {
+    const hwDir = getEsp32HardwareDir();
+    if (!fs.existsSync(hwDir)) return [];
+    try {
+      const entries = fs
+        .readdirSync(hwDir, { withFileTypes: true })
+        .filter((d) => d.isDirectory())
+        .map((d) => d.name);
+      return findIncompatibleEsp32DirNames(entries);
+    } catch {
+      return [];
+    }
+  }
+
+  function removeDiskIncompatibleEsp32Dirs(): string[] {
+    const hwDir = getEsp32HardwareDir();
+    const bad = listDiskIncompatibleEsp32Dirs();
+    for (const verDir of bad) {
+      try {
+        fs.rmSync(path.join(hwDir, verDir), { recursive: true, force: true });
+      } catch {
+        // ignore removal failure; core uninstall handles normal path
+      }
+    }
+    return bad;
+  }
+
+  async function readInstalledEsp32Version(bin: string): Promise<string | null> {
+    const jsonRes = await runExecDetailed(bin, ["core", "list", "--no-color", "--format", "json"]).catch(() => null);
+    if (jsonRes?.stdout) {
+      const parsed = parseInstalledEsp32CoreVersion(jsonRes.stdout);
+      if (parsed) return parsed;
+    }
+    const textRes = await runExecDetailed(bin, ["core", "list", "--no-color"]).catch(() => null);
+    return textRes ? parseInstalledEsp32CoreVersion(textRes.stdout || textRes.combined) : null;
+  }
+
+  async function ensureArduinoCliAndEsp32(neededLibs: string[]): Promise<{ bin: string; setupLog: string[] }> {
+    const setupLog: string[] = [];
+    let bin = resolveArduinoCliBin();
+
+    if (!bin) {
+      fs.mkdirSync(managedToolchainDir, { recursive: true });
+      fs.mkdirSync(managedArduinoRoot, { recursive: true });
+      const arch = process.arch === "arm64" ? "ARM64" : "64bit";
+      let dlUrl = "";
+      let archiveName = "";
+      if (process.platform === "win32") {
+        archiveName = "arduino-cli.zip";
+        dlUrl = "https://downloads.arduino.cc/arduino-cli/arduino-cli_latest_Windows_64bit.zip";
+      } else if (process.platform === "darwin") {
+        archiveName = "arduino-cli.tar.gz";
+        dlUrl = `https://downloads.arduino.cc/arduino-cli/arduino-cli_latest_macOS_${arch}.tar.gz`;
+      } else {
+        archiveName = "arduino-cli.tar.gz";
+        dlUrl = `https://downloads.arduino.cc/arduino-cli/arduino-cli_latest_Linux_${arch}.tar.gz`;
+      }
+
+      setupLog.push(`Lade arduino-cli herunter (${dlUrl})...`);
+      const resp = await fetch(dlUrl, { signal: AbortSignal.timeout(90_000) });
+      if (!resp.ok) {
+        throw new Error(`arduino-cli Download fehlgeschlagen (HTTP ${resp.status}).`);
+      }
+      const archivePath = path.join(managedToolchainDir, archiveName);
+      fs.writeFileSync(archivePath, Buffer.from(await resp.arrayBuffer()));
+
+      if (process.platform === "win32") {
+        await runExec("powershell", [
+          "-NoProfile",
+          "-Command",
+          `Expand-Archive -LiteralPath '${archivePath.replace(/'/g, "''")}' -DestinationPath '${managedToolchainDir.replace(/'/g, "''")}' -Force`,
+        ]);
+      } else {
+        await runExec("tar", ["-xzf", archivePath, "-C", managedToolchainDir]);
+        fs.chmodSync(managedArduinoBin, 0o755);
+      }
+      try {
+        fs.unlinkSync(archivePath);
+      } catch {
+        // ignore cleanup error
+      }
+      if (!fs.existsSync(managedArduinoBin)) {
+        throw new Error("arduino-cli wurde entpackt, aber die ausführbare Datei fehlt.");
+      }
+      bin = managedArduinoBin;
+      setupLog.push("arduino-cli erfolgreich eingerichtet.");
+    }
+
+    // Ensure compatible ESP32 core (3.x; core 4.x removed BLEDevice.h)
+    const installedEsp32Version = await readInstalledEsp32Version(bin);
+    const incompatibleDiskDirs = listDiskIncompatibleEsp32Dirs();
+
+    if (needsEsp32CoreSwitch(installedEsp32Version) || incompatibleDiskDirs.length > 0) {
+      const esp32IndexUrl = "https://espressif.github.io/arduino-esp32/package_esp32_index.json";
+      await runExec(bin, ["core", "update-index", "--no-color", "--additional-urls", esp32IndexUrl]);
+      const searchOut = await runExecDetailed(bin, [
+        "core",
+        "search",
+        "esp32:esp32",
+        "--all",
+        "--no-color",
+        "--format",
+        "json",
+        "--additional-urls",
+        esp32IndexUrl,
+      ]).catch(() => ({ stdout: "", stderr: "", combined: "" }));
+      const targetCoreVersion = pickCompatibleEsp32CoreVersion(searchOut.stdout || searchOut.combined, "3.3.13");
+
+      const detectedBadVersion = installedEsp32Version || incompatibleDiskDirs.join(", ");
+      if (detectedBadVersion) {
+        setupLog.push(
+          `Inkompatibles ESP32-Core ${detectedBadVersion} erkannt – wechsle automatisch auf kompatibles ESP32-Core ${targetCoreVersion}...`,
+        );
+        await runExec(bin, ["core", "uninstall", "--no-color", "esp32:esp32"]).catch(() => "");
+        removeDiskIncompatibleEsp32Dirs();
+      } else {
+        setupLog.push(`Installiere kompatibles ESP32-Platinenpaket (esp32:esp32@${targetCoreVersion})...`);
+      }
+
+      await runExec(
+        bin,
+        ["core", "install", "--no-color", `esp32:esp32@${targetCoreVersion}`, "--additional-urls", esp32IndexUrl],
+        { timeout: 420_000 },
+      );
+
+      // Final safeguard: ensure no 4.x directory or active core remains
+      removeDiskIncompatibleEsp32Dirs();
+      const verifiedVersion = await readInstalledEsp32Version(bin);
+      if (needsEsp32CoreSwitch(verifiedVersion)) {
+        throw new Error(
+          `Wechsel auf ESP32-Core 3.x (${targetCoreVersion}) fehlgeschlagen (aktuell: ${verifiedVersion || "unbekannt"}). Bitte Internetverbindung prüfen oder Ordner '${getEsp32HardwareDir()}' bereinigen.`,
+        );
+      }
+      setupLog.push(`ESP32-Core ${verifiedVersion || targetCoreVersion} aktiv.`);
+    }
+
+    if (neededLibs.length > 0) {
+      const libsRes = await runExecDetailed(bin, ["lib", "list", "--no-color", "--format", "json"]).catch(() =>
+        runExecDetailed(bin, ["lib", "list", "--no-color"]).catch(() => ({ stdout: "", stderr: "", combined: "" })),
+      );
+      const installedSet = parseInstalledArduinoLibs(libsRes.stdout || libsRes.combined);
+      for (const lib of neededLibs) {
+        if (!installedSet.has(lib.toLowerCase())) {
+          setupLog.push(`Installiere Bibliothek: ${lib}...`);
+          await runExec(bin, ["lib", "install", "--no-color", lib], { timeout: 120_000 });
+        }
+      }
+    }
+
+    return { bin, setupLog };
+  }
+
+  function formatFlashError(raw: string): string {
+    return formatStudioFlashError(raw);
+  }
+
+  function mapBleProto(pluginId: string): DirectBleLedProtocol {
+    if (pluginId === "govee_h617a" || pluginId === "duoco_strip" || pluginId === "switchbot_relay") {
+      return pluginId;
+    }
+    return "generic_gatt";
+  }
+
+  interface SerialBridgeStatus {
+    supported: boolean;
+    running: boolean;
+    port: string;
+    events_count: number;
+    last_event: string;
+    error: string;
+    recent: string[];
+  }
+  let serialBridgeProc: ReturnType<typeof spawn> | null = null;
+  let serialBridgeState: SerialBridgeStatus = {
+    supported: process.platform === "win32",
+    running: false,
+    port: "",
+    events_count: 0,
+    last_event: "",
+    error: "",
+    recent: [],
+  };
+
+  async function stopSerialBridge(): Promise<void> {
+    if (serialBridgeProc) {
+      const p = serialBridgeProc;
+      serialBridgeProc = null;
+      killProcessTree(p.pid);
+      try {
+        p.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    serialBridgeState.running = false;
+  }
+
+  function startWindowsSerialBridge(port: string, smarthomeUrl: string, pluginKey: string): SerialBridgeStatus {
+    if (process.platform !== "win32") {
+      return { ...serialBridgeState, supported: false, running: false, error: "USB-Live-Brücke ist nur auf Windows verfügbar." };
+    }
+    fs.mkdirSync(APP_PATHS.dataDir, { recursive: true });
+    const bridgeScriptPath = path.join(APP_PATHS.dataDir, "usb-hid-bridge.ps1");
+    const psScript = `
+param([string]$PortName, [string]$SmartHomeUrl = "", [string]$PluginKey = "")
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class WinKeySender {
+  [DllImport("user32.dll")]
+  public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
+  public const uint KEYEVENTF_KEYUP = 0x0002;
+}
+"@
+
+function Resolve-Vk([string]$tok) {
+  $u = $tok.Trim().ToUpperInvariant()
+  switch ($u) {
+    "CTRL" { return 0x11 } "CONTROL" { return 0x11 } "STRG" { return 0x11 }
+    "SHIFT" { return 0x10 }
+    "ALT" { return 0x12 }
+    "GUI" { return 0x5B } "WIN" { return 0x5B } "CMD" { return 0x5B }
+    "ENTER" { return 0x0D } "RETURN" { return 0x0D }
+    "TAB" { return 0x09 }
+    "ESC" { return 0x1B } "ESCAPE" { return 0x1B }
+    "SPACE" { return 0x20 }
+    "BACKSPACE" { return 0x08 }
+    "DELETE" { return 0x2E } "DEL" { return 0x2E }
+    "INSERT" { return 0x2D } "INS" { return 0x2D }
+    "HOME" { return 0x24 } "POS1" { return 0x24 }
+    "END" { return 0x23 } "ENDE" { return 0x23 }
+    "PAGEUP" { return 0x21 } "PGUP" { return 0x21 }
+    "PAGEDOWN" { return 0x22 } "PGDN" { return 0x22 }
+    "UP" { return 0x26 } "DOWN" { return 0x28 } "LEFT" { return 0x25 } "RIGHT" { return 0x27 }
+  }
+  if ($u -match '^F(\\d{1,2})$') {
+    $n = [int]$Matches[1]
+    if ($n -ge 1 -and $n -le 24) { return (0x6F + $n) }
+  }
+  if ($u.Length -eq 1) {
+    $ch = [int][char]$u[0]
+    if (($ch -ge 65 -and $ch -le 90) -or ($ch -ge 48 -and $ch -le 57)) { return $ch }
+  }
+  return 0
+}
+
+function Send-HotkeyCombo([string]$combo) {
+  $parts = $combo -split '\\+' | Where-Object { $_.Trim() -ne '' }
+  $vks = @()
+  foreach ($p in $parts) {
+    $vk = Resolve-Vk $p
+    if ($vk -gt 0) { $vks += [byte]$vk }
+  }
+  foreach ($vk in $vks) { [WinKeySender]::keybd_event($vk, 0, 0, [UIntPtr]::Zero) }
+  Start-Sleep -Milliseconds 20
+  for ($i = $vks.Count - 1; $i -ge 0; $i--) {
+    [WinKeySender]::keybd_event($vks[$i], 0, [WinKeySender]::KEYEVENTF_KEYUP, [UIntPtr]::Zero)
+  }
+}
+
+function Send-Media([string]$cmd) {
+  $vk = switch ($cmd) {
+    "play_pause" { 0xB3 }
+    "next" { 0xB0 }
+    "prev" { 0xB1 }
+    "vol_up" { 0xAF }
+    "vol_down" { 0xAE }
+    "mute" { 0xAD }
+    default { 0 }
+  }
+  if ($vk -gt 0) {
+    [WinKeySender]::keybd_event([byte]$vk, 0, 0, [UIntPtr]::Zero)
+    Start-Sleep -Milliseconds 15
+    [WinKeySender]::keybd_event([byte]$vk, 0, [WinKeySender]::KEYEVENTF_KEYUP, [UIntPtr]::Zero)
+  }
+}
+
+function Send-PlainText([string]$txt) {
+  if ([string]::IsNullOrEmpty($txt)) { return }
+  $escaped = ($txt -replace '([+^%~(){}\\[\\]])', '{$1}')
+  [System.Windows.Forms.SendKeys]::SendWait($escaped)
+}
+
+$sp = New-Object System.IO.Ports.SerialPort($PortName, 115200, [System.IO.Ports.Parity]::None, 8, [System.IO.Ports.StopBits]::One)
+$sp.DtrEnable = $false
+$sp.RtsEnable = $false
+$sp.ReadTimeout = 300
+$sp.NewLine = "\`n"
+$sp.Open()
+Write-Output ("BRIDGE_READY:" + $PortName)
+[Console]::Out.Flush()
+
+try {
+  while ($sp.IsOpen) {
+    try {
+      $line = $sp.ReadLine().Trim()
+      if ($line.StartsWith("{")) {
+        $obj = $line | ConvertFrom-Json
+        if ($obj.t -eq "macro") {
+          if ($obj.kind -eq "hotkey") { Send-HotkeyCombo ([string]$obj.payload) }
+          elseif ($obj.kind -eq "media") { Send-Media ([string]$obj.payload) }
+          elseif ($obj.kind -eq "text") { Send-PlainText ([string]$obj.payload) }
+          Write-Output ("EVENT:" + $obj.kind + "=" + $obj.payload)
+          [Console]::Out.Flush()
+        } elseif ($obj.t -eq "ble_target") {
+          Write-Output ("BLE_TARGET:" + ($obj | ConvertTo-Json -Compress))
+          [Console]::Out.Flush()
+        } elseif ($obj.t -eq "macropad_event" -and -not [string]::IsNullOrWhiteSpace($SmartHomeUrl)) {
+          try {
+            $u = $SmartHomeUrl.TrimEnd('/') + "/api/plugins/macropad/controllers/" + [uri]::EscapeDataString([string]$obj.controller_id) + "/trigger"
+            $hdr = @{ "Content-Type" = "application/json" }
+            if (-not [string]::IsNullOrWhiteSpace($PluginKey)) { $hdr["X-Macropad-Plugin-Key"] = $PluginKey }
+            $body = (@{ control_id = $obj.control_id; trigger = $obj.trigger; steps = ($obj.steps ?? 1) } | ConvertTo-Json -Compress)
+            Invoke-RestMethod -Uri $u -Method Post -Headers $hdr -Body $body -TimeoutSec 2 | Out-Null
+          } catch {}
+        }
+      }
+    } catch [System.TimeoutException] {
+      continue
+    }
+  }
+} finally {
+  if ($sp.IsOpen) { $sp.Close() }
+}
+`;
+    fs.writeFileSync(bridgeScriptPath, psScript, "utf8");
+    const args = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", bridgeScriptPath, "-PortName", port];
+    if (smarthomeUrl) args.push("-SmartHomeUrl", smarthomeUrl);
+    if (pluginKey) args.push("-PluginKey", pluginKey);
+
+    serialBridgeState = {
+      supported: true,
+      running: true,
+      port,
+      events_count: 0,
+      last_event: `Starte USB-Live-Brücke auf ${port}...`,
+      error: "",
+      recent: [],
+    };
+    const child = spawn("powershell", args, {
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    });
+    serialBridgeProc = child;
+
+    let buf = "";
+    child.stdout?.on("data", (d) => {
+      buf += d.toString("utf8");
+      const lines = buf.split(/\r?\n/);
+      buf = lines.pop() || "";
+      for (const ln of lines) {
+        const t = ln.trim();
+        if (!t) continue;
+        if (t.startsWith("BRIDGE_READY:")) {
+          serialBridgeState.last_event = `Verbunden mit ${port} (bereit für Hotkeys & Medien)`;
+        } else if (t.startsWith("BLE_TARGET:")) {
+          try {
+            const bleEvt = JSON.parse(t.slice(11)) as { id?: string; status?: string; rssi?: number };
+            if (bleEvt.id) {
+              const nowMs = Date.now();
+              const cleanRssi = normalizeBleRssi(bleEvt.rssi);
+              pairedBleDevices = pairedBleDevices.map((rec) => {
+                if (rec.targetId !== bleEvt.id) return rec;
+                if (bleEvt.status === "connected" || bleEvt.status === "reconnected") {
+                  return recordConnectAttemptResult(rec, true, nowMs, null, cleanRssi);
+                }
+                if (bleEvt.status === "out_of_range") {
+                  return markPairedDeviceOutOfRange(rec, nowMs, "ESP32 meldet: BLE-Gerät außer Reichweite");
+                }
+                if (cleanRssi !== null) {
+                  return { ...rec, lastRssi: cleanRssi, lastSeenAt: new Date(nowMs).toISOString() };
+                }
+                return rec;
+              });
+              savePairedBleDevices();
+            }
+          } catch {
+            // ignore malformed JSON
+          }
+        } else if (t.startsWith("EVENT:")) {
+          const ev = t.slice(6);
+          serialBridgeState.events_count += 1;
+          serialBridgeState.last_event = ev;
+          serialBridgeState.recent.unshift(ev);
+          if (serialBridgeState.recent.length > 15) serialBridgeState.recent.pop();
+        }
+      }
+    });
+    child.stderr?.on("data", (d) => {
+      const msg = stripAnsiCodes(d.toString("utf8")).trim();
+      if (msg) serialBridgeState.error = msg.slice(0, 260);
+    });
+    child.once("exit", (code) => {
+      if (serialBridgeProc === child) {
+        serialBridgeProc = null;
+        serialBridgeState.running = false;
+        if (code && !serialBridgeState.error) {
+          serialBridgeState.error = `USB-Brücke beendet (Code ${code}).`;
+        }
+      }
+    });
+    return serialBridgeState;
+  }
+
+  async function scanWindowsBleAdvertisements(durationSec: number): Promise<{
+    available: boolean;
+    adapter: string;
+    reason?: string;
+    items: Array<{ address: string; name?: string; rssi?: number; service_uuids?: string[] }>;
+  }> {
+    const dur = Math.max(2, Math.min(12, Math.round(durationSec || 4)));
+    const psCmd = `
+$ErrorActionPreference = 'Stop'
+try {
+  Add-Type -AssemblyName System.Runtime.WindowsRuntime
+  $null = [Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcher, Windows.Devices.Bluetooth, ContentType = WindowsRuntime]
+  $watcher = [Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcher]::new()
+  $watcher.ScanningMode = [Windows.Devices.Bluetooth.Advertisement.BluetoothLEScanningMode]::Active
+  $sync = [hashtable]::Synchronized(@{})
+  $ev = Register-ObjectEvent -InputObject $watcher -EventName Received -MessageData $sync -Action {
+    $a = $EventArgs
+    $addrNum = [uint64]$a.BluetoothAddress
+    if ($addrNum -eq 0) { return }
+    $hex = $addrNum.ToString("X12")
+    $mac = ($hex -replace '(.{2})(?!$)', '$1:').ToUpper()
+    $name = ""
+    if ($a.Advertisement -and $a.Advertisement.LocalName) { $name = [string]$a.Advertisement.LocalName }
+    $uuids = @()
+    if ($a.Advertisement -and $a.Advertisement.ServiceUuids) {
+      foreach ($u in $a.Advertisement.ServiceUuids) { $uuids += $u.ToString().ToLower() }
+    }
+    $map = $Event.MessageData
+    if (-not $map.ContainsKey($mac)) {
+      $map[$mac] = @{ address = $mac; name = $name; rssi = [int]$a.RawSignalStrengthInDBm; service_uuids = $uuids }
+    } else {
+      $cur = $map[$mac]
+      if (-not $cur.name -and $name) { $cur.name = $name }
+      $cur.rssi = [int]$a.RawSignalStrengthInDBm
+      if ($uuids.Count -gt 0) { $cur.service_uuids = @($cur.service_uuids + $uuids | Select-Object -Unique) }
+    }
+  }
+  $watcher.Start()
+  $deadline = [DateTime]::UtcNow.AddSeconds(${dur})
+  while ([DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 150 }
+  $watcher.Stop()
+  Unregister-Event -SourceIdentifier $ev.Name -ErrorAction SilentlyContinue
+  $list = @($sync.Values | Sort-Object { $_.rssi } -Descending)
+  $out = @{ ok = $true; items = $list } | ConvertTo-Json -Depth 4 -Compress
+  Write-Output $out
+} catch {
+  $err = @{ ok = $false; error = $_.Exception.Message } | ConvertTo-Json -Compress
+  Write-Output $err
+}
+`;
+    try {
+      const res = await runExecDetailed("powershell", ["-NoProfile", "-Command", psCmd], {
+        timeout: (dur + 8) * 1000,
+      });
+      const line = res.stdout.split(/\r?\n/).reverse().find((l) => l.trim().startsWith("{"));
+      if (!line) {
+        return {
+          available: false,
+          adapter: "winrt-ble",
+          reason: "Windows Bluetooth-Scan lieferte keine Antwort. Ist Bluetooth am PC eingeschaltet?",
+          items: [],
+        };
+      }
+      const parsed = JSON.parse(line) as {
+        ok?: boolean;
+        error?: string;
+        items?: Array<{ address: string; name?: string; rssi?: number; service_uuids?: string[] }>;
+      };
+      if (!parsed.ok) {
+        return {
+          available: false,
+          adapter: "winrt-ble",
+          reason: parsed.error || "Windows Bluetooth-Adapter nicht bereit (bitte Bluetooth aktivieren).",
+          items: [],
+        };
+      }
+      const items = (Array.isArray(parsed.items) ? parsed.items : []).filter((x) => x && x.address);
+      return {
+        available: true,
+        adapter: "winrt-ble",
+        items,
+      };
+    } catch (err) {
+      return {
+        available: false,
+        adapter: "winrt-ble",
+        reason: err instanceof Error ? err.message : "Windows Bluetooth-Scan fehlgeschlagen.",
+        items: [],
+      };
+    }
+  }
+
+  app.post("/api/ble/scan", async (req: Request, res: Response) => {
+    const adapter = String(req.body?.adapter || "hci0");
+    const duration = Math.max(2, Math.min(20, Math.round(Number(req.body?.duration_s) || 5)));
+    const hw =
+      process.platform === "win32"
+        ? await scanWindowsBleAdvertisements(duration)
+        : await scanRealBluetoothAsync(adapter, duration);
+    const items = hw.items.map((adv) => {
+      const plugin = matchPlugin(adv);
+      const writeSvc = plugin.default_services.find((s) =>
+        s.characteristics?.some((c) => c.properties?.includes("write") || c.properties?.includes("writeWithoutResponse")),
+      );
+      const writeChar = writeSvc?.characteristics?.find(
+        (c) => c.properties?.includes("write") || c.properties?.includes("writeWithoutResponse"),
+      );
+      return {
+        address: adv.address,
+        name: adv.name || adv.address,
+        rssi: adv.rssi,
+        plugin_id: plugin.id,
+        plugin_label: plugin.label,
+        manufacturer: plugin.manufacturer,
+        device_type: plugin.device_type,
+        ble_protocol: mapBleProto(plugin.id),
+        ble_service_uuid: writeSvc?.uuid || null,
+        ble_char_uuid: writeChar?.uuid || null,
+        service_uuids: adv.service_uuids || [],
+      };
+    });
+    if (items.length > 0) {
+      const recRes = reconcilePairedDevicesWithScan(pairedBleDevices, items, Date.now());
+      pairedBleDevices = recRes.records;
+      savePairedBleDevices();
+    }
+    res.json({
+      available: hw.available,
+      adapter: hw.adapter,
+      reason: hw.reason || null,
+      count: items.length,
+      items,
+    });
+  });
+
+  app.get("/api/ble/paired", (_req: Request, res: Response) => {
+    syncPairedBleRegistry();
+    const nowMs = Date.now();
+    const due = planReconnectActions(pairedBleDevices, nowMs);
+    const items = pairedBleDevices.map((rec) => ({
+      ...rec,
+      signal: classifyBleRssi(rec.lastRssi, rec.status),
+    }));
+    res.json({
+      items,
+      due_count: due.length,
+    });
+  });
+
+  app.post("/api/ble/paired", (req: Request, res: Response) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const name = String(body.name || "").trim() || "Bluetooth LED";
+    const bleMac = normalizeBleMac(body.ble_mac ? String(body.ble_mac) : "");
+    const targetId = body.target_id ? String(body.target_id).trim() : null;
+    const webDeviceId = body.web_device_id ? String(body.web_device_id).trim() : null;
+    const key = String(
+      body.key ||
+        buildPairedDeviceKey({
+          targetId,
+          bleMac,
+          webDeviceId,
+          name,
+        }),
+    ).trim();
+    const nowIso = new Date().toISOString();
+    const idx = pairedBleDevices.findIndex(
+      (r) => r.key === key || (targetId && r.targetId === targetId) || (bleMac && normalizeBleMac(r.bleMac) === bleMac),
+    );
+    const existing = idx >= 0 ? pairedBleDevices[idx] : null;
+    const nextStatus =
+      body.status === "connected" || body.status === "out_of_range" || body.status === "reconnecting" || body.status === "paired_idle"
+        ? body.status
+        : existing?.status || "paired_idle";
+    const incomingRssi = normalizeBleRssi(typeof body.rssi === "number" ? body.rssi : body.rssi !== undefined ? Number(body.rssi) : null);
+
+    const updated: PairedBleDeviceRecord = {
+      key,
+      targetId: targetId ?? existing?.targetId ?? null,
+      controllerId: body.controller_id ? String(body.controller_id) : existing?.controllerId ?? null,
+      name,
+      bleMac: bleMac || existing?.bleMac || "",
+      addressType: body.address_type !== undefined ? Number(body.address_type) : existing?.addressType ?? null,
+      bleProtocol: body.ble_protocol ? String(body.ble_protocol) : existing?.bleProtocol ?? null,
+      bleServiceUuid: body.ble_service_uuid ? String(body.ble_service_uuid) : existing?.bleServiceUuid ?? null,
+      bleCharUuid: body.ble_char_uuid ? String(body.ble_char_uuid) : existing?.bleCharUuid ?? null,
+      webDeviceId: webDeviceId ?? existing?.webDeviceId ?? null,
+      autoReconnect: body.auto_reconnect !== undefined ? Boolean(body.auto_reconnect) : existing?.autoReconnect ?? true,
+      status: nextStatus,
+      pairedAt: existing?.pairedAt || nowIso,
+      lastSeenAt: nextStatus === "connected" || incomingRssi !== null ? nowIso : existing?.lastSeenAt ?? null,
+      lastConnectedAt: nextStatus === "connected" ? nowIso : existing?.lastConnectedAt ?? null,
+      lastDisconnectedAt: nextStatus === "out_of_range" ? nowIso : existing?.lastDisconnectedAt ?? null,
+      reconnectAttempts: nextStatus === "connected" ? 0 : existing?.reconnectAttempts ?? 0,
+      nextRetryAtMs: nextStatus === "connected" ? 0 : existing?.nextRetryAtMs ?? 0,
+      lastRssi: incomingRssi !== null ? incomingRssi : existing?.lastRssi ?? null,
+      lastError: nextStatus === "connected" ? null : existing?.lastError ?? null,
+    };
+
+    if (idx >= 0) {
+      pairedBleDevices[idx] = updated;
+    } else {
+      pairedBleDevices.push(updated);
+    }
+    savePairedBleDevices();
+    res.status(idx >= 0 ? 200 : 201).json({
+      ok: true,
+      device: { ...updated, signal: classifyBleRssi(updated.lastRssi, updated.status) },
+      items: pairedBleDevices.map((rec) => ({ ...rec, signal: classifyBleRssi(rec.lastRssi, rec.status) })),
+    });
+  });
+
+  app.post("/api/ble/paired/:key/status", (req: Request, res: Response) => {
+    const key = decodeURIComponent(String(req.params.key || ""));
+    const keyMac = normalizeBleMac(key.startsWith("mac:") ? key.slice(4) : key);
+    const idx = pairedBleDevices.findIndex(
+      (r) => r.key === key || r.targetId === key || (keyMac && normalizeBleMac(r.bleMac) === keyMac),
+    );
+    if (idx < 0) {
+      res.status(404).json({ detail: "Gekoppeltes BLE-Gerät nicht gefunden." });
+      return;
+    }
+    const nowMs = Date.now();
+    const status = String(req.body?.status || "").trim();
+    const errText = req.body?.error !== undefined ? (req.body.error ? String(req.body.error) : null) : undefined;
+    const cleanRssi = normalizeBleRssi(
+      typeof req.body?.rssi === "number" ? req.body.rssi : req.body?.rssi !== undefined ? Number(req.body.rssi) : null,
+    );
+    let rec = pairedBleDevices[idx];
+    if (req.body?.auto_reconnect !== undefined) {
+      rec = { ...rec, autoReconnect: Boolean(req.body.auto_reconnect) };
+    }
+    if (req.body?.ble_mac) {
+      const mac = normalizeBleMac(String(req.body.ble_mac));
+      if (mac) rec = { ...rec, bleMac: mac };
+    }
+    if (status === "connected") {
+      rec = recordConnectAttemptResult(rec, true, nowMs, null, cleanRssi);
+    } else if (status === "out_of_range") {
+      rec = markPairedDeviceOutOfRange(rec, nowMs, errText);
+    } else if (status === "reconnecting") {
+      rec = {
+        ...rec,
+        status: "reconnecting",
+        lastSeenAt: new Date(nowMs).toISOString(),
+        lastRssi: cleanRssi !== null ? cleanRssi : rec.lastRssi ?? null,
+        lastError: null,
+      };
+    } else if (status === "failed") {
+      rec = recordConnectAttemptResult(rec, false, nowMs, errText, cleanRssi);
+    } else if (cleanRssi !== null) {
+      rec = {
+        ...rec,
+        lastRssi: cleanRssi,
+        lastSeenAt: new Date(nowMs).toISOString(),
+      };
+    }
+    pairedBleDevices[idx] = rec;
+    savePairedBleDevices();
+    res.json({ ok: true, device: { ...rec, signal: classifyBleRssi(rec.lastRssi, rec.status) } });
+  });
+
+  app.delete("/api/ble/paired/:key", (req: Request, res: Response) => {
+    const key = decodeURIComponent(String(req.params.key || ""));
+    const keyMac = normalizeBleMac(key.startsWith("mac:") ? key.slice(4) : key);
+    const before = pairedBleDevices.length;
+    pairedBleDevices = pairedBleDevices.filter(
+      (r) => r.key !== key && r.targetId !== key && !(keyMac && normalizeBleMac(r.bleMac) === keyMac),
+    );
+    savePairedBleDevices();
+    res.json({ ok: true, removed: before - pairedBleDevices.length, items: pairedBleDevices });
+  });
+
+  app.post("/api/ble/reconnect/check", async (req: Request, res: Response) => {
+    syncPairedBleRegistry();
+    const nowMs = Date.now();
+    const explicitAdvs = Array.isArray(req.body?.advertisements)
+      ? (req.body.advertisements as BleScanAdvertisement[])
+      : null;
+
+    let available = true;
+    let reason: string | null = null;
+    let scannedAdvs: BleScanAdvertisement[] = [];
+
+    if (explicitAdvs) {
+      scannedAdvs = explicitAdvs;
+    } else {
+      const adapter = String(req.body?.adapter || "hci0");
+      const duration = Math.max(2, Math.min(12, Math.round(Number(req.body?.duration_s) || 3)));
+      const hw =
+        process.platform === "win32"
+          ? await scanWindowsBleAdvertisements(duration)
+          : await scanRealBluetoothAsync(adapter, duration);
+      available = hw.available;
+      reason = hw.reason || null;
+      scannedAdvs = hw.items.map((adv) => {
+        const plugin = matchPlugin(adv);
+        const writeSvc = plugin.default_services.find((s) =>
+          s.characteristics?.some((c) => c.properties?.includes("write") || c.properties?.includes("writeWithoutResponse")),
+        );
+        const writeChar = writeSvc?.characteristics?.find(
+          (c) => c.properties?.includes("write") || c.properties?.includes("writeWithoutResponse"),
+        );
+        return {
+          address: adv.address,
+          name: adv.name || adv.address,
+          rssi: adv.rssi,
+          service_uuids: adv.service_uuids || [],
+          ble_protocol: mapBleProto(plugin.id),
+          ble_service_uuid: writeSvc?.uuid || null,
+          ble_char_uuid: writeChar?.uuid || null,
+        };
+      });
+    }
+
+    const reconciled = reconcilePairedDevicesWithScan(pairedBleDevices, scannedAdvs, nowMs);
+    pairedBleDevices = reconciled.records;
+
+    // Backfill resolved MAC addresses into matching controller direct_targets
+    let projectsModified = false;
+    if (reconciled.resolvedMacs.length > 0) {
+      for (const rm of reconciled.resolvedMacs) {
+        const pairedRec = pairedBleDevices.find((p) => p.key === rm.key);
+        if (!pairedRec) continue;
+        for (const [ctrlId, ctrl] of projects.entries()) {
+          let changed = false;
+          const nextTargets = (ctrl.direct_targets || []).map((t) => {
+            if (
+              t.transport === "ble_gatt" &&
+              !normalizeBleMac(t.ble_mac) &&
+              ((pairedRec.targetId && t.id === pairedRec.targetId) ||
+                (t.name && t.name.trim().toLowerCase() === pairedRec.name.trim().toLowerCase()))
+            ) {
+              changed = true;
+              return { ...t, ble_mac: rm.bleMac };
+            }
+            return t;
+          });
+          if (changed) {
+            const updatedCtrl = normalizeMacropadController({ ...ctrl, direct_targets: nextTargets }, ctrlId);
+            projects.set(ctrlId, updatedCtrl);
+            runtime.registerController(updatedCtrl);
+            projectsModified = true;
+          }
+        }
+      }
+      if (projectsModified) saveProjects();
+    }
+
+    savePairedBleDevices();
+    const dueForReconnect = planReconnectActions(pairedBleDevices, nowMs);
+    res.json({
+      ok: true,
+      available,
+      reason,
+      returned_in_range: reconciled.returnedInRange,
+      resolved_macs: reconciled.resolvedMacs,
+      due_for_reconnect: dueForReconnect,
+      items: pairedBleDevices.map((rec) => ({
+        ...rec,
+        signal: classifyBleRssi(rec.lastRssi, rec.status),
+      })),
+    });
+  });
+
+  app.get("/api/serial/ports", (_req: Request, res: Response) => {
+    const serial = scanRealSerialPorts();
+    res.json({
+      available: serial.available,
+      reason: serial.reason || null,
+      ports: serial.items,
+      toolchain: detectFlashToolchain(),
+      bridge: serialBridgeState,
+    });
+  });
+
+  app.get("/api/serial/bridge/status", (_req: Request, res: Response) => {
+    res.json(serialBridgeState);
+  });
+
+  app.post("/api/serial/bridge/start", async (req: Request, res: Response) => {
+    const port = String(req.body?.port || "").trim();
+    if (!port) {
+      res.status(400).json({ detail: "Bitte einen USB/COM-Port auswählen." });
+      return;
+    }
+    await stopSerialBridge();
+    const smarthomeUrl = String(req.body?.smarthome_url || "").trim();
+    const pluginKey = String(req.body?.plugin_key || "").trim();
+    const st = startWindowsSerialBridge(port, smarthomeUrl, pluginKey);
+    res.status(st.supported ? 200 : 501).json(st);
+  });
+
+  app.post("/api/serial/bridge/stop", async (_req: Request, res: Response) => {
+    await stopSerialBridge();
+    res.json(serialBridgeState);
+  });
+
+  app.post("/api/esp32/bootstrap", async (_req: Request, res: Response) => {
+    try {
+      const info = await ensureArduinoCliAndEsp32(["Adafruit NeoPixel"]);
+      res.json({ ok: true, bin: info.bin, log: info.setupLog.join("\n"), toolchain: detectFlashToolchain() });
+    } catch (err) {
+      res.status(500).json({ detail: err instanceof Error ? err.message : "ESP32 Flash-Toolchain Setup fehlgeschlagen." });
+    }
+  });
+
+  app.post("/api/macropads/:id/upload", async (req: Request, res: Response) => {
+    const id = String(req.params.id);
+    const saved = projects.get(id);
+    const ctrl = normalizeMacropadController(req.body?.controller || saved || {}, id);
+    const board = boards[ctrl.board_id];
+    if (!board) {
+      res.status(404).json({ detail: `Board '${ctrl.board_id}' nicht gefunden.` });
+      return;
+    }
+    const validation = validateMacropadConfig(board, ctrl.variant, ctrl);
+    if (!validation.valid) {
+      res.status(400).json({ detail: validation.errors[0] || "Ungültige Pin-Konfiguration.", validation });
+      return;
+    }
+
+    const port = String(req.body?.port || "").trim();
+    // Always release USB-Serial Live Bridge before flashing so COM port is free
+    if (serialBridgeState.running && (!port || serialBridgeState.port === port)) {
+      await stopSerialBridge();
+    }
+
+    const serverHost = resolveEsp32ServerHost(req.body?.server_host, ctrl.smarthome_url);
+    let serverPort = Number(req.body?.server_port || 0);
+    if (!serverPort && ctrl.smarthome_url) {
+      try {
+        const parsed = new URL(ctrl.smarthome_url);
+        serverPort = Number(parsed.port || (parsed.protocol === "https:" ? 443 : 80));
+      } catch {
+        // ignore
+      }
+    }
+
+    const wifiSsid = req.body?.wifi_ssid ? String(req.body.wifi_ssid).trim() : "";
+    if (wifiSsid && wifiSsid !== studioState.last_wifi_ssid) {
+      studioState.last_wifi_ssid = wifiSsid;
+      saveStudioState();
+    }
+
+    const rawFiles = buildMacropadFirmwareFiles(ctrl, {
+      board,
+      wifiSsid,
+      wifiPass: req.body?.wifi_pass ? String(req.body.wifi_pass) : "",
+      serverHost,
+      serverPort: serverPort || 3000,
+      deviceToken: req.body?.device_token ? String(req.body.device_token) : ctrl.device_token || undefined,
+    });
+    const autoReconnectByTarget = (ctrl.direct_targets || []).map(
+      (t) => (t as unknown as { auto_reconnect?: boolean }).auto_reconnect !== false,
+    );
+    const files = prepareStudioFirmwareFiles(rawFiles, board.chip, { autoReconnectByTarget });
+
+    const autoInstall = req.body?.auto_install === true;
+    const usePio = hasPlatformIoBin();
+    const existingArduino = resolveArduinoCliBin();
+
+    if (!usePio && !existingArduino && !autoInstall) {
+      res.status(501).json({
+        code: "NO_FLASH_TOOLCHAIN",
+        detail:
+          "Kein lokales ESP32-Flashtool installiert. Starte den Flash mit automatischer Einrichtung oder lade den Sketch (.ino) herunter.",
+        includedModules: files.includedModules,
+        requiredLibraries: files.requiredLibraries,
+        requiredCore: files.requiredCore,
+        sketchIno: files.sketchIno,
+        platformioIni: files.platformioIni,
+        configLine: files.configLine,
+      });
+      return;
+    }
+
+    if (!port) {
+      res.status(400).json({ detail: "Bitte einen seriellen USB-Port für den ESP32 auswählen." });
+      return;
+    }
+
+    const neededLibs = files.requiredLibraries.map((l) => l.name);
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mp-flash-"));
+    try {
+      let tool = "arduino-cli";
+      const setupLogs: string[] = [];
+      let combinedLog = "";
+
+      if (usePio && !autoInstall) {
+        tool = "platformio";
+        fs.mkdirSync(path.join(tmpDir, "src"), { recursive: true });
+        fs.writeFileSync(path.join(tmpDir, "platformio.ini"), files.platformioIni, "utf8");
+        fs.writeFileSync(path.join(tmpDir, "src", "main.cpp"), files.sketchIno, "utf8");
+        const pioLog = await runExec("pio", ["run", "-t", "upload", "--upload-port", port], {
+          cwd: tmpDir,
+          timeout: 300_000,
+          timeoutMarker: "FLASH_UPLOAD_TIMEOUT",
+        });
+        combinedLog = [...setupLogs, pioLog].filter(Boolean).join("\n");
+      } else {
+        const fqbnInfo = resolveEsp32Fqbn(board.chip);
+        if (!fqbnInfo.supported) {
+          res.status(400).json({ detail: fqbnInfo.reason || "Board wird beim direkten USB-Flash nicht unterstützt." });
+          return;
+        }
+        const ensured = await ensureArduinoCliAndEsp32(neededLibs);
+        setupLogs.push(...ensured.setupLog);
+        const sketchDir = path.join(tmpDir, "macropad_fw");
+        const buildOutDir = path.join(tmpDir, "build");
+        fs.mkdirSync(sketchDir, { recursive: true });
+        fs.mkdirSync(buildOutDir, { recursive: true });
+        fs.writeFileSync(path.join(sketchDir, "macropad_fw.ino"), files.sketchIno, "utf8");
+
+        const compileLog = await runExec(
+          ensured.bin,
+          ["compile", "--no-color", "--fqbn", fqbnInfo.fqbn, "--output-dir", buildOutDir, sketchDir],
+          { cwd: sketchDir, timeout: 300_000, timeoutMarker: "FLASH_COMPILE_TIMEOUT" },
+        );
+        const uploadLog = await runExec(
+          ensured.bin,
+          ["upload", "--no-color", "--fqbn", fqbnInfo.fqbn, "-p", port, "--input-dir", buildOutDir],
+          { cwd: sketchDir, timeout: 90_000, timeoutMarker: "FLASH_UPLOAD_TIMEOUT" },
+        );
+        combinedLog = [...setupLogs, compileLog, uploadLog].filter(Boolean).join("\n");
+      }
+
+      res.json({ ok: true, tool, port, log: combinedLog, includedModules: files.includedModules });
+    } catch (err) {
+      const raw = err instanceof Error ? err.message : "Upload auf ESP32 fehlgeschlagen.";
+      res.status(500).json({ detail: formatFlashError(raw), raw_log: stripAnsiCodes(raw) });
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  // --- Server-Side Proxy for SmartHome Plugin Communication (avoids browser CORS issues) ---
+  function normalizeBaseUrl(raw: unknown): string {
+    const s = String(raw || "").trim().replace(/\/+$/, "");
+    if (!s) throw new Error("Bitte eine gültige SmartHome-Server-URL eingeben (z. B. http://127.0.0.1:3000).");
+    const u = new URL(s);
+    if (u.protocol !== "http:" && u.protocol !== "https:") {
+      throw new Error("Nur http:// oder https:// URLs werden unterstützt.");
+    }
+    return u.origin;
+  }
+
+  app.post("/api/smarthome/connect", async (req: Request, res: Response) => {
+    try {
+      const baseUrl = normalizeBaseUrl(req.body?.url);
+      const pluginKey = String(req.body?.pluginKey || "").trim();
+
+      const authRes = await fetch(`${baseUrl}/api/auth/config`);
+      if (!authRes.ok) {
+        res.status(502).json({ detail: `SmartHome-Server antwortet nicht (${authRes.status}).` });
+        return;
+      }
+      const authJson = (await authRes.json()) as {
+        instanceMode?: string;
+        features?: { macropad_plugin?: boolean };
+      };
+      if (!authJson.features?.macropad_plugin) {
+        res.status(403).json({
+          code: "MACROPAD_PLUGIN_DISABLED",
+          detail:
+            "Das Macropad-Plugin ist auf diesem SmartHome-Server aktuell deaktiviert. Aktiviere es in SmartHome unter Verwaltung → Bündel & Geräte → Optionale Erweiterungen.",
+        });
+        return;
+      }
+
+      const headers: Record<string, string> = {};
+      if (pluginKey) headers["X-Macropad-Plugin-Key"] = pluginKey;
+      const statusRes = await fetch(`${baseUrl}/api/plugins/macropad/status`, { headers });
+      const statusData = (await statusRes.json().catch(() => ({}))) as Record<string, unknown>;
+      if (!statusRes.ok) {
+        res.status(statusRes.status).json({
+          code: statusData.code || "PLUGIN_ERROR",
+          detail: statusData.detail || `Verbindung abgelehnt (${statusRes.status}).`,
+        });
+        return;
+      }
+
+      const targetsRes = await fetch(`${baseUrl}/api/plugins/macropad/targets`, { headers });
+      const targetsData = (await targetsRes.json().catch(() => ({}))) as Record<string, unknown>;
+      res.json({
+        ok: true,
+        url: baseUrl,
+        status: statusData,
+        targets: targetsData,
+      });
+    } catch (err) {
+      res.status(502).json({ detail: err instanceof Error ? err.message : "SmartHome-Server nicht erreichbar." });
+    }
+  });
+
+  app.post("/api/smarthome/sync", async (req: Request, res: Response) => {
+    try {
+      const baseUrl = normalizeBaseUrl(req.body?.url);
+      const pluginKey = String(req.body?.pluginKey || "").trim();
+      const ctrlInput = req.body?.controller;
+      if (!ctrlInput?.id) {
+        res.status(400).json({ detail: "Controller-Daten fehlen." });
+        return;
+      }
+      const norm = normalizeMacropadController({ ...projects.get(String(ctrlInput.id)), ...ctrlInput, smarthome_url: baseUrl });
+      const syncRes = await fetch(`${baseUrl}/api/plugins/macropad/controllers/sync`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(pluginKey ? { "X-Macropad-Plugin-Key": pluginKey } : {}),
+        },
+        body: JSON.stringify({
+          controller: { ...norm, device_token: undefined },
+          group_id: req.body?.group_id,
+          rotate_token: Boolean(req.body?.rotate_token),
+        }),
+      });
+      const data = (await syncRes.json().catch(() => ({}))) as {
+        detail?: string;
+        controller?: MacropadController;
+        device?: { id: number };
+        device_token?: string | null;
+      };
+      if (!syncRes.ok) {
+        res.status(syncRes.status).json(data);
+        return;
+      }
+      if (data.controller?.smarthome_device_id) {
+        norm.smarthome_device_id = data.controller.smarthome_device_id;
+      }
+      if (data.device_token) {
+        norm.device_token = data.device_token;
+      }
+      norm.plugin_connected = true;
+      norm.last_sync_at = new Date().toISOString();
+      projects.set(norm.id, norm);
+      saveProjects();
+      res.json({ ...data, local_controller: norm });
+    } catch (err) {
+      res.status(502).json({ detail: err instanceof Error ? err.message : "Synchronisierung fehlgeschlagen." });
+    }
+  });
+
+  app.post("/api/smarthome/trigger", async (req: Request, res: Response) => {
+    try {
+      const baseUrl = normalizeBaseUrl(req.body?.url);
+      const pluginKey = String(req.body?.pluginKey || "").trim();
+      const controllerId = String(req.body?.controller_id || "");
+      const trigRes = await fetch(
+        `${baseUrl}/api/plugins/macropad/controllers/${encodeURIComponent(controllerId)}/trigger`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...(pluginKey ? { "X-Macropad-Plugin-Key": pluginKey } : {}),
+          },
+          body: JSON.stringify({
+            control_id: req.body?.control_id,
+            trigger: req.body?.trigger,
+            steps: req.body?.steps ?? 1,
+          }),
+        },
+      );
+      const data = await trigRes.json().catch(() => ({}));
+      res.status(trigRes.status).json(data);
+    } catch (err) {
+      res.status(502).json({ detail: err instanceof Error ? err.message : "Live-Test fehlgeschlagen." });
+    }
+  });
+
+  // --- Runtime, Simulation, Flows, Variables, LED Frames & Diagnostics ---
+  app.get("/api/runtime/state", (_req: Request, res: Response) => {
+    const controllers = runtime.listControllers().map((c) => ({
+      id: c.id,
+      name: c.name,
+      active_profile: c.active_profile,
+      active_encoder_mode: c.active_encoder_mode,
+      active_layers: runtime.getActiveLayers(c.id),
+      health: runtime.getHealth(c.id),
+      variables: c.variables || [],
+      dry_run_targets: runtime.snapshotDryRunState(c),
+    }));
+    res.json({
+      controllers,
+      runs: runtime.listMacroRuns().slice(0, 20),
+      history: runtime.getHistory(40),
+      errors: runtime.getErrors(25),
+      commands: runtime.getCommands(40),
+    });
+  });
+
+  app.get("/api/runtime/history", (_req: Request, res: Response) => {
+    res.json({ history: runtime.getHistory(120) });
+  });
+
+  app.get("/api/runtime/errors", (_req: Request, res: Response) => {
+    res.json({ errors: runtime.getErrors(80) });
+  });
+
+  app.get("/api/runtime/commands", (_req: Request, res: Response) => {
+    res.json({ commands: runtime.getCommands(80) });
+  });
+
+  app.post("/api/runtime/macro/:runId/control", (req: Request, res: Response) => {
+    const runId = String(req.params.runId);
+    const cmd = String(req.body?.command || "").trim();
+    if (cmd !== "pause" && cmd !== "resume" && cmd !== "stop") {
+      res.status(400).json({ detail: "Ungültiger Steuerbefehl (pause | resume | stop)." });
+      return;
+    }
+    const status = runtime.controlMacroRun(runId, cmd);
+    if (!status) {
+      res.status(404).json({ detail: "Makro-Lauf nicht gefunden." });
+      return;
+    }
+    res.json({ ok: true, run: status });
+  });
+
+  app.post("/api/macropads/:id/simulate/input", async (req: Request, res: Response) => {
+    const id = String(req.params.id);
+    if (req.body?.controller) {
+      const updated = normalizeMacropadController({ ...projects.get(id), ...req.body.controller, id }, id);
+      projects.set(id, updated);
+      runtime.registerController(updated);
+    }
+    const ctrl = runtime.getController(id);
+    if (!ctrl) {
+      res.status(404).json({ detail: "Macropad-Projekt nicht gefunden." });
+      return;
+    }
+    try {
+      const controlId = String(req.body?.control_id || ctrl.controls[0]?.id || "");
+      const kind = String(req.body?.kind || "click") as Parameters<typeof runtime.simulatePhysicalInput>[0]["kind"];
+      const dryRun = req.body?.dry_run !== false;
+      const nowMs = req.body?.now_ms !== undefined ? Number(req.body.now_ms) : Date.now();
+      const sim = await runtime.simulatePhysicalInput({
+        controllerId: id,
+        controlId,
+        kind,
+        nowMs,
+        dryRun,
+      });
+      const h = runtime.getHealth(id);
+      res.json({
+        ok: true,
+        ...sim,
+        dry_run: dryRun,
+        dry_run_targets: runtime.snapshotDryRunState(ctrl),
+        led_frame: runtime.leds.computeFrame(new Map(projects), ctrl, h.state, h.reason, nowMs),
+      });
+    } catch (err) {
+      res.status(400).json({ detail: err instanceof Error ? err.message : "Simulation fehlgeschlagen." });
+    }
+  });
+
+  app.post("/api/macropads/:id/simulate/reset", (req: Request, res: Response) => {
+    runtime.resetDryRunOverlay();
+    const id = String(req.params.id);
+    runtime.input.resetController(id);
+    res.json({ ok: true });
+  });
+
+  app.post("/api/macropads/:id/macros/:bindingId/test", async (req: Request, res: Response) => {
+    const id = String(req.params.id);
+    if (req.body?.controller) {
+      const updated = normalizeMacropadController({ ...projects.get(id), ...req.body.controller, id }, id);
+      projects.set(id, updated);
+      runtime.registerController(updated);
+    }
+    const ctrl = runtime.getController(id);
+    if (!ctrl) {
+      res.status(404).json({ detail: "Macropad-Projekt nicht gefunden." });
+      return;
+    }
+    const bindingId = String(req.params.bindingId);
+    let foundControlId = String(req.body?.control_id || "");
+    let binding = req.body?.binding;
+    if (!binding) {
+      for (const c of ctrl.controls) {
+        const match = (c.bindings || []).find((b) => b.id === bindingId);
+        if (match) {
+          binding = match;
+          foundControlId = c.id;
+          break;
+        }
+      }
+    }
+    if (!binding) {
+      res.status(404).json({ detail: "Makro / Bindung nicht gefunden." });
+      return;
+    }
+    const dryRun = req.body?.dry_run !== false;
+    const run = await runtime.executeBindingRun({
+      controllerId: id,
+      controlId: foundControlId || "direct_test",
+      binding,
+      steps: Number(req.body?.steps ?? 1),
+      dryRun,
+    });
+    res.json({ ok: run.status !== "failed", run, dry_run_targets: runtime.snapshotDryRunState(ctrl) });
+  });
+
+  app.get("/api/macropads/:id/led-frame", (req: Request, res: Response) => {
+    const id = String(req.params.id);
+    const ctrl = runtime.getController(id) || projects.get(id);
+    if (!ctrl) {
+      res.status(404).json({ detail: "Macropad-Projekt nicht gefunden." });
+      return;
+    }
+    const atMs = req.query.at_ms !== undefined ? Number(req.query.at_ms) : Date.now();
+    const h = runtime.getHealth(id);
+    res.json(runtime.leds.computeFrame(new Map(projects), ctrl, h.state, h.reason, Number.isFinite(atMs) ? atMs : Date.now()));
+  });
+
+  app.get("/api/system/presets", (_req: Request, res: Response) => {
+    res.json({ desktop: isDesktop, presets: SAFE_SYSTEM_PRESETS });
+  });
+
+  app.post("/api/system/launch", async (req: Request, res: Response) => {
+    const preset = String(req.body?.preset || "").trim();
+    const args = Array.isArray(req.body?.args) ? req.body.args.map(String) : undefined;
+    if (!isDesktop) {
+      res.status(403).json({ detail: "System-Programmstart ist nur in der lokalen Desktop-Anwendung verfügbar." });
+      return;
+    }
+    if (!isAllowedSystemPreset(preset)) {
+      res.status(400).json({ detail: `Nicht erlaubtes System-Preset: '${preset}'.` });
+      return;
+    }
+    const result = await launchSafeDesktopPreset(preset, args, isDesktop, APP_PATHS.dataDir);
+    res.status(result.ok ? 200 : 500).json(result);
+  });
+
+  app.get("/tokens.css", (_req: Request, res: Response) => {
+    const tokensPath = APP_PATHS.isPackaged
+      ? path.join(APP_PATHS.publicDir, "tokens.css")
+      : path.resolve(process.cwd(), "shared", "tokens.css");
+    res.sendFile(tokensPath);
+  });
+
+  app.use("/", express.static(APP_PATHS.publicDir));
+
+  return app;
+}
