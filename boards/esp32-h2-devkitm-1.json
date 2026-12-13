@@ -1,0 +1,395 @@
+{
+  "id": "esp32-h2-devkitm-1",
+  "name": "ESP32-H2-DevKitM-1",
+  "chip": "esp32h2",
+  "manufacturer": "Espressif",
+  "architecture": "ESP32-H2 (RISC-V BLE 5.3 + IEEE 802.15.4)",
+  "supported_protocols": [
+    "ble",
+    "zigbee",
+    "thread",
+    "serial",
+    "usb",
+    "gpio",
+    "pwm",
+    "adc",
+    "i2c",
+    "spi",
+    "uart"
+  ],
+  "variants": [
+    {
+      "id": "a",
+      "name": "ESP32-H2-MINI-1",
+      "diff": "Kein WLAN – ausgelegt für BLE 5.3, Zigbee, Thread & Matter"
+    }
+  ],
+  "size": {
+    "w": 240,
+    "h": 336
+  },
+  "usb_edge": "bottom",
+  "pins": [
+    {
+      "gpio": null,
+      "label": "3V3",
+      "x": 26,
+      "y": 64,
+      "side": "left",
+      "capabilities": [],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": null,
+      "label": "GND",
+      "x": 26,
+      "y": 88,
+      "side": "left",
+      "capabilities": [],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 0,
+      "label": "GPIO0",
+      "x": 26,
+      "y": 112,
+      "side": "left",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "i2c",
+        "spi",
+        "uart"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 1,
+      "label": "GPIO1/ADC",
+      "x": 26,
+      "y": 136,
+      "side": "left",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "adc",
+        "i2c",
+        "spi",
+        "uart"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 2,
+      "label": "GPIO2/ADC",
+      "x": 26,
+      "y": 160,
+      "side": "left",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "adc",
+        "i2c",
+        "spi",
+        "uart"
+      ],
+      "flags": [
+        "strapping"
+      ],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 3,
+      "label": "GPIO3/ADC",
+      "x": 26,
+      "y": 184,
+      "side": "left",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "adc",
+        "i2c",
+        "spi",
+        "uart"
+      ],
+      "flags": [
+        "strapping"
+      ],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 4,
+      "label": "GPIO4/ADC",
+      "x": 26,
+      "y": 208,
+      "side": "left",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "adc",
+        "i2c",
+        "spi",
+        "uart"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 5,
+      "label": "GPIO5/ADC",
+      "x": 26,
+      "y": 232,
+      "side": "left",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "adc",
+        "i2c",
+        "spi",
+        "uart"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 8,
+      "label": "GPIO8/RGB",
+      "x": 26,
+      "y": 256,
+      "side": "left",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "i2c",
+        "spi",
+        "uart"
+      ],
+      "flags": [
+        "strapping",
+        "onboard_led"
+      ],
+      "notes": "WS2812 RGB-LED + Strapping.",
+      "verified": true
+    },
+    {
+      "gpio": 9,
+      "label": "GPIO9/BOOT",
+      "x": 26,
+      "y": 280,
+      "side": "left",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "i2c",
+        "spi",
+        "uart"
+      ],
+      "flags": [
+        "strapping",
+        "onboard_button"
+      ],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": null,
+      "label": "5V",
+      "x": 214,
+      "y": 64,
+      "side": "right",
+      "capabilities": [],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 10,
+      "label": "GPIO10",
+      "x": 214,
+      "y": 88,
+      "side": "right",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "i2c",
+        "spi",
+        "uart"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 11,
+      "label": "GPIO11",
+      "x": 214,
+      "y": 112,
+      "side": "right",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "i2c",
+        "spi",
+        "uart"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 12,
+      "label": "GPIO12",
+      "x": 214,
+      "y": 136,
+      "side": "right",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "i2c",
+        "spi",
+        "uart"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 13,
+      "label": "GPIO13",
+      "x": 214,
+      "y": 160,
+      "side": "right",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "i2c",
+        "spi",
+        "uart"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 14,
+      "label": "GPIO14",
+      "x": 214,
+      "y": 184,
+      "side": "right",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "i2c",
+        "spi",
+        "uart"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 22,
+      "label": "GPIO22",
+      "x": 214,
+      "y": 208,
+      "side": "right",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "i2c",
+        "spi",
+        "uart"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 23,
+      "label": "GPIO23/RX",
+      "x": 214,
+      "y": 232,
+      "side": "right",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "i2c",
+        "spi",
+        "uart"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 24,
+      "label": "GPIO24/TX",
+      "x": 214,
+      "y": 256,
+      "side": "right",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "i2c",
+        "spi",
+        "uart"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 25,
+      "label": "GPIO25",
+      "x": 214,
+      "y": 280,
+      "side": "right",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "i2c",
+        "spi",
+        "uart"
+      ],
+      "flags": [
+        "strapping"
+      ],
+      "notes": "",
+      "verified": true
+    }
+  ],
+  "notes": "ESP32-H2 besitzt kein WLAN-Funkmodul. Native Unterstützung für Bluetooth LE 5.3 sowie IEEE 802.15.4 (Zigbee / Thread / Matter).",
+  "sources": [
+    "https://docs.espressif.com/projects/esp-dev-kits/en/latest/esp32h2/esp32-h2-devkitm-1/user_guide.html"
+  ],
+  "verified": true
+}

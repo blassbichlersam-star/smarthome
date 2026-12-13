@@ -1,0 +1,292 @@
+{
+  "id": "m5stack-core",
+  "name": "M5Stack Core (ESP32 Basic)",
+  "chip": "esp32",
+  "manufacturer": "M5Stack",
+  "architecture": "ESP32-D0WDQ6-V3 (Xtensa LX6)",
+  "supported_protocols": [
+    "wifi",
+    "ble",
+    "mqtt",
+    "http",
+    "websocket",
+    "serial",
+    "usb",
+    "gpio",
+    "pwm",
+    "adc",
+    "i2c",
+    "spi",
+    "uart"
+  ],
+  "variants": [
+    {
+      "id": "a",
+      "name": "M5Stack Basic v2.7",
+      "diff": "320x240 TFT, 3 Tasten, Port A I²C (21/22)"
+    }
+  ],
+  "size": {
+    "w": 240,
+    "h": 288
+  },
+  "usb_edge": "bottom",
+  "pins": [
+    {
+      "gpio": null,
+      "label": "3V3",
+      "x": 26,
+      "y": 64,
+      "side": "left",
+      "capabilities": [],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": null,
+      "label": "GND",
+      "x": 26,
+      "y": 88,
+      "side": "left",
+      "capabilities": [],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 21,
+      "label": "G21/SDA",
+      "x": 26,
+      "y": 112,
+      "side": "left",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "i2c",
+        "spi",
+        "uart"
+      ],
+      "flags": [],
+      "notes": "Port A I²C SDA.",
+      "verified": true
+    },
+    {
+      "gpio": 22,
+      "label": "G22/SCL",
+      "x": 26,
+      "y": 136,
+      "side": "left",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "i2c",
+        "spi",
+        "uart"
+      ],
+      "flags": [],
+      "notes": "Port A I²C SCL.",
+      "verified": true
+    },
+    {
+      "gpio": 26,
+      "label": "G26/DAC",
+      "x": 26,
+      "y": 160,
+      "side": "left",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "adc",
+        "i2c",
+        "spi",
+        "uart"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 36,
+      "label": "G36/ADC",
+      "x": 26,
+      "y": 184,
+      "side": "left",
+      "capabilities": [
+        "digital_in",
+        "adc"
+      ],
+      "flags": [
+        "input_only"
+      ],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 16,
+      "label": "G16/RX2",
+      "x": 26,
+      "y": 208,
+      "side": "left",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "i2c",
+        "spi",
+        "uart"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 17,
+      "label": "G17/TX2",
+      "x": 26,
+      "y": 232,
+      "side": "left",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "i2c",
+        "spi",
+        "uart"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": null,
+      "label": "5V",
+      "x": 214,
+      "y": 64,
+      "side": "right",
+      "capabilities": [],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 2,
+      "label": "G2",
+      "x": 214,
+      "y": 88,
+      "side": "right",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "adc",
+        "i2c",
+        "spi",
+        "uart"
+      ],
+      "flags": [
+        "strapping"
+      ],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 5,
+      "label": "G5",
+      "x": 214,
+      "y": 112,
+      "side": "right",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "i2c",
+        "spi",
+        "uart"
+      ],
+      "flags": [
+        "strapping"
+      ],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 25,
+      "label": "G25/SPK",
+      "x": 214,
+      "y": 136,
+      "side": "right",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "adc",
+        "i2c",
+        "spi",
+        "uart"
+      ],
+      "flags": [],
+      "notes": "Interner Lautsprecher / DAC.",
+      "verified": true
+    },
+    {
+      "gpio": 39,
+      "label": "BTN_A/39",
+      "x": 214,
+      "y": 160,
+      "side": "right",
+      "capabilities": [
+        "digital_in",
+        "adc"
+      ],
+      "flags": [
+        "input_only",
+        "onboard_button"
+      ],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 38,
+      "label": "BTN_B/38",
+      "x": 214,
+      "y": 184,
+      "side": "right",
+      "capabilities": [
+        "digital_in",
+        "adc"
+      ],
+      "flags": [
+        "input_only",
+        "onboard_button"
+      ],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 37,
+      "label": "BTN_C/37",
+      "x": 214,
+      "y": 208,
+      "side": "right",
+      "capabilities": [
+        "digital_in",
+        "adc"
+      ],
+      "flags": [
+        "input_only",
+        "onboard_button"
+      ],
+      "notes": "",
+      "verified": true
+    }
+  ],
+  "notes": "Grove Port A I²C auf GPIO21/22. Tasten A/B/C liegen auf Input-Only Pins 39/38/37.",
+  "sources": [
+    "https://docs.m5stack.com/en/core/Basic%20v2.7"
+  ],
+  "verified": true
+}

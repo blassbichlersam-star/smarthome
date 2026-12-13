@@ -3,6 +3,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { BundleOptions, BundleState, BundleType, defaultState } from "./bundles.js";
 import { HardwareProtocol, PinAssignment } from "./boards.js";
+import { SecretVault } from "./crypto.js";
+import { SmarthomeDatabase } from "./db.js";
 import { MacropadController, normalizeMacropadController } from "./macropad.js";
 import {
   AddressType,
@@ -211,9 +213,21 @@ interface PersistedSnapshot {
   macropads?: MacropadController[];
 }
 
+export const SECRET_SETTING_KEYS = new Set([
+  "wifi_pass",
+  "mqtt_pass",
+  "telegram_bot_token",
+  "smtp_pass",
+  "vapid_private_key",
+  "ha_token",
+]);
+
 export class Store {
   readonly mode: InstanceMode;
+  readonly dataDir: string | null;
   readonly dbPath: string | null;
+  readonly vault: SecretVault;
+  readonly db: SmarthomeDatabase;
 
   nextUserId = 1;
   nextGroupId = 1;
@@ -238,6 +252,8 @@ export class Store {
     ["offline_threshold", "3"],
     ["command_timeout_ms", "4000"],
     ["command_max_retries", "2"],
+    ["location_lat", "52.52"],
+    ["location_lon", "13.405"],
   ]);
   pinStates = new Map<number, Record<number, number>>();
   fails = new Map<string, { count: number; lockedUntil: number; lastAt: number }>();
@@ -270,15 +286,23 @@ export class Store {
   constructor(env: NodeJS.ProcessEnv = process.env) {
     this.mode = getInstanceMode(env);
     if (env.SMARTHOME_MEMORY_ONLY === "1") {
+      this.dataDir = null;
       this.dbPath = null;
     } else {
       const baseDir = env.SMARTHOME_DATA_DIR
         ? path.resolve(env.SMARTHOME_DATA_DIR)
         : path.resolve(process.cwd(), "data", this.mode === "test" ? "test" : "prod");
+      this.dataDir = baseDir;
       this.dbPath = path.join(baseDir, `smarthome-${this.mode}.json`);
     }
 
+    this.vault = new SecretVault({ dataDir: this.dataDir, env });
+    this.db = new SmarthomeDatabase(
+      this.dataDir ? path.join(this.dataDir, `smarthome-${this.mode}.sqlite`) : null,
+    );
+
     const loaded = this.loadFromDisk();
+    this.loadPersistedSessions();
     if (!loaded) {
       this.initializeEmpty(env);
     } else {
@@ -290,6 +314,16 @@ export class Store {
           this.createUser("admin", envPw, "admin");
         }
       }
+      // Migrate any legacy plaintext secret settings to AES-256-GCM
+      let migrated = false;
+      for (const secretKey of SECRET_SETTING_KEYS) {
+        const rawVal = this.settings.get(secretKey);
+        if (rawVal && !this.vault.isEncrypted(rawVal)) {
+          this.settings.set(secretKey, this.vault.encrypt(rawVal));
+          migrated = true;
+        }
+      }
+      if (migrated) this.save();
     }
   }
 
@@ -416,10 +450,47 @@ export class Store {
     return count;
   }
 
+  setSecretSetting(key: string, plaintext: string) {
+    if (!plaintext) {
+      this.settings.delete(key);
+    } else {
+      this.settings.set(key, this.vault.encrypt(plaintext));
+    }
+    this.save();
+  }
+
+  getSecretSetting(key: string): string {
+    const raw = this.settings.get(key) || "";
+    return raw ? this.vault.decrypt(raw) : "";
+  }
+
+  private loadPersistedSessions() {
+    const now = Math.floor(Date.now() / 1000);
+    this.db.pruneExpiredSessions(now);
+    for (const row of this.db.listSessions()) {
+      if (row.expires_at >= now) {
+        this.sessions.set(row.token_hash, {
+          tokenHash: row.token_hash,
+          userId: row.user_id,
+          expiresAt: row.expires_at,
+          csrfToken: row.csrf_token,
+        });
+      }
+    }
+  }
+
   endSessionsForUser(userId: number) {
     for (const [k, s] of this.sessions.entries()) {
       if (s.userId === userId) this.sessions.delete(k);
     }
+    this.db.deleteSessionsForUser(userId);
+  }
+
+  deleteSessionByRawToken(rawToken: string | undefined) {
+    if (!rawToken) return;
+    const h = sha256(rawToken);
+    this.sessions.delete(h);
+    this.db.deleteSession(h);
   }
 
   findUserByName(name: string): User | undefined {
@@ -677,7 +748,7 @@ export class Store {
     this.save();
   }
 
-  createSession(userId: number): { rawToken: string; csrfToken: string } {
+  createSession(userId: number, meta?: { userAgent?: string; ip?: string }): { rawToken: string; csrfToken: string } {
     const rawToken = crypto.randomBytes(32).toString("base64url");
     const csrfToken = crypto.randomBytes(32).toString("base64url");
     const tokenHash = sha256(rawToken);
@@ -685,11 +756,22 @@ export class Store {
     for (const [k, s] of this.sessions.entries()) {
       if (s.expiresAt < now) this.sessions.delete(k);
     }
-    this.sessions.set(tokenHash, {
+    this.db.pruneExpiredSessions(now);
+    const session: Session = {
       tokenHash,
       userId,
       expiresAt: now + SESSION_TTL_SECONDS,
       csrfToken,
+    };
+    this.sessions.set(tokenHash, session);
+    this.db.saveSession({
+      token_hash: tokenHash,
+      user_id: userId,
+      expires_at: session.expiresAt,
+      csrf_token: csrfToken,
+      created_at: new Date().toISOString(),
+      user_agent: meta?.userAgent || null,
+      ip: meta?.ip || null,
     });
     return { rawToken, csrfToken };
   }
@@ -697,16 +779,116 @@ export class Store {
   userForSession(rawToken: string | undefined): { user: User; session: Session } | undefined {
     if (!rawToken) return undefined;
     const tokenHash = sha256(rawToken);
-    const session = this.sessions.get(tokenHash);
+    let session = this.sessions.get(tokenHash);
+    if (!session) {
+      const row = this.db.getSession(tokenHash);
+      if (row) {
+        session = {
+          tokenHash: row.token_hash,
+          userId: row.user_id,
+          expiresAt: row.expires_at,
+          csrfToken: row.csrf_token,
+        };
+        this.sessions.set(tokenHash, session);
+      }
+    }
     if (!session) return undefined;
     const now = Math.floor(Date.now() / 1000);
     if (session.expiresAt < now) {
       this.sessions.delete(tokenHash);
+      this.db.deleteSession(tokenHash);
       return undefined;
     }
     const user = this.users.get(session.userId);
     if (!user || !user.active) return undefined;
     return { user, session };
+  }
+
+  exportBackupPayload(): {
+    version: number;
+    exported_at: string;
+    snapshot: PersistedSnapshot;
+    sqlite: ReturnType<SmarthomeDatabase["exportSqliteTables"]>;
+    checksum_sha256: string;
+  } {
+    const snapshot: PersistedSnapshot = {
+      nextUserId: this.nextUserId,
+      nextGroupId: this.nextGroupId,
+      nextDeviceId: this.nextDeviceId,
+      nextBundleId: this.nextBundleId,
+      users: Array.from(this.users.values()),
+      groups: Array.from(this.groups.values()),
+      perms: Array.from(this.perms.entries()),
+      devices: Array.from(this.devices.values()),
+      bundles: Array.from(this.bundles.values()),
+      layouts: Array.from(this.layouts.entries()),
+      settings: Array.from(this.settings.entries()),
+      bleConfig: this.bleConfig,
+      bleIgnored: Array.from(this.bleIgnored.values()),
+      macropads: Array.from(this.macropads.values()),
+    };
+    const sqlite = this.db.exportSqliteTables();
+    const coreStr = JSON.stringify({ version: 2, snapshot, sqlite });
+    return {
+      version: 2,
+      exported_at: new Date().toISOString(),
+      snapshot,
+      sqlite,
+      checksum_sha256: sha256(coreStr),
+    };
+  }
+
+  restoreBackupPayload(raw: unknown): { ok: boolean; error?: string } {
+    if (!raw || typeof raw !== "object") return { ok: false, error: "Ungültiges Backup-Format." };
+    const payload = raw as {
+      version?: number;
+      snapshot?: PersistedSnapshot;
+      sqlite?: ReturnType<SmarthomeDatabase["exportSqliteTables"]>;
+      checksum_sha256?: string;
+    };
+    if (!payload.snapshot || !Array.isArray(payload.snapshot.users) || !Array.isArray(payload.snapshot.groups)) {
+      return { ok: false, error: "Backup enthält keine gültigen Benutzer- oder Gruppendaten." };
+    }
+    if (payload.checksum_sha256) {
+      const expected = sha256(JSON.stringify({ version: payload.version ?? 2, snapshot: payload.snapshot, sqlite: payload.sqlite }));
+      if (expected !== payload.checksum_sha256) {
+        return { ok: false, error: "Backup-Prüfsumme (SHA-256) stimmt nicht überein." };
+      }
+    }
+    const snap = payload.snapshot;
+    this.nextUserId = snap.nextUserId || 1;
+    this.nextGroupId = snap.nextGroupId || 1;
+    this.nextDeviceId = snap.nextDeviceId || 1;
+    this.nextBundleId = snap.nextBundleId || 1;
+    this.users = new Map((snap.users || []).map((u) => [u.id, u]));
+    this.groups = new Map((snap.groups || []).map((g) => [g.id, g]));
+    if (!this.groups.has(UNASSIGNED_GROUP_ID)) {
+      this.groups.set(UNASSIGNED_GROUP_ID, { id: UNASSIGNED_GROUP_ID, name: "Unzugeordnet" });
+    }
+    this.perms = new Map(snap.perms || []);
+    this.devices = new Map((snap.devices || []).map((d) => [d.id, d]));
+    this.bundles = new Map((snap.bundles || []).map((b) => [b.id, b]));
+    this.layouts = new Map(snap.layouts || []);
+    if (Array.isArray(snap.settings)) {
+      this.settings.clear();
+      for (const [k, v] of snap.settings) {
+        if (SECRET_SETTING_KEYS.has(k) && v && !this.vault.isEncrypted(v)) {
+          this.settings.set(k, this.vault.encrypt(v));
+        } else {
+          this.settings.set(k, v);
+        }
+      }
+    }
+    if (snap.bleConfig) this.bleConfig = { ...this.bleConfig, ...snap.bleConfig };
+    this.bleIgnored = new Set(snap.bleIgnored || []);
+    if (Array.isArray(snap.macropads)) {
+      this.macropads = new Map(snap.macropads.map((m) => [m.id, normalizeMacropadController(m)]));
+    }
+    if (payload.sqlite) {
+      this.db.importSqliteTables(payload.sqlite);
+    }
+    this.save();
+    return { ok: true };
   }
 }
 

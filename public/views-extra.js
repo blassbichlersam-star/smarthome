@@ -1,0 +1,1367 @@
+(function () {
+  window.SHExtra = function initSHExtra(ctx) {
+    const {
+      $,
+      h,
+      setChildren,
+      api,
+      act,
+      toast,
+      confirmDialog,
+      openDialog,
+      svgIcon,
+      getMe,
+      go,
+      field,
+      sel,
+      bundleViewControl,
+      t,
+    } = ctx;
+
+    // --- Reusable Responsive SVG Line Chart ---
+    function renderSvgLineChart(points, opts = {}) {
+      const width = 680;
+      const height = 210;
+      const padL = 48;
+      const padR = 16;
+      const padT = 16;
+      const padB = 28;
+      const plotW = width - padL - padR;
+      const plotH = height - padT - padB;
+      const clean = (points || []).filter((p) => typeof p.y === "number" && Number.isFinite(p.y));
+      if (!clean.length) {
+        return h("p", { class: "muted small" }, opts.emptyText || "Noch keine historischen Messwerte vorhanden.");
+      }
+
+      let minY = Math.min(...clean.map((p) => p.y));
+      let maxY = Math.max(...clean.map((p) => p.y));
+      if (minY === maxY) {
+        minY -= 1;
+        maxY += 1;
+      }
+      const spanY = maxY - minY;
+      const n = clean.length;
+
+      const toX = (i) => padL + (n === 1 ? plotW / 2 : (i / (n - 1)) * plotW);
+      const toY = (v) => padT + plotH - ((v - minY) / spanY) * plotH;
+
+      const svgNS = "http://www.w3.org/2000/svg";
+      const sEl = (tag, attrs = {}, kids = []) => {
+        const el = document.createElementNS(svgNS, tag);
+        for (const [k, v] of Object.entries(attrs)) if (v != null) el.setAttribute(k, String(v));
+        for (const k of kids) el.append(k);
+        return el;
+      };
+
+      const gridNodes = [];
+      for (let step = 0; step <= 4; step++) {
+        const val = minY + (spanY * step) / 4;
+        const y = toY(val);
+        gridNodes.push(sEl("line", { x1: padL, y1: y, x2: width - padR, y2: y, class: "chart-grid-line" }));
+        const lbl = sEl("text", { x: padL - 6, y: y + 4, "text-anchor": "end", class: "chart-label" });
+        lbl.textContent = `${val.toFixed(Math.abs(val) >= 100 ? 0 : 1)}${opts.unit ? " " + opts.unit : ""}`;
+        gridNodes.push(lbl);
+      }
+
+      const polyPts = clean.map((p, i) => `${toX(i).toFixed(1)},${toY(p.y).toFixed(1)}`).join(" ");
+      const strokeColor = opts.color || "var(--acc)";
+      const dots = clean.length <= 45
+        ? clean.map((p, i) =>
+            sEl("circle", {
+              cx: toX(i).toFixed(1),
+              cy: toY(p.y).toFixed(1),
+              r: 3,
+              fill: strokeColor,
+            }),
+          )
+        : [];
+
+      const firstLbl = sEl("text", { x: padL, y: height - 6, "text-anchor": "start", class: "chart-label" });
+      firstLbl.textContent = clean[0].label || "";
+      const lastLbl = sEl("text", { x: width - padR, y: height - 6, "text-anchor": "end", class: "chart-label" });
+      lastLbl.textContent = clean[clean.length - 1].label || "";
+
+      const svg = sEl(
+        "svg",
+        {
+          class: "chart-svg",
+          viewBox: `0 0 ${width} ${height}`,
+          role: "img",
+          "aria-label": opts.title || "Verlaufsdiagramm",
+        },
+        [
+          ...gridNodes,
+          sEl("line", { x1: padL, y1: padT, x2: padL, y2: height - padB, class: "chart-axis" }),
+          sEl("line", { x1: padL, y1: height - padB, x2: width - padR, y2: height - padB, class: "chart-axis" }),
+          sEl("polyline", { fill: "none", stroke: strokeColor, "stroke-width": 2.4, "stroke-linejoin": "round", "stroke-linecap": "round", points: polyPts }),
+          ...dots,
+          firstLbl,
+          lastLbl,
+        ],
+      );
+
+      return h(
+        "div",
+        { class: "chart-box" },
+        opts.title ? h("div", { class: "small", style: "font-weight:600" }, opts.title) : null,
+        svg,
+      );
+    }
+
+    // --- Sensor History Modal ---
+    async function openSensorHistoryModal(bundle) {
+      const dlg = $("#dlg");
+      dlg.className = "dlg-wide";
+      const data = await api(`/api/sensors/history?bundle_id=${bundle.id}&limit=160`);
+      const rows = (data.readings || []).slice().reverse();
+      const metrics = Array.from(new Set(rows.map((r) => r.metric)));
+      let activeMetric = metrics[0] || "value";
+
+      const chartHost = h("div");
+      const selEl = metrics.length
+        ? sel(
+            metrics.map((m) => [m, m]),
+            activeMetric,
+            (v) => {
+              activeMetric = v;
+              drawChart();
+            },
+          )
+        : null;
+
+      function drawChart() {
+        const filtered = rows.filter((r) => r.metric === activeMetric);
+        const pts = filtered.map((r) => ({
+          y: Number(r.value_num),
+          label: String(r.recorded_at || "").slice(11, 16),
+        }));
+        const unit = filtered.find((r) => r.unit)?.unit || "";
+        setChildren(
+          chartHost,
+          renderSvgLineChart(pts, {
+            title: `${bundle.name} · ${activeMetric}`,
+            unit,
+            emptyText: "Für diesen Messwert liegen noch keine Verlaufsdaten vor.",
+          }),
+        );
+      }
+      drawChart();
+
+      setChildren(
+        dlg,
+        h(
+          "div",
+          { style: "display:grid;gap:14px" },
+          h(
+            "div",
+            { class: "dlg-head" },
+            h("h2", {}, `Sensorverlauf: ${bundle.name}`),
+            h("button", { type: "button", class: "ghost sm", "aria-label": "Dialog schließen", onclick: () => dlg.close() }, svgIcon("close", 18)),
+          ),
+          selEl ? field("Messgröße", selEl) : null,
+          chartHost,
+        ),
+      );
+      dlg.showModal();
+    }
+
+    // --- Favorites View ---
+    const loadFavoritesView = act(async () => {
+      const me = getMe();
+      const [favRes, scenesRes] = await Promise.all([
+        api("/api/favorites"),
+        api("/api/scenes").catch(() => ({ scenes: [] })),
+      ]);
+      const favs = favRes.favorites || [];
+      const scenes = new Map((scenesRes.scenes || []).map((s) => [s.id, s]));
+
+      const favBundles = [];
+      const favScenes = [];
+      for (const f of favs) {
+        if (f.item_type === "bundle") {
+          const b = ctx.store.get(f.item_id);
+          if (b) favBundles.push(b);
+        } else if (f.item_type === "scene") {
+          const s = scenes.get(f.item_id);
+          if (s) favScenes.push(s);
+        }
+      }
+
+      setChildren(
+        $("#view"),
+        h(
+          "div",
+          { class: "bar" },
+          h(
+            "div",
+            { class: "bar-title" },
+            h("h1", {}, t("nav_favorites")),
+            h("span", { class: "bar-meta" }, `${favBundles.length} Bündel · ${favScenes.length} Szenen`),
+          ),
+          h("div", { class: "bar-actions" }, h("button", { type: "button", onclick: () => loadFavoritesView() }, svgIcon("refresh", 15), "Aktualisieren")),
+        ),
+        !favBundles.length && !favScenes.length
+          ? h("p", { class: "empty" }, t("favorites_empty"))
+          : null,
+        favScenes.length
+          ? h(
+              "section",
+              { class: "panel" },
+              h("h2", {}, "Favorisierte Szenen"),
+              h(
+                "div",
+                { class: "fav-strip" },
+                favScenes.map((sc) =>
+                  h(
+                    "div",
+                    { class: "fav-card" },
+                    h("div", {}, h("strong", {}, sc.name), h("div", { class: "small muted" }, `${(sc.actions || []).length} Aktion(en)`)),
+                    h(
+                      "div",
+                      { class: "btns" },
+                      h(
+                        "button",
+                        {
+                          type: "button",
+                          class: "primary sm",
+                          onclick: act(async () => {
+                            await api(`/api/scenes/${sc.id}/activate`, "POST");
+                            toast(`Szene „${sc.name}“ aktiviert.`);
+                          }),
+                        },
+                        svgIcon("play", 14),
+                        "Aktivieren",
+                      ),
+                      h(
+                        "button",
+                        {
+                          type: "button",
+                          class: "ghost sm",
+                          "aria-label": "Aus Favoriten entfernen",
+                          onclick: act(async () => {
+                            await api(`/api/favorites/scene/${sc.id}`, "DELETE");
+                            await ctx.refreshFavorites();
+                            loadFavoritesView();
+                          }),
+                        },
+                        svgIcon("starFilled", 15),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            )
+          : null,
+        favBundles.length
+          ? h(
+              "section",
+              { class: "panel" },
+              h("h2", {}, "Favorisierte Geräte & Bündel"),
+              h(
+                "div",
+                { class: "scene-grid" },
+                favBundles.map((b) =>
+                  h(
+                    "article",
+                    { class: "scene-card" },
+                    h(
+                      "div",
+                      { class: "card-head" },
+                      h("strong", {}, b.name),
+                      h(
+                        "button",
+                        {
+                          type: "button",
+                          class: "fav-star-btn is-fav",
+                          "aria-label": "Aus Favoriten entfernen",
+                          onclick: act(async () => {
+                            await api(`/api/favorites/bundle/${b.id}`, "DELETE");
+                            await ctx.refreshFavorites();
+                            loadFavoritesView();
+                          }),
+                        },
+                        svgIcon("starFilled", 16),
+                      ),
+                    ),
+                    bundleViewControl(b),
+                  ),
+                ),
+              ),
+            )
+          : null,
+      );
+      if (me) ctx.renderOptionsDock();
+    });
+
+    // --- Global Scenes View ---
+    const loadScenesView = act(async () => {
+      const me = getMe();
+      const isAdmin = me?.role === "admin";
+      const [scRes, ov] = await Promise.all([
+        api("/api/scenes"),
+        isAdmin ? api("/api/admin/overview").catch(() => ({ bundles: [] })) : Promise.resolve({ bundles: Array.from(ctx.store.values()) }),
+      ]);
+      const scenes = scRes.scenes || [];
+      const allBundles = ov.bundles || Array.from(ctx.store.values());
+
+      function openSceneEditor(existing) {
+        const nameIn = h("input", { value: existing?.name || "", placeholder: "z. B. Kinoabend oder Nachtmodus", maxlength: 60, required: true });
+        const descIn = h("input", { value: existing?.description || "", placeholder: "Kurze Beschreibung", maxlength: 200 });
+        const actions = JSON.parse(JSON.stringify(existing?.actions || []));
+        const listHost = h("div", { style: "display:grid;gap:8px" });
+
+        const targetSel = sel(
+          allBundles.map((b) => [b.id, `${b.name} (${b.type})`]),
+          allBundles[0]?.id || "",
+          () => {},
+        );
+        const actionStateSel = sel(
+          [
+            ["on", "Einschalten (on: true)"],
+            ["off", "Ausschalten (on: false)"],
+            ["dim50", "Helligkeit 50 %"],
+            ["dim100", "Helligkeit 100 %"],
+            ["arm_away", "Alarm Abwesend"],
+            ["disarm", "Alarm Deaktiviert"],
+          ],
+          "on",
+          () => {},
+        );
+
+        function paintActions() {
+          setChildren(
+            listHost,
+            actions.length
+              ? actions.map((a, idx) => {
+                  const bName = allBundles.find((x) => x.id === a.bundle_id)?.name || `Bündel #${a.bundle_id}`;
+                  return h(
+                    "div",
+                    { class: "scan-item" },
+                    h("span", { class: "small" }, `${bName} → ${JSON.stringify(a.value || {})}`),
+                    h(
+                      "button",
+                      {
+                        type: "button",
+                        class: "sm danger",
+                        onclick: () => {
+                          actions.splice(idx, 1);
+                          paintActions();
+                        },
+                      },
+                      "Entfernen",
+                    ),
+                  );
+                })
+              : h("p", { class: "small muted" }, "Noch keine Aktionen in dieser Szene."),
+          );
+        }
+        paintActions();
+
+        openDialog(
+          existing ? `Szene „${existing.name}“ bearbeiten` : "Neue Szene anlegen",
+          [
+            field("Szenenname", nameIn),
+            field("Beschreibung", descIn),
+            h("strong", { class: "small" }, "Aktionen"),
+            listHost,
+            allBundles.length
+              ? h(
+                  "div",
+                  { class: "cfg-grid" },
+                  field("Ziel-Bündel", targetSel),
+                  field("Zielzustand", actionStateSel),
+                  h(
+                    "button",
+                    {
+                      type: "button",
+                      class: "sm",
+                      onclick: () => {
+                        const bid = Number(targetSel.value);
+                        if (!bid) return;
+                        const preset = actionStateSel.value;
+                        const val =
+                          preset === "on"
+                            ? { on: true }
+                            : preset === "off"
+                              ? { on: false }
+                              : preset === "dim50"
+                                ? { on: true, brightness: 50 }
+                                : preset === "dim100"
+                                  ? { on: true, brightness: 100 }
+                                  : preset === "arm_away"
+                                    ? { mode: "armed_away" }
+                                    : { mode: "disarmed" };
+                        actions.push({ type: "bundle_control", bundle_id: bid, value: val });
+                        paintActions();
+                      },
+                    },
+                    "+ Aktion hinzufügen",
+                  ),
+                )
+              : null,
+          ],
+          "Szene speichern",
+          async () => {
+            if (existing) {
+              await api(`/api/scenes/${existing.id}`, "PATCH", {
+                name: nameIn.value.trim(),
+                description: descIn.value.trim() || null,
+                actions,
+              });
+            } else {
+              await api("/api/scenes", "POST", {
+                name: nameIn.value.trim(),
+                description: descIn.value.trim() || null,
+                actions,
+              });
+            }
+            toast("Szene gespeichert.");
+            loadScenesView();
+          },
+        );
+      }
+
+      setChildren(
+        $("#view"),
+        h(
+          "div",
+          { class: "bar" },
+          h("div", { class: "bar-title" }, h("h1", {}, t("scenes_title")), h("span", { class: "bar-meta" }, t("scenes_sub"))),
+          h(
+            "div",
+            { class: "bar-actions" },
+            h("button", { type: "button", onclick: () => loadScenesView() }, svgIcon("refresh", 15), "Aktualisieren"),
+            isAdmin ? h("button", { type: "button", class: "primary", onclick: () => openSceneEditor(null) }, svgIcon("plus", 15), t("scenes_new")) : null,
+          ),
+        ),
+        scenes.length
+          ? h(
+              "div",
+              { class: "scene-grid" },
+              scenes.map((sc) => {
+                const isFav = ctx.isFavorite("scene", sc.id);
+                return h(
+                  "article",
+                  { class: "scene-card" },
+                  h(
+                    "div",
+                    { class: "card-head" },
+                    h("div", {}, h("h2", {}, sc.name), sc.description ? h("p", { class: "small muted" }, sc.description) : null),
+                    h(
+                      "button",
+                      {
+                        type: "button",
+                        class: "fav-star-btn" + (isFav ? " is-fav" : ""),
+                        "aria-label": isFav ? "Aus Favoriten entfernen" : "Zu Favoriten hinzufügen",
+                        onclick: act(async () => {
+                          if (isFav) await api(`/api/favorites/scene/${sc.id}`, "DELETE");
+                          else await api("/api/favorites", "POST", { item_type: "scene", item_id: sc.id });
+                          await ctx.refreshFavorites();
+                          loadScenesView();
+                        }),
+                      },
+                      svgIcon(isFav ? "starFilled" : "star", 16),
+                    ),
+                  ),
+                  h("div", { class: "card-meta-line" }, h("span", {}, `${(sc.actions || []).length} Aktion(en)`)),
+                  h(
+                    "div",
+                    { class: "btns" },
+                    h(
+                      "button",
+                      {
+                        type: "button",
+                        class: "primary sm",
+                        onclick: act(async () => {
+                          const r = await api(`/api/scenes/${sc.id}/activate`, "POST");
+                          toast(`Szene „${sc.name}“ ausgeführt (${r.executed ?? 0} Aktionen).`);
+                        }),
+                      },
+                      svgIcon("play", 14),
+                      t("scenes_activate"),
+                    ),
+                    isAdmin ? h("button", { type: "button", class: "sm", onclick: () => openSceneEditor(sc) }, "Bearbeiten") : null,
+                    isAdmin
+                      ? h(
+                          "button",
+                          {
+                            type: "button",
+                            class: "sm danger",
+                            onclick: act(async () => {
+                              const ok = await confirmDialog(`Szene „${sc.name}“ löschen?`, "Die Szene wird dauerhaft entfernt.", "Szene löschen", true);
+                              if (!ok) return;
+                              await api(`/api/scenes/${sc.id}`, "DELETE");
+                              toast("Szene gelöscht.");
+                              loadScenesView();
+                            }),
+                          },
+                          "Löschen",
+                        )
+                      : null,
+                  ),
+                );
+              }),
+            )
+          : h("p", { class: "empty" }, "Noch keine globalen Szenen angelegt."),
+      );
+      ctx.renderOptionsDock();
+    });
+
+    // --- Automations & Solar View ---
+    const loadAutomationsView = act(async () => {
+      const me = getMe();
+      const isAdmin = me?.role === "admin";
+      const [autoRes, runsRes, ov] = await Promise.all([
+        api("/api/automations"),
+        isAdmin ? api("/api/automations/runs?limit=25").catch(() => ({ runs: [] })) : Promise.resolve({ runs: [] }),
+        isAdmin ? api("/api/admin/overview").catch(() => ({ bundles: [], scenes: [] })) : Promise.resolve({ bundles: Array.from(ctx.store.values()) }),
+      ]);
+      const rules = autoRes.automations || [];
+      const solar = autoRes.solar || {};
+      const runs = runsRes.runs || [];
+      const allBundles = ov.bundles || Array.from(ctx.store.values());
+
+      function openAutomationEditor() {
+        const nameIn = h("input", { placeholder: "z. B. Lüfter bei > 28 °C einschalten", maxlength: 80, required: true });
+        const trigTypeSel = sel(
+          [
+            ["sensor_threshold", "Sensorgrenzwert"],
+            ["schedule", "Zeitplan (HH:MM)"],
+            ["solar", "Sonnenauf-/untergang"],
+            ["event", "Geräte-Ereignis"],
+          ],
+          "sensor_threshold",
+          () => syncTrigFields(),
+        );
+        const sensorBundleSel = sel(
+          allBundles.map((b) => [b.id, `${b.name} (${b.type})`]),
+          allBundles[0]?.id || "",
+          () => {},
+        );
+        const metricIn = h("input", { value: "temperature", placeholder: "temperature / humidity / co2 / power_w" });
+        const opSel = sel([["gt", ">"], ["gte", ">="], ["lt", "<"], ["lte", "<="], ["eq", "=="]], "gt", () => {});
+        const threshIn = h("input", { type: "number", step: "0.1", value: "28" });
+        const timeIn = h("input", { value: "07:30", class: "mono", placeholder: "HH:MM" });
+        const solarEventSel = sel([["sunrise", "Sonnenaufgang"], ["sunset", "Sonnenuntergang"]], "sunset", () => {});
+        const solarOffsetIn = h("input", { type: "number", value: "0", placeholder: "Offset Minuten" });
+        const eventTypeSel = sel(
+          [
+            ["device.offline", "Gerät offline"],
+            ["device.online", "Gerät online"],
+            ["water_leak", "Wasserleck erkannt"],
+            ["alarm.triggered", "Alarm ausgelöst"],
+            ["button.pressed", "Taster gedrückt"],
+          ],
+          "water_leak",
+          () => {},
+        );
+
+        const targetSel = sel(
+          allBundles.map((b) => [b.id, `${b.name} (${b.type})`]),
+          allBundles[0]?.id || "",
+          () => {},
+        );
+        const targetActionSel = sel(
+          [
+            ["on", "Einschalten"],
+            ["off", "Ausschalten"],
+            ["notify", "Nur Benachrichtigung senden"],
+          ],
+          "on",
+          () => {},
+        );
+        const cooldownIn = h("input", { type: "number", min: 0, max: 86400, value: "60" });
+        const trigBox = h("div", { class: "cfg-grid" });
+
+        function syncTrigFields() {
+          const tt = trigTypeSel.value;
+          if (tt === "sensor_threshold") {
+            setChildren(trigBox, field("Sensor-Bündel", sensorBundleSel), field("Messgröße", metricIn), field("Vergleich", opSel), field("Grenzwert", threshIn));
+          } else if (tt === "schedule") {
+            setChildren(trigBox, field("Uhrzeit (UTC/Lokal HH:MM)", timeIn));
+          } else if (tt === "solar") {
+            setChildren(trigBox, field("Sonnenereignis", solarEventSel), field("Versatz (Minuten)", solarOffsetIn));
+          } else {
+            setChildren(trigBox, field("Ereignis", eventTypeSel));
+          }
+        }
+        syncTrigFields();
+
+        openDialog(
+          "Neue Automation anlegen",
+          [
+            field("Regelname", nameIn),
+            field("Auslöser-Typ", trigTypeSel),
+            trigBox,
+            h("div", { class: "cfg-grid" }, field("Aktion", targetActionSel), field("Ziel-Bündel", targetSel), field("Cooldown (s)", cooldownIn)),
+          ],
+          "Regel speichern",
+          async () => {
+            const tt = trigTypeSel.value;
+            let trigger;
+            if (tt === "sensor_threshold") {
+              trigger = { type: "sensor_threshold", bundle_id: Number(sensorBundleSel.value), metric: metricIn.value.trim(), op: opSel.value, value: Number(threshIn.value) };
+            } else if (tt === "schedule") {
+              trigger = { type: "schedule", time_hhmm: timeIn.value.trim(), weekdays: [0, 1, 2, 3, 4, 5, 6] };
+            } else if (tt === "solar") {
+              trigger = { type: "solar", solar_event: solarEventSel.value, offset_min: Number(solarOffsetIn.value || 0) };
+            } else {
+              trigger = { type: "event", event_type: eventTypeSel.value };
+            }
+
+            const actions =
+              targetActionSel.value === "notify"
+                ? [{ type: "notify", title: nameIn.value.trim(), message: `Automation „${nameIn.value.trim()}“ ausgelöst.` }]
+                : [{ type: "bundle_control", bundle_id: Number(targetSel.value), value: { on: targetActionSel.value === "on" } }];
+
+            await api("/api/automations", "POST", {
+              name: nameIn.value.trim(),
+              enabled: true,
+              trigger,
+              conditions: [],
+              actions,
+              cooldown_s: Number(cooldownIn.value || 60),
+            });
+            toast("Automation angelegt.");
+            loadAutomationsView();
+          },
+        );
+      }
+
+      const latIn = h("input", { type: "number", step: "0.0001", value: String(solar.lat ?? 52.52) });
+      const lonIn = h("input", { type: "number", step: "0.0001", value: String(solar.lon ?? 13.405) });
+
+      setChildren(
+        $("#view"),
+        h(
+          "div",
+          { class: "bar" },
+          h("div", { class: "bar-title" }, h("h1", {}, t("automations_title")), h("span", { class: "bar-meta" }, t("automations_sub"))),
+          h(
+            "div",
+            { class: "bar-actions" },
+            h("button", { type: "button", onclick: () => loadAutomationsView() }, svgIcon("refresh", 15), "Aktualisieren"),
+            isAdmin ? h("button", { type: "button", class: "primary", onclick: () => openAutomationEditor() }, svgIcon("plus", 15), "Neue Regel") : null,
+          ),
+        ),
+        h(
+          "section",
+          { class: "panel" },
+          h("h2", {}, t("solar_title")),
+          h(
+            "div",
+            { class: "kpi-grid" },
+            h("div", { class: "kpi-card" }, h("span", { class: "kpi-label" }, t("sunrise")), h("span", { class: "kpi-value" }, solar.sunrise_hhmm || solar.sunrise || "–")),
+            h("div", { class: "kpi-card" }, h("span", { class: "kpi-label" }, t("sunset")), h("span", { class: "kpi-value" }, solar.sunset_hhmm || solar.sunset || "–")),
+            h("div", { class: "kpi-card" }, h("span", { class: "kpi-label" }, "Standort"), h("span", { class: "kpi-value" }, `${Number(solar.lat ?? 0).toFixed(2)}, ${Number(solar.lon ?? 0).toFixed(2)}`)),
+          ),
+          isAdmin
+            ? h(
+                "form",
+                {
+                  class: "inline",
+                  onsubmit: act(async (e) => {
+                    e.preventDefault();
+                    await api("/api/admin/solar", "PUT", { lat: Number(latIn.value), lon: Number(lonIn.value) });
+                    toast("Standortkoordinaten für Sonnenberechnung aktualisiert.");
+                    loadAutomationsView();
+                  }),
+                },
+                field("Breitengrad", latIn),
+                field("Längengrad", lonIn),
+                h("button", { type: "submit", class: "sm" }, "Koordinaten speichern"),
+              )
+            : null,
+        ),
+        h(
+          "section",
+          { class: "panel" },
+          h("h2", {}, "Automationsregeln"),
+          rules.length
+            ? h(
+                "div",
+                { class: "auto-grid" },
+                rules.map((r) =>
+                  h(
+                    "article",
+                    { class: "auto-card" },
+                    h(
+                      "div",
+                      { class: "card-head" },
+                      h("strong", {}, r.name),
+                      h("span", { class: r.enabled ? "meta-ok" : "meta-inline" }, r.enabled ? "Aktiv" : "Pausiert"),
+                    ),
+                    h("div", { class: "mono small muted" }, JSON.stringify(r.trigger)),
+                    h("div", { class: "card-meta-line" }, h("span", {}, `${(r.actions || []).length} Aktion(en)`), h("span", {}, `· Cooldown ${r.cooldown_s}s`)),
+                    isAdmin
+                      ? h(
+                          "div",
+                          { class: "btns" },
+                          h(
+                            "button",
+                            {
+                              type: "button",
+                              class: "sm primary",
+                              onclick: act(async () => {
+                                await api(`/api/automations/${r.id}/run`, "POST");
+                                toast(`Regel „${r.name}“ ausgeführt.`);
+                                loadAutomationsView();
+                              }),
+                            },
+                            svgIcon("play", 13),
+                            "Jetzt ausführen",
+                          ),
+                          h(
+                            "button",
+                            {
+                              type: "button",
+                              class: "sm",
+                              onclick: act(async () => {
+                                await api(`/api/automations/${r.id}`, "PATCH", { enabled: !r.enabled });
+                                loadAutomationsView();
+                              }),
+                            },
+                            r.enabled ? "Deaktivieren" : "Aktivieren",
+                          ),
+                          h(
+                            "button",
+                            {
+                              type: "button",
+                              class: "sm danger",
+                              onclick: act(async () => {
+                                await api(`/api/automations/${r.id}`, "DELETE");
+                                toast("Regel gelöscht.");
+                                loadAutomationsView();
+                              }),
+                            },
+                            "Löschen",
+                          ),
+                        )
+                      : null,
+                  ),
+                ),
+              )
+            : h("p", { class: "empty" }, "Noch keine Automationsregeln definiert."),
+        ),
+        runs.length
+          ? h(
+              "section",
+              { class: "panel" },
+              h("h2", {}, "Letzte Ausführungen"),
+              h(
+                "div",
+                { class: "table-wrap" },
+                h(
+                  "table",
+                  {},
+                  h("tr", {}, h("th", {}, "Zeit"), h("th", {}, "Regel"), h("th", {}, "Status"), h("th", {}, "Ergebnis")),
+                  runs.slice(0, 20).map((run) =>
+                    h(
+                      "tr",
+                      {},
+                      h("td", { class: "mono small" }, String(run.ran_at || "").slice(0, 19).replace("T", " ")),
+                      h("td", {}, `#${run.automation_id}`),
+                      h("td", {}, run.status),
+                      h("td", { class: "small" }, run.summary),
+                    ),
+                  ),
+                ),
+              ),
+            )
+          : null,
+      );
+      ctx.renderOptionsDock();
+    });
+
+    // --- Energy Dashboard View ---
+    const loadEnergyView = act(async () => {
+      const data = await api("/api/energy/history?limit=180");
+      const meters = data.meters || [];
+      const readings = (data.readings || []).slice().reverse();
+      const totalPower = meters.reduce((acc, m) => acc + Number(m.state?.power_w || 0), 0);
+      const totalKwh = meters.reduce((acc, m) => acc + Number(m.state?.energy_kwh || 0), 0);
+      const avgVolt = meters.length
+        ? meters.reduce((acc, m) => acc + Number(m.state?.voltage_v || 230), 0) / meters.length
+        : 0;
+
+      const pts = readings.map((r) => ({
+        y: Number(r.power_w || 0),
+        label: String(r.recorded_at || "").slice(11, 16),
+      }));
+
+      setChildren(
+        $("#view"),
+        h(
+          "div",
+          { class: "bar" },
+          h("div", { class: "bar-title" }, h("h1", {}, t("energy_title")), h("span", { class: "bar-meta" }, t("energy_sub"))),
+          h("div", { class: "bar-actions" }, h("button", { type: "button", onclick: () => loadEnergyView() }, svgIcon("refresh", 15), "Aktualisieren")),
+        ),
+        h(
+          "div",
+          { class: "kpi-grid" },
+          h("div", { class: "kpi-card" }, h("span", { class: "kpi-label" }, "Aktive Leistung gesamt"), h("span", { class: "kpi-value" }, `${totalPower.toFixed(1)} W`)),
+          h("div", { class: "kpi-card" }, h("span", { class: "kpi-label" }, "Gesamtenergie"), h("span", { class: "kpi-value" }, `${totalKwh.toFixed(3)} kWh`)),
+          h("div", { class: "kpi-card" }, h("span", { class: "kpi-label" }, "Netzspannung"), h("span", { class: "kpi-value" }, meters.length ? `${avgVolt.toFixed(1)} V` : "–")),
+          h("div", { class: "kpi-card" }, h("span", { class: "kpi-label" }, "Zähler"), h("span", { class: "kpi-value" }, String(meters.length))),
+        ),
+        renderSvgLineChart(pts, { title: "Leistungsverlauf (Watt)", unit: "W", emptyText: "Noch keine Stromzähler-Messdaten aufgezeichnet." }),
+        meters.length
+          ? h(
+              "section",
+              { class: "panel", style: "margin-top:16px" },
+              h("h2", {}, "Stromzähler & Messstellen"),
+              h(
+                "div",
+                { class: "table-wrap" },
+                h(
+                  "table",
+                  {},
+                  h("tr", {}, h("th", {}, "Name"), h("th", {}, "Status"), h("th", {}, "Leistung"), h("th", {}, "Spannung"), h("th", {}, "Strom"), h("th", {}, "Energie")),
+                  meters.map((m) =>
+                    h(
+                      "tr",
+                      {},
+                      h("td", {}, m.name),
+                      h("td", {}, m.online ? "Online" : "Offline"),
+                      h("td", { class: "mono" }, `${Number(m.state?.power_w ?? 0).toFixed(1)} W`),
+                      h("td", { class: "mono" }, `${Number(m.state?.voltage_v ?? 0).toFixed(1)} V`),
+                      h("td", { class: "mono" }, `${Number(m.state?.current_a ?? 0).toFixed(2)} A`),
+                      h("td", { class: "mono" }, `${Number(m.state?.energy_kwh ?? 0).toFixed(3)} kWh`),
+                    ),
+                  ),
+                ),
+              ),
+            )
+          : null,
+      );
+      ctx.renderOptionsDock();
+    });
+
+    // --- Admin Extra Tabs ---
+    async function renderAdminMqtt(body) {
+      const [cfg, disc] = await Promise.all([api("/api/admin/mqtt"), api("/api/mqtt/discovered")]);
+      const enabledChk = h("input", { type: "checkbox", checked: Boolean(cfg.enabled) });
+      const brokerIn = h("input", { class: "mono", value: cfg.broker_url || "", placeholder: "mqtt://192.168.1.10:1883 oder mqtts://..." });
+      const userIn = h("input", { value: cfg.username || "", placeholder: "MQTT-Benutzer" });
+      const passIn = h("input", { type: "password", placeholder: cfg.has_password ? "Gespeichert (leer lassen zum Behalten)" : "MQTT-Passwort" });
+      const tlsChk = h("input", { type: "checkbox", checked: Boolean(cfg.tls_insecure) });
+      const prefixIn = h("input", { class: "mono", value: cfg.discovery_prefix || "homeassistant" });
+      const baseIn = h("input", { class: "mono", value: cfg.base_topic || "smarthome" });
+
+      setChildren(
+        body,
+        h(
+          "section",
+          { class: "panel" },
+          h("h2", {}, "MQTT Broker & Home-Assistant Discovery"),
+          h(
+            "div",
+            { class: "card-meta-line", style: "margin-bottom:10px" },
+            h("span", { class: cfg.connected ? "meta-ok" : "meta-warn" }, cfg.connected ? "Verbunden" : "Nicht verbunden"),
+            cfg.last_error ? h("span", { class: "muted" }, `· ${cfg.last_error}`) : null,
+          ),
+          h(
+            "form",
+            {
+              style: "display:grid;gap:12px",
+              onsubmit: act(async (e) => {
+                e.preventDefault();
+                await api("/api/admin/mqtt", "PUT", {
+                  enabled: enabledChk.checked,
+                  broker_url: brokerIn.value.trim(),
+                  username: userIn.value.trim(),
+                  password: passIn.value,
+                  tls_insecure: tlsChk.checked,
+                  discovery_prefix: prefixIn.value.trim() || "homeassistant",
+                  base_topic: baseIn.value.trim() || "smarthome",
+                });
+                toast("MQTT-Konfiguration gespeichert.");
+                renderAdminMqtt(body);
+              }),
+            },
+            h("label", { class: "check" }, enabledChk, "MQTT-Client aktivieren"),
+            h("div", { class: "cfg-grid" }, field("Broker-URL", brokerIn), field("Benutzername", userIn), field("Passwort", passIn)),
+            h("div", { class: "cfg-grid" }, field("HA Discovery-Präfix", prefixIn), field("Basis-Topic", baseIn)),
+            h("label", { class: "check" }, tlsChk, "Selbstsignierte TLS-Zertifikate akzeptieren"),
+            h("div", { class: "btns" }, h("button", { type: "submit", class: "primary" }, "MQTT speichern & verbinden")),
+          ),
+        ),
+        h(
+          "section",
+          { class: "panel" },
+          h("h2", {}, `Erkannte MQTT- / HA-Geräte (${(disc.devices || []).length})`),
+          (disc.devices || []).length
+            ? h(
+                "div",
+                { class: "table-wrap" },
+                h(
+                  "table",
+                  {},
+                  h("tr", {}, h("th", {}, "Name"), h("th", {}, "Komponente"), h("th", {}, "Command-Topic"), h("th", {}, "State-Topic")),
+                  disc.devices.map((d) =>
+                    h(
+                      "tr",
+                      {},
+                      h("td", {}, d.name),
+                      h("td", { class: "mono small" }, d.component),
+                      h("td", { class: "mono small" }, d.command_topic || "–"),
+                      h("td", { class: "mono small" }, d.state_topic || "–"),
+                    ),
+                  ),
+                ),
+              )
+            : h("p", { class: "muted small" }, "Noch keine MQTT-Discovery-Meldungen empfangen."),
+        ),
+      );
+    }
+
+    async function renderAdminNotifications(body) {
+      const [cfg, logsRes] = await Promise.all([api("/api/admin/notifications"), api("/api/admin/notifications/logs?limit=50")]);
+      const pushChk = h("input", { type: "checkbox", checked: Boolean(cfg.push_enabled) });
+      const vapidSubIn = h("input", { value: cfg.vapid_subject || "mailto:admin@smarthome.local" });
+      const tgChk = h("input", { type: "checkbox", checked: Boolean(cfg.telegram_enabled) });
+      const tgTokIn = h("input", { type: "password", placeholder: cfg.has_telegram_token ? "Token gespeichert (leer lassen zum Behalten)" : "Bot-Token" });
+      const tgChatIn = h("input", { class: "mono", value: cfg.telegram_chat_id || "", placeholder: "Chat-ID" });
+      const emChk = h("input", { type: "checkbox", checked: Boolean(cfg.email_enabled) });
+      const smtpHostIn = h("input", { class: "mono", value: cfg.smtp_host || "", placeholder: "smtp.example.org" });
+      const smtpPortIn = h("input", { type: "number", value: String(cfg.smtp_port || 587) });
+      const smtpTlsChk = h("input", { type: "checkbox", checked: Boolean(cfg.smtp_secure) });
+      const smtpUserIn = h("input", { value: cfg.smtp_user || "" });
+      const smtpPassIn = h("input", { type: "password", placeholder: cfg.has_smtp_pass ? "Gespeichert (leer lassen zum Behalten)" : "SMTP-Passwort" });
+      const smtpFromIn = h("input", { value: cfg.smtp_from || "" });
+      const smtpToIn = h("input", { value: cfg.smtp_to || "" });
+
+      setChildren(
+        body,
+        h(
+          "section",
+          { class: "panel" },
+          h("h2", {}, "Benachrichtigungskanäle (Web Push, Telegram, E-Mail)"),
+          h(
+            "form",
+            {
+              style: "display:grid;gap:14px",
+              onsubmit: act(async (e) => {
+                e.preventDefault();
+                await api("/api/admin/notifications", "PUT", {
+                  push_enabled: pushChk.checked,
+                  vapid_subject: vapidSubIn.value.trim(),
+                  telegram_enabled: tgChk.checked,
+                  telegram_bot_token: tgTokIn.value,
+                  telegram_chat_id: tgChatIn.value.trim(),
+                  email_enabled: emChk.checked,
+                  smtp_host: smtpHostIn.value.trim(),
+                  smtp_port: Number(smtpPortIn.value || 587),
+                  smtp_secure: smtpTlsChk.checked,
+                  smtp_user: smtpUserIn.value.trim(),
+                  smtp_pass: smtpPassIn.value,
+                  smtp_from: smtpFromIn.value.trim(),
+                  smtp_to: smtpToIn.value.trim(),
+                });
+                toast("Benachrichtigungseinstellungen gespeichert.");
+                renderAdminNotifications(body);
+              }),
+            },
+            h("div", { class: "cfg-section" }, h("h3", {}, "Web Push (VAPID)"), h("label", { class: "check" }, pushChk, "Web Push aktivieren"), field("VAPID Subject", vapidSubIn), h("button", { type: "button", class: "sm", onclick: () => ctx.enableWebPushOnThisBrowser() }, svgIcon("bell", 14), "Dieses Gerät für Push-Meldungen registrieren")),
+            h("div", { class: "cfg-section" }, h("h3", {}, "Telegram Bot API"), h("label", { class: "check" }, tgChk, "Telegram aktivieren"), h("div", { class: "cfg-grid" }, field("Bot-Token", tgTokIn), field("Chat-ID", tgChatIn))),
+            h(
+              "div",
+              { class: "cfg-section" },
+              h("h3", {}, "SMTP E-Mail"),
+              h("label", { class: "check" }, emChk, "E-Mail-Versand aktivieren"),
+              h("div", { class: "cfg-grid" }, field("SMTP Host", smtpHostIn), field("Port", smtpPortIn), field("Benutzer", smtpUserIn), field("Passwort", smtpPassIn), field("Absender", smtpFromIn), field("Empfänger", smtpToIn)),
+              h("label", { class: "check" }, smtpTlsChk, "Direktes TLS (Port 465)"),
+            ),
+            h(
+              "div",
+              { class: "btns" },
+              h("button", { type: "submit", class: "primary" }, "Speichern"),
+              h(
+                "button",
+                {
+                  type: "button",
+                  onclick: act(async () => {
+                    const r = await api("/api/admin/notifications/test", "POST", { channel: "all" });
+                    toast(r.ok ? "Testbenachrichtigung gesendet." : "Mindestens ein Kanal schlug fehl.");
+                    renderAdminNotifications(body);
+                  }),
+                },
+                "Testnachricht senden",
+              ),
+            ),
+          ),
+        ),
+        (logsRes.logs || []).length
+          ? h(
+              "section",
+              { class: "panel" },
+              h("h2", {}, "Versandprotokoll"),
+              h(
+                "div",
+                { class: "table-wrap" },
+                h(
+                  "table",
+                  {},
+                  h("tr", {}, h("th", {}, "Zeit"), h("th", {}, "Kanal"), h("th", {}, "Titel"), h("th", {}, "Status")),
+                  logsRes.logs.slice(0, 25).map((l) =>
+                    h("tr", {}, h("td", { class: "mono small" }, String(l.sent_at || "").slice(0, 19)), h("td", { class: "mono small" }, l.channel), h("td", {}, l.title), h("td", {}, l.ok ? "OK" : l.error || "Fehler")),
+                  ),
+                ),
+              ),
+            )
+          : null,
+      );
+    }
+
+    async function renderAdminOta(body) {
+      const [relRes, jobRes] = await Promise.all([api("/api/admin/ota/releases"), api("/api/admin/ota/jobs")]);
+      const verIn = h("input", { placeholder: "2.1.0", required: true });
+      const chipIn = h("input", { value: "ESP32", required: true });
+      const notesIn = h("input", { placeholder: "Änderungshinweise (optional)" });
+      const fileIn = h("input", { type: "file", accept: ".bin", required: true });
+
+      setChildren(
+        body,
+        h(
+          "section",
+          { class: "panel" },
+          h("h2", {}, "OTA Firmware-Releases (.bin + SHA-256)"),
+          h(
+            "form",
+            {
+              style: "display:grid;gap:12px;margin-bottom:14px",
+              onsubmit: act(async (e) => {
+                e.preventDefault();
+                const file = fileIn.files?.[0];
+                if (!file) return;
+                const buf = await file.arrayBuffer();
+                const bytes = new Uint8Array(buf);
+                let binStr = "";
+                for (let i = 0; i < bytes.length; i++) binStr += String.fromCharCode(bytes[i]);
+                await api("/api/admin/ota/releases", "POST", {
+                  version: verIn.value.trim(),
+                  chip: chipIn.value.trim(),
+                  filename: file.name,
+                  binary_base64: btoa(binStr),
+                  release_notes: notesIn.value.trim() || null,
+                });
+                toast("OTA-Release hochgeladen.");
+                renderAdminOta(body);
+              }),
+            },
+            h("div", { class: "cfg-grid" }, field("Version", verIn), field("Ziel-Chip (z. B. ESP32 / ESP8266)", chipIn), field("Release Notes", notesIn), field("Binärdatei (.bin)", fileIn)),
+            h("button", { type: "submit", class: "primary" }, svgIcon("upload", 15), "Release hochladen"),
+          ),
+          (relRes.releases || []).length
+            ? h(
+                "div",
+                { class: "table-wrap" },
+                h(
+                  "table",
+                  {},
+                  h("tr", {}, h("th", {}, "Version"), h("th", {}, "Chip"), h("th", {}, "Datei"), h("th", {}, "SHA-256"), h("th", {}, "Aktion")),
+                  relRes.releases.map((r) =>
+                    h(
+                      "tr",
+                      {},
+                      h("td", { class: "mono" }, r.version),
+                      h("td", {}, r.chip),
+                      h("td", { class: "mono small" }, `${r.filename} (${Math.round((r.size_bytes || 0) / 1024)} KB)`),
+                      h("td", { class: "mono small" }, String(r.sha256 || "").slice(0, 16) + "…"),
+                      h(
+                        "td",
+                        {},
+                        h(
+                          "button",
+                          {
+                            type: "button",
+                            class: "sm danger",
+                            onclick: act(async () => {
+                              await api(`/api/admin/ota/releases/${r.id}`, "DELETE");
+                              renderAdminOta(body);
+                            }),
+                          },
+                          "Löschen",
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              )
+            : h("p", { class: "muted small" }, "Noch keine OTA-Releases hochgeladen."),
+        ),
+        (jobRes.jobs || []).length
+          ? h(
+              "section",
+              { class: "panel" },
+              h("h2", {}, "OTA-Verteilungsaufträge"),
+              h(
+                "div",
+                { class: "table-wrap" },
+                h(
+                  "table",
+                  {},
+                  h("tr", {}, h("th", {}, "Job"), h("th", {}, "Gerät"), h("th", {}, "Status"), h("th", {}, "Fortschritt")),
+                  jobRes.jobs.map((j) =>
+                    h("tr", {}, h("td", { class: "mono" }, `#${j.id}`), h("td", {}, `Gerät #${j.device_id}`), h("td", {}, j.status), h("td", { class: "mono" }, `${j.progress}%`)),
+                  ),
+                ),
+              ),
+            )
+          : null,
+      );
+    }
+
+    async function renderAdminSecurity(body) {
+      const [auditRes, wifiCfg] = await Promise.all([
+        api("/api/admin/audit-logs?limit=60"),
+        api("/api/admin/settings/wifi").catch(() => ({ configured: false })),
+      ]);
+      const restoreFileIn = h("input", { type: "file", accept: ".json,application/json" });
+      const ssidIn = h("input", { value: wifiCfg.ssid || "", placeholder: "WLAN SSID" });
+      const wifiPwIn = h("input", { type: "password", placeholder: wifiCfg.configured ? "Verschlüsselt gespeichert (leer zum Behalten)" : "WLAN-Passwort" });
+
+      setChildren(
+        body,
+        h(
+          "section",
+          { class: "panel" },
+          h("h2", {}, "WLAN-Zugangsdaten (AES-256-GCM verschlüsselt)"),
+          h(
+            "form",
+            {
+              class: "inline",
+              onsubmit: act(async (e) => {
+                e.preventDefault();
+                await api("/api/admin/settings/wifi", "PUT", { ssid: ssidIn.value.trim(), password: wifiPwIn.value });
+                toast("WLAN-Zugangsdaten verschlüsselt gespeichert.");
+                renderAdminSecurity(body);
+              }),
+            },
+            field("SSID", ssidIn),
+            field("WLAN-Passwort", wifiPwIn),
+            h("button", { type: "submit", class: "primary" }, "Speichern"),
+          ),
+        ),
+        h(
+          "section",
+          { class: "panel" },
+          h("h2", {}, "Backup & Wiederherstellung"),
+          h("p", { class: "muted small" }, "Exportiert Konfiguration, Geräte, Gruppen, Bündel, Automationen und Szenen mit SHA-256-Prüfsumme."),
+          h(
+            "div",
+            { class: "btns", style: "margin-bottom:12px" },
+            h("a", { class: "btn-link primary", href: "/api/admin/backup", download: "" }, svgIcon("download", 15), "Backup herunterladen (.json)"),
+          ),
+          h(
+            "form",
+            {
+              class: "inline",
+              onsubmit: act(async (e) => {
+                e.preventDefault();
+                const file = restoreFileIn.files?.[0];
+                if (!file) return;
+                const ok = await confirmDialog("Backup wiederherstellen?", "Aktuelle Einstellungen, Geräte und Regeln werden durch das Backup ersetzt.", "Wiederherstellen", true);
+                if (!ok) return;
+                const parsed = JSON.parse(await file.text());
+                await api("/api/admin/restore", "POST", parsed);
+                toast("Backup erfolgreich wiederhergestellt.");
+                renderAdminSecurity(body);
+              }),
+            },
+            field("Backup-Datei (.json)", restoreFileIn),
+            h("button", { type: "submit" }, svgIcon("upload", 15), "Backup einspielen"),
+          ),
+        ),
+        h(
+          "section",
+          { class: "panel" },
+          h("h2", {}, "Sicherheits-Audit-Log"),
+          h(
+            "div",
+            { class: "table-wrap" },
+            h(
+              "table",
+              {},
+              h("tr", {}, h("th", {}, "Zeit"), h("th", {}, "Benutzer"), h("th", {}, "Aktion"), h("th", {}, "Ziel")),
+              (auditRes.logs || []).map((a) =>
+                h("tr", {}, h("td", { class: "mono small" }, String(a.ts || a.created_at || "").slice(0, 19).replace("T", " ")), h("td", {}, a.username || "–"), h("td", { class: "mono small" }, a.action), h("td", { class: "mono small" }, a.target_id ? `${a.target_type}:${a.target_id}` : "–")),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    // --- Third-Party Smart-Home Integrations Modal ---
+    async function openIntegrationsWizard(groups, onImported) {
+      const dlg = $("#dlg");
+      dlg.className = "dlg-wide";
+      const catRes = await api("/api/integrations/catalog");
+      const catalog = catRes.catalog || [];
+      let selected = catalog[0];
+      let probeRes = null;
+      let zigbeeScan = null;
+
+      const body = h("div", { style: "display:grid;gap:14px" });
+      const msgCenter = ctx.createModalMessageCenter();
+      msgCenter.bindAsActiveSink();
+
+      function renderWizard() {
+        const ecoSel = sel(catalog.map((c) => [c.id, `${c.name} (${c.manufacturer})`]), selected?.id, (id) => {
+          selected = catalog.find((c) => c.id === id) || catalog[0];
+          probeRes = null;
+          renderWizard();
+        });
+        const hostIn = h("input", { class: "mono", value: probeRes?.endpoint || "", placeholder: selected?.connection_type === "mqtt" ? "zigbee2mqtt/wohnzimmer oder cmnd/tasmota/POWER" : "http://192.168.1.80" });
+        const nameIn = h("input", { value: probeRes?.name || selected?.name || "", maxlength: 60, required: true });
+        const grpSel = sel(groups.map((g) => [g.id, g.name]), groups[0]?.id || 1, () => {});
+
+        setChildren(
+          body,
+          h("div", { class: "dlg-head" }, h("h2", {}, "Drittanbieter-Gerät verbinden"), h("button", { type: "button", class: "ghost sm", "aria-label": "Dialog schließen", onclick: () => dlg.close() }, svgIcon("close", 18))),
+          msgCenter.el,
+          field("Plattform / Gerätetyp", ecoSel),
+          selected ? h("div", { class: "notice-box" }, selected.description) : null,
+          h("div", { class: "cfg-grid" }, field(selected?.connection_type === "mqtt" ? "MQTT-Topic" : "IP-Adresse / URL", hostIn), field("Gerätename", nameIn), field("Gruppe", grpSel)),
+          h(
+            "div",
+            { class: "btns" },
+            selected?.connection_type !== "mqtt"
+              ? h(
+                  "button",
+                  {
+                    type: "button",
+                    onclick: act(async () => {
+                      probeRes = await api("/api/admin/integrations/probe", "POST", { ecosystem: selected.ecosystem, target: hostIn.value.trim() });
+                      msgCenter.add("success", `Gerät erkannt: ${probeRes.name} (${probeRes.model || selected.ecosystem})`);
+                      renderWizard();
+                    }),
+                  },
+                  "Gerät abfragen (HTTP Probe)",
+                )
+              : h(
+                  "button",
+                  {
+                    type: "button",
+                    onclick: act(async () => {
+                      zigbeeScan = await api("/api/admin/integrations/zigbee/scan", "POST");
+                      const dongles = zigbeeScan.coordinators || [];
+                      msgCenter.add("info", `${dongles.length} USB-Zigbee-Dongle(s), ${(zigbeeScan.mqtt_discovered || []).length} MQTT-Discovery-Geräte gefunden.`);
+                      renderWizard();
+                    }),
+                  },
+                  "Zigbee / MQTT scannen",
+                ),
+            h(
+              "button",
+              {
+                type: "button",
+                class: "primary",
+                onclick: act(async () => {
+                  await api("/api/admin/integrations/import", "POST", {
+                    name: nameIn.value.trim(),
+                    ecosystem: selected.ecosystem,
+                    connection_type: selected.connection_type,
+                    address: hostIn.value.trim(),
+                    bundle_type: probeRes?.bundle_type || selected.bundle_type,
+                    manufacturer: probeRes?.manufacturer || selected.manufacturer,
+                    model: probeRes?.model || selected.model,
+                    mac: probeRes?.mac,
+                    group_id: Number(grpSel.value),
+                  });
+                  dlg.close();
+                  toast(`„${nameIn.value.trim()}“ integriert.`);
+                  await onImported();
+                }),
+              },
+              "Gerät importieren",
+            ),
+          ),
+          zigbeeScan && (zigbeeScan.coordinators || []).length
+            ? h("div", { class: "notice-box" }, "Erkannte Zigbee-USB-Koordinatoren: " + zigbeeScan.coordinators.map((c) => `${c.port} (${c.label})`).join(", "))
+            : null,
+        );
+      }
+
+      setChildren(dlg, body);
+      renderWizard();
+      dlg.showModal();
+    }
+
+    // --- Firmware Download & OTA Modal for MCU ---
+    async function openFirmwareModal(dev) {
+      const dlg = $("#dlg");
+      dlg.className = "dlg-wide";
+      const [fw, relRes] = await Promise.all([
+        api(`/api/admin/devices/${dev.id}/firmware`),
+        api("/api/admin/ota/releases").catch(() => ({ releases: [] })),
+      ]);
+      const matchingReleases = (relRes.releases || []).filter((r) => !dev.chip || r.chip.toUpperCase() === dev.chip.toUpperCase() || r.board_id === dev.board_id);
+      const relSel = matchingReleases.length ? sel(matchingReleases.map((r) => [r.id, `${r.version} (${r.filename})`]), matchingReleases[0].id, () => {}) : null;
+
+      function downloadText(filename, content) {
+        const blob = new Blob([content], { type: "text/plain;charset=utf-8" });
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(blob);
+        a.download = filename;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+      }
+
+      setChildren(
+        dlg,
+        h(
+          "div",
+          { style: "display:grid;gap:14px" },
+          h("div", { class: "dlg-head" }, h("h2", {}, `Firmware & OTA: ${dev.name}`), h("button", { type: "button", class: "ghost sm", "aria-label": "Dialog schließen", onclick: () => dlg.close() }, svgIcon("close", 18))),
+          h("div", { class: "notice-box" }, `Board: ${dev.model} (${fw.platformio_board}) · Firmware-Version: ${fw.firmware_version || "2.0.0"} · Protokolle: WS + MQTT + OTA + Sensor-Treiber`),
+          h(
+            "div",
+            { class: "btns" },
+            h("button", { type: "button", class: "primary", onclick: () => downloadText(`${dev.name.replace(/\W+/g, "_")}.ino`, fw.ino) }, svgIcon("download", 15), "Sketch (.ino) herunterladen"),
+            h("button", { type: "button", onclick: () => downloadText("platformio.ini", fw.platformio_ini) }, svgIcon("download", 15), "platformio.ini herunterladen"),
+          ),
+          h("details", { class: "cfg-section" }, h("summary", { style: "cursor:pointer;font-weight:600" }, "Quellcode-Vorschau (.ino)"), h("pre", { class: "modal-tech-pre", style: "max-height:240px;overflow:auto" }, fw.ino)),
+          relSel
+            ? h(
+                "div",
+                { class: "cfg-section" },
+                h("h3", {}, "OTA-Update auf Gerät verteilen"),
+                field("Verfügbares Release", relSel),
+                h(
+                  "button",
+                  {
+                    type: "button",
+                    class: "primary sm",
+                    onclick: act(async () => {
+                      const r = await api(`/api/admin/devices/${dev.id}/ota`, "POST", { release_id: Number(relSel.value) });
+                      toast(r.dispatched_ws ? "OTA-Befehl direkt per WebSocket gesendet." : "OTA-Auftrag vorgemerkt (Gerät fragt beim Check nach).");
+                    }),
+                  },
+                  "OTA jetzt starten",
+                ),
+              )
+            : h("p", { class: "small muted" }, "Für diesen Chip sind noch keine OTA-.bin-Releases unter Verwaltung → Firmware & OTA hochgeladen."),
+        ),
+      );
+      dlg.showModal();
+    }
+
+    return {
+      renderSvgLineChart,
+      openSensorHistoryModal,
+      loadFavoritesView,
+      loadScenesView,
+      loadAutomationsView,
+      loadEnergyView,
+      renderAdminMqtt,
+      renderAdminNotifications,
+      renderAdminOta,
+      renderAdminSecurity,
+      openIntegrationsWizard,
+      openFirmwareModal,
+    };
+  };
+})();

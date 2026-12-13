@@ -1,0 +1,9 @@
+node_modules
+.git
+.env
+data
+.playwright-cli
+coverage
+*.log
+dist-macropad/*.exe
+dist-macropad/*linux*

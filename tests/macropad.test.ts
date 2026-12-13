@@ -115,10 +115,15 @@ async function loginAdmin(baseUrl: string, password = "MacropadAdmin!2026") {
     body: JSON.stringify({ name: "admin", password }),
   });
   assert.equal(res.status, 200);
+  const body = (await res.json()) as { csrf_token?: string };
   const setCookie = res.headers.get("set-cookie") || "";
   const sidMatch = setCookie.match(/sid=([^;]+)/);
   assert.ok(sidMatch);
-  return { Cookie: `sid=${sidMatch[1]}`, "Content-Type": "application/json" };
+  return {
+    Cookie: `sid=${sidMatch[1]}`,
+    ...(body.csrf_token ? { "X-CSRF-Token": body.csrf_token } : {}),
+    "Content-Type": "application/json",
+  };
 }
 
 test("macropad validation, stepping math, and standalone/plugin firmware generation", () => {

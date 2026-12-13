@@ -1,0 +1,245 @@
+{
+  "id": "seeed-xiao-rp2040",
+  "name": "Seeed XIAO RP2040",
+  "chip": "rp2040",
+  "manufacturer": "Seeed Studio",
+  "architecture": "ARM Cortex-M0+ Dual-Core (RP2040)",
+  "supported_protocols": [
+    "usb",
+    "serial",
+    "gpio",
+    "pwm",
+    "adc",
+    "i2c",
+    "spi",
+    "uart"
+  ],
+  "variants": [
+    {
+      "id": "a",
+      "name": "XIAO RP2040",
+      "diff": "Kein WLAN/BLE – USB-C, 4× 12-Bit ADC, NeoPixel auf GP12"
+    }
+  ],
+  "size": {
+    "w": 220,
+    "h": 280
+  },
+  "usb_edge": "top",
+  "pins": [
+    {
+      "gpio": 26,
+      "label": "D0/A0/GP26",
+      "x": 26,
+      "y": 64,
+      "side": "left",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "adc"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 27,
+      "label": "D1/A1/GP27",
+      "x": 26,
+      "y": 88,
+      "side": "left",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "adc"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 28,
+      "label": "D2/A2/GP28",
+      "x": 26,
+      "y": 112,
+      "side": "left",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "adc"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 29,
+      "label": "D3/A3/GP29",
+      "x": 26,
+      "y": 136,
+      "side": "left",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "adc"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 6,
+      "label": "D4/SDA/GP6",
+      "x": 26,
+      "y": 160,
+      "side": "left",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "i2c"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 7,
+      "label": "D5/SCL/GP7",
+      "x": 26,
+      "y": 184,
+      "side": "left",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "i2c"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 0,
+      "label": "D6/TX/GP0",
+      "x": 26,
+      "y": 208,
+      "side": "left",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "uart"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": null,
+      "label": "5V",
+      "x": 194,
+      "y": 64,
+      "side": "right",
+      "capabilities": [],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": null,
+      "label": "GND",
+      "x": 194,
+      "y": 88,
+      "side": "right",
+      "capabilities": [],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": null,
+      "label": "3V3",
+      "x": 194,
+      "y": 112,
+      "side": "right",
+      "capabilities": [],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 3,
+      "label": "D10/MOSI",
+      "x": 194,
+      "y": 136,
+      "side": "right",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "spi"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 4,
+      "label": "D9/MISO",
+      "x": 194,
+      "y": 160,
+      "side": "right",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "spi"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 2,
+      "label": "D8/SCK",
+      "x": 194,
+      "y": 184,
+      "side": "right",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "spi"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 1,
+      "label": "D7/RX/GP1",
+      "x": 194,
+      "y": 208,
+      "side": "right",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "uart"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    }
+  ],
+  "notes": "Seeed Studio XIAO RP2040 besitzt kein WLAN/BLE. Steuerung über USB-Seriell.",
+  "sources": [
+    "https://wiki.seeedstudio.com/XIAO-RP2040/"
+  ],
+  "verified": true
+}

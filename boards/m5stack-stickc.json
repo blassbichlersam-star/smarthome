@@ -1,0 +1,205 @@
+{
+  "id": "m5stack-stickc",
+  "name": "M5Stack M5StickC Plus2",
+  "chip": "esp32",
+  "manufacturer": "M5Stack",
+  "architecture": "ESP32-PICO-V3-02 (Xtensa LX6)",
+  "supported_protocols": [
+    "wifi",
+    "ble",
+    "mqtt",
+    "http",
+    "websocket",
+    "serial",
+    "usb",
+    "gpio",
+    "pwm",
+    "adc",
+    "i2c",
+    "spi",
+    "uart"
+  ],
+  "variants": [
+    {
+      "id": "a",
+      "name": "M5StickC Plus2",
+      "diff": "Kompakter Stick mit 1.14\" TFT, IR-TX (G19), Grove (G32/33)"
+    }
+  ],
+  "size": {
+    "w": 220,
+    "h": 280
+  },
+  "usb_edge": "bottom",
+  "pins": [
+    {
+      "gpio": null,
+      "label": "3V3",
+      "x": 26,
+      "y": 64,
+      "side": "left",
+      "capabilities": [],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": null,
+      "label": "GND",
+      "x": 26,
+      "y": 88,
+      "side": "left",
+      "capabilities": [],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 32,
+      "label": "G32/SDA",
+      "x": 26,
+      "y": 112,
+      "side": "left",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "adc",
+        "i2c",
+        "spi",
+        "uart"
+      ],
+      "flags": [],
+      "notes": "Grove Port A SDA.",
+      "verified": true
+    },
+    {
+      "gpio": 33,
+      "label": "G33/SCL",
+      "x": 26,
+      "y": 136,
+      "side": "left",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "adc",
+        "i2c",
+        "spi",
+        "uart"
+      ],
+      "flags": [],
+      "notes": "Grove Port A SCL.",
+      "verified": true
+    },
+    {
+      "gpio": 19,
+      "label": "G19/IR",
+      "x": 26,
+      "y": 160,
+      "side": "left",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "i2c",
+        "spi",
+        "uart"
+      ],
+      "flags": [],
+      "notes": "Integrierte IR-LED.",
+      "verified": true
+    },
+    {
+      "gpio": null,
+      "label": "5V",
+      "x": 194,
+      "y": 64,
+      "side": "right",
+      "capabilities": [],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 0,
+      "label": "G0",
+      "x": 194,
+      "y": 88,
+      "side": "right",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "adc",
+        "i2c",
+        "spi",
+        "uart"
+      ],
+      "flags": [
+        "strapping"
+      ],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 25,
+      "label": "G25",
+      "x": 194,
+      "y": 112,
+      "side": "right",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "adc",
+        "i2c",
+        "spi",
+        "uart"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 26,
+      "label": "G26",
+      "x": 194,
+      "y": 136,
+      "side": "right",
+      "capabilities": [
+        "digital_in",
+        "digital_out",
+        "pwm",
+        "adc",
+        "i2c",
+        "spi",
+        "uart"
+      ],
+      "flags": [],
+      "notes": "",
+      "verified": true
+    },
+    {
+      "gpio": 36,
+      "label": "G36",
+      "x": 194,
+      "y": 160,
+      "side": "right",
+      "capabilities": [
+        "digital_in",
+        "adc"
+      ],
+      "flags": [
+        "input_only"
+      ],
+      "notes": "",
+      "verified": true
+    }
+  ],
+  "notes": "Hat-Header (G0, G25, G26, G36) und Grove Port A (G32/G33).",
+  "sources": [
+    "https://docs.m5stack.com/en/core/M5StickC%20PLUS2"
+  ],
+  "verified": true
+}

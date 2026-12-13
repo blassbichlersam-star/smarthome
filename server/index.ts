@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
+import https from "node:https";
 import path from "node:path";
 import { promisify } from "node:util";
 import cookieParser from "cookie-parser";
@@ -20,6 +21,7 @@ import {
   testBridge,
   writeBleCharacteristic,
 } from "./adapters.js";
+import { AutomationAction, AutomationCondition, AutomationEngine, TriggerType } from "./automations.js";
 import {
   BLE_PLUGINS,
   decodeBleValue,
@@ -41,7 +43,14 @@ import {
   normalizeMac,
   TechnicalErrorDetails,
 } from "./devices.js";
+import { generateMicrocontrollerFirmware } from "./firmware.js";
 import { bus, FIRMWARE_VARIANTS, flashJobs } from "./flasher.js";
+import {
+  probeThirdPartyHttpDevice,
+  scanZigbeeCoordinators,
+  THIRD_PARTY_CATALOG,
+  ThirdPartyEcosystem,
+} from "./integrations.js";
 import {
   computeValueStep,
   FlowBlock,
@@ -63,6 +72,10 @@ import {
   CommandLifecycleStage,
   evaluateCompoundCondition,
 } from "./macropad-engine.js";
+import { NotificationManager } from "./notifications.js";
+import { OtaManager } from "./ota.js";
+import { validateOutboundUrl } from "./protocols/net-guard.js";
+import { getSensorDriver, listSensorDrivers } from "./sensors.js";
 import {
   Bundle,
   Device,
@@ -95,7 +108,7 @@ const boards = loadBoards();
 const app = express();
 app.set("trust proxy", 1);
 app.disable("x-powered-by");
-app.use(express.json({ limit: "1mb" }));
+app.use(express.json({ limit: "8mb" }));
 app.use(cookieParser());
 
 function isAllowedOrigin(req: http.IncomingMessage): boolean {
@@ -170,13 +183,56 @@ function clearSessionCookie(req: Request, res: Response) {
   }
 }
 
+function safeTimingEqual(aStr: string, bStr: string): boolean {
+  const a = Buffer.from(aStr, "utf8");
+  const b = Buffer.from(bStr, "utf8");
+  if (a.length === 0 || a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
 app.use((req: Request, res: Response, next: NextFunction) => {
+  res.setHeader(
+    "Content-Security-Policy",
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws: wss:; object-src 'none'; base-uri 'self'",
+  );
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+  res.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+  if (isHttpsRequest(req)) {
+    res.setHeader("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
+  }
+
   if (req.method !== "GET" && req.method !== "HEAD" && req.method !== "OPTIONS") {
     const isTestBridgeRoute = IS_TEST_INSTANCE && req.path.startsWith("/api/test-bridge/");
     const hasPluginKeyHeader = req.path.startsWith("/api/plugins/macropad/") && Boolean(req.headers["x-macropad-plugin-key"]);
     if (!isTestBridgeRoute && !hasPluginKeyHeader && !isAllowedOrigin(req)) {
       res.status(403).json({ detail: "Ungültiger Ursprung." });
       return;
+    }
+
+    const csrfExemptPaths = new Set(["/api/login", "/api/setup", "/api/logout"]);
+    const isDeviceTokenRoute =
+      req.path.startsWith("/api/ota/") || /^\/api\/devices\/\d+\/telemetry$/.test(req.path);
+    const hasBearer =
+      typeof req.headers.authorization === "string" &&
+      req.headers.authorization.toLowerCase().startsWith("bearer ");
+
+    if (
+      !csrfExemptPaths.has(req.path) &&
+      !isTestBridgeRoute &&
+      !hasPluginKeyHeader &&
+      !isDeviceTokenRoute &&
+      !hasBearer &&
+      req.cookies?.sid
+    ) {
+      const sessionLookup = store.userForSession(String(req.cookies.sid));
+      if (sessionLookup) {
+        const headerToken = String(req.headers["x-csrf-token"] || "");
+        if (!safeTimingEqual(headerToken, sessionLookup.session.csrfToken)) {
+          res.status(403).json({ detail: "Ungültiges oder fehlendes CSRF-Token." });
+          return;
+        }
+      }
     }
   }
   if (req.path.startsWith("/api/")) {
@@ -204,14 +260,15 @@ function extractSessionToken(req: Request): string | undefined {
   if (auth && auth.toLowerCase().startsWith("bearer ")) {
     return auth.slice(7).trim();
   }
-  if (typeof req.query?.token === "string" && req.query.token) {
-    return req.query.token;
-  }
   return undefined;
 }
 
+function getAuthSession(req: Request) {
+  return store.userForSession(extractSessionToken(req));
+}
+
 function getAuthUser(req: Request): User | null {
-  const found = store.userForSession(extractSessionToken(req));
+  const found = getAuthSession(req);
   return found ? found.user : null;
 }
 
@@ -232,6 +289,20 @@ function requireAdmin(req: Request, res: Response): User | null {
     return null;
   }
   return user;
+}
+
+function authenticateDeviceBearer(req: Request, expectedDeviceId?: number): Device | null {
+  const auth = req.headers.authorization || "";
+  const [scheme, token] = auth.split(" ");
+  if (scheme?.toLowerCase() !== "bearer" || !token) return null;
+  const [devIdStr, secret] = token.split(".");
+  const did = Number(devIdStr);
+  if (!Number.isInteger(did) || !secret) return null;
+  if (expectedDeviceId !== undefined && did !== expectedDeviceId) return null;
+  const dev = store.devices.get(did);
+  if (!dev || dev.token_revoked || !dev.token_hash) return null;
+  if (!safeTimingEqual(dev.token_hash, sha256(secret))) return null;
+  return dev;
 }
 
 function checkRateLimit(ip: string, userKey: string): number {
@@ -467,9 +538,37 @@ class Hub {
 
 const hub = new Hub();
 
+const notifications = new NotificationManager(store);
+const ota = new OtaManager(store);
+
+let automations: AutomationEngine;
+
 const comms = new DeviceCommsManager(store, deviceSockets, IS_TEST_INSTANCE, {
   publishBundle: (bundleId) => hub.publish(bundleId),
   refreshUi: (uid) => hub.refresh(uid),
+  onDomainEvent: (ev) => {
+    void automations.handleDomainEvent(ev);
+    if (
+      ev.type === "device.offline" ||
+      ev.type === "device.online" ||
+      ev.type === "water_leak" ||
+      ev.type === "alarm" ||
+      ev.type === "ota.error"
+    ) {
+      const titleMap: Record<string, string> = {
+        "device.offline": "Gerät offline",
+        "device.online": "Gerät wieder online",
+        water_leak: "Wasserleck erkannt!",
+        alarm: "Sicherheitsalarm ausgelöst!",
+        "ota.error": "OTA-Update fehlgeschlagen",
+      };
+      void notifications.dispatch({
+        eventType: ev.type,
+        title: titleMap[ev.type] || "Smarthome-Ereignis",
+        message: ev.message || `Ereignis ${ev.type} bei Gerät #${ev.device_id ?? "-"}`,
+      });
+    }
+  },
   emitCommandStatus: (payload) => {
     const b = store.bundles.get(payload.bundle_id);
     if (!b) return;
@@ -481,7 +580,30 @@ const comms = new DeviceCommsManager(store, deviceSockets, IS_TEST_INSTANCE, {
     }
   },
 });
+
+automations = new AutomationEngine({
+  store,
+  executeBundle: async (bundleId, value) => {
+    const b = store.bundles.get(bundleId);
+    if (!b) return { ok: false, message: "Bundle nicht gefunden." };
+    const r = await comms.executeBundleCommand({ bundle: b, value, userId: 0 });
+    return { ok: r.ok, message: r.message };
+  },
+  publishMqtt: async (topic, payload) =>
+    comms.mqtt.publish(
+      topic,
+      typeof payload === "string" || (payload && typeof payload === "object")
+        ? (payload as string | Record<string, unknown>)
+        : String(payload ?? ""),
+      { qos: 1 },
+    ),
+  sendNotification: async (opts) => {
+    await notifications.dispatch(opts);
+  },
+});
+
 comms.startHealthMonitor();
+automations.start();
 
 function sendDuplicateError(res: Response, dup: Device, protocol: string, address: string) {
   const errDetails: TechnicalErrorDetails = {
@@ -512,7 +634,15 @@ app.get("/api/auth/config", (_req: Request, res: Response) => {
 });
 
 app.post("/api/setup", (req: Request, res: Response) => {
+  const ip = req.ip || "unknown";
+  const wait = checkRateLimit(ip, "__setup__");
+  if (wait > 0) {
+    res.setHeader("Retry-After", String(wait));
+    res.status(429).json({ detail: `Zu viele Versuche. Bitte in ${wait} s erneut versuchen.` });
+    return;
+  }
   if (store.users.size > 0) {
+    recordFail(`ip:${ip}`, 15);
     res.status(403).json({ detail: "Ersteinrichtung bereits abgeschlossen." });
     return;
   }
@@ -523,11 +653,21 @@ app.post("/api/setup", (req: Request, res: Response) => {
     return;
   }
   const admin = store.createUser(name, password, "admin");
-  const { rawToken, csrfToken } = store.createSession(admin.id);
+  const { rawToken, csrfToken } = store.createSession(admin.id, {
+    userAgent: String(req.headers["user-agent"] || ""),
+    ip,
+  });
+  store.db.appendAudit({
+    user_id: admin.id,
+    username: admin.name,
+    action: "setup.admin_created",
+    target_type: "user",
+    target_id: String(admin.id),
+    ip,
+  });
   setSessionCookie(req, res, rawToken);
   res.status(201).json({
     ok: true,
-    token: rawToken,
     user: { id: admin.id, name: admin.name, role: admin.role },
     csrf_token: csrfToken,
   });
@@ -550,30 +690,58 @@ app.post("/api/login", (req: Request, res: Response) => {
   if (!user || !user.active || !verifyPassword(password, user.pwHash)) {
     recordFail(`ip:${ip}`, 15);
     recordFail(`user:${userKey}`, 5);
+    store.db.appendAudit({
+      username: name || "unknown",
+      action: "auth.login_failed",
+      ip,
+    });
     res.status(401).json({ detail: "Name oder Passwort falsch." });
     return;
   }
 
   store.fails.delete(`user:${userKey}`);
-  const { rawToken, csrfToken } = store.createSession(user.id);
+  const { rawToken, csrfToken } = store.createSession(user.id, {
+    userAgent: String(req.headers["user-agent"] || ""),
+    ip,
+  });
+  store.db.appendAudit({
+    user_id: user.id,
+    username: user.name,
+    action: "auth.login",
+    ip,
+  });
   setSessionCookie(req, res, rawToken);
-  res.json({ ok: true, token: rawToken, user: { id: user.id, name: user.name, role: user.role }, csrf_token: csrfToken });
+  res.json({ ok: true, user: { id: user.id, name: user.name, role: user.role }, csrf_token: csrfToken });
 });
 
 app.post("/api/logout", (req: Request, res: Response) => {
   const sid = extractSessionToken(req);
-  if (sid) store.sessions.delete(sha256(sid));
+  const sess = store.userForSession(sid);
+  if (sess) {
+    store.db.appendAudit({
+      user_id: sess.user.id,
+      username: sess.user.name,
+      action: "auth.logout",
+      ip: req.ip || null,
+    });
+  }
+  store.deleteSessionByRawToken(sid);
   clearSessionCookie(req, res);
   res.json({ ok: true });
 });
 
 app.get("/api/me", (req: Request, res: Response) => {
-  const user = requireAuth(req, res);
-  if (!user) return;
+  const sess = getAuthSession(req);
+  if (!sess) {
+    res.status(401).json({ detail: "Bitte anmelden." });
+    return;
+  }
+  const { user, session } = sess;
   res.json({
     id: user.id,
     name: user.name,
     role: user.role,
+    csrf_token: session.csrfToken,
     groups: store.groupsForUser(user),
     instanceMode: INSTANCE_MODE,
     features: {
@@ -585,9 +753,17 @@ app.get("/api/me", (req: Request, res: Response) => {
 app.post("/api/auth/password", (req: Request, res: Response) => {
   const user = requireAuth(req, res);
   if (!user) return;
+  const ip = req.ip || "unknown";
+  const wait = checkRateLimit(ip, `pw:${user.id}`);
+  if (wait > 0) {
+    res.setHeader("Retry-After", String(wait));
+    res.status(429).json({ detail: `Zu viele Versuche. Bitte in ${wait} s erneut versuchen.` });
+    return;
+  }
   const cur = String(req.body?.current_password ?? "");
   const nextPw = String(req.body?.new_password ?? "");
   if (!verifyPassword(cur, user.pwHash)) {
+    recordFail(`user:pw:${user.id}`, 5);
     res.status(400).json({ detail: "Das aktuelle Passwort ist falsch." });
     return;
   }
@@ -598,6 +774,12 @@ app.post("/api/auth/password", (req: Request, res: Response) => {
   user.pwHash = hashPassword(nextPw);
   store.endSessionsForUser(user.id);
   store.save();
+  store.db.appendAudit({
+    user_id: user.id,
+    username: user.name,
+    action: "auth.password_changed",
+    ip,
+  });
   clearSessionCookie(req, res);
   hub.refresh(user.id);
   res.json({ ok: true });
@@ -2221,19 +2403,60 @@ app.get("/api/admin/settings/wifi", (req: Request, res: Response) => {
 });
 
 app.put("/api/admin/settings/wifi", (req: Request, res: Response) => {
-  if (!requireAdmin(req, res)) return;
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
   store.settings.set("wifi_ssid", String(req.body?.ssid ?? ""));
-  store.settings.set("wifi_pass", String(req.body?.password ?? ""));
-  store.save();
+  store.setSecretSetting("wifi_pass", String(req.body?.password ?? ""));
+  store.db.appendAudit({
+    user_id: admin.id,
+    username: admin.name,
+    action: "settings.wifi_updated",
+    ip: req.ip || null,
+  });
   res.json({ ok: true });
 });
 
 app.get("/api/admin/firmware", (req: Request, res: Response) => {
   if (!requireAdmin(req, res)) return;
   res.json({
-    version: "1.0.0",
+    version: "2.0.0",
     variants: FIRMWARE_VARIANTS.map(({ name, chip, label, board_id }) => ({ name, chip, label, board_id })),
   });
+});
+
+app.get("/api/admin/devices/:did/firmware", (req: Request, res: Response) => {
+  if (!requireAdmin(req, res)) return;
+  const did = Number(req.params.did);
+  const dev = store.devices.get(did);
+  if (!dev || dev.kind !== "microcontroller") {
+    res.status(404).json({ detail: "Mikrocontroller nicht gefunden." });
+    return;
+  }
+  const board = boards[dev.board_id];
+  const proto = isHttpsRequest(req) ? "wss" : "ws";
+  const host = req.headers.host || `127.0.0.1:${PORT}`;
+  const serverWsUrl = `${proto}://${host}/ws/device`;
+  const token = store.issueDeviceToken(dev.id);
+  const sensorDrivers = Array.from(store.bundles.values())
+    .filter((b) => b.device_id === dev.id && b.options?.sensor_driver)
+    .map((b) => b.options.sensor_driver!)
+    .filter(Boolean);
+  const bundle = generateMicrocontrollerFirmware({
+    device: dev,
+    token,
+    serverWsUrl,
+    wifiSsid: store.settings.get("wifi_ssid") || "",
+    wifiPass: store.getSecretSetting("wifi_pass") || "",
+    boardName: board?.name || dev.model,
+    chip: dev.chip || board?.chip || "ESP32",
+    mqttBroker: dev.connection?.mqtt_broker || store.settings.get("mqtt_broker") || undefined,
+    mqttUser: store.settings.get("mqtt_user") || undefined,
+    mqttPass: store.getSecretSetting("mqtt_pass") || undefined,
+    sensorDrivers,
+    deepSleepSec: Number(req.query?.deep_sleep_s || 0),
+    batteryAdcPin: req.query?.battery_adc_pin !== undefined ? Number(req.query.battery_adc_pin) : -1,
+  });
+  res.json({ ...bundle, token });
 });
 
 app.post("/api/admin/flash", (req: Request, res: Response) => {
@@ -2255,8 +2478,7 @@ app.post("/api/admin/flash", (req: Request, res: Response) => {
   if (req.body?.wifi_ssid) {
     ssid = String(req.body.wifi_ssid).trim();
     store.settings.set("wifi_ssid", ssid);
-    store.settings.set("wifi_pass", String(req.body.wifi_pass ?? ""));
-    store.save();
+    store.setSecretSetting("wifi_pass", String(req.body.wifi_pass ?? ""));
   }
   if (!ssid) {
     res.status(409).json({ detail: { need: "wifi", message: "WLAN-Daten fehlen." } });
@@ -3573,15 +3795,25 @@ app.get("/api/plugins/macropad/targets", (req: Request, res: Response) => {
       );
       const capabilities = {
         on: true,
-        brightness: b.type === "dimmer" || b.type === "rgb" || b.type === "rgbw",
+        brightness: b.type === "dimmer" || b.type === "rgb" || b.type === "rgbw" || b.type === "fan",
         color: b.type === "rgb" || b.type === "rgbw",
         white: b.type === "rgbw",
         color_temp: false,
+        target_temp: b.type === "thermostat",
+        position: b.type === "cover",
+        locked: b.type === "lock",
+        speed: b.type === "fan",
+        armed: b.type === "alarm",
         supported_properties: [
           "on",
           ...(b.type === "dimmer" || b.type === "rgb" || b.type === "rgbw" ? ["brightness"] : []),
           ...(b.type === "rgb" || b.type === "rgbw" ? ["color"] : []),
           ...(b.type === "rgbw" ? ["white"] : []),
+          ...(b.type === "thermostat" ? ["target_temp", "mode"] : []),
+          ...(b.type === "cover" ? ["position", "action"] : []),
+          ...(b.type === "lock" ? ["locked"] : []),
+          ...(b.type === "fan" ? ["speed"] : []),
+          ...(b.type === "alarm" ? ["armed", "mode"] : []),
         ],
       };
       return {
@@ -4023,6 +4255,725 @@ if (IS_TEST_INSTANCE) {
   });
 }
 
+// --- Health, Installer & Extended SmartHome APIs ---
+app.get("/api/health", (_req: Request, res: Response) => {
+  res.json({
+    status: "ok",
+    mode: INSTANCE_MODE,
+    uptime_s: Math.floor(process.uptime()),
+    sqlite: true,
+    mqtt_connected: comms.mqtt.connected,
+  });
+});
+
+app.get("/install.sh", (_req: Request, res: Response) => {
+  const installerPath = path.resolve(process.cwd(), "install.sh");
+  if (!fs.existsSync(installerPath)) {
+    res.status(404).type("text/plain").send("install.sh nicht gefunden.");
+    return;
+  }
+  const bundleUrl = process.env.SMARTHOME_PUBLIC_BUNDLE_URL || "";
+  const content = fs.readFileSync(installerPath, "utf8").replace("__SMARTHOME_DEFAULT_BUNDLE_URL__", bundleUrl);
+  res.setHeader("Content-Type", "text/x-shellscript; charset=utf-8");
+  res.send(content);
+});
+
+app.get("/api/sensors/drivers", (req: Request, res: Response) => {
+  if (!requireAuth(req, res)) return;
+  res.json({
+    drivers: listSensorDrivers().map((d) => ({
+      id: d.id,
+      name: d.name,
+      category: d.category,
+      primary_bus: d.primary_bus,
+      supported_buses: d.supported_buses,
+      default_i2c_addr: d.default_i2c_addr || null,
+      baud_rate: d.baud_rate || null,
+      metrics: d.metrics,
+      arduino_libs: d.arduino_libs,
+    })),
+  });
+});
+
+app.get("/api/sensors/history", (req: Request, res: Response) => {
+  const user = requireAuth(req, res);
+  if (!user) return;
+  const bundleId = req.query?.bundle_id !== undefined ? Number(req.query.bundle_id) : undefined;
+  const deviceId = req.query?.device_id !== undefined ? Number(req.query.device_id) : undefined;
+  if (bundleId !== undefined) {
+    const b = store.bundles.get(bundleId);
+    if (!b || store.getLevelForBundle(user, b) < 1) {
+      res.status(403).json({ detail: "Kein Zugriff auf diesen Sensor." });
+      return;
+    }
+  } else if (deviceId !== undefined && user.role !== "admin") {
+    const d = store.devices.get(deviceId);
+    if (!d || !store.getDeviceGroupIds(d).some((gid) => store.getLevel(user, gid) >= 1)) {
+      res.status(403).json({ detail: "Kein Zugriff auf dieses Gerät." });
+      return;
+    }
+  }
+  const rows = store.db.querySensorHistory({
+    bundle_id: bundleId,
+    device_id: deviceId,
+    metric: req.query?.metric ? String(req.query.metric) : undefined,
+    since: req.query?.since ? String(req.query.since) : undefined,
+    limit: req.query?.limit ? Number(req.query.limit) : 240,
+  });
+  res.json({ readings: rows });
+});
+
+app.get("/api/energy/history", (req: Request, res: Response) => {
+  const user = requireAuth(req, res);
+  if (!user) return;
+  const deviceId = req.query?.device_id !== undefined ? Number(req.query.device_id) : undefined;
+  const bundleId = req.query?.bundle_id !== undefined ? Number(req.query.bundle_id) : undefined;
+  const rows = store.db.queryEnergyReadings({
+    device_id: deviceId,
+    bundle_id: bundleId,
+    since: req.query?.since ? String(req.query.since) : undefined,
+    limit: req.query?.limit ? Number(req.query.limit) : 240,
+  });
+  const allowedDeviceIds = new Set<number>();
+  for (const d of store.devices.values()) {
+    if (user.role === "admin" || store.getDeviceGroupIds(d).some((gid) => store.getLevel(user, gid) >= 1)) {
+      allowedDeviceIds.add(d.id);
+    }
+  }
+  const filtered = rows.filter((r) => allowedDeviceIds.has(r.device_id));
+  const meters = Array.from(store.bundles.values())
+    .filter((b) => b.type === "energy_meter" && store.getLevelForBundle(user, b) >= 1)
+    .map((b) => bundleView(b, store.getLevelForBundle(user, b)));
+  res.json({ meters, readings: filtered });
+});
+
+app.post("/api/devices/:did/telemetry", (req: Request, res: Response) => {
+  const did = Number(req.params.did);
+  const devAuth = authenticateDeviceBearer(req, did);
+  const adminUser = devAuth ? null : getAuthUser(req);
+  if (!devAuth && (!adminUser || adminUser.role !== "admin")) {
+    res.status(401).json({ detail: "Geräte-Token oder Administrator-Anmeldung erforderlich." });
+    return;
+  }
+  const dev = devAuth || store.devices.get(did);
+  if (!dev) {
+    res.status(404).json({ detail: "Gerät nicht gefunden." });
+    return;
+  }
+  comms.recordDeviceHeartbeat(dev.id);
+  const bundleId = req.body?.bundle_id !== undefined ? Number(req.body.bundle_id) : undefined;
+  comms.ingestDeviceTelemetry(dev, req.body?.data ?? req.body, bundleId);
+  res.json({ ok: true });
+});
+
+// --- Group Bulk Control ---
+app.post("/api/groups/:gid/bulk", async (req: Request, res: Response) => {
+  const user = requireAuth(req, res);
+  if (!user) return;
+  const gid = Number(req.params.gid);
+  const g = store.groups.get(gid);
+  if (!g || store.getLevel(user, gid) < 2) {
+    res.status(403).json({ detail: "Keine Steuerungsberechtigung für diese Gruppe." });
+    return;
+  }
+  const on = Boolean(req.body?.on);
+  const targets = store.bundlesForGroup(gid).filter((b) => CONTROL.has(b.type) && store.getLevelForBundle(user, b) >= 2);
+  const results = [];
+  for (const b of targets) {
+    const r = await comms.executeBundleCommand({ bundle: b, value: { on }, userId: user.id });
+    results.push({ bundle_id: b.id, ok: r.ok, message: r.message });
+  }
+  res.json({ ok: results.every((r) => r.ok), count: results.length, results });
+});
+
+// --- Favorites ---
+app.get("/api/favorites", (req: Request, res: Response) => {
+  const user = requireAuth(req, res);
+  if (!user) return;
+  res.json({ favorites: store.db.listFavorites(user.id) });
+});
+
+app.post("/api/favorites", (req: Request, res: Response) => {
+  const user = requireAuth(req, res);
+  if (!user) return;
+  const itemType = String(req.body?.item_type || "") as "bundle" | "scene" | "device" | "group";
+  const itemId = Number(req.body?.item_id);
+  const sortOrder = Number(req.body?.sort_order ?? 0);
+  if (!["bundle", "scene", "device", "group"].includes(itemType) || !Number.isInteger(itemId)) {
+    res.status(400).json({ detail: "Ungültiger Favoriteneintrag." });
+    return;
+  }
+  store.db.addFavorite(user.id, itemType, itemId, Number.isFinite(sortOrder) ? sortOrder : 0);
+  res.status(201).json({ ok: true, favorites: store.db.listFavorites(user.id) });
+});
+
+app.delete("/api/favorites/:itemType/:itemId", (req: Request, res: Response) => {
+  const user = requireAuth(req, res);
+  if (!user) return;
+  const itemType = String(req.params.itemType) as "bundle" | "scene" | "device" | "group";
+  const itemId = Number(req.params.itemId);
+  if (!["bundle", "scene", "device", "group"].includes(itemType) || !Number.isInteger(itemId)) {
+    res.status(400).json({ detail: "Ungültiger Favoriteneintrag." });
+    return;
+  }
+  store.db.removeFavorite(user.id, itemType, itemId);
+  res.json({ ok: true, favorites: store.db.listFavorites(user.id) });
+});
+
+// --- Scenes ---
+app.get("/api/scenes", (req: Request, res: Response) => {
+  if (!requireAuth(req, res)) return;
+  res.json({ scenes: automations.listScenes() });
+});
+
+app.post("/api/scenes", (req: Request, res: Response) => {
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
+  const name = String(req.body?.name ?? "").trim().slice(0, 60);
+  if (!name) {
+    res.status(400).json({ detail: "Szenenname erforderlich." });
+    return;
+  }
+  const actions = Array.isArray(req.body?.actions) ? (req.body.actions as AutomationAction[]) : [];
+  const created = store.db.createScene({
+    name,
+    icon: req.body?.icon ? String(req.body.icon).slice(0, 32) : null,
+    description: req.body?.description ? String(req.body.description).slice(0, 200) : null,
+    actions_json: JSON.stringify(actions),
+  });
+  store.db.appendAudit({ user_id: admin.id, username: admin.name, action: "scene.created", target_type: "scene", target_id: String(created.id) });
+  res.status(201).json({ scene: automations.parseSceneRow(created) });
+});
+
+app.patch("/api/scenes/:id", (req: Request, res: Response) => {
+  if (!requireAdmin(req, res)) return;
+  const id = Number(req.params.id);
+  const updated = store.db.updateScene(id, {
+    name: req.body?.name !== undefined ? String(req.body.name).trim().slice(0, 60) : undefined,
+    icon: req.body?.icon !== undefined ? (req.body.icon ? String(req.body.icon).slice(0, 32) : null) : undefined,
+    description: req.body?.description !== undefined ? (req.body.description ? String(req.body.description).slice(0, 200) : null) : undefined,
+    actions_json: Array.isArray(req.body?.actions) ? JSON.stringify(req.body.actions) : undefined,
+  });
+  if (!updated) {
+    res.status(404).json({ detail: "Szene nicht gefunden." });
+    return;
+  }
+  res.json({ scene: automations.parseSceneRow(updated) });
+});
+
+app.delete("/api/scenes/:id", (req: Request, res: Response) => {
+  if (!requireAdmin(req, res)) return;
+  store.db.deleteScene(Number(req.params.id));
+  res.json({ ok: true });
+});
+
+app.post("/api/scenes/:id/activate", async (req: Request, res: Response) => {
+  const user = requireAuth(req, res);
+  if (!user) return;
+  const id = Number(req.params.id);
+  const row = store.db.getScene(id);
+  if (!row) {
+    res.status(404).json({ detail: "Szene nicht gefunden." });
+    return;
+  }
+  const scene = automations.parseSceneRow(row);
+  if (user.role !== "admin") {
+    for (const act of scene.actions) {
+      if (act.type === "bundle_control") {
+        const b = store.bundles.get(act.bundle_id);
+        if (!b || store.getLevelForBundle(user, b) < 2) {
+          res.status(403).json({ detail: "Keine Steuerungsberechtigung für mindestens ein Ziel dieser Szene." });
+          return;
+        }
+      }
+    }
+  }
+  const result = await automations.activateScene(id);
+  res.json(result);
+});
+
+// --- Automations & Solar ---
+app.get("/api/solar", (req: Request, res: Response) => {
+  if (!requireAuth(req, res)) return;
+  res.json(automations.getSolarInfo());
+});
+
+app.put("/api/admin/solar", (req: Request, res: Response) => {
+  if (!requireAdmin(req, res)) return;
+  const lat = Number(req.body?.lat);
+  const lon = Number(req.body?.lon);
+  if (!Number.isFinite(lat) || lat < -90 || lat > 90 || !Number.isFinite(lon) || lon < -180 || lon > 180) {
+    res.status(400).json({ detail: "Ungültige Koordinaten (lat: -90..90, lon: -180..180)." });
+    return;
+  }
+  store.settings.set("location_lat", String(lat));
+  store.settings.set("location_lon", String(lon));
+  store.save();
+  res.json({ ok: true, ...automations.getSolarInfo() });
+});
+
+app.get("/api/automations", (req: Request, res: Response) => {
+  if (!requireAuth(req, res)) return;
+  res.json({ automations: automations.listAutomations(), solar: automations.getSolarInfo() });
+});
+
+app.get("/api/automations/runs", (req: Request, res: Response) => {
+  if (!requireAdmin(req, res)) return;
+  res.json({ runs: store.db.listAutomationRuns(Number(req.query?.limit || 60)) });
+});
+
+app.post("/api/automations", (req: Request, res: Response) => {
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
+  const name = String(req.body?.name ?? "").trim().slice(0, 80);
+  if (!name || !req.body?.trigger || typeof req.body.trigger !== "object") {
+    res.status(400).json({ detail: "Name und Auslöser (Trigger) sind erforderlich." });
+    return;
+  }
+  const trigger = req.body.trigger as TriggerType;
+  const conditions = Array.isArray(req.body?.conditions) ? (req.body.conditions as AutomationCondition[]) : [];
+  const actions = Array.isArray(req.body?.actions) ? (req.body.actions as AutomationAction[]) : [];
+  const cooldownS = Math.max(0, Math.min(86400, Number(req.body?.cooldown_s ?? 60)));
+  const created = store.db.createAutomation({
+    name,
+    enabled: req.body?.enabled !== false,
+    trigger_json: JSON.stringify(trigger),
+    conditions_json: JSON.stringify(conditions),
+    actions_json: JSON.stringify(actions),
+    cooldown_s: cooldownS,
+  });
+  store.db.appendAudit({ user_id: admin.id, username: admin.name, action: "automation.created", target_type: "automation", target_id: String(created.id) });
+  res.status(201).json({ automation: automations.parseAutomationRow(created) });
+});
+
+app.patch("/api/automations/:id", (req: Request, res: Response) => {
+  if (!requireAdmin(req, res)) return;
+  const id = Number(req.params.id);
+  const updated = store.db.updateAutomation(id, {
+    name: req.body?.name !== undefined ? String(req.body.name).trim().slice(0, 80) : undefined,
+    enabled: req.body?.enabled !== undefined ? Boolean(req.body.enabled) : undefined,
+    trigger_json: req.body?.trigger ? JSON.stringify(req.body.trigger) : undefined,
+    conditions_json: Array.isArray(req.body?.conditions) ? JSON.stringify(req.body.conditions) : undefined,
+    actions_json: Array.isArray(req.body?.actions) ? JSON.stringify(req.body.actions) : undefined,
+    cooldown_s: req.body?.cooldown_s !== undefined ? Math.max(0, Math.min(86400, Number(req.body.cooldown_s))) : undefined,
+  });
+  if (!updated) {
+    res.status(404).json({ detail: "Automation nicht gefunden." });
+    return;
+  }
+  res.json({ automation: automations.parseAutomationRow(updated) });
+});
+
+app.delete("/api/automations/:id", (req: Request, res: Response) => {
+  if (!requireAdmin(req, res)) return;
+  store.db.deleteAutomation(Number(req.params.id));
+  res.json({ ok: true });
+});
+
+app.post("/api/automations/:id/run", async (req: Request, res: Response) => {
+  if (!requireAdmin(req, res)) return;
+  const resRun = await automations.triggerAutomationNow(Number(req.params.id));
+  res.json(resRun);
+});
+
+// --- MQTT Configuration, Discovery & Home Assistant ---
+app.get("/api/admin/mqtt", (req: Request, res: Response) => {
+  if (!requireAdmin(req, res)) return;
+  res.json({
+    enabled: store.settings.get("mqtt_enabled") === "1" || Boolean(process.env.SMARTHOME_MQTT_BROKER),
+    broker_url: store.settings.get("mqtt_broker") || process.env.SMARTHOME_MQTT_BROKER || "",
+    username: store.settings.get("mqtt_user") || process.env.SMARTHOME_MQTT_USER || "",
+    password_configured: Boolean(store.getSecretSetting("mqtt_pass") || process.env.SMARTHOME_MQTT_PASS),
+    tls_insecure: store.settings.get("mqtt_tls_insecure") === "1",
+    discovery_prefix: store.settings.get("mqtt_discovery_prefix") || "homeassistant",
+    base_topic: store.settings.get("mqtt_base_topic") || "smarthome",
+    connected: comms.mqtt.connected,
+    last_error: comms.mqtt.lastError,
+    discovered_count: comms.mqtt.discovered.size,
+  });
+});
+
+app.put("/api/admin/mqtt", (req: Request, res: Response) => {
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
+  const broker = String(req.body?.broker_url ?? "").trim();
+  if (broker) {
+    const check = validateOutboundUrl(broker, { allowLan: true, allowedProtocols: ["mqtt:", "mqtts:"] });
+    if (!check.ok) {
+      res.status(400).json({ detail: check.error });
+      return;
+    }
+  }
+  store.settings.set("mqtt_enabled", req.body?.enabled ? "1" : "0");
+  store.settings.set("mqtt_broker", broker);
+  if (req.body?.username !== undefined) store.settings.set("mqtt_user", String(req.body.username).trim());
+  if (typeof req.body?.password === "string" && req.body.password.length > 0) {
+    store.setSecretSetting("mqtt_pass", req.body.password);
+  }
+  if (req.body?.tls_insecure !== undefined) {
+    store.settings.set("mqtt_tls_insecure", req.body.tls_insecure ? "1" : "0");
+  }
+  if (req.body?.discovery_prefix) {
+    store.settings.set("mqtt_discovery_prefix", String(req.body.discovery_prefix).trim());
+  }
+  if (req.body?.base_topic) {
+    store.settings.set("mqtt_base_topic", String(req.body.base_topic).trim());
+  }
+  store.save();
+  comms.configureMqttFromStore();
+  store.db.appendAudit({ user_id: admin.id, username: admin.name, action: "mqtt.config_updated" });
+  res.json({ ok: true, connected: comms.mqtt.connected, last_error: comms.mqtt.lastError });
+});
+
+app.get("/api/mqtt/discovered", (req: Request, res: Response) => {
+  if (!requireAdmin(req, res)) return;
+  res.json({
+    connected: comms.mqtt.connected,
+    devices: Array.from(comms.mqtt.discovered.values()),
+  });
+});
+
+app.post("/api/admin/devices/:did/ha-discovery", async (req: Request, res: Response) => {
+  if (!requireAdmin(req, res)) return;
+  const dev = store.devices.get(Number(req.params.did));
+  if (!dev) {
+    res.status(404).json({ detail: "Gerät nicht gefunden." });
+    return;
+  }
+  const r = await comms.publishHomeAssistantDiscovery(dev);
+  res.status(r.ok ? 200 : 502).json(r);
+});
+
+// --- Notifications (Web Push, Telegram, Email) ---
+app.get("/api/notifications/vapid-public-key", (req: Request, res: Response) => {
+  if (!requireAuth(req, res)) return;
+  const keys = notifications.ensureVapidKeys();
+  res.json({ public_key: keys.publicKeyB64Url });
+});
+
+app.post("/api/notifications/subscribe", (req: Request, res: Response) => {
+  const user = requireAuth(req, res);
+  if (!user) return;
+  const endpoint = String(req.body?.endpoint || "").trim();
+  const keys = req.body?.keys;
+  const check = validateOutboundUrl(endpoint, { allowLan: false, allowedProtocols: ["https:"] });
+  if (!check.ok || !keys || typeof keys.p256dh !== "string" || typeof keys.auth !== "string") {
+    res.status(400).json({ detail: check.ok ? "Ungültige Web-Push-Schlüssel." : check.error });
+    return;
+  }
+  store.db.upsertPushSubscription(user.id, endpoint, JSON.stringify({ p256dh: keys.p256dh, auth: keys.auth }));
+  res.status(201).json({ ok: true });
+});
+
+app.delete("/api/notifications/subscribe", (req: Request, res: Response) => {
+  if (!requireAuth(req, res)) return;
+  const endpoint = String(req.body?.endpoint || "").trim();
+  if (endpoint) store.db.removePushSubscription(endpoint);
+  res.json({ ok: true });
+});
+
+app.get("/api/admin/notifications", (req: Request, res: Response) => {
+  if (!requireAdmin(req, res)) return;
+  res.json(notifications.getSettings());
+});
+
+app.put("/api/admin/notifications", (req: Request, res: Response) => {
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
+  notifications.updateSettings((req.body || {}) as Record<string, unknown>);
+  store.db.appendAudit({ user_id: admin.id, username: admin.name, action: "notifications.config_updated" });
+  res.json({ ok: true, settings: notifications.getSettings() });
+});
+
+app.post("/api/admin/notifications/test", async (req: Request, res: Response) => {
+  if (!requireAdmin(req, res)) return;
+  const channel = (req.body?.channel || "all") as "all" | "push" | "telegram" | "email";
+  const results = await notifications.dispatch({
+    eventType: "test",
+    title: "Smarthome Testbenachrichtigung",
+    message: "Dies ist eine Testnachricht deines Smarthome-Servers.",
+    channel,
+    force: true,
+  });
+  res.json({ ok: results.some((r) => r.ok) || results.length === 0, results });
+});
+
+app.get("/api/admin/notifications/logs", (req: Request, res: Response) => {
+  if (!requireAdmin(req, res)) return;
+  res.json({ logs: store.db.listNotificationLogs(Number(req.query?.limit || 100)) });
+});
+
+// --- Firmware Releases & OTA ---
+app.get("/api/admin/ota/releases", (req: Request, res: Response) => {
+  if (!requireAdmin(req, res)) return;
+  res.json({ releases: store.db.listFirmwareReleases() });
+});
+
+app.post("/api/admin/ota/releases", (req: Request, res: Response) => {
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
+  try {
+    const rel = ota.registerRelease({
+      version: String(req.body?.version || ""),
+      chip: String(req.body?.chip || ""),
+      board_id: req.body?.board_id ? String(req.body.board_id) : null,
+      filename: String(req.body?.filename || "firmware.bin"),
+      binaryBase64: String(req.body?.binary_base64 || ""),
+      release_notes: req.body?.release_notes ? String(req.body.release_notes) : null,
+    });
+    store.db.appendAudit({ user_id: admin.id, username: admin.name, action: "ota.release_uploaded", target_type: "release", target_id: String(rel.id) });
+    res.status(201).json({ release: rel });
+  } catch (err) {
+    res.status(400).json({ detail: err instanceof Error ? err.message : "Release ungültig." });
+  }
+});
+
+app.delete("/api/admin/ota/releases/:id", (req: Request, res: Response) => {
+  if (!requireAdmin(req, res)) return;
+  if (!ota.deleteRelease(Number(req.params.id))) {
+    res.status(404).json({ detail: "Release nicht gefunden." });
+    return;
+  }
+  res.json({ ok: true });
+});
+
+app.post("/api/admin/devices/:did/ota", (req: Request, res: Response) => {
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
+  const did = Number(req.params.did);
+  const releaseId = Number(req.body?.release_id);
+  try {
+    const job = ota.createDeploymentJob(did, releaseId);
+    const rel = store.db.getFirmwareRelease(releaseId)!;
+    const sent = sendToDevice(did, {
+      t: "ota",
+      job_id: job.id,
+      version: rel.version,
+      sha256: rel.sha256,
+      download_path: `/api/ota/download/${rel.id}`,
+    });
+    if (sent) {
+      store.db.updateOtaJob(job.id, { status: "dispatched", progress: 10 });
+    }
+    store.db.appendAudit({ user_id: admin.id, username: admin.name, action: "ota.deploy", target_type: "device", target_id: String(did), details: { release_id: releaseId } });
+    res.status(201).json({ ok: true, dispatched_ws: sent, job: store.db.getOtaJob(job.id) });
+  } catch (err) {
+    res.status(400).json({ detail: err instanceof Error ? err.message : "OTA-Start fehlgeschlagen." });
+  }
+});
+
+app.get("/api/admin/ota/jobs", (req: Request, res: Response) => {
+  if (!requireAdmin(req, res)) return;
+  const did = req.query?.device_id !== undefined ? Number(req.query.device_id) : undefined;
+  res.json({ jobs: store.db.listOtaJobs(did) });
+});
+
+app.get("/api/ota/check", (req: Request, res: Response) => {
+  const dev = authenticateDeviceBearer(req);
+  if (!dev) {
+    res.status(401).json({ detail: "Ungültiger Geräte-Token." });
+    return;
+  }
+  const currentFw = String(req.query?.fw || dev.fw_version || "0.0.0");
+  const latest = ota.findLatestReleaseForDevice(dev.chip || "ESP32", dev.board_id);
+  if (!latest || latest.version === currentFw) {
+    res.json({ update_available: false, current_version: currentFw });
+    return;
+  }
+  res.json({
+    update_available: true,
+    release_id: latest.id,
+    version: latest.version,
+    sha256: latest.sha256,
+    size_bytes: latest.size_bytes,
+    download_path: `/api/ota/download/${latest.id}`,
+  });
+});
+
+app.get("/api/ota/download/:id", (req: Request, res: Response) => {
+  const dev = authenticateDeviceBearer(req);
+  const admin = dev ? null : getAuthUser(req);
+  if (!dev && (!admin || admin.role !== "admin")) {
+    res.status(401).json({ detail: "Geräte-Token oder Administrator erforderlich." });
+    return;
+  }
+  const rel = store.db.getFirmwareRelease(Number(req.params.id));
+  if (!rel) {
+    res.status(404).json({ detail: "Firmware-Release nicht gefunden." });
+    return;
+  }
+  const filePath = ota.resolveReleaseFile(rel.filename);
+  if (!filePath) {
+    res.status(404).json({ detail: "Firmware-Binärdatei nicht gefunden." });
+    return;
+  }
+  res.setHeader("X-Firmware-SHA256", rel.sha256);
+  res.setHeader("Content-Type", "application/octet-stream");
+  res.sendFile(filePath);
+});
+
+app.post("/api/ota/status", (req: Request, res: Response) => {
+  const dev = authenticateDeviceBearer(req);
+  if (!dev) {
+    res.status(401).json({ detail: "Ungültiger Geräte-Token." });
+    return;
+  }
+  const jobId = Number(req.body?.job_id);
+  const status = String(req.body?.status || "progress");
+  const progress = Math.max(0, Math.min(100, Number(req.body?.progress || 0)));
+  const error = req.body?.error ? String(req.body.error) : null;
+  if (Number.isInteger(jobId)) {
+    store.db.updateOtaJob(jobId, {
+      status,
+      progress,
+      error,
+      finished_at: status === "done" || status === "error" ? new Date().toISOString() : undefined,
+    });
+  }
+  if (status === "done" && req.body?.version) {
+    dev.fw_version = String(req.body.version);
+    store.save();
+  } else if (status === "error") {
+    void notifications.dispatch({
+      eventType: "ota.error",
+      title: "OTA-Update fehlgeschlagen",
+      message: `${dev.name}: ${error || "Unbekannter OTA-Fehler"}`,
+    });
+  }
+  res.json({ ok: true });
+});
+
+// --- Third-Party Smart-Home Integrations ---
+app.get("/api/integrations/catalog", (req: Request, res: Response) => {
+  if (!requireAdmin(req, res)) return;
+  res.json({ catalog: THIRD_PARTY_CATALOG });
+});
+
+app.post("/api/admin/integrations/probe", async (req: Request, res: Response) => {
+  if (!requireAdmin(req, res)) return;
+  const ecosystem = String(req.body?.ecosystem || "") as ThirdPartyEcosystem;
+  const target = String(req.body?.target || "").trim();
+  if (!ecosystem || !target) {
+    res.status(400).json({ detail: "Ökosystem und Host/URL erforderlich." });
+    return;
+  }
+  const probe = await probeThirdPartyHttpDevice(ecosystem, target);
+  res.status(probe.ok ? 200 : 502).json(probe);
+});
+
+app.post("/api/admin/integrations/zigbee/scan", (req: Request, res: Response) => {
+  if (!requireAdmin(req, res)) return;
+  const zigbeeBridge = Array.from(comms.mqtt.discovered.values());
+  res.json({
+    ...scanZigbeeCoordinators(),
+    mqtt_discovered: zigbeeBridge,
+  });
+});
+
+app.post("/api/admin/integrations/import", async (req: Request, res: Response) => {
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
+  const name = String(req.body?.name || "").trim().slice(0, 60);
+  const ecosystem = String(req.body?.ecosystem || "http");
+  const connType = (req.body?.connection_type || (ecosystem === "zigbee2mqtt" || ecosystem === "sonoff" ? "mqtt" : "http")) as ConnectionType;
+  const address = String(req.body?.address || "").trim();
+  const bundleType = (req.body?.bundle_type || "switch") as BundleType;
+  const grpCheck = parseGroupPair(req.body?.group_id ?? UNASSIGNED_GROUP_ID, req.body?.secondary_group_id);
+  if (!name || !address || !grpCheck.ok || !(bundleType in NEED)) {
+    res.status(400).json({ detail: !grpCheck.ok ? grpCheck.detail : "Name, Adresse und gültiger Gerätetyp sind erforderlich." });
+    return;
+  }
+  const dup = store.findDuplicateDevice({
+    kind: "microcontroller",
+    connection_type: connType,
+    address,
+    mac: req.body?.mac ? String(req.body.mac) : undefined,
+    connection: {
+      http_endpoint: connType === "http" ? address : undefined,
+      mqtt_topic: connType === "mqtt" ? address : undefined,
+    },
+  });
+  if (dup) {
+    sendDuplicateError(res, dup, connType, address);
+    return;
+  }
+  const dev = store.createDevice({
+    name,
+    kind: "microcontroller",
+    device_type: "microcontroller",
+    manufacturer: String(req.body?.manufacturer || ecosystem.toUpperCase()),
+    model: String(req.body?.model || ecosystem),
+    connection_type: connType,
+    status: "unknown",
+    connectivity_status: "unknown",
+    online: false,
+    group_id: grpCheck.groupId,
+    secondary_group_id: grpCheck.secondaryGroupId,
+    address,
+    address_type: inferAddressType(connType),
+    capabilities: [ecosystem, bundleType],
+    supported_protocols: [connType as HardwareProtocol],
+    connection: {
+      http_endpoint: connType === "http" ? address : undefined,
+      mqtt_topic: connType === "mqtt" ? address : undefined,
+    },
+    board_id: "esp32-devkit-30",
+    variant: "a",
+    pins: [],
+    mac: req.body?.mac ? String(req.body.mac) : undefined,
+  });
+  const pins = Array.from({ length: NEED[bundleType] }, (_, i) => i + 1);
+  const bundle = store.createBundle({
+    device_id: dev.id,
+    group_id: dev.group_id,
+    name,
+    type: bundleType,
+    pins,
+    options: validOptions(bundleType, req.body?.options || {}),
+  });
+  const health = await comms.checkDeviceConnection(dev);
+  store.db.appendAudit({ user_id: admin.id, username: admin.name, action: "integration.imported", target_type: "device", target_id: String(dev.id), details: { ecosystem } });
+  hub.refresh();
+  res.status(201).json({ device: deviceFullView(dev), bundle_id: bundle.id, health_check: health });
+});
+
+// --- Security Audit Logs & Backup / Restore ---
+app.get("/api/admin/audit-logs", (req: Request, res: Response) => {
+  if (!requireAdmin(req, res)) return;
+  res.json({ logs: store.db.listAuditLogs(Number(req.query?.limit || 200)) });
+});
+
+app.get("/api/admin/backup", (req: Request, res: Response) => {
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
+  const payload = store.exportBackupPayload();
+  store.db.appendAudit({ user_id: admin.id, username: admin.name, action: "admin.backup_exported", ip: req.ip || null });
+  res.setHeader("Content-Disposition", `attachment; filename="smarthome-backup-${new Date().toISOString().slice(0, 10)}.json"`);
+  res.json(payload);
+});
+
+app.post("/api/admin/restore", (req: Request, res: Response) => {
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
+  const ip = req.ip || "unknown";
+  const wait = checkRateLimit(ip, `restore:${admin.id}`);
+  if (wait > 0) {
+    res.setHeader("Retry-After", String(wait));
+    res.status(429).json({ detail: `Zu viele Versuche. Bitte in ${wait} s erneut versuchen.` });
+    return;
+  }
+  const result = store.restoreBackupPayload(req.body);
+  if (!result.ok) {
+    recordFail(`user:restore:${admin.id}`, 5);
+    res.status(400).json({ detail: result.error || "Backup konnte nicht wiederhergestellt werden." });
+    return;
+  }
+  comms.configureMqttFromStore();
+  store.db.appendAudit({ user_id: admin.id, username: admin.name, action: "admin.backup_restored", ip });
+  hub.refresh();
+  res.json({ ok: true });
+});
+
 // --- Static Web UI ---
 const publicDir = path.resolve(process.cwd(), "public");
 const sharedTokensPath = path.resolve(process.cwd(), "shared", "tokens.css");
@@ -4192,6 +5143,11 @@ wssDev.on("connection", (ws: WebSocket, deviceId: number) => {
             hub.publish(b.id);
           }
         }
+        comms.ingestDeviceTelemetry(dev, msg);
+      } else if (msg?.t === "telemetry" && dev) {
+        comms.recordDeviceHeartbeat(deviceId);
+        if (msg.fw) dev.fw_version = String(msg.fw);
+        comms.ingestDeviceTelemetry(dev, msg, msg.bundle_id !== undefined ? Number(msg.bundle_id) : undefined);
       } else if (msg?.t === "macropad_event" && dev) {
         comms.recordDeviceHeartbeat(deviceId);
         const cmdId = msg.cmd_id ? String(msg.cmd_id) : undefined;
@@ -4273,7 +5229,7 @@ wssDev.on("connection", (ws: WebSocket, deviceId: number) => {
   });
 });
 
-server.on("upgrade", (req, socket, head) => {
+function handleWsUpgrade(req: http.IncomingMessage, socket: import("node:stream").Duplex, head: Buffer) {
   const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
   if (url.pathname === "/ws/ui") {
     if (!isAllowedOrigin(req)) {
@@ -4282,7 +5238,9 @@ server.on("upgrade", (req, socket, head) => {
       return;
     }
     const cookies = parseCookieHeader(req.headers.cookie);
-    const token = cookies.sid || url.searchParams.get("token") || undefined;
+    const auth = req.headers.authorization || "";
+    const bearer = auth.toLowerCase().startsWith("bearer ") ? auth.slice(7).trim() : undefined;
+    const token = cookies.sid || bearer || undefined;
     const found = store.userForSession(token);
     if (!found) {
       socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
@@ -4306,7 +5264,7 @@ server.on("upgrade", (req, socket, head) => {
       !secret ||
       dev.token_revoked ||
       !dev.token_hash ||
-      dev.token_hash !== sha256(secret)
+      !safeTimingEqual(dev.token_hash, sha256(secret))
     ) {
       socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
       socket.destroy();
@@ -4319,10 +5277,14 @@ server.on("upgrade", (req, socket, head) => {
   }
 
   socket.destroy();
-});
+}
+
+server.on("upgrade", handleWsUpgrade);
 
 server.on("close", () => {
   comms.stopHealthMonitor();
+  automations.stop();
+  comms.mqtt.disconnect();
 });
 
 let listenHost = HOST;
@@ -4346,3 +5308,25 @@ server.once("listening", () => {
 });
 
 server.listen(PORT, listenHost);
+
+// Optional native HTTPS listener for Web Bluetooth / Web Serial in LAN without external reverse proxy
+const httpsPort = Number(process.env.SMARTHOME_HTTPS_PORT || 0);
+const tlsCertPath = (process.env.SMARTHOME_TLS_CERT || "").trim();
+const tlsKeyPath = (process.env.SMARTHOME_TLS_KEY || "").trim();
+if (httpsPort > 0 && tlsCertPath && tlsKeyPath && fs.existsSync(tlsCertPath) && fs.existsSync(tlsKeyPath)) {
+  try {
+    const httpsServer = https.createServer(
+      {
+        cert: fs.readFileSync(tlsCertPath),
+        key: fs.readFileSync(tlsKeyPath),
+      },
+      app,
+    );
+    httpsServer.on("upgrade", handleWsUpgrade);
+    httpsServer.listen(httpsPort, listenHost, () => {
+      console.log(`Smarthome (${INSTANCE_MODE}) HTTPS running on https://${listenHost}:${httpsPort}`);
+    });
+  } catch (err) {
+    console.warn(`WARNUNG: HTTPS-Server auf Port ${httpsPort} konnte nicht gestartet werden:`, err);
+  }
+}

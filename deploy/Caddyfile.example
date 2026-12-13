@@ -1,0 +1,15 @@
+# Beispiel-Konfiguration für Caddy 2 als HTTPS-Reverse-Proxy vor Smarthome
+# Ersetze `smarthome.example.local` durch deine echte Domain oder LAN-Adresse (z. B. `tls internal` für LAN).
+
+smarthome.example.local {
+    # Für lokale LAN-Domains ohne öffentliche Domain kommentiere die nächste Zeile ein:
+    # tls internal
+
+    encode gzip zstd
+
+    reverse_proxy 127.0.0.1:3000 {
+        header_up X-Forwarded-Proto {scheme}
+        header_up X-Real-IP {remote_host}
+        flush_interval -1
+    }
+}

@@ -35,7 +35,11 @@ export type HardwareProtocol =
   | "adc"
   | "i2c"
   | "spi"
-  | "uart";
+  | "uart"
+  | "zigbee"
+  | "thread"
+  | "onewire"
+  | "can";
 
 export interface BoardDef {
   id: string;
@@ -46,6 +50,7 @@ export interface BoardDef {
   supported_protocols?: HardwareProtocol[];
   verified: boolean;
   notes?: string;
+  sources?: string[];
   variants: BoardVariant[];
   pins: PinDef[];
   [key: string]: unknown;
@@ -85,17 +90,27 @@ function defaultHardwareMeta(board: BoardDef): {
       supported_protocols: ["wifi", "mqtt", "http", "websocket", "serial", "usb", "gpio", "pwm", "adc", "i2c", "spi", "uart"],
     };
   }
+  if (chip === "esp32h2") {
+    return {
+      manufacturer: "Espressif",
+      architecture: "ESP32-H2 (RISC-V BLE / 802.15.4)",
+      supported_protocols: ["ble", "zigbee", "thread", "serial", "usb", "gpio", "pwm", "adc", "i2c", "spi", "uart"],
+    };
+  }
   if (chip.startsWith("esp32")) {
     const archMap: Record<string, string> = {
       esp32: "ESP32 (Xtensa LX6)",
       esp32s3: "ESP32-S3 (Xtensa LX7)",
       esp32c3: "ESP32-C3 (RISC-V)",
-      esp32c6: "ESP32-C6 (RISC-V Wi-Fi 6 / BLE 5)",
+      esp32c6: "ESP32-C6 (RISC-V Wi-Fi 6 / BLE 5 / 802.15.4)",
     };
+    const isC6 = chip === "esp32c6";
     return {
       manufacturer: "Espressif",
       architecture: archMap[chip] || chip.toUpperCase(),
-      supported_protocols: ["wifi", "ble", "mqtt", "http", "websocket", "serial", "usb", "gpio", "pwm", "adc", "i2c", "spi", "uart"],
+      supported_protocols: isC6
+        ? ["wifi", "ble", "mqtt", "http", "websocket", "serial", "usb", "gpio", "pwm", "adc", "i2c", "spi", "uart", "zigbee", "thread"]
+        : ["wifi", "ble", "mqtt", "http", "websocket", "serial", "usb", "gpio", "pwm", "adc", "i2c", "spi", "uart"],
     };
   }
   if (chip === "esp8266") {
@@ -105,24 +120,66 @@ function defaultHardwareMeta(board: BoardDef): {
       supported_protocols: ["wifi", "mqtt", "http", "websocket", "serial", "usb", "gpio", "pwm", "adc", "i2c", "spi", "uart"],
     };
   }
-  if (chip === "atmega328p") {
+  if (chip === "atmega328p" || chip === "atmega2560") {
     return {
       manufacturer: "Arduino",
-      architecture: "AVR (ATmega328P)",
+      architecture: chip === "atmega2560" ? "AVR (ATmega2560)" : "AVR (ATmega328P)",
       supported_protocols: ["usb", "serial", "gpio", "pwm", "adc", "i2c", "spi", "uart"],
     };
   }
-  if (chip === "rp2040w") {
+  if (chip === "ra4m1_esp32s3") {
+    return {
+      manufacturer: "Arduino",
+      architecture: "Renesas RA4M1 + ESP32-S3",
+      supported_protocols: ["wifi", "ble", "mqtt", "http", "websocket", "usb", "serial", "gpio", "pwm", "adc", "i2c", "spi", "uart", "can"],
+    };
+  }
+  if (chip === "rp2040w" || chip === "rp2350w") {
     return {
       manufacturer: "Raspberry Pi",
-      architecture: "ARM Cortex-M0+ (RP2040 + CYW43439)",
+      architecture: chip === "rp2350w" ? "ARM Cortex-M33 (RP2350 + CYW43439)" : "ARM Cortex-M0+ (RP2040 + CYW43439)",
       supported_protocols: ["wifi", "ble", "mqtt", "http", "websocket", "usb", "serial", "gpio", "pwm", "adc", "i2c", "spi", "uart"],
     };
   }
-  if (chip === "rp2040") {
+  if (chip === "rp2040" || chip === "rp2350") {
     return {
       manufacturer: "Raspberry Pi",
-      architecture: "ARM Cortex-M0+ (RP2040)",
+      architecture: chip === "rp2350" ? "ARM Cortex-M33 (RP2350)" : "ARM Cortex-M0+ (RP2040)",
+      supported_protocols: ["usb", "serial", "gpio", "pwm", "adc", "i2c", "spi", "uart"],
+    };
+  }
+  if (chip === "bcm2710" || chip === "bcm2711" || chip === "bcm2712") {
+    return {
+      manufacturer: "Raspberry Pi",
+      architecture: chip === "bcm2712" ? "ARM Cortex-A76 (BCM2712)" : chip === "bcm2711" ? "ARM Cortex-A72 (BCM2711)" : "ARM Cortex-A53 (BCM2710A1)",
+      supported_protocols: ["wifi", "ble", "mqtt", "http", "websocket", "usb", "serial", "gpio", "pwm", "i2c", "spi", "uart"],
+    };
+  }
+  if (chip === "nrf52840") {
+    return {
+      manufacturer: "Nordic Semiconductor",
+      architecture: "ARM Cortex-M4F (nRF52840)",
+      supported_protocols: ["ble", "zigbee", "thread", "usb", "serial", "gpio", "pwm", "adc", "i2c", "spi", "uart"],
+    };
+  }
+  if (chip === "mgm240s") {
+    return {
+      manufacturer: "Arduino / Silicon Labs",
+      architecture: "ARM Cortex-M33 (MGM240S)",
+      supported_protocols: ["ble", "thread", "usb", "serial", "gpio", "pwm", "adc", "i2c", "spi", "uart"],
+    };
+  }
+  if (chip === "imxrt1062") {
+    return {
+      manufacturer: "PJRC",
+      architecture: "ARM Cortex-M7 (i.MX RT1062, 600 MHz)",
+      supported_protocols: ["usb", "serial", "gpio", "pwm", "adc", "i2c", "spi", "uart", "can"],
+    };
+  }
+  if (chip === "stm32f411") {
+    return {
+      manufacturer: "STMicroelectronics",
+      architecture: "ARM Cortex-M4 (STM32F411CEU6)",
       supported_protocols: ["usb", "serial", "gpio", "pwm", "adc", "i2c", "spi", "uart"],
     };
   }

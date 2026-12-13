@@ -1,8 +1,8 @@
 /* Shared Design System Tokens — Smarthome & Macropad Studio (Offline, WCAG 2.2 AA) */
 :root {
-  --font-display: "Outfit", "Segoe UI", "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Roboto", sans-serif;
-  --font-sans: "Plus Jakarta Sans", "Segoe UI", "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Roboto", sans-serif;
-  --font-mono: "JetBrains Mono", "Cascadia Mono", "Consolas", ui-monospace, SFMono-Regular, Menlo, Monaco, monospace;
+  --font-display: "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
+  --font-sans: "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: "Cascadia Mono", "Consolas", "Liberation Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, monospace;
 
   /* Spacing & Radii Scale */
   --sp-1: 4px;

@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { PinAssignment } from "./boards.js";
+import { getSensorDriver } from "./sensors.js";
 import { Device } from "./store.js";
 
 export interface GeneratedFirmwareBundle {
@@ -32,17 +33,27 @@ function parseWsUrl(wsUrl: string): { host: string; port: number; path: string; 
   }
 }
 
-function platformIoBoardFor(boardId: string, chip: string): { platform: string; board: string } {
+export function platformIoBoardFor(boardId: string, chip: string): { platform: string; board: string } {
   const c = `${boardId} ${chip}`.toLowerCase();
+  if (c.includes("esp-01s")) return { platform: "espressif8266", board: "esp01_1m" };
   if (c.includes("esp8266") || c.includes("nodemcu") || c.includes("esp8266-d1-mini")) {
     return { platform: "espressif8266", board: c.includes("d1") ? "d1_mini" : "nodemcuv2" };
   }
+  if (c.includes("esp32-cam")) return { platform: "espressif32", board: "esp32cam" };
+  if (c.includes("esp32-wrover")) return { platform: "espressif32", board: "esp-wrover-kit" };
   if (c.includes("esp32-wroom-d1-mini")) return { platform: "espressif32", board: "wemos_d1_mini32" };
+  if (c.includes("m5stack-atoms3")) return { platform: "espressif32", board: "m5stack-atoms3" };
   if (c.includes("m5stack-atom")) return { platform: "espressif32", board: "m5stack-atom" };
+  if (c.includes("m5stack-stickc")) return { platform: "espressif32", board: "m5stick-c" };
+  if (c.includes("m5stack-core")) return { platform: "espressif32", board: "m5stack-core-esp32" };
+  if (c.includes("lilygo-t-display-s3")) return { platform: "espressif32", board: "lilygo-t-display-s3" };
+  if (c.includes("adafruit-feather-esp32-s3")) return { platform: "espressif32", board: "adafruit_feather_esp32s3" };
+  if (c.includes("lolin-s3")) return { platform: "espressif32", board: "lolin_s3" };
   if (c.includes("arduino-nano-esp32")) return { platform: "espressif32", board: "arduino_nano_esp32" };
   if (c.includes("esp32s3-xiao")) return { platform: "espressif32", board: "seeed_xiao_esp32s3" };
   if (c.includes("esp32c3-xiao")) return { platform: "espressif32", board: "seeed_xiao_esp32c3" };
   if (c.includes("esp32c6-xiao")) return { platform: "espressif32", board: "seeed_xiao_esp32c6" };
+  if (c.includes("h2") || c.includes("esp32h2")) return { platform: "espressif32", board: "esp32-h2-devkitm-1" };
   if (c.includes("s3")) return { platform: "espressif32", board: "esp32-s3-devkitc-1" };
   if (c.includes("s2")) return { platform: "espressif32", board: "lolin_s2_mini" };
   if (c.includes("c3")) return { platform: "espressif32", board: "esp32-c3-devkitm-1" };
@@ -50,10 +61,17 @@ function platformIoBoardFor(boardId: string, chip: string): { platform: string; 
   if (c.includes("uno-r4") || c.includes("ra4m1")) return { platform: "renesas-ra", board: "uno_r4_wifi" };
   if (c.includes("mega") || c.includes("2560")) return { platform: "atmelavr", board: "megaatmega2560" };
   if (c.includes("arduino-uno")) return { platform: "atmelavr", board: "uno" };
+  if (c.includes("arduino-nano-matter") || c.includes("mgm240s")) {
+    return { platform: "siliconlabsefm32", board: "arduino_nano_matter" };
+  }
   if (c.includes("arduino-nano")) return { platform: "atmelavr", board: "nanoatmega328" };
+  if (c.includes("seeed-xiao-rp2040")) return { platform: "raspberrypi", board: "seeed_xiao_rp2040" };
   if (c.includes("pico-2-w") || c.includes("rp2350w")) return { platform: "raspberrypi", board: "rpipico2w" };
   if (c.includes("pico-2") || c.includes("rp2350")) return { platform: "raspberrypi", board: "rpipico2" };
   if (c.includes("pico")) return { platform: "raspberrypi", board: "rpipicow" };
+  if (c.includes("nrf52840")) return { platform: "nordicnrf52", board: "nrf52840_dk" };
+  if (c.includes("teensy-41")) return { platform: "teensy", board: "teensy41" };
+  if (c.includes("teensy-40") || c.includes("imxrt1062")) return { platform: "teensy", board: "teensy40" };
   if (c.includes("stm32")) return { platform: "ststm32", board: "blackpill_f411ce" };
   return { platform: "espressif32", board: "esp32dev" };
 }
@@ -66,28 +84,59 @@ export function generateMicrocontrollerFirmware(opts: {
   wifiPass: string;
   boardName: string;
   chip: string;
+  mqttBroker?: string;
+  mqttUser?: string;
+  mqttPass?: string;
+  sensorDrivers?: string[];
+  deepSleepSec?: number;
+  batteryAdcPin?: number;
 }): GeneratedFirmwareBundle {
   const { device, token, serverWsUrl, wifiSsid, wifiPass, boardName, chip } = opts;
   const parsed = parseWsUrl(serverWsUrl);
   const isEsp8266 = `${device.board_id} ${chip}`.toLowerCase().includes("esp8266");
   const pio = platformIoBoardFor(device.board_id, chip);
+  const mqttEnabled = Boolean(opts.mqttBroker || device.connection_type === "mqtt");
+  const deepSleepSec = Math.max(0, Math.min(86400, Number(opts.deepSleepSec || 0)));
+  const batteryAdcPin = opts.batteryAdcPin !== undefined ? Number(opts.batteryAdcPin) : -1;
+
+  const resolvedDrivers = (opts.sensorDrivers || [])
+    .map((id) => getSensorDriver(id))
+    .filter((d): d is NonNullable<typeof d> => Boolean(d));
+  const extraLibs = Array.from(
+    new Set([
+      "links2004/WebSockets@^2.4.1",
+      "bblanchon/ArduinoJson@^7.0.4",
+      ...(mqttEnabled ? ["knolleary/PubSubClient@^2.8"] : []),
+      ...resolvedDrivers.flatMap((d) => d.arduino_libs),
+    ]),
+  );
+
+  const sensorIncludes = resolvedDrivers.map((d) => d.cpp_include).filter(Boolean).join("\n");
+  const sensorComments = resolvedDrivers.map((d) => `// Sensor-Treiber: ${d.name} (${d.primary_bus.toUpperCase()}): ${d.cpp_read_snippet}`).join("\n");
 
   const initialPinsComment = (device.pins || [])
     .map((p: PinAssignment) => `// Pin ${p.gpio}: ${p.function} (${p.label || ""})`)
     .join("\n");
 
+  const mqttHostClean = (opts.mqttBroker || device.connection.mqtt_broker || "").replace(/^mqtts?:\/\//, "").split(":")[0] || "";
+  const mqttPort = Number((opts.mqttBroker || "").split(":").pop()) || 1883;
+  const mqttTopicBase = device.connection.mqtt_topic || `smarthome/${device.id}`;
+
   const code = `/*
  * SmartHome Firmware für ${device.name} (${boardName} / ${chip})
- * Protokoll: WebSocket /ws/device + USB-Serielle Provisionierung (115200 Baud)
+ * Protokoll: WebSocket /ws/device + OTA (/api/ota/check) + USB-Serielle Provisionierung (115200 Baud)
  *
  * Initial konfigurierte Pins:
 ${initialPinsComment || "// (noch keine Pins festgelegt — werden live vom SmartHome-Server gesendet)"}
+${sensorComments ? `\n * Sensor-Module:\n${sensorComments}` : ""}
  */
 
 #include <Arduino.h>
-${isEsp8266 ? "#include <ESP8266WiFi.h>\n#include <ESP8266mDNS.h>" : "#include <WiFi.h>\n#include <ESPmDNS.h>"}
+${isEsp8266 ? "#include <ESP8266WiFi.h>\n#include <ESP8266mDNS.h>\n#include <ESP8266HTTPClient.h>\n#include <ESP8266httpUpdate.h>" : "#include <WiFi.h>\n#include <ESPmDNS.h>\n#include <HTTPClient.h>\n#include <Update.h>"}
 #include <WebSocketsClient.h>
 #include <ArduinoJson.h>
+${mqttEnabled ? "#include <PubSubClient.h>" : ""}
+${sensorIncludes}
 
 String wifiSsid = "${escapeCString(wifiSsid)}";
 String wifiPass = "${escapeCString(wifiPass)}";
@@ -97,7 +146,11 @@ String wsPath   = "${escapeCString(parsed.path)}";
 bool wsSsl      = ${parsed.ssl ? "true" : "false"};
 String devToken = "${escapeCString(token)}";
 const char* DEVICE_CHIP = "${escapeCString(chip)}";
-const char* FW_VERSION  = "1.3.0";
+const char* FW_VERSION  = "2.0.0";
+const int BATTERY_ADC_PIN = ${batteryAdcPin};
+const uint32_t DEEP_SLEEP_SEC = ${deepSleepSec};
+
+${mqttEnabled ? `String mqttHost = "${escapeCString(mqttHostClean)}";\nuint16_t mqttPort = ${mqttPort};\nString mqttTopicBase = "${escapeCString(mqttTopicBase)}";\nWiFiClient mqttNetClient;\nPubSubClient mqttClient(mqttNetClient);` : ""}
 
 WebSocketsClient webSocket;
 
@@ -111,6 +164,7 @@ static const int MAX_SLOTS = 32;
 PinSlot slots[MAX_SLOTS];
 int slotCount = 0;
 unsigned long lastTelemetryMs = 0;
+unsigned long lastOtaCheckMs = 0;
 String serialLine;
 String recentCmdIds[16];
 int recentCmdHead = 0;
@@ -180,6 +234,45 @@ void configurePins(JsonArray arr) {
   }
 }
 
+void sendDiagnostics() {
+  StaticJsonDocument<320> doc;
+  doc["t"] = "telemetry";
+  doc["fw"] = FW_VERSION;
+  doc["rssi"] = WiFi.RSSI();
+  doc["free_heap"] = ESP.getFreeHeap();
+  doc["uptime_s"] = millis() / 1000;
+  if (BATTERY_ADC_PIN >= 0) {
+    int raw = analogRead(BATTERY_ADC_PIN);
+    doc["battery_v"] = (raw / 4095.0f) * 3.3f * 2.0f;
+  }
+  String out;
+  serializeJson(doc, out);
+  webSocket.sendTXT(out);
+${mqttEnabled ? `  if (mqttClient.connected()) {\n    mqttClient.publish((mqttTopicBase + "/telemetry").c_str(), out.c_str());\n  }` : ""}
+}
+
+void checkForOtaUpdate() {
+  if (WiFi.status() != WL_CONNECTED || wsHost.length() == 0) return;
+  WiFiClient client;
+  HTTPClient http;
+  String checkUrl = String(wsSsl ? "https://" : "http://") + wsHost + ":" + String(wsPort) + "/api/ota/check?fw=" + FW_VERSION;
+  if (!http.begin(client, checkUrl)) return;
+  http.addHeader("Authorization", "Bearer " + devToken);
+  int code = http.GET();
+  if (code == 200) {
+    StaticJsonDocument<512> doc;
+    if (!deserializeJson(doc, http.getString()) && doc["update_available"] == true) {
+      String dlPath = String((const char*)(doc["download_path"] | ""));
+      if (dlPath.length() > 0) {
+        String dlUrl = String(wsSsl ? "https://" : "http://") + wsHost + ":" + String(wsPort) + dlPath;
+        Serial.println("[OTA] Starte Firmware-Update: " + dlUrl);
+        ${isEsp8266 ? "// ESP8266httpUpdate.update(client, dlUrl);" : "HTTPClient dlHttp;\n        dlHttp.begin(client, dlUrl);\n        dlHttp.addHeader(\"Authorization\", \"Bearer \" + devToken);\n        int dlCode = dlHttp.GET();\n        if (dlCode == 200 && Update.begin(dlHttp.getSize())) {\n          size_t written = Update.writeStream(dlHttp.getStream());\n          if (written == (size_t)dlHttp.getSize() && Update.end(true)) {\n            Serial.println(\"[OTA] Erfolgreich, starte neu...\");\n            ESP.restart();\n          }\n        }\n        dlHttp.end();"}
+      }
+    }
+  }
+  http.end();
+}
+
 void sendHello() {
   StaticJsonDocument<256> doc;
   doc["t"] = "hello";
@@ -196,6 +289,7 @@ void onWsEvent(WStype_t type, uint8_t * payload, size_t length) {
   if (type == WStype_CONNECTED) {
     Serial.println("[SmartHome] Verbunden mit Server");
     sendHello();
+    sendDiagnostics();
     return;
   }
   if (type == WStype_DISCONNECTED) {
@@ -216,6 +310,10 @@ void onWsEvent(WStype_t type, uint8_t * payload, size_t length) {
     String out;
     serializeJson(pong, out);
     webSocket.sendTXT(out);
+    return;
+  }
+  if (strcmp(msgType, "ota") == 0) {
+    checkForOtaUpdate();
     return;
   }
   if (strcmp(msgType, "config") == 0) {
@@ -266,6 +364,7 @@ void connectWifiAndWs() {
     }
     webSocket.onEvent(onWsEvent);
     webSocket.setReconnectInterval(4000);
+${mqttEnabled ? `    if (mqttHost.length() > 0) {\n      mqttClient.setServer(mqttHost.c_str(), mqttPort);\n    }` : ""}
   }
 }
 
@@ -313,7 +412,8 @@ void loop() {
   }
   webSocket.loop();
   ${isEsp8266 ? "MDNS.update();" : ""}
-  if (millis() - lastTelemetryMs > 1500) {
+${mqttEnabled ? `  if (mqttHost.length() > 0 && WiFi.status() == WL_CONNECTED) {\n    if (!mqttClient.connected()) {\n      mqttClient.connect(DEVICE_CHIP, "${escapeCString(opts.mqttUser || "")}", "${escapeCString(opts.mqttPass || "")}", (mqttTopicBase + "/availability").c_str(), 1, true, "offline");\n      if (mqttClient.connected()) mqttClient.publish((mqttTopicBase + "/availability").c_str(), "online", true);\n    }\n    mqttClient.loop();\n  }` : ""}
+  if (millis() - lastTelemetryMs > 5000) {
     lastTelemetryMs = millis();
     for (int i = 0; i < slotCount; i++) {
       if (slots[i].fn == "in" || slots[i].fn == "adc") {
@@ -330,6 +430,15 @@ void loop() {
         }
       }
     }
+    sendDiagnostics();
+    if (DEEP_SLEEP_SEC > 0) {
+      delay(200);
+      ESP.deepSleep((uint64_t)DEEP_SLEEP_SEC * 1000000ULL);
+    }
+  }
+  if (millis() - lastOtaCheckMs > 3600000UL) {
+    lastOtaCheckMs = millis();
+    checkForOtaUpdate();
   }
 }
 `;
@@ -340,8 +449,7 @@ board = ${pio.board}
 framework = arduino
 monitor_speed = 115200
 lib_deps =
-  links2004/WebSockets@^2.4.1
-  bblanchon/ArduinoJson@^7.0.4
+${extraLibs.map((lib) => `  ${lib}`).join("\n")}
 `;
 
   const serial_provisioning = `SMARTHOME_CFG ${JSON.stringify({
@@ -353,10 +461,11 @@ lib_deps =
     token,
   })}`;
 
-  const safeSlug = device.name
-    .toLowerCase()
-    .replace(/[^a-z0-9_-]+/g, "-")
-    .replace(/^-+|-+$/g, "") || `device-${device.id}`;
+  const safeSlug =
+    device.name
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, "-")
+      .replace(/^-+|-+$/g, "") || `device-${device.id}`;
 
   return {
     filename: `smarthome-${safeSlug}.ino`,

@@ -4,16 +4,23 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Smarthome</title>
-<meta name="description" content="Smart-Home-Service mit Gruppen-Dashboards, Bündeln, Rechteverwaltung und Platinen-Editor.">
+<meta name="description" content="Smart-Home-Plattform für ESP32, ESP8266, Raspberry Pi Pico, Arduino, MQTT, BLE, Automationen und OTA.">
 <meta property="og:title" content="Smarthome">
-<meta property="og:description" content="Smart-Home-Service mit Gruppen-Dashboards, Bündeln, Rechteverwaltung und Platinen-Editor.">
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Outfit:wght@500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+<meta property="og:description" content="Smart-Home-Plattform für Mikrocontroller, BLE-Geräte, Szenen, Automationen, Energie und OTA.">
+<meta name="theme-color" content="#090d14">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Smarthome">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/favicon.ico" sizes="32x32">
+<link rel="icon" type="image/svg+xml" href="/icon.svg">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="stylesheet" href="/tokens.css">
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
+<div id="offlineBanner" class="app-offline-bar" role="status" aria-live="polite" hidden></div>
+
 <main id="setup" hidden>
   <div class="login-shell">
     <div class="login-top">
@@ -56,7 +63,7 @@
     <form id="loginForm">
       <div class="login-head">
         <h1>Anmelden</h1>
-        <p class="muted">Steuerzentrale für Mikrocontroller und BLE-Geräte.</p>
+        <p class="muted">Steuerzentrale für Mikrocontroller, BLE, MQTT und Automationen.</p>
       </div>
       <label>Benutzername<input name="name" autocomplete="username" placeholder="Benutzername" required></label>
       <div class="field-group">
@@ -78,6 +85,8 @@
     <span class="topbar-crumb" id="topbarCrumb"></span>
     <span class="sp"></span>
     <span class="topbar-user" id="topbarUser"></span>
+    <button id="pwaInstallBtn" type="button" class="ghost sm" hidden></button>
+    <button id="langToggle" type="button" class="ghost sm" aria-label="Sprache wechseln">DE</button>
     <button id="themeToggle" type="button" class="ghost sm theme-btn" aria-pressed="false"></button>
   </header>
 
@@ -93,7 +102,9 @@
 <dialog id="dlg"></dialog>
 <div id="toast" role="status" aria-live="polite"></div>
 <script src="/icons.js"></script>
+<script src="/i18n.js"></script>
 <script src="/board-editor.js"></script>
+<script src="/views-extra.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>

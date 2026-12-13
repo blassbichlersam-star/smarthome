@@ -17,14 +17,18 @@ BUNDLE_URL="${SMARTHOME_BUNDLE_URL:-$DEFAULT_BUNDLE_URL}"
 INSTALL_DIR="${SMARTHOME_INSTALL_DIR:-/opt/smarthome}"
 DATA_DIR="${SMARTHOME_DATA_DIR:-/var/lib/smarthome}"
 ENV_FILE="${SMARTHOME_ENV_FILE:-/etc/smarthome/smarthome.env}"
+BACKUP_DIR="${SMARTHOME_BACKUP_DIR:-/var/backups/smarthome}"
 SERVICE_NAME="smarthome"
 SERVICE_USER="${SMARTHOME_SERVICE_USER:-smarthome}"
 PORT="${SMARTHOME_PORT:-3000}"
+HTTPS_PORT="${SMARTHOME_HTTPS_PORT:-3443}"
 HOST="${SMARTHOME_HOST:-0.0.0.0}"
 ADMIN_PASSWORD="${SMARTHOME_ADMIN_PASSWORD:-}"
 NO_SERVICE="${SMARTHOME_NO_SERVICE:-0}"
 REBUILD_APPS="${SMARTHOME_REBUILD_APPS:-0}"
 SKIP_APP_BUILD="${SMARTHOME_SKIP_APP_BUILD:-0}"
+DO_UPDATE=0
+DO_BACKUP=0
 DO_UNINSTALL=0
 DO_PURGE=0
 
@@ -39,6 +43,7 @@ Smarthome Linux Installer
 
 Optionen:
   --port <port>              HTTP/WebSocket-Port (Standard: 3000)
+  --https-port <port>        HTTPS-Port für Web Serial / Web Bluetooth (Standard: 3443, 0 = aus)
   --dir <pfad>               Installationsverzeichnis (Standard: /opt/smarthome)
   --data-dir <pfad>          Datenverzeichnis (Standard: /var/lib/smarthome)
   --user <benutzer>          Systembenutzer für den Dienst (Standard: smarthome)
@@ -49,6 +54,8 @@ Optionen:
   --no-service               Keinen systemd-Dienst einrichten
   --rebuild-apps             Macropad-Studio (.exe & Linux) immer neu bauen
   --skip-app-build           Keinen Macropad-Studio Build ausführen
+  --backup                   Sicherung von Datenverzeichnis & Konfiguration erstellen
+  --update                   Bestehende Installation inkl. Vorab-Backup aktualisieren
   --uninstall                Smarthome-Dienst und Programmdateien entfernen
   --purge                    Bei --uninstall auch Daten und Konfiguration löschen
   -h, --help                 Diese Hilfe anzeigen
@@ -58,6 +65,7 @@ EOF
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --port) PORT="${2:?Wert für --port fehlt}"; shift 2 ;;
+    --https-port) HTTPS_PORT="${2:?Wert für --https-port fehlt}"; shift 2 ;;
     --dir) INSTALL_DIR="${2:?Wert für --dir fehlt}"; shift 2 ;;
     --data-dir) DATA_DIR="${2:?Wert für --data-dir fehlt}"; shift 2 ;;
     --user) SERVICE_USER="${2:?Wert für --user fehlt}"; shift 2 ;;
@@ -68,6 +76,8 @@ while [ "$#" -gt 0 ]; do
     --no-service) NO_SERVICE=1; shift ;;
     --rebuild-apps) REBUILD_APPS=1; shift ;;
     --skip-app-build) SKIP_APP_BUILD=1; shift ;;
+    --backup) DO_BACKUP=1; shift ;;
+    --update) DO_UPDATE=1; shift ;;
     --uninstall) DO_UNINSTALL=1; shift ;;
     --purge) DO_PURGE=1; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -81,6 +91,10 @@ fi
 
 if ! [[ "$PORT" =~ ^[0-9]+$ ]] || [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then
   fail "Ungültiger Port: $PORT"
+fi
+
+if ! [[ "$HTTPS_PORT" =~ ^[0-9]+$ ]] || [ "$HTTPS_PORT" -lt 0 ] || [ "$HTTPS_PORT" -gt 65535 ]; then
+  fail "Ungültiger HTTPS-Port: $HTTPS_PORT"
 fi
 
 if [ -n "$ADMIN_PASSWORD" ] && [ "${#ADMIN_PASSWORD}" -lt 10 ]; then
@@ -97,6 +111,28 @@ run_root() {
   fi
 }
 
+create_backup() {
+  local ts archive
+  local sources=()
+  [ -d "$DATA_DIR" ] && sources+=("$DATA_DIR")
+  [ -f "$ENV_FILE" ] && sources+=("$ENV_FILE")
+  if [ "${#sources[@]}" -eq 0 ]; then
+    warn "Keine Daten unter $DATA_DIR oder $ENV_FILE für Backup gefunden."
+    return 0
+  fi
+  ts="$(date +%Y%m%d-%H%M%S)"
+  archive="${BACKUP_DIR}/smarthome-backup-${ts}.tar.gz"
+  run_root mkdir -p "$BACKUP_DIR"
+  run_root tar -czf "$archive" "${sources[@]}"
+  run_root chmod 600 "$archive"
+  ok "Backup erstellt: $archive"
+}
+
+if [ "$DO_BACKUP" -eq 1 ] && [ "$DO_UPDATE" -eq 0 ]; then
+  create_backup
+  exit 0
+fi
+
 if [ "$DO_UNINSTALL" -eq 1 ]; then
   log "Deinstalliere Smarthome..."
   if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
@@ -105,6 +141,7 @@ if [ "$DO_UNINSTALL" -eq 1 ]; then
     run_root rm -f "/etc/systemd/system/${SERVICE_NAME}.service"
     run_root systemctl daemon-reload >/dev/null 2>&1 || true
   fi
+  run_root rm -f "/etc/logrotate.d/${SERVICE_NAME}"
   run_root rm -rf "$INSTALL_DIR"
   if [ "$DO_PURGE" -eq 1 ]; then
     run_root rm -rf "$DATA_DIR" "$(dirname "$ENV_FILE")"
@@ -145,6 +182,7 @@ ensure_base_tools() {
   local missing=()
   command -v curl >/dev/null 2>&1 || missing+=(curl)
   command -v tar >/dev/null 2>&1 || missing+=(tar)
+  command -v openssl >/dev/null 2>&1 || missing+=(openssl)
   if [ "${#missing[@]}" -gt 0 ]; then
     log "Installiere Basis-Pakete: ${missing[*]}"
     install_packages "${missing[@]}"
@@ -195,6 +233,42 @@ ensure_nodejs() {
     fail "Node.js >= 20 konnte nicht installiert werden (gefunden: $(node -v 2>/dev/null || echo keine))."
   fi
   ok "Node.js $(node -v) bereit."
+}
+
+ensure_tls_cert() {
+  local tls_dir cert_path key_path san_list lan_ip host_name
+  if [ "$HTTPS_PORT" -eq 0 ]; then
+    return 0
+  fi
+  tls_dir="${DATA_DIR}/tls"
+  cert_path="${tls_dir}/cert.pem"
+  key_path="${tls_dir}/key.pem"
+  if run_root test -f "$cert_path" && run_root test -f "$key_path"; then
+    ok "Vorhandenes TLS-Zertifikat unter $tls_dir wird verwendet."
+    return 0
+  fi
+  if ! command -v openssl >/dev/null 2>&1; then
+    warn "openssl nicht verfügbar – überspringe automatische TLS-Zertifikatserzeugung."
+    return 0
+  fi
+  run_root mkdir -p "$tls_dir"
+  host_name="$(hostname 2>/dev/null || echo smarthome.local)"
+  lan_ip="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
+  san_list="DNS:localhost,DNS:${host_name},IP:127.0.0.1"
+  if [ -n "$lan_ip" ]; then
+    san_list="${san_list},IP:${lan_ip}"
+  fi
+  log "Erzeuge selbstsigniertes TLS-Zertifikat für HTTPS (Web Bluetooth / Web Serial)..."
+  run_root openssl req -x509 -newkey rsa:2048 -sha256 -days 825 -nodes \
+    -keyout "$key_path" -out "$cert_path" \
+    -subj "/CN=${host_name}" \
+    -addext "subjectAltName=${san_list}" >/dev/null 2>&1 || \
+  run_root openssl req -x509 -newkey rsa:2048 -sha256 -days 825 -nodes \
+    -keyout "$key_path" -out "$cert_path" \
+    -subj "/CN=${host_name}" >/dev/null 2>&1
+  run_root chmod 600 "$key_path"
+  run_root chmod 644 "$cert_path"
+  ok "TLS-Zertifikat erstellt: $cert_path"
 }
 
 TMP_DIR="$(mktemp -d)"
@@ -274,6 +348,10 @@ log "Starte Smarthome-Installation..."
 ensure_base_tools
 ensure_nodejs
 
+if [ "$DO_UPDATE" -eq 1 ]; then
+  create_backup
+fi
+
 fetch_sources
 
 HAS_SYSTEMD=0
@@ -289,7 +367,7 @@ fi
 log "Installiere Programmdateien nach $INSTALL_DIR ..."
 run_root mkdir -p "$INSTALL_DIR" "$DATA_DIR" "$(dirname "$ENV_FILE")"
 
-for item in boards public server macropad-app dist-macropad package.json tsconfig.json .env.example metadata.json install.sh; do
+for item in boards public server shared deploy docs macropad-app dist-macropad package.json tsconfig.json .env.example metadata.json install.sh; do
   if [ -e "$SRC_DIR/$item" ]; then
     run_root rm -rf "${INSTALL_DIR:?}/$item"
     run_root cp -R "$SRC_DIR/$item" "$INSTALL_DIR/$item"
@@ -301,14 +379,28 @@ if ! run_root test -f "$INSTALL_DIR/package.json"; then
   fail "Kopieren fehlgeschlagen: $INSTALL_DIR/package.json nicht gefunden."
 fi
 
+if ! run_root test -f "$INSTALL_DIR/shared/tokens.css"; then
+  fail "Kopieren fehlgeschlagen: $INSTALL_DIR/shared/tokens.css nicht gefunden."
+fi
+
+ensure_tls_cert
+
+TLS_CERT_FILE="${DATA_DIR}/tls/cert.pem"
+TLS_KEY_FILE="${DATA_DIR}/tls/key.pem"
+
 if ! run_root test -f "$ENV_FILE"; then
   log "Erstelle Konfigurationsdatei $ENV_FILE ..."
   {
+    printf 'NODE_ENV=production\n'
     printf 'HOST=%s\n' "$HOST"
     printf 'SMARTHOME_HOST=%s\n' "$HOST"
     printf 'PORT=%s\n' "$PORT"
     printf 'SMARTHOME_PORT=%s\n' "$PORT"
-    printf 'SMARTHOME_HTTPS_PORT=%s\n' "${SMARTHOME_HTTPS_PORT:-3443}"
+    printf 'SMARTHOME_HTTPS_PORT=%s\n' "$HTTPS_PORT"
+    if [ "$HTTPS_PORT" -gt 0 ] && run_root test -f "$TLS_CERT_FILE" && run_root test -f "$TLS_KEY_FILE"; then
+      printf 'SMARTHOME_TLS_CERT=%s\n' "$TLS_CERT_FILE"
+      printf 'SMARTHOME_TLS_KEY=%s\n' "$TLS_KEY_FILE"
+    fi
     printf 'SMARTHOME_DATA_DIR=%s\n' "$DATA_DIR"
     if [ -n "$ADMIN_PASSWORD" ]; then
       printf 'SMARTHOME_ADMIN_PASSWORD=%s\n' "$ADMIN_PASSWORD"
@@ -317,6 +409,16 @@ if ! run_root test -f "$ENV_FILE"; then
   run_root chmod 600 "$ENV_FILE"
 else
   ok "Bestehende Konfiguration $ENV_FILE wird beibehalten."
+  if ! run_root grep -q '^NODE_ENV=' "$ENV_FILE"; then
+    printf '\nNODE_ENV=production\n' | run_root tee -a "$ENV_FILE" >/dev/null
+  fi
+  if [ "$HTTPS_PORT" -gt 0 ] && run_root test -f "$TLS_CERT_FILE" && ! run_root grep -q '^SMARTHOME_TLS_CERT=' "$ENV_FILE"; then
+    {
+      printf 'SMARTHOME_HTTPS_PORT=%s\n' "$HTTPS_PORT"
+      printf 'SMARTHOME_TLS_CERT=%s\n' "$TLS_CERT_FILE"
+      printf 'SMARTHOME_TLS_KEY=%s\n' "$TLS_KEY_FILE"
+    } | run_root tee -a "$ENV_FILE" >/dev/null
+  fi
 fi
 
 log "Installiere Node-Abhängigkeiten & prüfe TypeScript-Build..."
@@ -351,6 +453,7 @@ Type=simple
 User=${SERVICE_USER}
 Group=${SERVICE_USER}
 WorkingDirectory=${INSTALL_DIR}
+Environment=NODE_ENV=production
 Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 EnvironmentFile=-${ENV_FILE}
 ExecStart=${NODE_BIN} ${INSTALL_DIR}/node_modules/.bin/tsx ${INSTALL_DIR}/server/index.ts
@@ -361,12 +464,25 @@ RestartSec=3
 WantedBy=multi-user.target
 EOF
 
+  if [ -d /etc/logrotate.d ]; then
+    cat <<EOF | run_root tee "/etc/logrotate.d/${SERVICE_NAME}" >/dev/null
+${DATA_DIR}/*.log {
+  daily
+  rotate 7
+  compress
+  missingok
+  notifempty
+  copytruncate
+}
+EOF
+  fi
+
   run_root systemctl daemon-reload
   run_root systemctl enable --now "$SERVICE_NAME"
 
   READY=0
   for _ in $(seq 1 20); do
-    if curl -fsS "http://127.0.0.1:${PORT}/api/auth/config" >/dev/null 2>&1; then
+    if curl -fsS "http://127.0.0.1:${PORT}/api/health" >/dev/null 2>&1 || curl -fsS "http://127.0.0.1:${PORT}/api/auth/config" >/dev/null 2>&1; then
       READY=1
       break
     fi
@@ -385,7 +501,9 @@ SERVER_IP="${SERVER_IP:-<SERVER-IP>}"
 printf '\n'
 ok "Installation abgeschlossen!"
 printf '  Web-Oberfläche:   http://%s:%s/\n' "$SERVER_IP" "$PORT"
-printf '  HTTPS (USB/BLE):  https://%s:%s/\n' "$SERVER_IP" "${SMARTHOME_HTTPS_PORT:-3443}"
+if [ "$HTTPS_PORT" -gt 0 ]; then
+  printf '  HTTPS (USB/BLE):  https://%s:%s/\n' "$SERVER_IP" "$HTTPS_PORT"
+fi
 printf '  Konfiguration:    %s\n' "$ENV_FILE"
 printf '  Datenverzeichnis: %s\n' "$DATA_DIR"
 if [ "$HAS_SYSTEMD" -eq 1 ]; then
