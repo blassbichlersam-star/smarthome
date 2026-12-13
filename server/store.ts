@@ -161,9 +161,7 @@ export function resolveStartupAdminPassword(env: NodeJS.ProcessEnv = process.env
   const raw = env.SMARTHOME_ADMIN_PASSWORD?.trim() || "";
   if (isProductionEnv(env) && getInstanceMode(env) === "production") {
     if (!raw) {
-      throw new Error(
-        "SICHERHEITSFEHLER: Im Produktionsbetrieb muss SMARTHOME_ADMIN_PASSWORD gesetzt sein. Serverstart abgebrochen.",
-      );
+      return null;
     }
     if (raw.length < 10) {
       throw new Error(

@@ -94,8 +94,8 @@ async function loginAs(baseUrl: string, username: string, password: string) {
   };
 }
 
-test("production startup rejects missing, short, or default admin passwords", () => {
-  assert.throws(() => resolveStartupAdminPassword({ NODE_ENV: "production" }), /SICHERHEITSFEHLER/);
+test("production startup rejects short or default admin passwords and allows first-run setup when unset", () => {
+  assert.equal(resolveStartupAdminPassword({ NODE_ENV: "production" }), null);
   assert.throws(
     () => resolveStartupAdminPassword({ NODE_ENV: "production", SMARTHOME_ADMIN_PASSWORD: "short" }),
     /SICHERHEITSFEHLER/,
@@ -122,17 +122,41 @@ test("production startup rejects missing, short, or default admin passwords", ()
   assert.equal(prodStore.groups.size, 1);
   assert.equal(verifyPassword("SicheresProduktionsPasswort!2026", prodStore.findUserByName("admin")!.pwHash), true);
   assert.equal(verifyPassword("admin123456", prodStore.findUserByName("admin")!.pwHash), false);
+
+  const setupStore = new InMemoryStore({
+    NODE_ENV: "production",
+    SMARTHOME_MEMORY_ONLY: "1",
+  });
+  assert.equal(setupStore.users.size, 0);
+  assert.equal(setupStore.groups.size, 1);
 });
 
-test("server process aborts cleanly in production without SMARTHOME_ADMIN_PASSWORD", () => {
+test("server process aborts cleanly in production with unsafe SMARTHOME_ADMIN_PASSWORD and starts cleanly when unset", async () => {
   const res = spawnSync("npx", ["tsx", "server/index.ts"], {
     cwd: process.cwd(),
-    env: { ...process.env, NODE_ENV: "production", SMARTHOME_ADMIN_PASSWORD: "", PORT: "0" },
+    env: { ...process.env, NODE_ENV: "production", SMARTHOME_ADMIN_PASSWORD: "admin123456", PORT: "0" },
     encoding: "utf8",
     timeout: 8000,
   });
   assert.notEqual(res.status, 0);
   assert.match(res.stderr + res.stdout, /SICHERHEITSFEHLER/);
+
+  const prod = await startEphemeralServer({
+    NODE_ENV: "production",
+    SMARTHOME_ADMIN_PASSWORD: "",
+  });
+  try {
+    const cfgRes = await fetch(`${prod.baseUrl}/api/auth/config`);
+    assert.equal(cfgRes.status, 200);
+    const cfg = (await cfgRes.json()) as { setupRequired: boolean; instanceMode: string };
+    assert.equal(cfg.setupRequired, true);
+    assert.equal(cfg.instanceMode, "production");
+
+    const meRes = await fetch(`${prod.baseUrl}/api/me`);
+    assert.equal(meRes.status, 401);
+  } finally {
+    await prod.stop();
+  }
 });
 
 test("static productive frontend files contain no simulation controls or hardcoded demo passwords", () => {
