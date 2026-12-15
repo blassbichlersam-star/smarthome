@@ -9,6 +9,7 @@ import {
   probeTcpEndpoint,
   readBleCharacteristic,
   scanRealBluetooth,
+  scanRealBluetoothAsync,
   setBluezCacheMaxEntries,
   testBridge,
   writeBleCharacteristic,
@@ -125,6 +126,13 @@ export class DeviceCommsManager {
   private bleDeviceQueues = new Map<number, Promise<unknown>>();
   private heldBleConnections = new Map<number, HeldBleConnection>();
   private healthTimer: NodeJS.Timeout | null = null;
+  private reconnectTimer: NodeJS.Timeout | null = null;
+  private activeReconnectSweep: Promise<{
+    checked: number;
+    reconnected: number;
+    skipped: number;
+    results: HealthCheckResult[];
+  }> | null = null;
   public logs: CommsLogEntry[] = [];
   public readonly mqtt = new MqttClient();
 
@@ -618,13 +626,13 @@ export class DeviceCommsManager {
   public startHealthMonitor() {
     this.stopHealthMonitor();
     this.healthMonitorActive = true;
-    const scheduleNext = () => {
+    const scheduleNextHealth = () => {
       if (!this.healthMonitorActive) return;
       const cfg = this.store.getHealthSettings();
-      this.healthTimer = setTimeout(tick, cfg.health_check_interval_ms);
+      this.healthTimer = setTimeout(healthTick, cfg.health_check_interval_ms);
       this.healthTimer.unref?.();
     };
-    const tick = async () => {
+    const healthTick = async () => {
       if (!this.healthMonitorActive) return;
       try {
         if (this.store.devices.size > 0) {
@@ -633,10 +641,31 @@ export class DeviceCommsManager {
       } catch (err) {
         console.error("[HealthMonitor] Sweep-Fehler:", err);
       } finally {
-        scheduleNext();
+        scheduleNextHealth();
       }
     };
-    scheduleNext();
+    scheduleNextHealth();
+
+    const scheduleNextReconnect = () => {
+      if (!this.healthMonitorActive) return;
+      const cfg = this.store.getHealthSettings();
+      if (!cfg.auto_reconnect_enabled) return;
+      this.reconnectTimer = setTimeout(reconnectTick, cfg.reconnect_interval_ms);
+      this.reconnectTimer.unref?.();
+    };
+    const reconnectTick = async () => {
+      if (!this.healthMonitorActive) return;
+      try {
+        if (this.store.devices.size > 0) {
+          await this.runReconnectSweep();
+        }
+      } catch (err) {
+        console.error("[AutoReconnect] Sweep-Fehler:", err);
+      } finally {
+        scheduleNextReconnect();
+      }
+    };
+    scheduleNextReconnect();
   }
 
   public stopHealthMonitor() {
@@ -644,6 +673,10 @@ export class DeviceCommsManager {
     if (this.healthTimer) {
       clearTimeout(this.healthTimer);
       this.healthTimer = null;
+    }
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
     }
     for (const waiter of this.pendingAcks.values()) {
       clearTimeout(waiter.timer);
@@ -757,6 +790,9 @@ export class DeviceCommsManager {
         }
         this.deviceSockets.delete(dev.id);
       }
+      if (dev.kind === "ble") {
+        this.releaseBleConnection(dev.id);
+      }
 
       if (prevOnline || prevStatus !== dev.status) {
         this.store.save();
@@ -811,6 +847,12 @@ export class DeviceCommsManager {
       this.store.save();
       bus.publish("device.online", { id: dev.id, reconnected });
       this.publishDeviceBundles(dev.id);
+      this.logEvent({
+        device_id: dev.id,
+        level: "ok",
+        protocol: dev.connection_type,
+        message: reconnected ? `${dev.name} automatisch wiederverbunden.` : `${dev.name} ist wieder online.`,
+      });
       this.callbacks.onDomainEvent?.({
         type: "device.online",
         device_id: dev.id,
@@ -826,6 +868,37 @@ export class DeviceCommsManager {
       rtt_ms: rttMs,
       reconnected,
     };
+  }
+
+  private pruneStaleHeldBleConnections() {
+    const now = Date.now();
+    for (const [id, entry] of Array.from(this.heldBleConnections.entries())) {
+      const liveDev = this.store.devices.get(id);
+      if (!liveDev || !liveDev.online || now > entry.expiresAt) {
+        this.releaseBleConnection(id);
+      }
+    }
+  }
+
+  private isProbableHostOrIp(raw?: string | null): boolean {
+    const val = String(raw || "").trim();
+    if (!val || /^(pending|auto|none|localhost\.localdomain)$/i.test(val)) return false;
+    if (/^[0-9a-fA-F]{2}(?:[:-][0-9a-fA-F]{2}){5}$/.test(val)) return false;
+    if (val.startsWith("/dev/") || /^COM\d+$/i.test(val)) return false;
+    return true;
+  }
+
+  private isDisconnectedDevice(dev: Device): boolean {
+    return !dev.online || dev.status === "offline" || dev.status === "error" || dev.status === "unstable" || dev.status === "unknown";
+  }
+
+  private isPassiveUnconfiguredSocketDevice(dev: Device): boolean {
+    if (dev.kind !== "microcontroller") return false;
+    if (dev.connection_type !== "websocket" && dev.connection_type !== "wifi") return false;
+    if (this.deviceSockets.has(dev.id)) return false;
+    if (dev.connection?.host || dev.connection?.http_endpoint) return false;
+    if (dev.status === "unknown") return true;
+    return !this.isProbableHostOrIp(dev.address);
   }
 
   public async runHealthCheckSweep(): Promise<void> {
@@ -850,9 +923,68 @@ export class DeviceCommsManager {
     }
   }
 
+  public async runReconnectSweep(opts: { force?: boolean } = {}): Promise<{
+    checked: number;
+    reconnected: number;
+    skipped: number;
+    results: HealthCheckResult[];
+  }> {
+    if (this.activeReconnectSweep) {
+      return this.activeReconnectSweep;
+    }
+    const run = async () => {
+      const cfg = this.store.getHealthSettings();
+      if (!opts.force && !cfg.auto_reconnect_enabled) {
+        return { checked: 0, reconnected: 0, skipped: 0, results: [] };
+      }
+
+      const disconnected = Array.from(this.store.devices.values()).filter((d) => this.isDisconnectedDevice(d));
+      if (disconnected.length === 0) {
+        return { checked: 0, reconnected: 0, skipped: 0, results: [] };
+      }
+
+      const hasDisconnectedMqtt = disconnected.some((d) => d.connection_type === "mqtt");
+      if (hasDisconnectedMqtt && this.mqtt.config.enabled && this.mqtt.config.brokerUrl && !this.mqtt.connected && !this.mqtt.connecting) {
+        await this.mqtt.connect().catch(() => false);
+      }
+
+      let checked = 0;
+      let reconnected = 0;
+      let skipped = 0;
+      const results: HealthCheckResult[] = [];
+
+      for (const dev of disconnected) {
+        if (this.checkingDevices.has(dev.id) || this.isPassiveUnconfiguredSocketDevice(dev)) {
+          skipped++;
+          continue;
+        }
+        try {
+          checked++;
+          const res = await this.checkDeviceConnection(dev, { isBackgroundSweep: true, attemptReconnect: true });
+          results.push(res);
+          if (res.reachable) {
+            reconnected++;
+          }
+        } catch (err) {
+          console.error(`[AutoReconnect] Gerät #${dev.id} fehlgeschlagen:`, err);
+        }
+      }
+
+      return { checked, reconnected, skipped, results };
+    };
+
+    const p = run().finally(() => {
+      if (this.activeReconnectSweep === p) {
+        this.activeReconnectSweep = null;
+      }
+    });
+    this.activeReconnectSweep = p;
+    return p;
+  }
+
   public async checkDeviceConnection(
     dev: Device,
-    opts: { isBackgroundSweep?: boolean } = {},
+    opts: { isBackgroundSweep?: boolean; attemptReconnect?: boolean } = {},
   ): Promise<HealthCheckResult> {
     if (this.checkingDevices.has(dev.id)) {
       return {
@@ -865,6 +997,7 @@ export class DeviceCommsManager {
     this.checkingDevices.add(dev.id);
     const cfg = this.store.getHealthSettings();
 
+    const wasOnline = Boolean(dev.online);
     const prevStatus = dev.status;
     if (!opts.isBackgroundSweep) {
       dev.status = "checking";
@@ -875,6 +1008,7 @@ export class DeviceCommsManager {
       // 1) BLE devices
       if (dev.kind === "ble") {
         const started = Date.now();
+        const allowActiveBleReconnect = !opts.isBackgroundSweep || Boolean(opts.attemptReconnect);
         if (this.isTestInstance) {
           const periph = findTestBlePeripheral(dev.address);
           if (!periph) {
@@ -925,56 +1059,89 @@ export class DeviceCommsManager {
           if (!opts.isBackgroundSweep) {
             await this.prepareBleConnectionSlot(dev);
           }
-          periph.connected = true;
+          if (allowActiveBleReconnect) {
+            this.pruneStaleHeldBleConnections();
+            const { maxConnections } = this.getBlePoolLimits();
+            const poolHasRoom = !opts.isBackgroundSweep || this.heldBleConnections.has(dev.id) || this.heldBleConnections.size < maxConnections;
+            if (poolHasRoom) {
+              periph.connected = true;
+              const pId = dev.ble?.plugin_id || dev.ble_plugin || "generic_gatt";
+              const ids = this.resolvePrimaryWriteCharacteristic(dev);
+              this.holdBleConnection(dev, ids.svcUuid, ids.charUuid, {
+                sendGoveeKeepAlive: pId === "govee_h617a",
+              });
+            }
+          } else {
+            periph.connected = true;
+          }
           if (dev.ble) {
             dev.ble.rssi = periph.rssi;
             if (periph.services?.length) dev.ble.services = periph.services;
           }
-          if (!opts.isBackgroundSweep) {
-            const pId = dev.ble?.plugin_id || dev.ble_plugin || "generic_gatt";
-            const ids = this.resolvePrimaryWriteCharacteristic(dev);
-            this.holdBleConnection(dev, ids.svcUuid, ids.charUuid, {
-              sendGoveeKeepAlive: pId === "govee_h617a",
-            });
-          }
-          return this.applyHealthSuccess(dev, Date.now() - started, !wasConnected);
+          return this.applyHealthSuccess(dev, Date.now() - started, !wasConnected || !wasOnline);
         }
 
-        if (!opts.isBackgroundSweep) {
-          await this.prepareBleConnectionSlot(dev);
-          const pId = dev.ble?.plugin_id || dev.ble_plugin || "generic_gatt";
-          const conn = await ensureBleConnection(false, dev.address, this.store.bleConfig.adapter);
-          if (conn.ok) {
-            const ids = this.resolvePrimaryWriteCharacteristic(dev);
-            let notifySubscribed = false;
-            if (pId === "govee_h617a" && ids.notifySvcUuid && ids.notifyCharUuid && dev.ble?.notifications_enabled !== false) {
-              const notifyRes = await enableBleNotifications(
-                false,
-                dev.address,
-                ids.notifySvcUuid,
-                ids.notifyCharUuid,
-                this.store.bleConfig.adapter,
-              ).catch(() => ({ ok: false, subscribed: false }));
-              notifySubscribed = Boolean(notifyRes.subscribed);
-            }
-            this.holdBleConnection(dev, ids.svcUuid, ids.charUuid, {
-              sendGoveeKeepAlive: pId === "govee_h617a",
-              notifySubscribed,
-            });
-            return this.applyHealthSuccess(dev, Date.now() - started, Boolean(conn.reconnected));
+        if (allowActiveBleReconnect) {
+          this.pruneStaleHeldBleConnections();
+          const { maxConnections } = this.getBlePoolLimits();
+          const poolHasRoom = !opts.isBackgroundSweep || this.heldBleConnections.has(dev.id) || this.heldBleConnections.size < maxConnections;
+          if (!opts.isBackgroundSweep) {
+            await this.prepareBleConnectionSlot(dev);
           }
-          return this.applyHealthMiss(
-            dev,
-            {
-              cause: conn.error || `BLE-Gerät ${dev.address} aktuell nicht in Reichweite.`,
-              code: conn.code || "NOT_IN_RANGE",
-              timestamp: new Date().toISOString(),
-              protocol: "ble",
-              device_id: dev.id,
-              address: dev.address,
-            },
-            true,
-          );
+          if (poolHasRoom) {
+            const pId = dev.ble?.plugin_id || dev.ble_plugin || "generic_gatt";
+            const bleName = (dev.ble?.advertised_name || dev.ble_name || "").trim();
+            let conn = await ensureBleConnection(false, dev.address, this.store.bleConfig.adapter);
+            if (!conn.ok && opts.attemptReconnect && isRandomMacPlugin(pId) && bleName) {
+              const liveScan = await scanRealBluetoothAsync(this.store.bleConfig.adapter, 3).catch(() => ({
+                available: false,
+                items: [] as Array<{ address: string; name?: string }>,
+              }));
+              if (liveScan.available) {
+                const devNorm = normalizeMac(dev.address);
+                const found = liveScan.items.find(
+                  (i) => i.name && i.name.trim().toLowerCase() === bleName.toLowerCase(),
+                );
+                if (found) {
+                  if (normalizeMac(found.address) !== devNorm) {
+                    this.store.rebindBleAddress(dev.id, found.address, found.name || bleName);
+                  }
+                  conn = await ensureBleConnection(false, dev.address, this.store.bleConfig.adapter);
+                }
+              }
+            }
+            if (conn.ok) {
+              const ids = this.resolvePrimaryWriteCharacteristic(dev);
+              let notifySubscribed = false;
+              if (pId === "govee_h617a" && ids.notifySvcUuid && ids.notifyCharUuid && dev.ble?.notifications_enabled !== false) {
+                const notifyRes = await enableBleNotifications(
+                  false,
+                  dev.address,
+                  ids.notifySvcUuid,
+                  ids.notifyCharUuid,
+                  this.store.bleConfig.adapter,
+                ).catch(() => ({ ok: false, subscribed: false }));
+                notifySubscribed = Boolean(notifyRes.subscribed);
+              }
+              this.holdBleConnection(dev, ids.svcUuid, ids.charUuid, {
+                sendGoveeKeepAlive: pId === "govee_h617a",
+                notifySubscribed,
+              });
+              return this.applyHealthSuccess(dev, Date.now() - started, Boolean(conn.reconnected) || !wasOnline);
+            }
+            return this.applyHealthMiss(
+              dev,
+              {
+                cause: conn.error || `BLE-Gerät ${dev.address} aktuell nicht in Reichweite.`,
+                code: conn.code || "NOT_IN_RANGE",
+                timestamp: new Date().toISOString(),
+                protocol: "ble",
+                device_id: dev.id,
+                address: dev.address,
+              },
+              !opts.isBackgroundSweep,
+            );
+          }
         }
 
         const bt = scanRealBluetooth(this.store.bleConfig.adapter);
@@ -1016,7 +1183,7 @@ export class DeviceCommsManager {
             false,
           );
         }
-        return this.applyHealthSuccess(dev, Date.now() - started);
+        return this.applyHealthSuccess(dev, Date.now() - started, !wasOnline);
       }
 
       // 2) USB / Serial Microcontrollers
@@ -1041,7 +1208,7 @@ export class DeviceCommsManager {
             !opts.isBackgroundSweep,
           );
         }
-        return this.applyHealthSuccess(dev, 1);
+        return this.applyHealthSuccess(dev, 1, !wasOnline);
       }
 
       // 3) WebSocket / WiFi / HTTP / MQTT Microcontrollers
@@ -1081,13 +1248,19 @@ export class DeviceCommsManager {
             false,
           );
         }
-        return this.applyHealthSuccess(dev, Math.min(age, 50));
+        return this.applyHealthSuccess(dev, Math.min(age, 50), !wasOnline);
       }
 
-      // MQTT devices: verify active MQTT broker session (or broker host TCP)
+      // MQTT devices: verify active MQTT broker session (and attempt broker reconnect when requested)
       if (dev.connection_type === "mqtt") {
         if (this.mqtt.connected) {
-          return this.applyHealthSuccess(dev, 5);
+          return this.applyHealthSuccess(dev, 5, !wasOnline);
+        }
+        if (opts.attemptReconnect && this.mqtt.config.enabled && this.mqtt.config.brokerUrl && !this.mqtt.connecting) {
+          await this.mqtt.connect().catch(() => false);
+          if (this.mqtt.connected) {
+            return this.applyHealthSuccess(dev, 5, !wasOnline);
+          }
         }
         const brokerStr = dev.connection.mqtt_broker || this.store.settings.get("mqtt_broker") || "";
         if (!brokerStr) {
@@ -1106,16 +1279,20 @@ export class DeviceCommsManager {
         }
       }
 
-      // HTTP devices: probe HTTP endpoint rather than generic TCP
-      if (dev.connection_type === "http" && (dev.connection.http_endpoint || dev.connection.host || dev.address)) {
+      // HTTP devices (or Wi-Fi/WS devices with explicit HTTP endpoint): probe HTTP endpoint
+      if (
+        (dev.connection_type === "http" ||
+          ((dev.connection_type === "wifi" || dev.connection_type === "websocket") && Boolean(dev.connection.http_endpoint))) &&
+        (dev.connection.http_endpoint || dev.connection.host || dev.address)
+      ) {
         const host = dev.connection.host || dev.address;
         const port = dev.connection.port || 80;
         const url = dev.connection.http_endpoint?.startsWith("http")
           ? dev.connection.http_endpoint
-          : `http://${host}${port === 80 ? "" : `:${port}`}/`;
+          : `http://${host}${port === 80 ? "" : `:${port}`}${dev.connection.http_endpoint ? (dev.connection.http_endpoint.startsWith("/") ? dev.connection.http_endpoint : `/${dev.connection.http_endpoint}`) : "/"}`;
         const hProbe = await probeHttpEndpoint(url, Math.min(cfg.heartbeat_timeout_ms, 2000));
         if (hProbe.reachable) {
-          return this.applyHealthSuccess(dev, hProbe.rtt_ms);
+          return this.applyHealthSuccess(dev, hProbe.rtt_ms, !wasOnline);
         }
         return this.applyHealthMiss(
           dev,
@@ -1133,12 +1310,24 @@ export class DeviceCommsManager {
       }
 
       // No active WS socket -> probe TCP if host exists
-      const host = dev.connection.host || (dev.connection_type !== "mqtt" ? dev.address : "");
-      const port = dev.connection.port || defaultPortForProtocol(dev.connection_type) || 81;
-      if (host && (dev.connection_type === "mqtt" || !opts.isBackgroundSweep)) {
+      let host = dev.connection.host || (dev.connection_type !== "mqtt" ? dev.address : "");
+      let port = dev.connection.port || defaultPortForProtocol(dev.connection_type) || 81;
+      if (dev.connection_type === "mqtt" && !host) {
+        const brokerStr = dev.connection.mqtt_broker || this.store.settings.get("mqtt_broker") || "";
+        if (brokerStr) {
+          try {
+            const parsed = new URL(brokerStr.includes("://") ? brokerStr : `mqtt://${brokerStr}`);
+            host = parsed.hostname;
+            port = parsed.port ? Number(parsed.port) : parsed.protocol === "mqtts:" ? 8883 : 1883;
+          } catch {
+            // ignore unparseable broker URL
+          }
+        }
+      }
+      if (this.isProbableHostOrIp(host) && (dev.connection_type === "mqtt" || !opts.isBackgroundSweep || opts.attemptReconnect)) {
         const probe = await probeTcpEndpoint(host, port, Math.min(cfg.heartbeat_timeout_ms, 2000));
         if (probe.reachable) {
-          return this.applyHealthSuccess(dev, probe.rtt_ms);
+          return this.applyHealthSuccess(dev, probe.rtt_ms, !wasOnline);
         }
         // If device has never connected before on WebSocket, mark offline on explicit check, or unknown on passive sweep
         if (opts.isBackgroundSweep && prevStatus === "unknown") {

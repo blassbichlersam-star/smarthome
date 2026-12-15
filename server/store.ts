@@ -250,6 +250,8 @@ export class Store {
     ["usb_detect", "1"],
     ["macropad_plugin_enabled", "0"],
     ["health_check_interval_ms", "15000"],
+    ["reconnect_interval_ms", "30000"],
+    ["auto_reconnect_enabled", "1"],
     ["heartbeat_timeout_ms", "10000"],
     ["unstable_threshold", "1"],
     ["offline_threshold", "3"],
@@ -606,6 +608,8 @@ export class Store {
     };
     return {
       health_check_interval_ms: num("health_check_interval_ms", 15000, 1000, 300000),
+      reconnect_interval_ms: num("reconnect_interval_ms", 30000, 1000, 300000),
+      auto_reconnect_enabled: this.settings.get("auto_reconnect_enabled") !== "0",
       heartbeat_timeout_ms: num("heartbeat_timeout_ms", 10000, 500, 120000),
       unstable_threshold: num("unstable_threshold", 1, 1, 10),
       offline_threshold: num("offline_threshold", 3, 1, 20),

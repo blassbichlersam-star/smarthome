@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import express, { Request, Response } from "express";
-import { scanRealBluetoothAsync, scanRealSerialPorts } from "../server/adapters.js";
+import { ensureBleConnection, scanRealBluetoothAsync, scanRealSerialPorts } from "../server/adapters.js";
 import { detectBleProfile, matchPlugin } from "../server/ble.js";
 import { effectivePins, loadBoards } from "../server/boards.js";
 import { discoverSerialPorts } from "../server/ports.js";
@@ -649,8 +649,17 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
     });
   });
 
+  let bleReconnectBgTimer: NodeJS.Timeout | null = null;
+  const stopBgTimers = () => {
+    if (bleReconnectBgTimer) {
+      clearInterval(bleReconnectBgTimer);
+      bleReconnectBgTimer = null;
+    }
+  };
+
   if (isDesktop) {
     app.post("/api/app/shutdown", (_req: Request, res: Response) => {
+      stopBgTimers();
       res.json({ ok: true });
       if (options.onShutdown) {
         options.onShutdown();
@@ -1940,12 +1949,18 @@ try {
     res.json({ ok: true, removed: before - pairedBleDevices.length, items: pairedBleDevices });
   });
 
-  app.post("/api/ble/reconnect/check", async (req: Request, res: Response) => {
+  let bleReconnectCycleInFlight = false;
+
+  async function runBleReconnectCheckCycle(opts?: {
+    explicitAdvs?: BleScanAdvertisement[] | null;
+    adapter?: string;
+    durationS?: number;
+  }) {
     syncPairedBleRegistry();
     const nowMs = Date.now();
-    const explicitAdvs = Array.isArray(req.body?.advertisements)
-      ? (req.body.advertisements as BleScanAdvertisement[])
-      : null;
+    const explicitAdvs = opts?.explicitAdvs ?? null;
+    const adapter = String(opts?.adapter || "hci0");
+    const duration = Math.max(2, Math.min(12, Math.round(Number(opts?.durationS) || 3)));
 
     let available = true;
     let reason: string | null = null;
@@ -1954,8 +1969,6 @@ try {
     if (explicitAdvs) {
       scannedAdvs = explicitAdvs;
     } else {
-      const adapter = String(req.body?.adapter || "hci0");
-      const duration = Math.max(2, Math.min(12, Math.round(Number(req.body?.duration_s) || 3)));
       const hw =
         process.platform === "win32"
           ? await scanWindowsBleAdvertisements(duration)
@@ -2024,9 +2037,29 @@ try {
       if (projectsModified) saveProjects();
     }
 
+    let dueForReconnect = planReconnectActions(pairedBleDevices, nowMs);
+    if (!explicitAdvs && available && process.platform !== "win32" && dueForReconnect.length > 0) {
+      for (const due of dueForReconnect) {
+        if (!due.bleMac) continue;
+        const idx = pairedBleDevices.findIndex((p) => p.key === due.key);
+        if (idx < 0) continue;
+        const connRes = await ensureBleConnection(false, due.bleMac, adapter).catch((err) => ({
+          ok: false,
+          error: err instanceof Error ? err.message : "BLE-Verbindung fehlgeschlagen.",
+        }));
+        pairedBleDevices[idx] = recordConnectAttemptResult(
+          pairedBleDevices[idx],
+          Boolean(connRes.ok),
+          Date.now(),
+          connRes.ok ? null : connRes.error || "BLE-Verbindung fehlgeschlagen.",
+          pairedBleDevices[idx].lastRssi ?? null,
+        );
+      }
+      dueForReconnect = planReconnectActions(pairedBleDevices, Date.now());
+    }
+
     savePairedBleDevices();
-    const dueForReconnect = planReconnectActions(pairedBleDevices, nowMs);
-    res.json({
+    return {
       ok: true,
       available,
       reason,
@@ -2037,7 +2070,35 @@ try {
         ...rec,
         signal: classifyBleRssi(rec.lastRssi, rec.status),
       })),
+    };
+  }
+
+  if (process.env.MACROPAD_DISABLE_BG_TIMERS !== "1") {
+    bleReconnectBgTimer = setInterval(() => {
+      if (bleReconnectCycleInFlight) return;
+      const hasDisconnectedBle = pairedBleDevices.some((r) => r.autoReconnect !== false && r.status !== "connected");
+      if (!hasDisconnectedBle) return;
+      if (process.platform !== "win32" && !detectBleAdapterAvailable().available) return;
+      bleReconnectCycleInFlight = true;
+      void runBleReconnectCheckCycle({ durationS: 3 })
+        .catch(() => undefined)
+        .finally(() => {
+          bleReconnectCycleInFlight = false;
+        });
+    }, 30_000);
+    bleReconnectBgTimer.unref?.();
+  }
+
+  app.post("/api/ble/reconnect/check", async (req: Request, res: Response) => {
+    const explicitAdvs = Array.isArray(req.body?.advertisements)
+      ? (req.body.advertisements as BleScanAdvertisement[])
+      : null;
+    const out = await runBleReconnectCheckCycle({
+      explicitAdvs,
+      adapter: req.body?.adapter ? String(req.body.adapter) : "hci0",
+      durationS: Number(req.body?.duration_s) || 3,
     });
+    res.json(out);
   });
 
   app.get("/api/serial/ports", (_req: Request, res: Response) => {

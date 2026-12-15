@@ -4674,9 +4674,11 @@ async function reportPairedBleStatus(keyOrId, status, extra = {}) {
   }
 }
 
-async function runBleReconnectCheck() {
+async function runBleReconnectCheck(opts = {}) {
+  const silent = Boolean(opts?.silent);
+  if (bleReconnectCheckLoading) return;
   bleReconnectCheckLoading = true;
-  if (activeModal === "hardware" && hardwareTab === "leds") renderModal();
+  if (!silent && activeModal === "hardware" && hardwareTab === "leds") renderModal();
   window.StudioModules?.onBleStatusUpdated?.();
   try {
     const res = await api("/api/ble/reconnect/check", "POST", { duration_s: 3 });
@@ -4689,13 +4691,13 @@ async function runBleReconnectCheck() {
     const backCount = (res?.returned_in_range || []).length;
     if (backCount > 0) {
       toast(`✓ ${backCount} BLE-Gerät(e) wieder in Reichweite erkannt!`);
-    } else if (!res?.available) {
+    } else if (!silent && !res?.available) {
       bleScanError = res?.reason || "Lokaler Bluetooth-Adapter nicht aktiv.";
-    } else {
+    } else if (!silent) {
       toast("Reichweiten- & RSSI-Prüfung abgeschlossen.");
     }
   } catch (err) {
-    bleScanError = err.message;
+    if (!silent) bleScanError = err.message;
   } finally {
     bleReconnectCheckLoading = false;
     if (activeModal === "hardware" && hardwareTab === "leds") renderModal();
@@ -8401,6 +8403,32 @@ async function init() {
   await refreshPairedBleStatus();
   restorePreviouslyPairedWebBluetoothDevices();
   renderAll();
+
+  if (!window.__mpReconnectSweepTimer) {
+    window.__mpReconnectSweepTimer = setInterval(() => {
+      const hasDisconnectedBle =
+        pairedBleList.some((r) => r.autoReconnect !== false && r.status !== "connected") ||
+        (project?.direct_targets || []).some((t) => {
+          if (t.transport !== "ble_gatt" || t.auto_reconnect === false) return false;
+          const rec = findPairedBleRecordForTarget(t);
+          return !rec || rec.status !== "connected";
+        });
+      if (hasDisconnectedBle) {
+        restorePreviouslyPairedWebBluetoothDevices();
+        runBleReconnectCheck({ silent: true });
+      }
+      if (project?.smarthome_url && !project.plugin_connected) {
+        api("/api/smarthome/connect", "POST", {
+          url: project.smarthome_url,
+          pluginKey: project.smarthome_plugin_key || "",
+        })
+          .then((res) => {
+            if (res?.targets) smarthomeTargets = res.targets;
+          })
+          .catch(() => {});
+      }
+    }, 30_000);
+  }
 
   const skipAutoOnboarding = new URLSearchParams(window.location.search).get("autostart") === "1";
   if (onboardingState.first_run && !skipAutoOnboarding) {

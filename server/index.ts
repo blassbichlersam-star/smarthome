@@ -1518,6 +1518,7 @@ app.put("/api/admin/settings", (req: Request, res: Response) => {
   }
   const numericBounds: Record<string, [number, number]> = {
     health_check_interval_ms: [1000, 300000],
+    reconnect_interval_ms: [1000, 300000],
     heartbeat_timeout_ms: [500, 120000],
     unstable_threshold: [1, 10],
     offline_threshold: [1, 20],
@@ -1525,6 +1526,12 @@ app.put("/api/admin/settings", (req: Request, res: Response) => {
     command_max_retries: [0, 5],
   };
   let healthChanged = false;
+  if (req.body?.auto_reconnect_enabled !== undefined) {
+    const enabled = Boolean(req.body.auto_reconnect_enabled);
+    const prev = store.settings.get("auto_reconnect_enabled") !== "0";
+    store.settings.set("auto_reconnect_enabled", enabled ? "1" : "0");
+    if (prev !== enabled) healthChanged = true;
+  }
   for (const [k, [min, max]] of Object.entries(numericBounds)) {
     if (req.body?.[k] !== undefined) {
       const val = Number(req.body[k]);
@@ -2365,6 +2372,12 @@ app.post("/api/admin/devices/:did/connect", async (req: Request, res: Response) 
     return;
   }
   res.json({ ok: true, result, device: deviceFullView(dev) });
+});
+
+app.post("/api/admin/devices/reconnect", async (req: Request, res: Response) => {
+  if (!requireAdmin(req, res)) return;
+  const summary = await comms.runReconnectSweep({ force: true });
+  res.json({ ok: true, ...summary, devices: Array.from(store.devices.values()).map(deviceFullView) });
 });
 
 app.post("/api/admin/devices/:did/health-check", async (req: Request, res: Response) => {

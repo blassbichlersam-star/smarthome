@@ -2414,8 +2414,19 @@ async function renderAdminBundles(body) {
         }),
         "Befehle für Offline-Geräte vormerken und beim Wiederverbinden anwenden",
       ),
+      h(
+        "label",
+        { class: "check" },
+        h("input", {
+          type: "checkbox",
+          checked: d.settings.auto_reconnect_enabled !== false,
+          onchange: (e) => act(() => api("/api/admin/settings", "PUT", { auto_reconnect_enabled: e.target.checked }))(),
+        }),
+        "Getrennte Geräte automatisch alle 30 s versuchen wiederzuverbinden",
+      ),
       (() => {
         const ivIn = h("input", { type: "number", min: 1000, max: 300000, value: d.settings.health_check_interval_ms ?? 15000 });
+        const reconnIn = h("input", { type: "number", min: 1000, max: 300000, value: d.settings.reconnect_interval_ms ?? 30000 });
         const hbIn = h("input", { type: "number", min: 500, max: 120000, value: d.settings.heartbeat_timeout_ms ?? 10000 });
         const unIn = h("input", { type: "number", min: 1, max: 10, value: d.settings.unstable_threshold ?? 1 });
         const offIn = h("input", { type: "number", min: 1, max: 20, value: d.settings.offline_threshold ?? 3 });
@@ -2438,6 +2449,7 @@ async function renderAdminBundles(body) {
               reload(async () => {
                 await api("/api/admin/settings", "PUT", {
                   health_check_interval_ms: +ivIn.value,
+                  reconnect_interval_ms: +reconnIn.value,
                   heartbeat_timeout_ms: +hbIn.value,
                   unstable_threshold: +unIn.value,
                   offline_threshold: +offIn.value,
@@ -2447,11 +2459,12 @@ async function renderAdminBundles(body) {
                   ble_hold_ms: Math.max(0, +bleHoldMinIn.value) * 60000,
                   ble_scan_duration_s: +bleScanSecIn.value,
                 });
-                toast("Überwachungs-, Timeout- & BLE-Einstellungen gespeichert.");
+                toast("Überwachungs-, Reconnect- & BLE-Einstellungen gespeichert.");
               });
             },
           },
           field("Prüfintervall (ms)", ivIn),
+          field("Reconnect-Intervall (ms)", reconnIn),
           field("Heartbeat-Timeout (ms)", hbIn),
           field("Schwelle Instabil", unIn),
           field("Schwelle Offline", offIn),
@@ -2720,7 +2733,30 @@ const loadDevicesView = act(async () => {
         "div",
         { class: "devices-outer-head" },
         h("h2", {}, "Verbundene & konfigurierte Geräte"),
-        h("span", { class: "meta-inline" }, `${devices.length} Gerät${devices.length === 1 ? "" : "e"} (${bleDevices.length} BLE · ${mcuDevices.length} Mikrocontroller)`),
+        h(
+          "div",
+          { class: "btns" },
+          h("span", { class: "meta-inline" }, `${devices.length} Gerät${devices.length === 1 ? "" : "e"} (${bleDevices.length} BLE · ${mcuDevices.length} Mikrocontroller)`),
+          devices.some((d) => !d.online)
+            ? h(
+                "button",
+                {
+                  type: "button",
+                  class: "sm",
+                  onclick: act(async () => {
+                    const res = await api("/api/admin/devices/reconnect", "POST");
+                    await refreshDevices();
+                    toast(
+                      res.reconnected > 0
+                        ? `${res.reconnected} von ${res.checked} getrennten Geräten wiederverbunden.`
+                        : `Verbindungsversuch für ${res.checked} getrennte Geräte abgeschlossen.`,
+                    );
+                  }),
+                },
+                "Getrennte neu verbinden",
+              )
+            : null,
+        ),
       ),
       devices.length
         ? [
