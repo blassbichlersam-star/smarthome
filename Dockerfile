@@ -5,7 +5,11 @@ RUN apk add --no-cache openssl tzdata bluez dbus
 WORKDIR /app
 
 COPY package.json package-lock.json ./
-RUN npm ci --omit=dev --no-audit --no-fund
+RUN if [ "$(uname -m)" = "x86_64" ]; then \
+      npm ci --omit=dev --no-audit --no-fund; \
+    else \
+      rm -f package-lock.json && npm install --omit=dev --no-package-lock --no-audit --no-fund; \
+    fi
 
 COPY server ./server
 COPY shared ./shared

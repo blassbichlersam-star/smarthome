@@ -429,17 +429,40 @@ else
 fi
 
 log "Installiere Node-Abhängigkeiten & prüfe TypeScript-Build..."
-if run_root test -f "$INSTALL_DIR/package-lock.json"; then
+HOST_NODE_ARCH="$(node -e 'process.stdout.write(process.arch)')"
+LOCK_SUPPORTS_ARCH=0
+if run_root test -f "$INSTALL_DIR/package-lock.json" && run_root grep -q "\"@typescript/typescript-linux-${HOST_NODE_ARCH}\"" "$INSTALL_DIR/package-lock.json"; then
+  LOCK_SUPPORTS_ARCH=1
+fi
+
+if [ "$LOCK_SUPPORTS_ARCH" -eq 1 ]; then
   run_root npm --prefix "$INSTALL_DIR" ci --omit=dev --no-audit --no-fund
 else
-  run_root npm --prefix "$INSTALL_DIR" install --omit=dev --no-audit --no-fund
+  if run_root test -f "$INSTALL_DIR/package-lock.json"; then
+    log "Architektur '$HOST_NODE_ARCH' nicht im Lockfile – installiere plattformspezifische Pakete..."
+    run_root rm -f "$INSTALL_DIR/package-lock.json"
+  fi
+  run_root npm --prefix "$INSTALL_DIR" install --omit=dev --no-package-lock --no-audit --no-fund
 fi
-run_root npm --prefix "$INSTALL_DIR" run build
+
+if ! BUILD_OUT="$(run_root npm --prefix "$INSTALL_DIR" run build 2>&1)"; then
+  printf '%s\n' "$BUILD_OUT" >&2
+  if printf '%s' "$BUILD_OUT" | grep -q "Unable to resolve @typescript/typescript-"; then
+    warn "TypeScript-Native-Binary für '$HOST_NODE_ARCH' fehlt – versuche Nachinstallation..."
+    if run_root npm --prefix "$INSTALL_DIR" install --no-save --no-package-lock --no-audit --no-fund "@typescript/typescript-linux-${HOST_NODE_ARCH}" >/dev/null 2>&1; then
+      run_root npm --prefix "$INSTALL_DIR" run build
+    else
+      warn "Kein TypeScript-Compiler-Binary für '$HOST_NODE_ARCH' verfügbar; Laufzeit nutzt tsx und startet trotzdem."
+    fi
+  else
+    fail "TypeScript-Build fehlgeschlagen."
+  fi
+fi
 
 if [ "$SKIP_APP_BUILD" -eq 0 ] && run_root test -f "$INSTALL_DIR/macropad-app/build-exe.ts"; then
   if [ "$REBUILD_APPS" -eq 1 ] || [ ! -f "$SRC_DIR/dist-macropad/Macropad-Studio-win.exe" ] || ! run_root test -f "$INSTALL_DIR/dist-macropad/Macropad-Studio-win.exe"; then
     log "Erstelle ausführbare Macropad Studio App (.exe / Linux)..."
-    if run_root npm --prefix "$INSTALL_DIR" install --no-save --no-audit --no-fund esbuild @yao-pkg/pkg >/dev/null 2>&1; then
+    if run_root npm --prefix "$INSTALL_DIR" install --no-save --no-package-lock --no-audit --no-fund esbuild @yao-pkg/pkg >/dev/null 2>&1; then
       run_root npm --prefix "$INSTALL_DIR" run build:macropad-exe || warn "Macropad-App Build übersprungen (später mit: cd $INSTALL_DIR && npm run build:macropad-exe)."
     else
       warn "Build-Tools für Macropad Studio konnten nicht geladen werden (später mit: cd $INSTALL_DIR && npm run build:macropad-exe)."
