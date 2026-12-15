@@ -1,4 +1,4 @@
-const CACHE_NAME = "smarthome-shell-v2";
+const CACHE_NAME = "smarthome-shell-v3";
 const SHELL_ASSETS = [
   "/",
   "/index.html",
@@ -16,7 +16,18 @@ const SHELL_ASSETS = [
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(SHELL_ASSETS)).then(() => self.skipWaiting()),
+    caches
+      .open(CACHE_NAME)
+      .then((cache) =>
+        Promise.all(
+          SHELL_ASSETS.map((asset) =>
+            fetch(new Request(asset, { cache: "reload" }))
+              .then((resp) => (resp.ok ? cache.put(asset, resp) : undefined))
+              .catch(() => undefined),
+          ),
+        ),
+      )
+      .then(() => self.skipWaiting()),
   );
 });
 
@@ -42,8 +53,10 @@ self.addEventListener("fetch", (event) => {
     event.respondWith(
       fetch(req)
         .then((resp) => {
-          const clone = resp.clone();
-          caches.open(CACHE_NAME).then((c) => c.put("/index.html", clone)).catch(() => {});
+          if (resp.ok) {
+            const clone = resp.clone();
+            caches.open(CACHE_NAME).then((c) => c.put("/index.html", clone)).catch(() => {});
+          }
           return resp;
         })
         .catch(() => caches.match("/index.html")),
@@ -51,6 +64,24 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
+  // Network-first for JS, CSS, JSON/manifest so updates appear immediately while offline fallback still works
+  const isCodeOrManifest = /\.(js|css|html|webmanifest)$/i.test(url.pathname) || url.pathname === "/";
+  if (isCodeOrManifest) {
+    event.respondWith(
+      fetch(req)
+        .then((resp) => {
+          if (resp.ok) {
+            const clone = resp.clone();
+            caches.open(CACHE_NAME).then((c) => c.put(req, clone)).catch(() => {});
+          }
+          return resp;
+        })
+        .catch(() => caches.match(req)),
+    );
+    return;
+  }
+
+  // Stale-while-revalidate for static icons/images
   event.respondWith(
     caches.match(req).then((cached) => {
       const net = fetch(req)
@@ -62,7 +93,11 @@ self.addEventListener("fetch", (event) => {
           return resp;
         })
         .catch(() => cached);
-      return cached || net;
+      if (cached) {
+        event.waitUntil(net.catch(() => {}));
+        return cached;
+      }
+      return net;
     }),
   );
 });

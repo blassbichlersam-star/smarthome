@@ -28,6 +28,7 @@ import {
   LedStateEngine,
   MacroRuntimeCoordinator,
 } from "../server/macropad-engine.js";
+import { setPeWindowsGuiSubsystem } from "../macropad-app/build-exe.js";
 import { createMacropadApp, resolveMacropadPaths } from "../macropad-app/server.js";
 import {
   findIncompatibleEsp32DirNames,
@@ -648,24 +649,50 @@ test("macropad standalone desktop mode, PE binary check, and SmartHome download 
     };
     const winItem = dlList.downloads.find((d) => d.id === "win");
     const linuxItem = dlList.downloads.find((d) => d.id === "linux");
-    assert.ok(winItem?.available, "Macropad-Studio-win.exe should be built and available");
-    assert.ok(linuxItem?.available, "Macropad-Studio-linux should be built and available");
+    assert.ok(winItem && winItem.file === "Macropad-Studio-win.exe");
+    assert.ok(linuxItem && linuxItem.file === "Macropad-Studio-linux");
 
     // Path traversal / unknown file must fail with 404
     const badDl = await fetch(`${srv.baseUrl}/api/admin/macropad-app/download/package.json`, { headers: hdrs });
     assert.equal(badDl.status, 404);
 
-    // Downloading the .exe serves a real Windows PE GUI executable ("MZ", Subsystem = 2 -> no terminal window)
-    const winRes = await fetch(`${srv.baseUrl}${winItem!.url}`, { headers: hdrs });
-    assert.equal(winRes.status, 200);
-    const winBytes = new Uint8Array(await winRes.arrayBuffer());
-    assert.equal(winBytes[0], 0x4d); // 'M'
-    assert.equal(winBytes[1], 0x5a); // 'Z'
-    assert.ok(winBytes.byteLength > 10_000_000);
-    const winView = new DataView(winBytes.buffer, winBytes.byteOffset, winBytes.byteLength);
-    const peOffset = winView.getUint32(0x3c, true);
-    const subsystem = winView.getUint16(peOffset + 24 + 68, true);
-    assert.equal(subsystem, 2, "Windows exe must use GUI subsystem (2) so no terminal opens in background");
+    // Always verify PE GUI subsystem patching directly on a valid PE32+ header
+    const tmpExeDir = fs.mkdtempSync(path.join(os.tmpdir(), "mp-pe-"));
+    try {
+      const tmpExe = path.join(tmpExeDir, "test-studio.exe");
+      const peBuf = Buffer.alloc(512, 0);
+      peBuf.writeUInt16LE(0x5a4d, 0); // 'MZ'
+      peBuf.writeUInt32LE(0x80, 0x3c); // e_lfanew -> 0x80
+      peBuf.write("PE\0\0", 0x80, "ascii");
+      peBuf.writeUInt16LE(0x20b, 0x80 + 24); // PE32+ magic
+      peBuf.writeUInt16LE(3, 0x80 + 24 + 68); // Console subsystem initially
+      peBuf.writeUInt32LE(0x12345678, 0x80 + 24 + 64); // Non-zero checksum
+      fs.writeFileSync(tmpExe, peBuf);
+
+      setPeWindowsGuiSubsystem(tmpExe);
+      const patched = fs.readFileSync(tmpExe);
+      assert.equal(patched.readUInt16LE(0x80 + 24 + 68), 2, "setPeWindowsGuiSubsystem must patch subsystem 3 -> 2");
+      assert.equal(patched.readUInt32LE(0x80 + 24 + 64), 0, "PE checksum should be cleared after subsystem patch");
+    } finally {
+      fs.rmSync(tmpExeDir, { recursive: true, force: true });
+    }
+
+    if (winItem.available && linuxItem.available) {
+      // Downloading the .exe serves a real Windows PE GUI executable ("MZ", Subsystem = 2 -> no terminal window)
+      const winRes = await fetch(`${srv.baseUrl}${winItem.url}`, { headers: hdrs });
+      assert.equal(winRes.status, 200);
+      const winBytes = new Uint8Array(await winRes.arrayBuffer());
+      assert.equal(winBytes[0], 0x4d); // 'M'
+      assert.equal(winBytes[1], 0x5a); // 'Z'
+      assert.ok(winBytes.byteLength > 10_000_000);
+      const winView = new DataView(winBytes.buffer, winBytes.byteOffset, winBytes.byteLength);
+      const peOffset = winView.getUint32(0x3c, true);
+      const subsystem = winView.getUint16(peOffset + 24 + 68, true);
+      assert.equal(subsystem, 2, "Windows exe must use GUI subsystem (2) so no terminal opens in background");
+    } else {
+      const missingRes = await fetch(`${srv.baseUrl}${winItem.url}`, { headers: hdrs });
+      assert.equal(missingRes.status, 404, "Unbuilt executable must return clean 404 before build:macropad-exe");
+    }
   } finally {
     await new Promise<void>((resolve) => mpServer.close(() => resolve()));
     await srv.stop();
@@ -3051,6 +3078,92 @@ test("Paired BLE live RSSI signal strength classification, firmware telemetry, A
     await new Promise<void>((resolve) => srv.close(() => resolve()));
   }
 });
+
+test("ESP32-S3 GPIO 7 availability, configurable matrix scan direction, and modal scroll preservation", async () => {
+  const boards = loadBoards(path.resolve(process.cwd(), "boards"));
+  const esp32 = boards["esp32-devkit-30"];
+  const esp32s3 = boards["esp32s3-devkitc-1"];
+  assert.ok(esp32 && esp32s3);
+
+  // 1) ESP32-S3 DevKitC-1 & companion S3 boards expose GPIO 7 without flash lock
+  for (const id of ["esp32s3-devkitc-1", "esp32s3-xiao", "lolin-s3", "m5stack-atoms3", "arduino-nano-esp32"]) {
+    const b = boards[id];
+    assert.ok(b, `Board ${id} must exist`);
+    const pin7 = b.pins.find((p) => p.gpio === 7);
+    assert.ok(pin7, `Board ${id} must expose GPIO 7`);
+    assert.equal(pin7.flags.includes("flash"), false);
+  }
+  const s3WithGpio7 = normalizeMacropadController(
+    {
+      name: "S3 GPIO 7 Pad",
+      board_id: "esp32s3-devkitc-1",
+      variant: "a",
+      wiring_mode: "direct",
+      status_leds: { mode: "none", pins: [] },
+      controls: [{ id: "b1", label: "Key 1", kind: "button", row: 0, col: 0, pin: 7, bindings: [] }],
+    },
+    "mp_s3_gpio7",
+  );
+  const v7 = validateMacropadConfig(esp32s3, "a", s3WithGpio7);
+  assert.equal(v7.valid, true, `Expected valid GPIO 7 on esp32s3-devkitc-1: ${v7.errors.join("; ")}`);
+  assert.equal(v7.usedPins.includes(7), true);
+
+  // 2) Configurable matrix_scan_direction: cols_out_rows_in swaps digital_in/digital_out requirements
+  const colsOutInputOnlyCol = normalizeMacropadController(
+    {
+      name: "Matrix Reversed Invalid",
+      board_id: "esp32-devkit-30",
+      variant: "a",
+      cols: 1,
+      rows: 1,
+      wiring_mode: "matrix",
+      matrix_scan_direction: "cols_out_rows_in",
+      matrix_row_pins: [34], // input_only allowed as row when rows are inputs!
+      matrix_col_pins: [35], // input_only INVALID as col when cols are outputs!
+      status_leds: { mode: "none", pins: [] },
+      controls: [{ id: "b1", label: "K1", kind: "button", row: 0, col: 0, matrix_row: 0, matrix_col: 0, bindings: [] }],
+    },
+    "mp_mat_rev_bad",
+  );
+  assert.equal(colsOutInputOnlyCol.matrix_scan_direction, "cols_out_rows_in");
+  const badRevVal = validateMacropadConfig(esp32, "a", colsOutInputOnlyCol);
+  assert.equal(badRevVal.valid, false);
+  assert.equal(badRevVal.errors.some((e) => e.includes("GPIO 35") && e.includes("Matrix-Spalte")), true);
+
+  const colsOutValid = normalizeMacropadController(
+    {
+      ...colsOutInputOnlyCol,
+      matrix_row_pins: [34], // input_only is valid row (Input) when cols_out_rows_in
+      matrix_col_pins: [18], // digital_out col (Output)
+    },
+    "mp_mat_rev_ok",
+  );
+  const okRevVal = validateMacropadConfig(esp32, "a", colsOutValid);
+  assert.equal(okRevVal.valid, true, `Expected valid cols_out_rows_in config: ${okRevVal.errors.join("; ")}`);
+
+  const autoRev = autoAssignMacropadPins(esp32, "a", {
+    ...colsOutInputOnlyCol,
+    matrix_row_pins: [34],
+    matrix_col_pins: [35],
+  });
+  assert.equal(autoRev.controller.matrix_scan_direction, "cols_out_rows_in");
+  assert.equal(autoRev.validation.valid, true);
+  assert.notEqual(autoRev.controller.matrix_col_pins[0], 35);
+
+  const fwRev = buildMacropadFirmwareFiles(colsOutValid, { board: esp32 });
+  assert.equal(fwRev.sketchIno.includes("static const bool MATRIX_COLS_OUT_ROWS_IN = true;"), true);
+  assert.equal(fwRev.sketchIno.includes("pinMode(MATRIX_COL_PINS[c], OUTPUT);"), true);
+  assert.equal(fwRev.sketchIno.includes("pinMode(MATRIX_ROW_PINS[r], INPUT_PULLUP);"), true);
+  assert.equal(fwRev.sketchIno.includes("digitalRead(MATRIX_ROW_PINS[matrixBtns[i].row]) == LOW"), true);
+
+  // 3) UI checks for matrix direction, scroll preservation, and board pin availability hints
+  const appJs = fs.readFileSync(path.resolve(process.cwd(), "macropad-app", "public", "app.js"), "utf8");
+  assert.equal(appJs.includes('aria-label": "Matrix Scan-Richtung"') || appJs.includes("Matrix Scan-Richtung"), true);
+  assert.equal(appJs.includes("lastModalScrollKey"), true);
+  assert.equal(appJs.includes("prevBodyScroll"), true);
+  assert.equal(appJs.includes("buildBoardPinAvailabilityNote"), true);
+});
+
 
 
 

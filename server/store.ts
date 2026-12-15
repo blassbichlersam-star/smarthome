@@ -314,13 +314,18 @@ export class Store {
           this.createUser("admin", envPw, "admin");
         }
       }
-      // Migrate any legacy plaintext secret settings to AES-256-GCM
+      // Migrate any legacy plaintext secret settings to AES-256-GCM and verify encrypted secrets can be decrypted
       let migrated = false;
       for (const secretKey of SECRET_SETTING_KEYS) {
         const rawVal = this.settings.get(secretKey);
-        if (rawVal && !this.vault.isEncrypted(rawVal)) {
+        if (!rawVal) continue;
+        if (!this.vault.isEncrypted(rawVal)) {
           this.settings.set(secretKey, this.vault.encrypt(rawVal));
           migrated = true;
+        } else if (!this.vault.tryDecrypt(rawVal).ok) {
+          console.error(
+            `[VAULT-FEHLER] Gespeichertes Geheimnis „${secretKey}“ kann mit dem aktuellen Schlüssel (Fingerprint ${this.vault.getKeyFingerprint()}) nicht entschlüsselt werden! Bitte SMARTHOME_SECRET_KEY / .secret.key prüfen.`,
+          );
         }
       }
       if (migrated) this.save();
@@ -807,6 +812,8 @@ export class Store {
   exportBackupPayload(): {
     version: number;
     exported_at: string;
+    vault_key_fingerprint: string;
+    vault_canary: string;
     snapshot: PersistedSnapshot;
     sqlite: ReturnType<SmarthomeDatabase["exportSqliteTables"]>;
     checksum_sha256: string;
@@ -828,10 +835,15 @@ export class Store {
       macropads: Array.from(this.macropads.values()),
     };
     const sqlite = this.db.exportSqliteTables();
-    const coreStr = JSON.stringify({ version: 2, snapshot, sqlite });
+    const version = 3;
+    const vault_key_fingerprint = this.vault.getKeyFingerprint();
+    const vault_canary = this.vault.createKeyCanary();
+    const coreStr = JSON.stringify({ version, vault_key_fingerprint, vault_canary, snapshot, sqlite });
     return {
-      version: 2,
+      version,
       exported_at: new Date().toISOString(),
+      vault_key_fingerprint,
+      vault_canary,
       snapshot,
       sqlite,
       checksum_sha256: sha256(coreStr),
@@ -842,6 +854,8 @@ export class Store {
     if (!raw || typeof raw !== "object") return { ok: false, error: "Ungültiges Backup-Format." };
     const payload = raw as {
       version?: number;
+      vault_key_fingerprint?: string;
+      vault_canary?: string;
       snapshot?: PersistedSnapshot;
       sqlite?: ReturnType<SmarthomeDatabase["exportSqliteTables"]>;
       checksum_sha256?: string;
@@ -849,46 +863,127 @@ export class Store {
     if (!payload.snapshot || !Array.isArray(payload.snapshot.users) || !Array.isArray(payload.snapshot.groups)) {
       return { ok: false, error: "Backup enthält keine gültigen Benutzer- oder Gruppendaten." };
     }
-    if (payload.checksum_sha256) {
-      const expected = sha256(JSON.stringify({ version: payload.version ?? 2, snapshot: payload.snapshot, sqlite: payload.sqlite }));
-      if (expected !== payload.checksum_sha256) {
-        return { ok: false, error: "Backup-Prüfsumme (SHA-256) stimmt nicht überein." };
-      }
+    const version = Number(payload.version ?? 2);
+    if (!payload.checksum_sha256 || !/^[a-f0-9]{64}$/i.test(String(payload.checksum_sha256))) {
+      return { ok: false, error: "Backup-Prüfsumme (checksum_sha256) fehlt oder ist ungültig." };
     }
-    const snap = payload.snapshot;
-    this.nextUserId = snap.nextUserId || 1;
-    this.nextGroupId = snap.nextGroupId || 1;
-    this.nextDeviceId = snap.nextDeviceId || 1;
-    this.nextBundleId = snap.nextBundleId || 1;
-    this.users = new Map((snap.users || []).map((u) => [u.id, u]));
-    this.groups = new Map((snap.groups || []).map((g) => [g.id, g]));
-    if (!this.groups.has(UNASSIGNED_GROUP_ID)) {
-      this.groups.set(UNASSIGNED_GROUP_ID, { id: UNASSIGNED_GROUP_ID, name: "Unzugeordnet" });
+    const checksumInput =
+      version >= 3
+        ? {
+            version,
+            vault_key_fingerprint: payload.vault_key_fingerprint,
+            vault_canary: payload.vault_canary,
+            snapshot: payload.snapshot,
+            sqlite: payload.sqlite,
+          }
+        : {
+            version,
+            snapshot: payload.snapshot,
+            sqlite: payload.sqlite,
+          };
+    const expected = sha256(JSON.stringify(checksumInput));
+    if (expected !== payload.checksum_sha256) {
+      return { ok: false, error: "Backup-Prüfsumme (SHA-256) stimmt nicht überein." };
     }
-    this.perms = new Map(snap.perms || []);
-    this.devices = new Map((snap.devices || []).map((d) => [d.id, d]));
-    this.bundles = new Map((snap.bundles || []).map((b) => [b.id, b]));
-    this.layouts = new Map(snap.layouts || []);
-    if (Array.isArray(snap.settings)) {
-      this.settings.clear();
-      for (const [k, v] of snap.settings) {
-        if (SECRET_SETTING_KEYS.has(k) && v && !this.vault.isEncrypted(v)) {
-          this.settings.set(k, this.vault.encrypt(v));
-        } else {
-          this.settings.set(k, v);
+
+    // Verify SecretVault key compatibility before modifying DB or state
+    if (payload.vault_canary && !this.vault.verifyKeyCanary(payload.vault_canary)) {
+      return {
+        ok: false,
+        error: `Schlüssel-Fehler (SecretVault): Backup-Secrets sind mit Key-Fingerprint ${payload.vault_key_fingerprint || "unbekannt"} verschlüsselt, aktueller Key ist ${this.vault.getKeyFingerprint()}. Bitte ursprünglichen SMARTHOME_SECRET_KEY oder .secret.key setzen.`,
+      };
+    }
+    if (Array.isArray(payload.snapshot.settings)) {
+      for (const [k, v] of payload.snapshot.settings) {
+        if (SECRET_SETTING_KEYS.has(k) && v && this.vault.isEncrypted(v) && !this.vault.tryDecrypt(v).ok) {
+          return {
+            ok: false,
+            error: `Schlüssel-Fehler (SecretVault): Verschlüsseltes Geheimnis „${k}“ kann mit dem aktuellen Key nicht entschlüsselt werden.`,
+          };
         }
       }
     }
-    if (snap.bleConfig) this.bleConfig = { ...this.bleConfig, ...snap.bleConfig };
-    this.bleIgnored = new Set(snap.bleIgnored || []);
-    if (Array.isArray(snap.macropads)) {
-      this.macropads = new Map(snap.macropads.map((m) => [m.id, normalizeMacropadController(m)]));
+
+    // Capture in-memory rollback state before touching SQLite or maps
+    const prevState = {
+      nextUserId: this.nextUserId,
+      nextGroupId: this.nextGroupId,
+      nextDeviceId: this.nextDeviceId,
+      nextBundleId: this.nextBundleId,
+      users: new Map(this.users),
+      groups: new Map(this.groups),
+      perms: new Map(this.perms),
+      devices: new Map(this.devices),
+      bundles: new Map(this.bundles),
+      layouts: new Map(this.layouts),
+      settings: new Map(this.settings),
+      bleConfig: { ...this.bleConfig },
+      bleIgnored: new Set(this.bleIgnored),
+      macropads: new Map(this.macropads),
+    };
+    const prevSqlite = payload.sqlite ? this.db.exportSqliteTables() : null;
+
+    try {
+      if (payload.sqlite) {
+        this.db.importSqliteTables(payload.sqlite);
+      }
+
+      const snap = payload.snapshot;
+      this.nextUserId = snap.nextUserId || 1;
+      this.nextGroupId = snap.nextGroupId || 1;
+      this.nextDeviceId = snap.nextDeviceId || 1;
+      this.nextBundleId = snap.nextBundleId || 1;
+      this.users = new Map((snap.users || []).map((u) => [u.id, u]));
+      this.groups = new Map((snap.groups || []).map((g) => [g.id, g]));
+      if (!this.groups.has(UNASSIGNED_GROUP_ID)) {
+        this.groups.set(UNASSIGNED_GROUP_ID, { id: UNASSIGNED_GROUP_ID, name: "Unzugeordnet" });
+      }
+      this.perms = new Map(snap.perms || []);
+      this.devices = new Map((snap.devices || []).map((d) => [d.id, d]));
+      this.bundles = new Map((snap.bundles || []).map((b) => [b.id, b]));
+      this.layouts = new Map(snap.layouts || []);
+      if (Array.isArray(snap.settings)) {
+        this.settings.clear();
+        for (const [k, v] of snap.settings) {
+          if (SECRET_SETTING_KEYS.has(k) && v && !this.vault.isEncrypted(v)) {
+            this.settings.set(k, this.vault.encrypt(v));
+          } else {
+            this.settings.set(k, v);
+          }
+        }
+      }
+      if (snap.bleConfig) this.bleConfig = { ...this.bleConfig, ...snap.bleConfig };
+      this.bleIgnored = new Set(snap.bleIgnored || []);
+      if (Array.isArray(snap.macropads)) {
+        this.macropads = new Map(snap.macropads.map((m) => [m.id, normalizeMacropadController(m)]));
+      }
+      this.save();
+      return { ok: true };
+    } catch (err) {
+      // Roll back both in-memory maps and SQLite tables if anything failed mid-restore
+      this.nextUserId = prevState.nextUserId;
+      this.nextGroupId = prevState.nextGroupId;
+      this.nextDeviceId = prevState.nextDeviceId;
+      this.nextBundleId = prevState.nextBundleId;
+      this.users = prevState.users;
+      this.groups = prevState.groups;
+      this.perms = prevState.perms;
+      this.devices = prevState.devices;
+      this.bundles = prevState.bundles;
+      this.layouts = prevState.layouts;
+      this.settings = prevState.settings;
+      this.bleConfig = prevState.bleConfig;
+      this.bleIgnored = prevState.bleIgnored;
+      this.macropads = prevState.macropads;
+      if (prevSqlite) {
+        try {
+          this.db.importSqliteTables(prevSqlite);
+        } catch {
+          // best effort rollback
+        }
+      }
+      return { ok: false, error: err instanceof Error ? err.message : "Wiederherstellung fehlgeschlagen." };
     }
-    if (payload.sqlite) {
-      this.db.importSqliteTables(payload.sqlite);
-    }
-    this.save();
-    return { ok: true };
   }
 }
 

@@ -1,6 +1,6 @@
 import { scanRealSerialPorts } from "./adapters.js";
 import { BundleType } from "./bundles.js";
-import { validateOutboundUrl } from "./protocols/net-guard.js";
+import { resolveAndValidateOutboundUrl, safeOutboundFetch } from "./protocols/net-guard.js";
 import { ConnectionType } from "./devices.js";
 
 export type ThirdPartyEcosystem = "shelly" | "tasmota" | "sonoff" | "esphome" | "wled" | "zigbee2mqtt";
@@ -129,7 +129,7 @@ export async function probeThirdPartyHttpDevice(
   timeoutMs = 2500,
 ): Promise<ProbeThirdPartyResult> {
   const baseUrl = /^https?:\/\//i.test(hostOrUrl) ? hostOrUrl.replace(/\/+$/, "") : `http://${hostOrUrl.trim()}`;
-  const check = validateOutboundUrl(baseUrl, { allowLan: true, allowedProtocols: ["http:", "https:"] });
+  const check = await resolveAndValidateOutboundUrl(baseUrl, { allowLan: true, allowedProtocols: ["http:", "https:"] });
   if (!check.ok) {
     return { ok: false, ecosystem, error: check.error };
   }
@@ -144,10 +144,12 @@ export async function probeThirdPartyHttpDevice(
   };
 
   for (const suffix of pathsByEcosystem[ecosystem] || ["/"]) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
-      const resp = await fetch(`${baseUrl}${suffix}`, { signal: controller.signal });
+      const resp = await safeOutboundFetch(
+        `${baseUrl}${suffix}`,
+        { method: "GET", timeoutMs, maxRedirects: 2 },
+        { allowLan: true, allowedProtocols: ["http:", "https:"] },
+      );
       if (!resp.ok) continue;
       const text = await resp.text();
       let json: Record<string, unknown> | null = null;
@@ -217,8 +219,6 @@ export async function probeThirdPartyHttpDevice(
       };
     } catch {
       // try next path
-    } finally {
-      clearTimeout(timer);
     }
   }
 

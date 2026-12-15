@@ -9,17 +9,48 @@ services:
     environment:
       NODE_ENV: production
       HOST: 0.0.0.0
+      SMARTHOME_HOST: 0.0.0.0
       PORT: 3000
       SMARTHOME_PORT: 3000
       SMARTHOME_HTTPS_PORT: 3443
       SMARTHOME_DATA_DIR: /data
       SMARTHOME_TLS_CERT: /data/tls/cert.pem
       SMARTHOME_TLS_KEY: /data/tls/key.pem
+      SMARTHOME_TRUST_PROXY: "${SMARTHOME_TRUST_PROXY:-0}"
+      TZ: "${TZ:-Europe/Berlin}"
       # Optional: vorab setzen oder im Browser über Ersteinrichtung festlegen
       # SMARTHOME_ADMIN_PASSWORD: ""
       # SMARTHOME_SECRET_KEY: ""
+    # Für USB/Serial-Geräte unter Linux bei Bedarf einkommentieren:
+    # devices:
+    #   - /dev/ttyUSB0:/dev/ttyUSB0
     volumes:
       - smarthome_data:/data
+
+  smarthome-ble:
+    build: .
+    container_name: smarthome-ble
+    profiles: ["ble"]
+    restart: unless-stopped
+    network_mode: host
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    environment:
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      SMARTHOME_HOST: 0.0.0.0
+      PORT: "${SMARTHOME_PORT:-3000}"
+      SMARTHOME_PORT: "${SMARTHOME_PORT:-3000}"
+      SMARTHOME_HTTPS_PORT: "${SMARTHOME_HTTPS_PORT:-3443}"
+      SMARTHOME_DATA_DIR: /data
+      SMARTHOME_TLS_CERT: /data/tls/cert.pem
+      SMARTHOME_TLS_KEY: /data/tls/key.pem
+      SMARTHOME_TRUST_PROXY: "${SMARTHOME_TRUST_PROXY:-0}"
+      TZ: "${TZ:-Europe/Berlin}"
+    volumes:
+      - smarthome_data:/data
+      - /var/run/dbus:/var/run/dbus
 
   mosquitto:
     image: eclipse-mosquitto:2
@@ -38,6 +69,9 @@ services:
     restart: unless-stopped
     depends_on:
       - smarthome
+    environment:
+      SMARTHOME_SITE: "${SMARTHOME_SITE:-smarthome.example.local}"
+      SMARTHOME_UPSTREAM: smarthome:3000
     ports:
       - "80:80"
       - "443:443"

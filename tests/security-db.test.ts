@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { ChildProcess, spawn } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -244,3 +245,121 @@ test("Server enforces CSRF, security headers (no X-Frame-Options), rejects ?toke
     await srv.stop();
   }
 });
+
+test("Backup v3 exports all SQLite tables, enforces checksum & vault key canary, and rolls back atomically on failure", () => {
+  const dir1 = fs.mkdtempSync(path.join(os.tmpdir(), "sh-bk1-"));
+  const dir2WrongKey = fs.mkdtempSync(path.join(os.tmpdir(), "sh-bk2-"));
+  const dir3SameKey = fs.mkdtempSync(path.join(os.tmpdir(), "sh-bk3-"));
+  try {
+    const store1 = new Store({
+      NODE_ENV: "production",
+      SMARTHOME_DATA_DIR: dir1,
+      SMARTHOME_SECRET_KEY: "PrimaryBackupSecretKey!2026",
+      SMARTHOME_ADMIN_PASSWORD: "AdminSuperSafePassword!2026",
+    });
+    store1.setSecretSetting("mqtt_pass", "SuperMqttSecret!");
+    const admin = store1.findUserByName("admin")!;
+    const grp = store1.createGroup("Küche");
+    const dev = store1.createDevice({
+      name: "ESP Küche",
+      kind: "microcontroller",
+      device_type: "relay_switch",
+      manufacturer: "Espressif",
+      model: "ESP32",
+      connection_type: "websocket",
+      status: "online",
+      online: true,
+      group_id: grp.id,
+      secondary_group_id: null,
+      address: "10.0.0.50",
+      address_type: "ip",
+      capabilities: ["relay"],
+      supported_protocols: ["websocket"],
+      connection: {},
+      board_id: "esp32-devkit-30",
+      variant: "a",
+      pins: [],
+    });
+    const bnd = store1.createBundle({
+      device_id: dev.id,
+      group_id: grp.id,
+      name: "Küche Licht",
+      type: "relay",
+      pins: [12],
+      options: {},
+    });
+    store1.db.addFavorite(admin.id, "bundle", bnd.id, 1);
+    store1.db.insertSensorReading({ device_id: dev.id, bundle_id: bnd.id, metric: "temperature", value_num: 22.5, unit: "°C" });
+    store1.db.insertEnergyReading({ device_id: dev.id, bundle_id: bnd.id, power_w: 42.1, voltage_v: 230, current_a: 0.18, energy_kwh: 1.2 });
+    store1.db.appendAudit({ user_id: admin.id, username: admin.name, action: "test.seeded", target_type: "device", target_id: String(dev.id) });
+
+    const backup = store1.exportBackupPayload();
+    assert.equal(backup.version, 3);
+    assert.ok(backup.vault_key_fingerprint);
+    assert.ok(backup.vault_canary);
+    assert.equal(backup.sqlite.favorites.length, 1);
+    assert.equal(backup.sqlite.sensor_history.length, 1);
+    assert.equal(backup.sqlite.energy_readings.length, 1);
+    assert.ok(backup.sqlite.audit_logs.length >= 1);
+
+    // 1) Stripping checksum_sha256 must NOT bypass validation
+    const stripped = structuredClone(backup) as Record<string, unknown>;
+    delete stripped.checksum_sha256;
+    const storeWrong = new Store({
+      NODE_ENV: "production",
+      SMARTHOME_DATA_DIR: dir2WrongKey,
+      SMARTHOME_SECRET_KEY: "WrongSecretKey!999",
+      SMARTHOME_ADMIN_PASSWORD: "AdminSuperSafePassword!2026",
+    });
+    assert.equal(storeWrong.restoreBackupPayload(stripped).ok, false);
+
+    // 2) Wrong SMARTHOME_SECRET_KEY fails cleanly BEFORE modifying DB/in-memory state
+    const preWrongFail = storeWrong.restoreBackupPayload(backup);
+    assert.equal(preWrongFail.ok, false);
+    assert.ok(preWrongFail.error?.includes("SecretVault"));
+    assert.equal(storeWrong.devices.size, 0);
+    assert.equal(storeWrong.db.exportSqliteTables().favorites.length, 0);
+
+    // 3) Same SMARTHOME_SECRET_KEY restores everything, including encrypted secrets & SQLite tables
+    const storeSame = new Store({
+      NODE_ENV: "production",
+      SMARTHOME_DATA_DIR: dir3SameKey,
+      SMARTHOME_SECRET_KEY: "PrimaryBackupSecretKey!2026",
+      SMARTHOME_ADMIN_PASSWORD: "AdminSuperSafePassword!2026",
+    });
+    const okRestore = storeSame.restoreBackupPayload(backup);
+    assert.equal(okRestore.ok, true, okRestore.error);
+    assert.equal(storeSame.getSecretSetting("mqtt_pass"), "SuperMqttSecret!");
+    assert.equal(storeSame.db.exportSqliteTables().favorites.length, 1);
+    assert.equal(storeSame.db.exportSqliteTables().sensor_history.length, 1);
+    assert.equal(storeSame.db.exportSqliteTables().energy_readings.length, 1);
+
+    // 4) Corrupt SQLite row inside backup triggers SQLite ROLLBACK + in-memory rollback (no partial wipe!)
+    const corrupt = structuredClone(backup);
+    corrupt.snapshot.groups.push({ id: 99, name: "ShouldRollBack" });
+    // Break NOT NULL constraint in favorites to provoke SQL error after scenes/automations delete
+    (corrupt.sqlite.favorites[0] as unknown as Record<string, unknown>).item_type = null;
+    const core = JSON.stringify({
+      version: corrupt.version,
+      vault_key_fingerprint: corrupt.vault_key_fingerprint,
+      vault_canary: corrupt.vault_canary,
+      snapshot: corrupt.snapshot,
+      sqlite: corrupt.sqlite,
+    });
+    corrupt.checksum_sha256 = crypto.createHash("sha256").update(core).digest("hex");
+
+    const rollbackRes = storeSame.restoreBackupPayload(corrupt);
+    assert.equal(rollbackRes.ok, false);
+    assert.equal(storeSame.groups.has(99), false, "In-memory group must be rolled back");
+    assert.equal(storeSame.db.exportSqliteTables().favorites.length, 1, "SQLite favorites must be intact after ROLLBACK");
+
+    store1.db.close();
+    storeWrong.db.close();
+    storeSame.db.close();
+  } finally {
+    fs.rmSync(dir1, { recursive: true, force: true });
+    fs.rmSync(dir2WrongKey, { recursive: true, force: true });
+    fs.rmSync(dir3SameKey, { recursive: true, force: true });
+  }
+});
+

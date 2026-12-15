@@ -1,4 +1,4 @@
-import { execFileSync, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -433,7 +433,7 @@ function loadProjects() {
     const raw = JSON.parse(fs.readFileSync(DB_PATH, "utf8")) as MacropadController[];
     if (Array.isArray(raw)) {
       for (const item of raw) {
-        const norm = normalizeMacropadController(item);
+        const norm = normalizeMacropadController(item as unknown as Partial<MacropadController> & Record<string, unknown>);
         projects.set(norm.id, norm);
       }
     }
@@ -578,7 +578,7 @@ async function launchSafeDesktopPreset(
 
   return new Promise((resolve) => {
     try {
-      const child = execFile(cmd, cmdArgs, { windowsHide: false }, (err) => {
+      const child = execFile(cmd, cmdArgs, { windowsHide: false }, (err: Error | null) => {
         if (err) {
           resolve({ ok: false, message: `Start fehlgeschlagen (${cmd}): ${err.message}` });
         }
@@ -1749,7 +1749,15 @@ try {
         ? await scanWindowsBleAdvertisements(duration)
         : await scanRealBluetoothAsync(adapter, duration);
     const items = hw.items.map((adv) => {
-      const plugin = matchPlugin(adv);
+      const normalizedAdv = {
+        address: adv.address,
+        name: adv.name ?? null,
+        rssi: typeof adv.rssi === "number" ? adv.rssi : -99,
+        service_uuids: adv.service_uuids,
+        manufacturer_data: "manufacturer_data" in adv ? adv.manufacturer_data : undefined,
+        services: "services" in adv ? adv.services : undefined,
+      };
+      const plugin = matchPlugin(normalizedAdv);
       const writeSvc = plugin.default_services.find((s) =>
         s.characteristics?.some((c) => c.properties?.includes("write") || c.properties?.includes("writeWithoutResponse")),
       );
@@ -1757,9 +1765,9 @@ try {
         (c) => c.properties?.includes("write") || c.properties?.includes("writeWithoutResponse"),
       );
       return {
-        address: adv.address,
-        name: adv.name || adv.address,
-        rssi: adv.rssi,
+        address: normalizedAdv.address,
+        name: normalizedAdv.name || normalizedAdv.address,
+        rssi: normalizedAdv.rssi,
         plugin_id: plugin.id,
         plugin_label: plugin.label,
         manufacturer: plugin.manufacturer,
@@ -1767,7 +1775,7 @@ try {
         ble_protocol: mapBleProto(plugin.id),
         ble_service_uuid: writeSvc?.uuid || null,
         ble_char_uuid: writeChar?.uuid || null,
-        service_uuids: adv.service_uuids || [],
+        service_uuids: normalizedAdv.service_uuids || [],
       };
     });
     if (items.length > 0) {
@@ -1777,7 +1785,7 @@ try {
     }
     res.json({
       available: hw.available,
-      adapter: hw.adapter,
+      adapter: "adapter" in hw ? hw.adapter : adapter,
       reason: hw.reason || null,
       count: items.length,
       items,
@@ -1944,7 +1952,15 @@ try {
       available = hw.available;
       reason = hw.reason || null;
       scannedAdvs = hw.items.map((adv) => {
-        const plugin = matchPlugin(adv);
+        const normalizedAdv = {
+          address: adv.address,
+          name: adv.name ?? null,
+          rssi: typeof adv.rssi === "number" ? adv.rssi : -99,
+          service_uuids: adv.service_uuids,
+          manufacturer_data: "manufacturer_data" in adv ? adv.manufacturer_data : undefined,
+          services: "services" in adv ? adv.services : undefined,
+        };
+        const plugin = matchPlugin(normalizedAdv);
         const writeSvc = plugin.default_services.find((s) =>
           s.characteristics?.some((c) => c.properties?.includes("write") || c.properties?.includes("writeWithoutResponse")),
         );

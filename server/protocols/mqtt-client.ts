@@ -65,6 +65,14 @@ export function matchMqttTopic(pattern: string, topic: string): boolean {
   return patParts.length === topParts.length;
 }
 
+function safeDecodeUriComponent(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
 export class MqttClient extends EventEmitter {
   private socket: net.Socket | tls.TLSSocket | null = null;
   private rxBuf: Buffer = Buffer.alloc(0);
@@ -74,9 +82,11 @@ export class MqttClient extends EventEmitter {
   private pendingPubacks = new Map<number, { resolve: () => void; reject: (err: Error) => void; timer: NodeJS.Timeout }>();
   private subscriptions = new Set<string>();
   private closing = false;
+  private fatalConfigError = false;
   private reconnectAttempts = 0;
 
   public connected = false;
+  public connecting = false;
   public lastError: string | null = null;
   public lastConnectedAt: string | null = null;
   public discovered = new Map<string, MqttDiscoveryEntry>();
@@ -92,22 +102,49 @@ export class MqttClient extends EventEmitter {
     return this.packetId;
   }
 
+  public getStatus() {
+    return {
+      enabled: Boolean(this.config.enabled),
+      broker_url: this.config.brokerUrl || "",
+      connected: this.connected,
+      connecting: this.connecting,
+      last_error: this.lastError,
+      last_connected_at: this.lastConnectedAt,
+      reconnect_attempts: this.reconnectAttempts,
+    };
+  }
+
+  private safeEmitError(err: Error) {
+    this.lastError = err.message || "Unbekannter MQTT-Fehler.";
+    this.connected = false;
+    this.emit("connection_error", err);
+    if (this.listenerCount("error") > 0) {
+      this.emit("error", err);
+    }
+  }
+
   configure(cfg: MqttConfig) {
     this.config = {
       discoveryPrefix: "homeassistant",
       baseTopic: "smarthome",
       ...cfg,
     };
+    this.fatalConfigError = false;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
     if (!cfg.enabled || !cfg.brokerUrl) {
       this.disconnect();
       return;
     }
     this.reconnectAttempts = 0;
-    this.connect();
+    void this.connect();
   }
 
   disconnect() {
     this.closing = true;
+    this.connecting = false;
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -126,104 +163,176 @@ export class MqttClient extends EventEmitter {
       waiter.reject(new Error("MQTT-Verbindung getrennt."));
       this.pendingPubacks.delete(pid);
     }
-    if (this.socket) {
+    const sock = this.socket;
+    this.socket = null;
+    if (sock) {
       try {
-        if (this.connected) {
-          this.socket.write(Buffer.from([0xe0, 0x00])); // DISCONNECT
+        if (this.connected && !sock.destroyed) {
+          sock.write(Buffer.from([0xe0, 0x00])); // DISCONNECT
         }
-        this.socket.destroy();
+        sock.destroy();
       } catch {
         // ignore
       }
-      this.socket = null;
     }
     this.rxBuf = Buffer.alloc(0);
   }
 
   connect(): Promise<boolean> {
     this.closing = false;
+    this.fatalConfigError = false;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
     this.cleanupSocket();
-    if (!this.config.brokerUrl) {
+    this.connected = false;
+
+    const rawUrl = String(this.config.brokerUrl || "").trim();
+    if (!rawUrl) {
+      this.fatalConfigError = true;
+      this.connecting = false;
       this.lastError = "Keine MQTT-Broker-URL konfiguriert.";
       return Promise.resolve(false);
     }
 
     let url: URL;
     try {
-      url = new URL(this.config.brokerUrl.includes("://") ? this.config.brokerUrl : `mqtt://${this.config.brokerUrl}`);
+      url = new URL(rawUrl.includes("://") ? rawUrl : `mqtt://${rawUrl}`);
     } catch {
-      this.lastError = "Ungültige MQTT-Broker-URL.";
+      this.fatalConfigError = true;
+      this.connecting = false;
+      const err = new Error("Ungültige MQTT-Broker-URL.");
+      this.safeEmitError(err);
+      return Promise.resolve(false);
+    }
+
+    const supportedProtocols = new Set(["mqtt:", "mqtts:", "ssl:", "tls:", "tcp:"]);
+    if (!supportedProtocols.has(url.protocol)) {
+      this.fatalConfigError = true;
+      this.connecting = false;
+      const err = new Error(`Nicht unterstütztes MQTT-Protokoll: ${url.protocol}`);
+      this.safeEmitError(err);
       return Promise.resolve(false);
     }
 
     const useTls = url.protocol === "mqtts:" || url.protocol === "ssl:" || url.protocol === "tls:";
-    const host = url.hostname;
+    const host = url.hostname.trim();
     const port = url.port ? Number(url.port) : useTls ? 8883 : 1883;
+    if (!host || !Number.isInteger(port) || port < 1 || port > 65535) {
+      this.fatalConfigError = true;
+      this.connecting = false;
+      const err = new Error(`Ungültiger MQTT-Broker-Host oder -Port (${host || "-"}:${url.port || port}).`);
+      this.safeEmitError(err);
+      return Promise.resolve(false);
+    }
+
     const clientId = this.config.clientId || `smarthome-hub-${process.pid}`;
     const baseTopic = (this.config.baseTopic || "smarthome").replace(/\/+$/, "");
 
+    this.connecting = true;
     return new Promise((resolve) => {
       let settled = false;
       const finish = (ok: boolean) => {
         if (!settled) {
           settled = true;
+          this.connecting = false;
           resolve(ok);
         }
       };
 
       const onOpen = () => {
-        // Send CONNECT (MQTT 3.1.1)
-        const protoName = encodeMqttString("MQTT");
-        const protoLevel = Buffer.from([0x04]);
-        let flags = 0x02; // Clean Session
-        flags |= 0x04; // Will Flag
-        flags |= 0x20; // Will Retain
-        const username = this.config.username || (url.username ? decodeURIComponent(url.username) : "");
-        const password = this.config.password || (url.password ? decodeURIComponent(url.password) : "");
-        if (username) flags |= 0x80;
-        if (password) flags |= 0x40;
+        if (this.socket !== sock) return;
+        try {
+          // Send CONNECT (MQTT 3.1.1)
+          const protoName = encodeMqttString("MQTT");
+          const protoLevel = Buffer.from([0x04]);
+          let flags = 0x02; // Clean Session
+          flags |= 0x04; // Will Flag
+          flags |= 0x20; // Will Retain
+          const username = this.config.username || (url.username ? safeDecodeUriComponent(url.username) : "");
+          const password = this.config.password || (url.password ? safeDecodeUriComponent(url.password) : "");
+          if (username) flags |= 0x80;
+          if (password) flags |= 0x40;
 
-        const keepAlive = Buffer.alloc(2);
-        keepAlive.writeUInt16BE(30, 0);
+          const keepAlive = Buffer.alloc(2);
+          keepAlive.writeUInt16BE(30, 0);
 
-        const parts: Buffer[] = [
-          protoName,
-          protoLevel,
-          Buffer.from([flags]),
-          keepAlive,
-          encodeMqttString(clientId),
-          encodeMqttString(`${baseTopic}/bridge/state`),
-          encodeMqttString("offline"),
-        ];
-        if (username) parts.push(encodeMqttString(username));
-        if (password) parts.push(encodeMqttString(password));
+          const parts: Buffer[] = [
+            protoName,
+            protoLevel,
+            Buffer.from([flags]),
+            keepAlive,
+            encodeMqttString(clientId),
+            encodeMqttString(`${baseTopic}/bridge/state`),
+            encodeMqttString("offline"),
+          ];
+          if (username) parts.push(encodeMqttString(username));
+          if (password) parts.push(encodeMqttString(password));
 
-        this.socket?.write(buildPacket(0x10, Buffer.concat(parts)));
+          this.socket?.write(buildPacket(0x10, Buffer.concat(parts)));
+        } catch (err) {
+          const e = err instanceof Error ? err : new Error("MQTT CONNECT konnte nicht gesendet werden.");
+          this.safeEmitError(e);
+          try {
+            sock.destroy();
+          } catch {
+            // ignore
+          }
+          finish(false);
+        }
       };
 
-      const sock = useTls
-        ? tls.connect(
-            {
-              host,
-              port,
-              rejectUnauthorized: !this.config.tlsInsecure,
-              ca: this.config.caPem ? [this.config.caPem] : undefined,
-              servername: net.isIP(host) ? undefined : host,
-            },
-            onOpen,
-          )
-        : net.connect({ host, port }, onOpen);
+      let sock: net.Socket | tls.TLSSocket;
+      try {
+        sock = useTls
+          ? tls.connect(
+              {
+                host,
+                port,
+                rejectUnauthorized: !this.config.tlsInsecure,
+                ca: this.config.caPem ? [this.config.caPem] : undefined,
+                servername: net.isIP(host) ? undefined : host,
+              },
+              onOpen,
+            )
+          : net.connect({ host, port }, onOpen);
+      } catch (err) {
+        this.fatalConfigError = true;
+        const e = err instanceof Error ? err : new Error("MQTT-Socket konnte nicht initialisiert werden.");
+        this.safeEmitError(e);
+        finish(false);
+        return;
+      }
 
       this.socket = sock;
       sock.setTimeout(15_000);
 
       const timeoutTimer = setTimeout(() => {
         if (this.socket === sock && !this.connected) {
-          this.lastError = `MQTT-Verbindung zu ${host}:${port} Zeitüberschreitung.`;
-          sock.destroy();
+          this.safeEmitError(new Error(`MQTT-Verbindung zu ${host}:${port} Zeitüberschreitung.`));
+          try {
+            sock.destroy();
+          } catch {
+            // ignore
+          }
           finish(false);
         }
       }, 6000);
+      timeoutTimer.unref?.();
+
+      sock.on("timeout", () => {
+        if (this.socket !== sock) return;
+        if (!this.connected) {
+          this.safeEmitError(new Error(`MQTT-Socket-Zeitüberschreitung zu ${host}:${port}.`));
+          try {
+            sock.destroy();
+          } catch {
+            // ignore
+          }
+          finish(false);
+        }
+      });
 
       sock.on("data", (chunk: Buffer) => {
         if (this.socket !== sock) return;
@@ -232,6 +341,7 @@ export class MqttClient extends EventEmitter {
           clearTimeout(timeoutTimer);
           if (connOk) {
             this.connected = true;
+            this.connecting = false;
             this.lastError = null;
             this.lastConnectedAt = new Date().toISOString();
             this.reconnectAttempts = 0;
@@ -254,7 +364,13 @@ export class MqttClient extends EventEmitter {
             this.emit("connected");
             finish(true);
           } else {
-            this.lastError = errMsg || "MQTT CONNACK fehlgeschlagen.";
+            const msg = errMsg || "MQTT CONNACK fehlgeschlagen.";
+            this.safeEmitError(new Error(msg));
+            try {
+              sock.destroy();
+            } catch {
+              // ignore
+            }
             finish(false);
           }
         });
@@ -263,9 +379,7 @@ export class MqttClient extends EventEmitter {
       sock.on("error", (err: Error) => {
         if (this.socket !== sock) return;
         clearTimeout(timeoutTimer);
-        this.lastError = err.message;
-        this.connected = false;
-        this.emit("error", err);
+        this.safeEmitError(err);
         finish(false);
       });
 
@@ -277,6 +391,7 @@ export class MqttClient extends EventEmitter {
         }
         const wasConnected = this.connected;
         this.connected = false;
+        this.connecting = false;
         if (this.keepAliveTimer) {
           clearInterval(this.keepAliveTimer);
           this.keepAliveTimer = null;
@@ -284,11 +399,14 @@ export class MqttClient extends EventEmitter {
         if (wasConnected) {
           this.emit("disconnected");
         }
-        if (!this.closing && this.config.enabled && this.config.brokerUrl) {
-          const delayMs = Math.min(30_000, 1000 * 2 ** Math.min(this.reconnectAttempts, 5));
+        if (!this.closing && !this.fatalConfigError && this.config.enabled && this.config.brokerUrl && !this.reconnectTimer) {
+          const delayMs = Math.min(60_000, 1000 * 2 ** Math.min(this.reconnectAttempts, 6));
           this.reconnectAttempts += 1;
           this.reconnectTimer = setTimeout(() => {
-            void this.connect();
+            this.reconnectTimer = null;
+            if (!this.closing && !this.fatalConfigError && this.config.enabled && this.config.brokerUrl) {
+              void this.connect();
+            }
           }, delayMs);
           this.reconnectTimer.unref?.();
         }
@@ -351,6 +469,9 @@ export class MqttClient extends EventEmitter {
         if (rc === 0) {
           onConnack?.(true);
         } else {
+          if (rc === 1 || rc === 4 || rc === 5) {
+            this.fatalConfigError = true;
+          }
           onConnack?.(false, rcMessages[rc] || `MQTT-Broker Fehlercode ${rc}`);
         }
       } else if (pktType === 3 && payload.length >= 2) {
@@ -372,7 +493,11 @@ export class MqttClient extends EventEmitter {
             ack[0] = 0x40;
             ack[1] = 0x02;
             ack.writeUInt16BE(pid, 2);
-            this.socket.write(ack);
+            try {
+              this.socket.write(ack);
+            } catch {
+              // ignore
+            }
           }
           this.handleIncomingMessage(topic, msgStr);
         }
@@ -440,7 +565,11 @@ export class MqttClient extends EventEmitter {
     const hdr = Buffer.alloc(2);
     hdr.writeUInt16BE(pid, 0);
     const body = Buffer.concat([hdr, encodeMqttString(topic), Buffer.from([0x00])]);
-    this.socket.write(buildPacket(0x82, body));
+    try {
+      this.socket.write(buildPacket(0x82, body));
+    } catch {
+      // ignore
+    }
   }
 
   async publish(

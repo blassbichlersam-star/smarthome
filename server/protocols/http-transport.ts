@@ -1,6 +1,6 @@
 import { Device } from "../store.js";
 import { Bundle } from "../store.js";
-import { validateOutboundUrl } from "./net-guard.js";
+import { safeOutboundFetch, validateOutboundUrl } from "./net-guard.js";
 
 export interface HttpCommandResult {
   ok: boolean;
@@ -44,21 +44,26 @@ export async function sendHttpDeviceCommand(
 
   const timeoutMs = opts.timeoutMs ?? 4000;
   try {
-    const res = await fetch(guard.url.toString(), {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Accept: "application/json, text/plain",
-        ...(opts.headers || {}),
+    const res = await safeOutboundFetch(
+      guard.url.toString(),
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json, text/plain",
+          ...(opts.headers || {}),
+        },
+        body: JSON.stringify({
+          bundle_id: bundle.id,
+          type: bundle.type,
+          state: nextState,
+          pins: Object.entries(pins).map(([pin, v]) => ({ pin: Number(pin), v })),
+        }),
+        timeoutMs,
+        maxRedirects: 2,
       },
-      body: JSON.stringify({
-        bundle_id: bundle.id,
-        type: bundle.type,
-        state: nextState,
-        pins: Object.entries(pins).map(([pin, v]) => ({ pin: Number(pin), v })),
-      }),
-      signal: AbortSignal.timeout(timeoutMs),
-    });
+      { allowLan: true, allowedProtocols: ["http:", "https:"] },
+    );
 
     const rawText = await res.text();
     let parsed: unknown = rawText;
@@ -85,6 +90,14 @@ export async function sendHttpDeviceCommand(
 
     return { ok: true, status: res.status, body: parsed };
   } catch (err) {
+    const ssrfCode = (err as { code?: string })?.code;
+    if (ssrfCode === "SSRF_BLOCKED" || ssrfCode === "SSRF_REDIRECT_BLOCKED") {
+      return {
+        ok: false,
+        code: "INVALID_HTTP_ENDPOINT",
+        error: err instanceof Error ? err.message : "Ziel aus Sicherheitsgründen blockiert.",
+      };
+    }
     const isTimeout = err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError");
     return {
       ok: false,
@@ -104,10 +117,11 @@ export async function probeHttpEndpoint(
   if (!guard.ok) return { reachable: false, code: "INVALID_HTTP_ENDPOINT", error: guard.error };
   const started = Date.now();
   try {
-    const res = await fetch(guard.url.toString(), {
-      method: "GET",
-      signal: AbortSignal.timeout(timeoutMs),
-    });
+    const res = await safeOutboundFetch(
+      guard.url.toString(),
+      { method: "GET", timeoutMs, maxRedirects: 2 },
+      { allowLan: true, allowedProtocols: ["http:", "https:"] },
+    );
     return {
       reachable: res.status < 500,
       status: res.status,
@@ -116,9 +130,10 @@ export async function probeHttpEndpoint(
       error: res.status >= 500 ? `HTTP Status ${res.status}` : undefined,
     };
   } catch (err) {
+    const ssrfCode = (err as { code?: string })?.code;
     return {
       reachable: false,
-      code: "HTTP_UNREACHABLE",
+      code: ssrfCode === "SSRF_BLOCKED" || ssrfCode === "SSRF_REDIRECT_BLOCKED" ? "INVALID_HTTP_ENDPOINT" : "HTTP_UNREACHABLE",
       error: err instanceof Error ? err.message : "HTTP-Endpunkt nicht erreichbar.",
     };
   }

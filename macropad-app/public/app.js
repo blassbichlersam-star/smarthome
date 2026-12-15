@@ -1097,6 +1097,13 @@ function rebuildControllerGrid(ctrl, cols, rows) {
 
 function renderMatrixPinsSection(ctrl, pinOptsFn, validationObj, onChanged) {
   ensureMatrixArrays(ctrl);
+  const scanDir = ctrl.matrix_scan_direction === "cols_out_rows_in" ? "cols_out_rows_in" : "rows_out_cols_in";
+  const rowsAreOutputs = scanDir === "rows_out_cols_in";
+  const rowCap = rowsAreOutputs ? "digital_out" : "digital_in";
+  const colCap = rowsAreOutputs ? "digital_in" : "digital_out";
+  const rowRole = rowsAreOutputs ? "Outputs" : "Inputs";
+  const colRole = rowsAreOutputs ? "Inputs" : "Outputs";
+
   return h(
     "div",
     { class: "card-box" },
@@ -1104,16 +1111,41 @@ function renderMatrixPinsSection(ctrl, pinOptsFn, validationObj, onChanged) {
       "div",
       { class: "row-inline", style: "justify-content:space-between;" },
       h("strong", {}, "Schalter-Matrix Pins (Zeilen × Spalten)"),
-      h("span", { class: "meta-line" }, `${ctrl.rows} Zeilen (Outputs) × ${ctrl.cols} Spalten (Inputs)`),
+      h("span", { class: "meta-line" }, `${ctrl.rows} Zeilen (${rowRole}) × ${ctrl.cols} Spalten (${colRole})`),
     ),
-    h("div", { class: "meta-line" }, "Zeilen-Pins benötigen Ausgangs-GPIOs (keine reinen Eingänge wie GPIO 34–39). Drehgeber nutzen eigene GPIOs."),
+    h(
+      "label",
+      { class: "field" },
+      "Scan-Richtung (Output → Input)",
+      h(
+        "select",
+        {
+          "aria-label": "Matrix Scan-Richtung",
+          onchange: (e) => {
+            ctrl.matrix_scan_direction = e.target.value === "cols_out_rows_in" ? "cols_out_rows_in" : "rows_out_cols_in";
+            onChanged();
+          },
+        },
+        [
+          ["rows_out_cols_in", "Zeilen = Outputs · Spalten = Inputs (Standard)"],
+          ["cols_out_rows_in", "Spalten = Outputs · Zeilen = Inputs (Umgekehrt)"],
+        ].map(([v, l]) => h("option", { value: v, selected: scanDir === v }, l)),
+      ),
+    ),
+    h(
+      "div",
+      { class: "meta-line" },
+      rowsAreOutputs
+        ? "Zeilen-Pins arbeiten als Ausgang (Output), Spalten-Pins als Eingang (INPUT_PULLUP). Ausgangs-Pins dürfen keine reinen Eingänge (z. B. GPIO 34–39 auf klassischem ESP32) sein."
+        : "Spalten-Pins arbeiten als Ausgang (Output), Zeilen-Pins als Eingang (INPUT_PULLUP). Ausgangs-Pins dürfen keine reinen Eingänge (z. B. GPIO 34–39 auf klassischem ESP32) sein.",
+    ),
     h(
       "div",
       { class: "grid-2" },
       h(
         "div",
         { class: "card-box" },
-        h("strong", {}, "Matrix-Zeilen (Outputs)"),
+        h("strong", {}, `Matrix-Zeilen (${rowRole})`),
         (ctrl.matrix_row_pins || []).map((pin, rIdx) => {
           const issues = getPinIssuesForPin(pin, validationObj);
           const cls = pinFieldStatusClass(pin, validationObj);
@@ -1130,7 +1162,7 @@ function renderMatrixPinsSection(ctrl, pinOptsFn, validationObj, onChanged) {
                   onChanged();
                 },
               },
-              pinOptsFn("digital_out", pin),
+              pinOptsFn(rowCap, pin),
             ),
             issues.map((iss) => h("span", { class: `pin-issue-msg ${iss.level}` }, iss.message)),
           );
@@ -1139,7 +1171,7 @@ function renderMatrixPinsSection(ctrl, pinOptsFn, validationObj, onChanged) {
       h(
         "div",
         { class: "card-box" },
-        h("strong", {}, "Matrix-Spalten (Inputs)"),
+        h("strong", {}, `Matrix-Spalten (${colRole})`),
         (ctrl.matrix_col_pins || []).map((pin, cIdx) => {
           const issues = getPinIssuesForPin(pin, validationObj);
           const cls = pinFieldStatusClass(pin, validationObj);
@@ -1156,7 +1188,7 @@ function renderMatrixPinsSection(ctrl, pinOptsFn, validationObj, onChanged) {
                   onChanged();
                 },
               },
-              pinOptsFn("digital_in", pin),
+              pinOptsFn(colCap, pin),
             ),
             issues.map((iss) => h("span", { class: `pin-issue-msg ${iss.level}` }, iss.message)),
           );
@@ -5036,15 +5068,59 @@ async function scanWebSerialDevice(onSelected) {
   }
 }
 
-function formatBoardCapabilityText(b) {
+function formatBoardCapabilityText(b, variantId) {
   if (!b) return "Keine Board-Daten";
   const caps = [];
   if (b.capabilities_summary?.supports_usb_hid) caps.push("USB-HID");
   if (b.capabilities_summary?.supports_ble) caps.push("Bluetooth LE");
   if (b.capabilities_summary?.supports_wifi) caps.push("WLAN");
   if (!caps.length) caps.push("Seriell / GPIO");
-  const pinsCount = (b.pins_by_variant?.[b.variants?.[0]?.id || "a"] || []).filter((p) => p.gpio !== null).length;
-  return `${b.architecture || b.chip} · ${caps.join(" · ")} · ${pinsCount} GPIOs`;
+  const vId = variantId || b.variants?.[0]?.id || "a";
+  const vPins = (b.pins_by_variant?.[vId] || Object.values(b.pins_by_variant || {})[0] || []).filter((p) => p.gpio !== null);
+  const freePins = vPins.filter((p) => !Array.isArray(p.flags) || !p.flags.includes("flash"));
+  const lockedPins = vPins.filter((p) => Array.isArray(p.flags) && p.flags.includes("flash"));
+  const lockText = lockedPins.length ? ` · ${lockedPins.length} Flash/PSRAM gesperrt` : "";
+  return `${b.architecture || b.chip} · ${caps.join(" · ")} · ${freePins.length} freie GPIOs${lockText}`;
+}
+
+function buildBoardPinAvailabilityNote(b, variantId) {
+  if (!b) return "";
+  const vId = variantId || b.variants?.[0]?.id || "a";
+  const vPins = (b.pins_by_variant?.[vId] || Object.values(b.pins_by_variant || {})[0] || []).filter((p) => p.gpio !== null);
+  const usable = vPins.filter((p) => !p.flags?.includes("flash")).map((p) => p.gpio);
+  const flashLocked = vPins.filter((p) => p.flags?.includes("flash")).map((p) => p.gpio);
+  const chip = String(b.chip || "").toLowerCase();
+  const hasGpio7 = usable.includes(7);
+  const parts = [];
+
+  if (chip === "esp32s3") {
+    if (hasGpio7) {
+      parts.push("GPIO 7 ist wählbar.");
+    } else if (b.id === "lilygo-t-display-s3") {
+      parts.push("GPIO 7 (sowie 5, 6, 8, 9, 15, 38–42) sind intern durch das ST7789-Display belegt. Tipp: Für freie S3-Header-Pins „ESP32-S3-DevKitC-1“ wählen.");
+    } else if (b.id === "adafruit-feather-esp32-s3") {
+      parts.push("GPIO 7 ist auf dem Feather-Header nicht herausgeführt. Tipp: Für alle S3-Header-Pins „ESP32-S3-DevKitC-1“ wählen.");
+    } else {
+      parts.push("GPIO 7 ist auf dieser Bauform nicht herausgeführt.");
+    }
+    const lockedExtra = flashLocked.length ? ` · Variante ${vId}: GPIO ${flashLocked.join(", ")} (Octal-PSRAM) gesperrt` : "";
+    parts.push(`Chip-Aufbau ESP32-S3: GPIO 22–25 existieren nicht, GPIO 26–32 sind interner SPI-Flash${b.id === "esp32s3-devkitc-1" ? ", GPIO 33–34 fehlen auf den DevKitC-1-Leisten" : ""}${lockedExtra}.`);
+  } else if (chip === "esp32") {
+    parts.push("Klassischer ESP32: GPIO 6–11 (inkl. GPIO 7) sind intern mit dem SPI-Flash verbunden und gesperrt; GPIO 34–39 sind reine Eingänge. (Für GPIO 7 z. B. ESP32-S3-DevKitC-1 wählen.)");
+  } else if (flashLocked.length) {
+    parts.push(`Gesperrte Flash-/PSRAM-Pins: GPIO ${flashLocked.join(", ")}.`);
+  }
+  return parts.join(" ");
+}
+
+function renderBoardPinSummaryBar(b, variantId) {
+  const note = buildBoardPinAvailabilityNote(b, variantId);
+  return h(
+    "div",
+    { class: "board-spec-bar", style: "flex-direction:column; align-items:flex-start; gap:4px;" },
+    h("span", {}, formatBoardCapabilityText(b, variantId)),
+    note ? h("span", { class: "meta-line" }, note) : null,
+  );
 }
 
 function addDynamicControlToController(ctrl, kind, options = {}) {
@@ -5325,19 +5401,42 @@ function applyWizardDefaultsToDraft() {
   }
 }
 
+let lastModalScrollKey = "";
+
 function renderModal() {
   const root = $("#modalRoot");
   if (!activeModal) {
+    lastModalScrollKey = "";
     root.hidden = true;
     setChildren(root);
     return;
   }
+  const modalKey = `${activeModal}:${activeModal === "wizard" ? wizardState?.step : activeModal === "hardware" ? hardwareTab : ""}`;
+  const preserveScroll = modalKey === lastModalScrollKey;
+  const prevBodyScroll = preserveScroll ? (root.querySelector(".setup-body")?.scrollTop || 0) : 0;
+  const prevDialogScroll = preserveScroll ? (root.querySelector(".setup-dialog")?.scrollTop || 0) : 0;
+  const prevBackdropScroll = preserveScroll ? (root.querySelector(".setup-backdrop")?.scrollTop || 0) : 0;
+  lastModalScrollKey = modalKey;
+
   root.hidden = false;
 
   if (activeModal === "flash") renderFlashModal(root);
   else if (activeModal === "hardware") renderHardwareModal(root);
   else if (activeModal === "wizard") renderWizardModal(root);
   else if (activeModal === "confirm") renderConfirmModal(root);
+
+  const restoreScrollPositions = () => {
+    const bodyEl = root.querySelector(".setup-body");
+    const dialogEl = root.querySelector(".setup-dialog");
+    const backdropEl = root.querySelector(".setup-backdrop");
+    if (bodyEl) bodyEl.scrollTop = prevBodyScroll;
+    if (dialogEl) dialogEl.scrollTop = prevDialogScroll;
+    if (backdropEl) backdropEl.scrollTop = prevBackdropScroll;
+  };
+  restoreScrollPositions();
+  if (preserveScroll && (prevBodyScroll > 0 || prevDialogScroll > 0 || prevBackdropScroll > 0)) {
+    requestAnimationFrame(restoreScrollPositions);
+  }
 }
 
 function renderConfirmModal(root) {
@@ -5864,7 +5963,7 @@ function renderHardwareModal(root) {
           ),
         ),
       ),
-      h("div", { class: "board-spec-bar" }, formatBoardCapabilityText(b)),
+      renderBoardPinSummaryBar(b, project.variant),
       h(
         "div",
         { class: "grid-2" },
@@ -7111,7 +7210,7 @@ function renderWizardModal(root) {
           ),
         ),
       ),
-      h("div", { class: "board-spec-bar" }, formatBoardCapabilityText(b)),
+      renderBoardPinSummaryBar(b, d.variant),
       h(
         "div",
         { class: "grid-2" },
@@ -8226,10 +8325,17 @@ async function init() {
   espBoards = boards.filter((b) => String(b.chip || "").toLowerCase().startsWith("esp32"));
   if (!espBoards.length) espBoards = boards;
 
+  const preferredDefaultBoardId =
+    espBoards.find((b) => b.id === "esp32s3-devkitc-1")?.id ||
+    espBoards.find((b) => b.id === "esp32-devkit-30")?.id ||
+    espBoards[0]?.id ||
+    allBoards[0]?.id ||
+    "esp32-devkit-30";
+
   if (!list.length) {
     const created = await api("/api/macropads", "POST", {
       name: "Mein Macropad",
-      board_id: espBoards[0]?.id || allBoards[0]?.id || "esp32-devkit-30",
+      board_id: preferredDefaultBoardId,
       cols: 3,
       rows: 2,
     });
@@ -8241,7 +8347,7 @@ async function init() {
   }
   ensureDefaultProfiles(project);
   if (!allBoards.some((b) => b.id === project.board_id)) {
-    project.board_id = espBoards[0]?.id || allBoards[0]?.id || project.board_id;
+    project.board_id = preferredDefaultBoardId;
   }
   if (project.plugin_connected && project.smarthome_url) {
     api("/api/smarthome/connect", "POST", {

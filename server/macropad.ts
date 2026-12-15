@@ -1,6 +1,7 @@
 import { BoardDef, effectivePins, RISKY } from "./boards.js";
 
 export type MacropadWiringMode = "direct" | "matrix";
+export type MatrixScanDirection = "rows_out_cols_in" | "cols_out_rows_in";
 export type MacropadControlKind = "button" | "encoder";
 export type MacropadTrigger =
   | "click"
@@ -42,6 +43,7 @@ export interface ControllerTimingConfig {
 }
 
 export interface EncoderSettings {
+  has_switch?: boolean;
   steps_per_detent?: number;
   invert?: boolean;
   accel_enabled?: boolean;
@@ -540,6 +542,7 @@ export interface MacropadController {
   rows: number;
   layout_mode?: MacropadLayoutMode;
   wiring_mode: MacropadWiringMode;
+  matrix_scan_direction?: MatrixScanDirection;
   matrix_row_pins: number[];
   matrix_col_pins: number[];
   status_led_pin?: number | null;
@@ -1009,6 +1012,7 @@ export function validateMacropadConfig(
     | "cols"
     | "rows"
     | "wiring_mode"
+    | "matrix_scan_direction"
     | "matrix_row_pins"
     | "matrix_col_pins"
     | "status_led_pin"
@@ -1115,10 +1119,18 @@ export function validateMacropadConfig(
   if (cfg.wiring_mode === "matrix") {
     const rPins = Array.isArray(cfg.matrix_row_pins) ? cfg.matrix_row_pins : [];
     const cPins = Array.isArray(cfg.matrix_col_pins) ? cfg.matrix_col_pins : [];
+    const scanDir: MatrixScanDirection =
+      cfg.matrix_scan_direction === "cols_out_rows_in" ? "cols_out_rows_in" : "rows_out_cols_in";
+    const rowCap = scanDir === "rows_out_cols_in" ? "digital_out" : "digital_in";
+    const colCap = scanDir === "rows_out_cols_in" ? "digital_in" : "digital_out";
     if (rPins.length === 0) errors.push("Matrix-Modus benötigt mindestens einen Zeilen-Pin (Row).");
     if (cPins.length === 0) errors.push("Matrix-Modus benötigt mindestens einen Spalten-Pin (Column).");
-    rPins.forEach((p, idx) => claimPin(p, `Matrix-Zeile R${idx}`, "digital_out"));
-    cPins.forEach((p, idx) => claimPin(p, `Matrix-Spalte C${idx}`, "digital_in"));
+    rPins.forEach((p, idx) =>
+      claimPin(p, `Matrix-Zeile R${idx} (${rowCap === "digital_out" ? "Output" : "Input"})`, rowCap),
+    );
+    cPins.forEach((p, idx) =>
+      claimPin(p, `Matrix-Spalte C${idx} (${colCap === "digital_out" ? "Output" : "Input"})`, colCap),
+    );
   }
 
   for (const extraLed of (cfg as Partial<MacropadController>).extra_leds || []) {
@@ -1308,14 +1320,18 @@ export function autoAssignMacropadPins(
   const rowsCount = Math.max(1, Math.min(6, Math.round(ctrl.rows || 2)));
   const colsCount = Math.max(1, Math.min(8, Math.round(ctrl.cols || 3)));
   if (ctrl.wiring_mode === "matrix") {
+    const scanDir: MatrixScanDirection =
+      ctrl.matrix_scan_direction === "cols_out_rows_in" ? "cols_out_rows_in" : "rows_out_cols_in";
+    const rowCap = scanDir === "rows_out_cols_in" ? "digital_out" : "digital_in";
+    const colCap = scanDir === "rows_out_cols_in" ? "digital_in" : "digital_out";
     const newRows: number[] = [];
     for (let r = 0; r < rowsCount; r++) {
-      const pin = takePin(ctrl.matrix_row_pins[r], "digital_out");
+      const pin = takePin(ctrl.matrix_row_pins[r], rowCap);
       if (pin !== null) newRows.push(pin);
     }
     const newCols: number[] = [];
     for (let c = 0; c < colsCount; c++) {
-      const pin = takePin(ctrl.matrix_col_pins[c], "digital_in");
+      const pin = takePin(ctrl.matrix_col_pins[c], colCap);
       if (pin !== null) newCols.push(pin);
     }
     ctrl.matrix_row_pins = newRows;
@@ -1757,6 +1773,7 @@ export function normalizeMacropadController(input: Partial<MacropadController>, 
     rows,
     layout_mode: input.layout_mode === "free" ? "free" : "grid",
     wiring_mode: input.wiring_mode === "matrix" ? "matrix" : "direct",
+    matrix_scan_direction: input.matrix_scan_direction === "cols_out_rows_in" ? "cols_out_rows_in" : "rows_out_cols_in",
     matrix_row_pins: Array.isArray(input.matrix_row_pins)
       ? input.matrix_row_pins.map((n) => Number(n)).filter(Number.isInteger)
       : [],
@@ -2377,6 +2394,7 @@ const char* WIFI_PASS = "${cEscape(opts.wifiPass || "DEIN_WLAN_PASSWORT")}";
 }
 enum WiringMode { WIRING_DIRECT, WIRING_MATRIX };
 static const WiringMode ACTIVE_WIRING = ${controller.wiring_mode === "matrix" ? "WIRING_MATRIX" : "WIRING_DIRECT"};
+static const bool MATRIX_COLS_OUT_ROWS_IN = ${controller.matrix_scan_direction === "cols_out_rows_in" ? "true" : "false"};
 
 struct DirectBtn {
   const char* id;
@@ -3432,6 +3450,14 @@ ${useDirectBle ? "  BLEDevice::init(CONTROLLER_NAME);" : ""}
         directBtns[i].lastRaw = false;
       }
     }
+  } else if (MATRIX_COLS_OUT_ROWS_IN) {
+    for (size_t c = 0; c < MATRIX_COLS; c++) {
+      pinMode(MATRIX_COL_PINS[c], OUTPUT);
+      digitalWrite(MATRIX_COL_PINS[c], HIGH);
+    }
+    for (size_t r = 0; r < MATRIX_ROWS; r++) {
+      pinMode(MATRIX_ROW_PINS[r], INPUT_PULLUP);
+    }
   } else {
     for (size_t r = 0; r < MATRIX_ROWS; r++) {
       pinMode(MATRIX_ROW_PINS[r], OUTPUT);
@@ -3490,6 +3516,18 @@ void loop() {
       if (directBtns[i].pin < 0) continue;
       bool pressed = digitalRead(directBtns[i].pin) == LOW;
       updateButtonState(directBtns[i], pressed, now);
+    }
+  } else if (MATRIX_COLS_OUT_ROWS_IN) {
+    for (size_t c = 0; c < MATRIX_COLS; c++) {
+      digitalWrite(MATRIX_COL_PINS[c], LOW);
+      delayMicroseconds(30);
+      for (size_t i = 0; i < MATRIX_BTN_COUNT; i++) {
+        if (matrixBtns[i].col == c && matrixBtns[i].row < MATRIX_ROWS) {
+          bool pressed = digitalRead(MATRIX_ROW_PINS[matrixBtns[i].row]) == LOW;
+          updateButtonState(matrixBtns[i], pressed, now);
+        }
+      }
+      digitalWrite(MATRIX_COL_PINS[c], HIGH);
     }
   } else {
     for (size_t r = 0; r < MATRIX_ROWS; r++) {

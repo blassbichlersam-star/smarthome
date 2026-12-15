@@ -17,11 +17,12 @@ curl -fsSL https://raw.githubusercontent.com/blassbichlersam-star/smarthome/main
 ```
 
 Das Skript richtet automatisch ein:
-- Node.js 22 LTS (falls nicht vorhanden) und `NODE_ENV=production`
-- Kopie aller Programmdateien inkl. `shared/` und `deploy/` nach `/opt/smarthome`
-- Persistente Konfiguration in `/etc/smarthome/smarthome.env` und Datenverzeichnis `/var/lib/smarthome`
+- Node.js >= 22.13 LTS (erforderlich für `node:sqlite`) und `NODE_ENV=production`
+- Kopie aller Programmdateien inkl. `shared/`, `deploy/` und `package-lock.json` (`npm ci`) nach `/opt/smarthome`
+- Persistente Konfiguration in `/etc/smarthome/smarthome.env` (inkl. `SMARTHOME_HOST`, `TZ`, `SMARTHOME_TRUST_PROXY`) und Datenverzeichnis `/var/lib/smarthome`
 - Selbstsigniertes TLS-Zertifikat (`openssl`) unter `/var/lib/smarthome/tls/` für HTTPS auf Port `3443` (erforderlich für Web Bluetooth & Web Serial im LAN)
-- `systemd`-Dienst (`smarthome.service`), `logrotate`-Regel und Health-Check auf `/api/health`
+- `systemd`-Dienst (`smarthome.service`, Benutzer in `dialout`/`bluetooth`), `logrotate`-Regel und Health-Check auf `/api/health`
+- Für direkte Bundle-Installationen über `/install.sh` auf einem Server kann optional `SMARTHOME_PUBLIC_BUNDLE_URL` gesetzt werden (oder `--bundle-url <url>` beim Aufruf)
 
 ### Installer-Optionen
 
@@ -32,8 +33,9 @@ curl -fsSL https://<DEINE-SERVER-URL>/install.sh | sudo bash -s -- --port 8080 -
 - `--port <port>`: HTTP-/WebSocket-Port (Standard: `3000`)
 - `--https-port <port>`: Nativer HTTPS-Port für Web Serial / Web Bluetooth (Standard: `3443`, `0` = aus)
 - `--admin-password <passwort>`: Admin-Passwort (>= 10 Zeichen) vorab setzen (sonst Ersteinrichtung im Browser)
-- `--update`: Bestehende Installation inkl. Vorab-Backup unter `/var/backups/smarthome` aktualisieren (Konfiguration & Daten bleiben erhalten)
-- `--backup`: Nur Backup von Datenverzeichnis und `.env` erstellen
+- `--bundle-url <url>`: Direktes Tarball-Paket statt GitHub-Klon laden
+- `--update`: Dienst stoppen, konsistentes SQLite-WAL-Backup unter `/var/backups/smarthome` erstellen und Installation aktualisieren (Konfiguration & Daten bleiben erhalten)
+- `--backup`: Nur Backup von Datenverzeichnis (inkl. WAL-Checkpoint) und Konfigurationsdatei erstellen
 - `--no-service`: Ohne `systemd`-Dienst installieren
 - `--uninstall` / `--purge`: Dienst und Programmdateien (mit `--purge` inkl. Daten) entfernen
 
@@ -45,13 +47,16 @@ docker compose up -d --build
 
 Optionale Profile in `docker-compose.yml`:
 - **Mit lokalem MQTT-Broker (Mosquitto)**: `docker compose --profile mqtt up -d`
-- **Mit Caddy-TLS-Reverse-Proxy**: `docker compose --profile proxy up -d` (Vorlagen unter `deploy/Caddyfile.example` und `deploy/nginx.conf.example`)
+- **Mit Caddy-TLS-Reverse-Proxy**: `docker compose --profile proxy up -d` (proxyt im Docker-Netz auf `smarthome:3000`; für Host-Betrieb `SMARTHOME_UPSTREAM=127.0.0.1:3000` setzen)
+- **Mit Linux-Bluetooth/BLE (Host-Netzwerk + D-Bus)**: `docker compose --profile ble up -d`
+- **USB-/Serial-Passthrough**: In `docker-compose.yml` unter `devices:` z. B. `/dev/ttyUSB0:/dev/ttyUSB0` aktivieren
+- **Zeitzone**: Über `TZ=Europe/Berlin` (Standard) steuerbar
 
 ## HTTPS für Web Bluetooth & Web Serial
 
 Browser erlauben `navigator.bluetooth` und `navigator.serial` ausschließlich in sicheren Kontexten (`https://` oder `http://localhost`).
 - **Direkt im LAN**: Port `3443` nutzt das automatisch erzeugte Zertifikat (`SMARTHOME_TLS_CERT` / `SMARTHOME_TLS_KEY`).
-- **Hinter einem Reverse Proxy**: Verwende `deploy/Caddyfile.example` oder `deploy/nginx.conf.example` inklusive WebSocket-Upgrade (`/ws/ui`, `/ws/device`) und deaktiviertem Buffering für SSE (`/api/admin/stream`).
+- **Hinter einem Reverse Proxy**: Verwende `deploy/Caddyfile.example` oder `deploy/nginx.conf.example` inklusive WebSocket-Upgrade (`/ws/ui`, `/ws/device`) und deaktiviertem Buffering für SSE (`/api/admin/stream`). Setze dabei `SMARTHOME_TRUST_PROXY=1`.
 
 ## Dokumentation
 

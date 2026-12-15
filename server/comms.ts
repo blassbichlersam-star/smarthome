@@ -134,7 +134,38 @@ export class DeviceCommsManager {
     this.configureMqttFromStore();
   }
 
+  private healthMonitorActive = false;
+
   private setupMqttHandlers() {
+    this.mqtt.on("error", (err: Error) => {
+      const msg = err?.message || "Unbekannter MQTT-Broker-Fehler.";
+      this.logEvent({
+        device_id: 0,
+        level: "error",
+        protocol: "mqtt",
+        message: `MQTT-Broker-Fehler: ${msg}`,
+      });
+      console.warn(`[MQTT] Broker-Fehler (${this.mqtt.config.brokerUrl || "-"}): ${msg}`);
+    });
+
+    this.mqtt.on("connected", () => {
+      this.logEvent({
+        device_id: 0,
+        level: "ok",
+        protocol: "mqtt",
+        message: `Mit MQTT-Broker (${this.mqtt.config.brokerUrl}) verbunden.`,
+      });
+    });
+
+    this.mqtt.on("disconnected", () => {
+      this.logEvent({
+        device_id: 0,
+        level: "warn",
+        protocol: "mqtt",
+        message: "Verbindung zum MQTT-Broker getrennt.",
+      });
+    });
+
     this.mqtt.on("message", ({ topic, payload }: { topic: string; payload: string }) => {
       let parsed: unknown = payload;
       try {
@@ -467,7 +498,7 @@ export class DeviceCommsManager {
       }
       // Do not queue behind active user commands
       if (this.bleDeviceQueues.has(dev.id)) return;
-      void this.enqueueBleTask(dev.id, async () => {
+      this.enqueueBleTask(dev.id, async () => {
         const res = await writeBleCharacteristic(
           false,
           liveDev.address || liveDev.ble_address || "",
@@ -481,7 +512,7 @@ export class DeviceCommsManager {
         if (!res.ok && res.code === "DISCONNECTED") {
           this.releaseBleConnection(dev.id);
         }
-      });
+      }).catch(() => undefined);
     }, tickMs);
     timer.unref?.();
 
@@ -506,20 +537,30 @@ export class DeviceCommsManager {
 
   public startHealthMonitor() {
     this.stopHealthMonitor();
-    const tick = () => {
+    this.healthMonitorActive = true;
+    const scheduleNext = () => {
+      if (!this.healthMonitorActive) return;
       const cfg = this.store.getHealthSettings();
-      if (this.store.devices.size > 0) {
-        void this.runHealthCheckSweep();
-      }
       this.healthTimer = setTimeout(tick, cfg.health_check_interval_ms);
       this.healthTimer.unref?.();
     };
-    const cfg = this.store.getHealthSettings();
-    this.healthTimer = setTimeout(tick, cfg.health_check_interval_ms);
-    this.healthTimer.unref?.();
+    const tick = async () => {
+      if (!this.healthMonitorActive) return;
+      try {
+        if (this.store.devices.size > 0) {
+          await this.runHealthCheckSweep();
+        }
+      } catch (err) {
+        console.error("[HealthMonitor] Sweep-Fehler:", err);
+      } finally {
+        scheduleNext();
+      }
+    };
+    scheduleNext();
   }
 
   public stopHealthMonitor() {
+    this.healthMonitorActive = false;
     if (this.healthTimer) {
       clearTimeout(this.healthTimer);
       this.healthTimer = null;
@@ -721,7 +762,11 @@ export class DeviceCommsManager {
       ) {
         continue;
       }
-      await this.checkDeviceConnection(dev, { isBackgroundSweep: true });
+      try {
+        await this.checkDeviceConnection(dev, { isBackgroundSweep: true });
+      } catch (err) {
+        console.error(`[HealthMonitor] Geräteprüfung #${dev.id} fehlgeschlagen:`, err);
+      }
     }
   }
 

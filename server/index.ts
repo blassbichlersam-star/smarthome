@@ -3,6 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import https from "node:https";
+import net from "node:net";
 import path from "node:path";
 import { promisify } from "node:util";
 import cookieParser from "cookie-parser";
@@ -21,7 +22,16 @@ import {
   testBridge,
   writeBleCharacteristic,
 } from "./adapters.js";
-import { AutomationAction, AutomationCondition, AutomationEngine, TriggerType } from "./automations.js";
+import {
+  AutomationAction,
+  AutomationCondition,
+  AutomationEngine,
+  isValidIanaTimeZone,
+  TriggerType,
+  validateActions,
+  validateConditions,
+  validateTrigger,
+} from "./automations.js";
 import {
   BLE_PLUGINS,
   decodeBleValue,
@@ -73,8 +83,8 @@ import {
   evaluateCompoundCondition,
 } from "./macropad-engine.js";
 import { NotificationManager } from "./notifications.js";
-import { OtaManager } from "./ota.js";
-import { validateOutboundUrl } from "./protocols/net-guard.js";
+import { compareVersions, OtaManager } from "./ota.js";
+import { resolveAndValidateOutboundUrl } from "./protocols/net-guard.js";
 import { getSensorDriver, listSensorDrivers } from "./sensors.js";
 import {
   Bundle,
@@ -98,17 +108,34 @@ const resolvedPortStr =
     ? process.env.DEFAULT_APP_PORT || "3000"
     : rawEnvPort;
 const PORT = Number(resolvedPortStr || process.env.DEFAULT_APP_PORT || 3000);
-const HOST = (process.env.SMARTHOME_HOST || "").trim() || "0.0.0.0";
+const HOST = (process.env.SMARTHOME_HOST || process.env.HOST || "").trim() || "0.0.0.0";
 const INSTANCE_MODE = getInstanceMode();
 const IS_TEST_INSTANCE = INSTANCE_MODE === "test";
 const TEST_API_KEY = process.env.SMARTHOME_TEST_API_KEY || (IS_TEST_INSTANCE ? "smarthome-local-test-key" : "");
 
 const boards = loadBoards();
 
+function resolveTrustProxySetting(): boolean | number {
+  const raw = (process.env.SMARTHOME_TRUST_PROXY || "").trim().toLowerCase();
+  if (raw === "true") return true;
+  if (raw === "false" || raw === "0") return false;
+  if (/^\d+$/.test(raw)) return Math.min(10, Number(raw));
+  return process.env.K_SERVICE ? 1 : false;
+}
+
+const TRUST_PROXY_SETTING = resolveTrustProxySetting();
+
 const app = express();
-app.set("trust proxy", 1);
+app.set("trust proxy", TRUST_PROXY_SETTING);
 app.disable("x-powered-by");
-app.use(express.json({ limit: "8mb" }));
+const jsonDefault = express.json({ limit: "8mb" });
+const jsonRestore = express.json({ limit: "25mb" });
+const jsonOtaUpload = express.json({ limit: "32mb" });
+app.use((req, res, next) => {
+  if (req.path === "/api/admin/restore") return jsonRestore(req, res, next);
+  if (req.path === "/api/ota/releases" && req.method === "POST") return jsonOtaUpload(req, res, next);
+  return jsonDefault(req, res, next);
+});
 app.use(cookieParser());
 
 function isAllowedOrigin(req: http.IncomingMessage): boolean {
@@ -123,7 +150,7 @@ function isAllowedOrigin(req: http.IncomingMessage): boolean {
     return false;
   }
 
-  const xfHost = req.headers["x-forwarded-host"];
+  const xfHost = TRUST_PROXY_SETTING ? req.headers["x-forwarded-host"] : undefined;
   const host = req.headers.host || "";
   const candidates = [
     ...(typeof xfHost === "string" ? xfHost.split(",") : []),
@@ -150,10 +177,36 @@ function isAllowedOrigin(req: http.IncomingMessage): boolean {
 }
 
 function isHttpsRequest(req: Request): boolean {
-  const xfProto = req.headers["x-forwarded-proto"];
-  if (typeof xfProto === "string" && xfProto.split(",")[0].trim() === "https") return true;
-  if (typeof req.headers.origin === "string" && req.headers.origin.startsWith("https://")) return true;
-  return req.secure;
+  if ((req.socket as { encrypted?: boolean } | undefined)?.encrypted) return true;
+  if (req.secure) return true;
+  if (TRUST_PROXY_SETTING) {
+    const xfProto = req.headers["x-forwarded-proto"];
+    if (typeof xfProto === "string" && xfProto.split(",")[0].trim().toLowerCase() === "https") {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isValidHstsDomain(req: Request): boolean {
+  const rawHost =
+    (TRUST_PROXY_SETTING && typeof req.headers["x-forwarded-host"] === "string"
+      ? req.headers["x-forwarded-host"].split(",")[0]
+      : req.headers.host) || "";
+  const cleanHost = rawHost
+    .trim()
+    .replace(/^\[([^\]]+)\](:\d+)?$/, "$1")
+    .replace(/:\d+$/, "")
+    .replace(/\.+$/, "")
+    .toLowerCase();
+  if (!cleanHost) return false;
+  if (cleanHost === "localhost" || cleanHost.endsWith(".localhost") || cleanHost.endsWith(".local")) return false;
+  if (net.isIP(cleanHost) !== 0) return false;
+  return cleanHost.includes(".");
+}
+
+function shouldSendHsts(req: Request): boolean {
+  return process.env.SMARTHOME_HSTS_ENABLED === "1" && isHttpsRequest(req) && isValidHstsDomain(req);
 }
 
 function setSessionCookie(req: Request, res: Response, rawToken: string) {
@@ -198,8 +251,8 @@ app.use((req: Request, res: Response, next: NextFunction) => {
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
   res.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
-  if (isHttpsRequest(req)) {
-    res.setHeader("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
+  if (shouldSendHsts(req)) {
+    res.setHeader("Strict-Transport-Security", "max-age=31536000");
   }
 
   if (req.method !== "GET" && req.method !== "HEAD" && req.method !== "OPTIONS") {
@@ -241,15 +294,29 @@ app.use((req: Request, res: Response, next: NextFunction) => {
   next();
 });
 
-function parseCookieHeader(header: string | undefined): Record<string, string> {
+function safeDecodeURIComponent(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+export function parseCookieHeader(header: string | undefined): Record<string, string> {
   const out: Record<string, string> = {};
   if (!header) return out;
   for (const part of header.split(";")) {
     const idx = part.indexOf("=");
     if (idx === -1) continue;
     const k = part.slice(0, idx).trim();
-    const v = decodeURIComponent(part.slice(idx + 1).trim());
-    out[k] = v;
+    if (!k) continue;
+    const rawVal = part.slice(idx + 1).trim();
+    try {
+      out[k] = decodeURIComponent(rawVal);
+    } catch {
+      // Malformed percent-encoding in cookie: reject value safely instead of throwing URIError
+      out[k] = "";
+    }
   }
   return out;
 }
@@ -305,25 +372,45 @@ function authenticateDeviceBearer(req: Request, expectedDeviceId?: number): Devi
   return dev;
 }
 
+const MAX_RATE_LIMIT_ENTRIES = 10_000;
+
+function pruneRateLimitEntries(nowSec: number) {
+  for (const [k, entry] of store.fails.entries()) {
+    if (entry.lockedUntil <= nowSec && nowSec - entry.lastAt > 3600) {
+      store.fails.delete(k);
+    }
+  }
+  while (store.fails.size >= MAX_RATE_LIMIT_ENTRIES) {
+    const oldestKey = store.fails.keys().next().value;
+    if (oldestKey === undefined) break;
+    store.fails.delete(oldestKey);
+  }
+}
+
 function checkRateLimit(ip: string, userKey: string): number {
   const now = Date.now() / 1000;
   const wIp = store.fails.get(`ip:${ip}`);
-  const wUser = store.fails.get(`user:${userKey}`);
+  const wUserIp = store.fails.get(`user_ip:${userKey}:${ip}`);
   const waitIp = wIp && wIp.lockedUntil > now ? Math.ceil(wIp.lockedUntil - now) : 0;
-  const waitUser = wUser && wUser.lockedUntil > now ? Math.ceil(wUser.lockedUntil - now) : 0;
-  return Math.max(waitIp, waitUser);
+  const waitUserIp = wUserIp && wUserIp.lockedUntil > now ? Math.ceil(wUserIp.lockedUntil - now) : 0;
+  return Math.max(waitIp, waitUserIp);
 }
 
 function recordFail(key: string, threshold: number) {
-  if (store.fails.size > 10000) store.fails.clear();
   const now = Date.now() / 1000;
-  const entry = store.fails.get(key) || { count: 0, lockedUntil: 0, lastAt: 0 };
+  if (store.fails.size >= MAX_RATE_LIMIT_ENTRIES) {
+    pruneRateLimitEntries(now);
+  }
+  const existing = store.fails.get(key);
+  const entry = existing || { count: 0, lockedUntil: 0, lastAt: 0 };
   if (now - entry.lastAt > 3600) entry.count = 0;
   entry.count += 1;
   entry.lastAt = now;
   if (entry.count >= threshold) {
     entry.lockedUntil = now + Math.min(2 ** (entry.count - threshold + 1), 900);
   }
+  // Re-insert so Map retains LRU insertion order
+  if (existing) store.fails.delete(key);
   store.fails.set(key, entry);
 }
 
@@ -547,7 +634,9 @@ const comms = new DeviceCommsManager(store, deviceSockets, IS_TEST_INSTANCE, {
   publishBundle: (bundleId) => hub.publish(bundleId),
   refreshUi: (uid) => hub.refresh(uid),
   onDomainEvent: (ev) => {
-    void automations.handleDomainEvent(ev);
+    automations.handleDomainEvent(ev).catch((err) => {
+      console.error("[Automation] Fehler bei Ereignisverarbeitung:", err);
+    });
     if (
       ev.type === "device.offline" ||
       ev.type === "device.online" ||
@@ -562,11 +651,15 @@ const comms = new DeviceCommsManager(store, deviceSockets, IS_TEST_INSTANCE, {
         alarm: "Sicherheitsalarm ausgelöst!",
         "ota.error": "OTA-Update fehlgeschlagen",
       };
-      void notifications.dispatch({
-        eventType: ev.type,
-        title: titleMap[ev.type] || "Smarthome-Ereignis",
-        message: ev.message || `Ereignis ${ev.type} bei Gerät #${ev.device_id ?? "-"}`,
-      });
+      notifications
+        .dispatch({
+          eventType: ev.type,
+          title: titleMap[ev.type] || "Smarthome-Ereignis",
+          message: ev.message || `Ereignis ${ev.type} bei Gerät #${ev.device_id ?? "-"}`,
+        })
+        .catch((err) => {
+          console.error("[Notifications] Fehler beim Versand:", err);
+        });
     }
   },
   emitCommandStatus: (payload) => {
@@ -602,8 +695,10 @@ automations = new AutomationEngine({
   },
 });
 
-comms.startHealthMonitor();
-automations.start();
+if (process.env.SMARTHOME_NO_LISTEN !== "1") {
+  comms.startHealthMonitor();
+  automations.start();
+}
 
 function sendDuplicateError(res: Response, dup: Device, protocol: string, address: string) {
   const errDetails: TechnicalErrorDetails = {
@@ -689,7 +784,7 @@ app.post("/api/login", (req: Request, res: Response) => {
   const user = store.findUserByName(name);
   if (!user || !user.active || !verifyPassword(password, user.pwHash)) {
     recordFail(`ip:${ip}`, 15);
-    recordFail(`user:${userKey}`, 5);
+    recordFail(`user_ip:${userKey}:${ip}`, 5);
     store.db.appendAudit({
       username: name || "unknown",
       action: "auth.login_failed",
@@ -699,7 +794,7 @@ app.post("/api/login", (req: Request, res: Response) => {
     return;
   }
 
-  store.fails.delete(`user:${userKey}`);
+  store.fails.delete(`user_ip:${userKey}:${ip}`);
   const { rawToken, csrfToken } = store.createSession(user.id, {
     userAgent: String(req.headers["user-agent"] || ""),
     ip,
@@ -763,10 +858,11 @@ app.post("/api/auth/password", (req: Request, res: Response) => {
   const cur = String(req.body?.current_password ?? "");
   const nextPw = String(req.body?.new_password ?? "");
   if (!verifyPassword(cur, user.pwHash)) {
-    recordFail(`user:pw:${user.id}`, 5);
+    recordFail(`user_ip:pw:${user.id}:${ip}`, 5);
     res.status(400).json({ detail: "Das aktuelle Passwort ist falsch." });
     return;
   }
+  store.fails.delete(`user_ip:pw:${user.id}:${ip}`);
   if (nextPw.length < 10 || nextPw.length > 256) {
     res.status(400).json({ detail: "Neues Passwort muss mindestens 10 Zeichen lang sein." });
     return;
@@ -947,7 +1043,8 @@ app.get("/api/admin/overview", (req: Request, res: Response) => {
 });
 
 app.post("/api/admin/users", (req: Request, res: Response) => {
-  if (!requireAdmin(req, res)) return;
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
   const name = String(req.body?.name ?? "").trim();
   const pw = String(req.body?.password ?? "");
   const role = req.body?.role ?? "user";
@@ -960,11 +1057,13 @@ app.post("/api/admin/users", (req: Request, res: Response) => {
     return;
   }
   const u = store.createUser(name, pw, role);
+  store.db.appendAudit({ user_id: admin.id, username: admin.name, action: "user.created", target_type: "user", target_id: String(u.id), details: { name: u.name, role: u.role }, ip: req.ip || null });
   res.json({ id: u.id });
 });
 
 app.patch("/api/admin/users/:uid", (req: Request, res: Response) => {
-  if (!requireAdmin(req, res)) return;
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
   const uid = Number(req.params.uid);
   const target = store.users.get(uid);
   if (!target) {
@@ -1004,11 +1103,13 @@ app.patch("/api/admin/users/:uid", (req: Request, res: Response) => {
     store.endSessionsForUser(uid);
     hub.refresh(uid);
   }
+  store.db.appendAudit({ user_id: admin.id, username: admin.name, action: "user.updated", target_type: "user", target_id: String(uid), details: { name: nextName, role: nextRole, active: nextActive }, ip: req.ip || null });
   res.json({ ok: true });
 });
 
 app.post("/api/admin/users/:uid/password", (req: Request, res: Response) => {
-  if (!requireAdmin(req, res)) return;
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
   const uid = Number(req.params.uid);
   const target = store.users.get(uid);
   if (!target) {
@@ -1023,12 +1124,14 @@ app.post("/api/admin/users/:uid/password", (req: Request, res: Response) => {
   target.pwHash = hashPassword(pw);
   store.endSessionsForUser(uid);
   store.save();
+  store.db.appendAudit({ user_id: admin.id, username: admin.name, action: "user.password_reset", target_type: "user", target_id: String(uid), ip: req.ip || null });
   hub.refresh(uid);
   res.json({ ok: true });
 });
 
 app.delete("/api/admin/users/:uid", (req: Request, res: Response) => {
-  if (!requireAdmin(req, res)) return;
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
   const uid = Number(req.params.uid);
   const target = store.users.get(uid);
   if (!target) {
@@ -1039,18 +1142,21 @@ app.delete("/api/admin/users/:uid", (req: Request, res: Response) => {
     res.status(400).json({ detail: "Der letzte aktive Administrator kann nicht gelöscht werden." });
     return;
   }
+  const deletedName = target.name;
   store.endSessionsForUser(uid);
   store.users.delete(uid);
   for (const key of Array.from(store.perms.keys())) {
     if (key.startsWith(`${uid}:`)) store.perms.delete(key);
   }
   store.save();
+  store.db.appendAudit({ user_id: admin.id, username: admin.name, action: "user.deleted", target_type: "user", target_id: String(uid), details: { name: deletedName }, ip: req.ip || null });
   hub.refresh(uid);
   res.json({ ok: true });
 });
 
 app.put("/api/admin/users/:uid/permissions", (req: Request, res: Response) => {
-  if (!requireAdmin(req, res)) return;
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
   const uid = Number(req.params.uid);
   const target = store.users.get(uid);
   if (!target) {
@@ -1067,12 +1173,14 @@ app.put("/api/admin/users/:uid/permissions", (req: Request, res: Response) => {
     }
     store.setPerm(uid, gid, LEVELS[name]);
   }
+  store.db.appendAudit({ user_id: admin.id, username: admin.name, action: "user.permissions_updated", target_type: "user", target_id: String(uid), ip: req.ip || null });
   hub.refresh(uid);
   res.json({ ok: true });
 });
 
 app.post("/api/admin/groups", (req: Request, res: Response) => {
-  if (!requireAdmin(req, res)) return;
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
   const name = String(req.body?.name ?? "").trim();
   if (name.length < 1 || name.length > 40) {
     res.status(400).json({ detail: "Gruppenname: 1–40 Zeichen." });
@@ -1083,11 +1191,13 @@ app.post("/api/admin/groups", (req: Request, res: Response) => {
     return;
   }
   const g = store.createGroup(name);
+  store.db.appendAudit({ user_id: admin.id, username: admin.name, action: "group.created", target_type: "group", target_id: String(g.id), details: { name: g.name }, ip: req.ip || null });
   res.json({ id: g.id });
 });
 
 app.patch("/api/admin/groups/:gid", (req: Request, res: Response) => {
-  if (!requireAdmin(req, res)) return;
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
   const gid = Number(req.params.gid);
   if (gid === UNASSIGNED_GROUP_ID) {
     res.status(400).json({ detail: "Die Gruppe „Unzugeordnet“ ist fest." });
@@ -1110,18 +1220,21 @@ app.patch("/api/admin/groups/:gid", (req: Request, res: Response) => {
   }
   g.name = name;
   store.save();
+  store.db.appendAudit({ user_id: admin.id, username: admin.name, action: "group.updated", target_type: "group", target_id: String(gid), details: { name }, ip: req.ip || null });
   hub.refresh();
   res.json({ ok: true, id: gid, name });
 });
 
 app.delete("/api/admin/groups/:gid", (req: Request, res: Response) => {
-  if (!requireAdmin(req, res)) return;
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
   const gid = Number(req.params.gid);
   if (gid === UNASSIGNED_GROUP_ID) {
     res.status(400).json({ detail: "Die Gruppe „Unzugeordnet“ ist fest." });
     return;
   }
-  if (!store.groups.has(gid)) {
+  const existingGroup = store.groups.get(gid);
+  if (!existingGroup) {
     res.status(404).json({ detail: "Gruppe nicht gefunden." });
     return;
   }
@@ -1138,6 +1251,7 @@ app.delete("/api/admin/groups/:gid", (req: Request, res: Response) => {
     if (key.endsWith(`:${gid}`)) store.perms.delete(key);
   }
   store.pruneLayouts();
+  store.db.appendAudit({ user_id: admin.id, username: admin.name, action: "group.deleted", target_type: "group", target_id: String(gid), details: { name: existingGroup.name }, ip: req.ip || null });
   hub.refresh();
   res.json({ ok: true });
 });
@@ -1165,7 +1279,8 @@ function parseGroupPair(
 }
 
 app.put("/api/admin/devices/:did/group", (req: Request, res: Response) => {
-  if (!requireAdmin(req, res)) return;
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
   const did = Number(req.params.did);
   const dev = store.devices.get(did);
   if (!dev) {
@@ -1184,12 +1299,14 @@ app.put("/api/admin/devices/:did/group", (req: Request, res: Response) => {
     if (b.device_id === did) b.group_id = parsed.groupId;
   }
   store.pruneLayouts();
+  store.db.appendAudit({ user_id: admin.id, username: admin.name, action: "device.group_updated", target_type: "device", target_id: String(did), details: { group_id: parsed.groupId, secondary_group_id: parsed.secondaryGroupId }, ip: req.ip || null });
   hub.refresh();
   res.json({ ok: true });
 });
 
 app.put("/api/admin/bundles/:bid/group", (req: Request, res: Response) => {
-  if (!requireAdmin(req, res)) return;
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
   const bid = Number(req.params.bid);
   const gid = req.body?.group_id;
   if (!Number.isInteger(gid) || !store.groups.has(gid)) {
@@ -1203,12 +1320,14 @@ app.put("/api/admin/bundles/:bid/group", (req: Request, res: Response) => {
   }
   b.group_id = gid;
   store.pruneLayouts();
+  store.db.appendAudit({ user_id: admin.id, username: admin.name, action: "bundle.group_updated", target_type: "bundle", target_id: String(bid), details: { group_id: gid }, ip: req.ip || null });
   hub.refresh();
   res.json({ ok: true });
 });
 
 app.post("/api/admin/bundles", (req: Request, res: Response) => {
-  if (!requireAdmin(req, res)) return;
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
   const devId = Number(req.body?.device_id);
   const dev = store.devices.get(devId);
   if (!dev) {
@@ -1256,19 +1375,23 @@ app.post("/api/admin/bundles", (req: Request, res: Response) => {
     pins,
     options: opts,
   });
+  store.db.appendAudit({ user_id: admin.id, username: admin.name, action: "bundle.created", target_type: "bundle", target_id: String(bundle.id), details: { device_id: dev.id, type: t, name }, ip: req.ip || null });
   hub.refresh();
   res.json({ id: bundle.id });
 });
 
 app.delete("/api/admin/bundles/:bid", (req: Request, res: Response) => {
-  if (!requireAdmin(req, res)) return;
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
   const bid = Number(req.params.bid);
-  if (!store.bundles.has(bid)) {
+  const existing = store.bundles.get(bid);
+  if (!existing) {
     res.status(404).json({ detail: "Bundle nicht gefunden." });
     return;
   }
   store.bundles.delete(bid);
   store.pruneLayouts();
+  store.db.appendAudit({ user_id: admin.id, username: admin.name, action: "bundle.deleted", target_type: "bundle", target_id: String(bid), details: { name: existing.name }, ip: req.ip || null });
   hub.refresh();
   res.json({ ok: true });
 });
@@ -1369,7 +1492,8 @@ app.get("/api/admin/settings", (req: Request, res: Response) => {
 });
 
 app.put("/api/admin/settings", (req: Request, res: Response) => {
-  if (!requireAdmin(req, res)) return;
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
   if (req.body?.buffer_offline !== undefined) {
     store.settings.set("buffer_offline", req.body.buffer_offline ? "1" : "0");
   }
@@ -1429,6 +1553,7 @@ app.put("/api/admin/settings", (req: Request, res: Response) => {
     store.bleConfig.duration_s = Math.max(2, Math.min(30, Math.round(val)));
   }
   store.save();
+  store.db.appendAudit({ user_id: admin.id, username: admin.name, action: "settings.updated", details: { keys: Object.keys(req.body || {}).filter((k) => !/pass|secret|key/i.test(k)) }, ip: req.ip || null });
   if (healthChanged) comms.startHealthMonitor();
   if (blePoolChanged) comms.enforceBlePoolLimit();
   if (pluginToggled) hub.refresh();
@@ -1485,7 +1610,8 @@ function getMacropadAppDownloads() {
 }
 
 app.post("/api/admin/plugins/macropad/key", (req: Request, res: Response) => {
-  if (!requireAdmin(req, res)) return;
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
   if (!store.isMacropadPluginEnabled()) {
     res.status(403).json({
       detail: "Das Macropad-Plugin ist deaktiviert. Bitte zuerst aktivieren.",
@@ -1494,6 +1620,7 @@ app.post("/api/admin/plugins/macropad/key", (req: Request, res: Response) => {
     return;
   }
   const key = store.rotateMacropadPluginKey();
+  store.db.appendAudit({ user_id: admin.id, username: admin.name, action: "macropad.plugin_key_rotated", ip: req.ip || null });
   res.json({ ok: true, macropad_plugin_key: key });
 });
 
@@ -1799,7 +1926,8 @@ app.post("/api/discovery/microcontrollers/probe", async (req: Request, res: Resp
 });
 
 app.post("/api/devices/microcontroller", async (req: Request, res: Response) => {
-  if (!requireAdmin(req, res)) return;
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
   const name = String(req.body?.name ?? "").trim().slice(0, 60);
   const boardId = String(req.body?.board_id ?? "");
   const variant = String(req.body?.variant ?? "a");
@@ -1888,6 +2016,7 @@ app.post("/api/devices/microcontroller", async (req: Request, res: Response) => 
     healthCheck = await comms.checkDeviceConnection(created.device);
   }
 
+  store.db.appendAudit({ user_id: admin.id, username: admin.name, action: "device.created", target_type: "device", target_id: String(created.device.id), details: { kind: "microcontroller", board_id: boardId, connection_type: connectionType }, ip: req.ip || null });
   res.status(201).json({
     device: deviceFullView(created.device),
     token: created.token || null,
@@ -1896,7 +2025,8 @@ app.post("/api/devices/microcontroller", async (req: Request, res: Response) => 
 });
 
 app.post("/api/devices", async (req: Request, res: Response) => {
-  if (!requireAdmin(req, res)) return;
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
   const name = String(req.body?.name ?? "").trim().slice(0, 60);
   const boardId = String(req.body?.board_id ?? "");
   const variant = String(req.body?.variant ?? "a");
@@ -1944,6 +2074,7 @@ app.post("/api/devices", async (req: Request, res: Response) => {
   if (connType === "usb" || connType === "serial") {
     await comms.checkDeviceConnection(created.device);
   }
+  store.db.appendAudit({ user_id: admin.id, username: admin.name, action: "device.created", target_type: "device", target_id: String(created.device.id), details: { board_id: boardId, connection_type: connType }, ip: req.ip || null });
   res.status(201).json(deviceEditorView(created.device));
 });
 
@@ -2007,17 +2138,20 @@ function deleteDeviceById(did: number): boolean {
 }
 
 app.delete("/api/devices/:did", (req: Request, res: Response) => {
-  if (!requireAdmin(req, res)) return;
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
   const did = Number(req.params.did);
   if (!deleteDeviceById(did)) {
     res.status(404).json({ detail: "Gerät nicht gefunden." });
     return;
   }
+  store.db.appendAudit({ user_id: admin.id, username: admin.name, action: "device.deleted", target_type: "device", target_id: String(did), ip: req.ip || null });
   res.status(204).end();
 });
 
 app.put("/api/devices/:did/pins", (req: Request, res: Response) => {
-  if (!requireAdmin(req, res)) return;
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
   const did = Number(req.params.did);
   const dev = store.devices.get(did);
   if (!dev) {
@@ -2043,6 +2177,7 @@ app.put("/api/devices/:did/pins", (req: Request, res: Response) => {
     return cleaned;
   });
   store.save();
+  store.db.appendAudit({ user_id: admin.id, username: admin.name, action: "device.pins_updated", target_type: "device", target_id: String(did), details: { pin_count: dev.pins.length }, ip: req.ip || null });
   pushConfigToDevice(dev);
   res.json(deviceEditorView(dev));
 });
@@ -2088,7 +2223,8 @@ app.get("/api/admin/devices/:did", (req: Request, res: Response) => {
 });
 
 app.patch("/api/admin/devices/:did", (req: Request, res: Response) => {
-  if (!requireAdmin(req, res)) return;
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
   const did = Number(req.params.did);
   const dev = store.devices.get(did);
   if (!dev) {
@@ -2190,6 +2326,7 @@ app.patch("/api/admin/devices/:did", (req: Request, res: Response) => {
 
   store.pruneLayouts();
   store.save();
+  store.db.appendAudit({ user_id: admin.id, username: admin.name, action: "device.updated", target_type: "device", target_id: String(did), details: { name: dev.name, connection_type: dev.connection_type }, ip: req.ip || null });
   if (dev.kind === "microcontroller") pushConfigToDevice(dev);
   hub.refresh();
   res.json({ ok: true, device: deviceFullView(dev) });
@@ -2320,18 +2457,21 @@ app.post("/api/admin/devices/:did/ble/write", async (req: Request, res: Response
 });
 
 app.post("/api/admin/devices/:did/token", (req: Request, res: Response) => {
-  if (!requireAdmin(req, res)) return;
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
   const did = Number(req.params.did);
   if (!store.devices.has(did)) {
     res.status(404).json({ detail: "Gerät nicht gefunden." });
     return;
   }
   const token = store.issueDeviceToken(did);
+  store.db.appendAudit({ user_id: admin.id, username: admin.name, action: "device.token_issued", target_type: "device", target_id: String(did), ip: req.ip || null });
   res.json({ token });
 });
 
 app.post("/api/admin/devices/:did/revoke", (req: Request, res: Response) => {
-  if (!requireAdmin(req, res)) return;
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
   const did = Number(req.params.did);
   const dev = store.devices.get(did);
   if (!dev) {
@@ -2343,6 +2483,7 @@ app.post("/api/admin/devices/:did/revoke", (req: Request, res: Response) => {
   dev.status = "offline";
   dev.offline_since = dev.offline_since || new Date().toISOString();
   store.save();
+  store.db.appendAudit({ user_id: admin.id, username: admin.name, action: "device.token_revoked", target_type: "device", target_id: String(did), ip: req.ip || null });
   const sock = deviceSockets.get(did);
   if (sock) {
     try {
@@ -2360,12 +2501,14 @@ app.post("/api/admin/devices/:did/revoke", (req: Request, res: Response) => {
 });
 
 app.delete("/api/admin/devices/:did", (req: Request, res: Response) => {
-  if (!requireAdmin(req, res)) return;
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
   const did = Number(req.params.did);
   if (!deleteDeviceById(did)) {
     res.status(404).json({ detail: "Gerät nicht gefunden." });
     return;
   }
+  store.db.appendAudit({ user_id: admin.id, username: admin.name, action: "device.deleted", target_type: "device", target_id: String(did), ip: req.ip || null });
   res.json({ ok: true });
 });
 
@@ -2844,7 +2987,8 @@ function createBleDeviceRecord(input: {
 }
 
 app.post("/api/devices/ble", async (req: Request, res: Response) => {
-  if (!requireAdmin(req, res)) return;
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
   const rawAddr = String(req.body?.address ?? "").trim().slice(0, 60);
   const address = normalizeMac(rawAddr) || rawAddr;
   const name = String(req.body?.name ?? "").trim().slice(0, 60);
@@ -2892,12 +3036,14 @@ app.post("/api/devices/ble", async (req: Request, res: Response) => {
   });
 
   const healthCheck = await comms.checkDeviceConnection(dev);
+  store.db.appendAudit({ user_id: admin.id, username: admin.name, action: "device.created", target_type: "device", target_id: String(dev.id), details: { kind: "ble", plugin_id: pluginId }, ip: req.ip || null });
   res.status(201).json({ device: deviceFullView(dev), bundle_id: bundle.id, health_check: healthCheck });
 });
 
 app.post("/api/ble/discovered/:address/add", async (req: Request, res: Response) => {
-  if (!requireAdmin(req, res)) return;
-  const address = decodeURIComponent(String(req.params.address));
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
+  const address = safeDecodeURIComponent(String(req.params.address));
   const found = findBleDiscovered(address);
   if (!found) {
     res.status(404).json({ detail: "Gerät nicht (mehr) entdeckt." });
@@ -2932,12 +3078,13 @@ app.post("/api/ble/discovered/:address/add", async (req: Request, res: Response)
     online: false,
   });
   await comms.checkDeviceConnection(dev);
+  store.db.appendAudit({ user_id: admin.id, username: admin.name, action: "device.created", target_type: "device", target_id: String(dev.id), details: { kind: "ble", plugin_id: found.plugin }, ip: req.ip || null });
   res.json({ id: dev.id, bundle_id: bundle.id, device: deviceFullView(dev) });
 });
 
 app.post("/api/ble/discovered/:address/ignore", (req: Request, res: Response) => {
   if (!requireAdmin(req, res)) return;
-  const address = decodeURIComponent(String(req.params.address));
+  const address = safeDecodeURIComponent(String(req.params.address));
   const norm = normalizeMac(address) || address;
   clearBleDiscoveryAndIgnoreFor(address);
   store.bleIgnored.add(norm);
@@ -4084,7 +4231,7 @@ if (IS_TEST_INSTANCE) {
 
   app.delete("/api/test-bridge/ble/:address", (req: Request, res: Response) => {
     if (!requireTestKey(req, res)) return;
-    const address = decodeURIComponent(String(req.params.address)).toUpperCase();
+    const address = safeDecodeURIComponent(String(req.params.address)).toUpperCase();
     testBridge.blePeripherals.delete(address);
     for (const dev of store.devices.values()) {
       if (dev.kind === "ble" && dev.address.toUpperCase() === address) {
@@ -4103,7 +4250,7 @@ if (IS_TEST_INSTANCE) {
 
   app.post("/api/test-bridge/ble/:address/notify", (req: Request, res: Response) => {
     if (!requireTestKey(req, res)) return;
-    const address = decodeURIComponent(String(req.params.address)).toUpperCase();
+    const address = safeDecodeURIComponent(String(req.params.address)).toUpperCase();
     const periph = testBridge.blePeripherals.get(address);
     if (!periph) {
       res.status(404).json({ detail: "Virtuelles BLE-Gerät nicht registriert." });
@@ -4205,7 +4352,7 @@ if (IS_TEST_INSTANCE) {
 
   app.delete("/api/test-bridge/mcu/:id", (req: Request, res: Response) => {
     if (!requireTestKey(req, res)) return;
-    const id = decodeURIComponent(String(req.params.id));
+    const id = safeDecodeURIComponent(String(req.params.id));
     testBridge.mcuDevices.delete(id);
     res.json({ ok: true });
   });
@@ -4298,53 +4445,160 @@ app.get("/api/sensors/drivers", (req: Request, res: Response) => {
 app.get("/api/sensors/history", (req: Request, res: Response) => {
   const user = requireAuth(req, res);
   if (!user) return;
-  const bundleId = req.query?.bundle_id !== undefined ? Number(req.query.bundle_id) : undefined;
-  const deviceId = req.query?.device_id !== undefined ? Number(req.query.device_id) : undefined;
+  let bundleId: number | undefined;
+  if (req.query?.bundle_id !== undefined && req.query.bundle_id !== "") {
+    bundleId = Number(req.query.bundle_id);
+    if (!Number.isInteger(bundleId) || bundleId <= 0) {
+      res.status(400).json({ detail: "Ungültige bundle_id." });
+      return;
+    }
+  }
+  let deviceId: number | undefined;
+  if (req.query?.device_id !== undefined && req.query.device_id !== "") {
+    deviceId = Number(req.query.device_id);
+    if (!Number.isInteger(deviceId) || deviceId <= 0) {
+      res.status(400).json({ detail: "Ungültige device_id." });
+      return;
+    }
+  }
+  const since = req.query?.since ? String(req.query.since) : undefined;
+  if (since && Number.isNaN(Date.parse(since))) {
+    res.status(400).json({ detail: "Ungültiger Zeitstempel (since)." });
+    return;
+  }
+  const limit = req.query?.limit !== undefined && req.query.limit !== "" ? Number(req.query.limit) : 240;
+  const offset = req.query?.offset !== undefined && req.query.offset !== "" ? Number(req.query.offset) : 0;
+  if (!Number.isFinite(limit) || limit < 1 || !Number.isFinite(offset) || offset < 0) {
+    res.status(400).json({ detail: "Ungültige Paginierungsparameter (limit/offset)." });
+    return;
+  }
+
   if (bundleId !== undefined) {
     const b = store.bundles.get(bundleId);
     if (!b || store.getLevelForBundle(user, b) < 1) {
       res.status(403).json({ detail: "Kein Zugriff auf diesen Sensor." });
       return;
     }
-  } else if (deviceId !== undefined && user.role !== "admin") {
+  }
+  if (deviceId !== undefined && user.role !== "admin") {
     const d = store.devices.get(deviceId);
     if (!d || !store.getDeviceGroupIds(d).some((gid) => store.getLevel(user, gid) >= 1)) {
       res.status(403).json({ detail: "Kein Zugriff auf dieses Gerät." });
       return;
     }
   }
-  const rows = store.db.querySensorHistory({
+
+  const isAdmin = user.role === "admin";
+  const allowedBundleIds = isAdmin
+    ? undefined
+    : Array.from(store.bundles.values())
+        .filter((b) => store.getLevelForBundle(user, b) >= 1)
+        .map((b) => b.id);
+  const allowedDeviceIds = isAdmin
+    ? undefined
+    : Array.from(store.devices.values())
+        .filter((d) => store.getDeviceGroupIds(d).some((gid) => store.getLevel(user, gid) >= 1))
+        .map((d) => d.id);
+
+  const paged = store.db.querySensorHistoryPaged({
     bundle_id: bundleId,
     device_id: deviceId,
     metric: req.query?.metric ? String(req.query.metric) : undefined,
-    since: req.query?.since ? String(req.query.since) : undefined,
-    limit: req.query?.limit ? Number(req.query.limit) : 240,
+    since,
+    limit,
+    offset,
+    restrict_to_allowed: !isAdmin,
+    allowed_bundle_ids: allowedBundleIds,
+    allowed_device_ids: allowedDeviceIds,
   });
-  res.json({ readings: rows });
+  res.json({
+    readings: paged.rows,
+    total: paged.total,
+    limit: paged.limit,
+    offset: paged.offset,
+    has_more: paged.has_more,
+  });
 });
 
 app.get("/api/energy/history", (req: Request, res: Response) => {
   const user = requireAuth(req, res);
   if (!user) return;
-  const deviceId = req.query?.device_id !== undefined ? Number(req.query.device_id) : undefined;
-  const bundleId = req.query?.bundle_id !== undefined ? Number(req.query.bundle_id) : undefined;
-  const rows = store.db.queryEnergyReadings({
-    device_id: deviceId,
-    bundle_id: bundleId,
-    since: req.query?.since ? String(req.query.since) : undefined,
-    limit: req.query?.limit ? Number(req.query.limit) : 240,
-  });
-  const allowedDeviceIds = new Set<number>();
-  for (const d of store.devices.values()) {
-    if (user.role === "admin" || store.getDeviceGroupIds(d).some((gid) => store.getLevel(user, gid) >= 1)) {
-      allowedDeviceIds.add(d.id);
+  let deviceId: number | undefined;
+  if (req.query?.device_id !== undefined && req.query.device_id !== "") {
+    deviceId = Number(req.query.device_id);
+    if (!Number.isInteger(deviceId) || deviceId <= 0) {
+      res.status(400).json({ detail: "Ungültige device_id." });
+      return;
     }
   }
-  const filtered = rows.filter((r) => allowedDeviceIds.has(r.device_id));
+  let bundleId: number | undefined;
+  if (req.query?.bundle_id !== undefined && req.query.bundle_id !== "") {
+    bundleId = Number(req.query.bundle_id);
+    if (!Number.isInteger(bundleId) || bundleId <= 0) {
+      res.status(400).json({ detail: "Ungültige bundle_id." });
+      return;
+    }
+  }
+  const since = req.query?.since ? String(req.query.since) : undefined;
+  if (since && Number.isNaN(Date.parse(since))) {
+    res.status(400).json({ detail: "Ungültiger Zeitstempel (since)." });
+    return;
+  }
+  const limit = req.query?.limit !== undefined && req.query.limit !== "" ? Number(req.query.limit) : 240;
+  const offset = req.query?.offset !== undefined && req.query.offset !== "" ? Number(req.query.offset) : 0;
+  if (!Number.isFinite(limit) || limit < 1 || !Number.isFinite(offset) || offset < 0) {
+    res.status(400).json({ detail: "Ungültige Paginierungsparameter (limit/offset)." });
+    return;
+  }
+
+  if (bundleId !== undefined) {
+    const b = store.bundles.get(bundleId);
+    if (!b || store.getLevelForBundle(user, b) < 1) {
+      res.status(403).json({ detail: "Kein Zugriff auf diesen Energiezähler." });
+      return;
+    }
+  }
+  if (deviceId !== undefined && user.role !== "admin") {
+    const d = store.devices.get(deviceId);
+    if (!d || !store.getDeviceGroupIds(d).some((gid) => store.getLevel(user, gid) >= 1)) {
+      res.status(403).json({ detail: "Kein Zugriff auf dieses Gerät." });
+      return;
+    }
+  }
+
+  const isAdmin = user.role === "admin";
+  const allowedBundleIds = isAdmin
+    ? undefined
+    : Array.from(store.bundles.values())
+        .filter((b) => store.getLevelForBundle(user, b) >= 1)
+        .map((b) => b.id);
+  const allowedDeviceIds = isAdmin
+    ? undefined
+    : Array.from(store.devices.values())
+        .filter((d) => store.getDeviceGroupIds(d).some((gid) => store.getLevel(user, gid) >= 1))
+        .map((d) => d.id);
+
+  const paged = store.db.queryEnergyReadingsPaged({
+    device_id: deviceId,
+    bundle_id: bundleId,
+    since,
+    limit,
+    offset,
+    restrict_to_allowed: !isAdmin,
+    allowed_bundle_ids: allowedBundleIds,
+    allowed_device_ids: allowedDeviceIds,
+  });
   const meters = Array.from(store.bundles.values())
     .filter((b) => b.type === "energy_meter" && store.getLevelForBundle(user, b) >= 1)
     .map((b) => bundleView(b, store.getLevelForBundle(user, b)));
-  res.json({ meters, readings: filtered });
+  res.json({
+    meters,
+    readings: paged.rows,
+    total: paged.total,
+    limit: paged.limit,
+    offset: paged.offset,
+    has_more: paged.has_more,
+  });
 });
 
 app.post("/api/devices/:did/telemetry", (req: Request, res: Response) => {
@@ -4422,8 +4676,10 @@ app.delete("/api/favorites/:itemType/:itemId", (req: Request, res: Response) => 
 
 // --- Scenes ---
 app.get("/api/scenes", (req: Request, res: Response) => {
-  if (!requireAuth(req, res)) return;
-  res.json({ scenes: automations.listScenes() });
+  const user = requireAuth(req, res);
+  if (!user) return;
+  const scenes = automations.listScenes().filter((sc) => automations.canUserViewScene(user, sc));
+  res.json({ scenes });
 });
 
 app.post("/api/scenes", (req: Request, res: Response) => {
@@ -4434,36 +4690,87 @@ app.post("/api/scenes", (req: Request, res: Response) => {
     res.status(400).json({ detail: "Szenenname erforderlich." });
     return;
   }
-  const actions = Array.isArray(req.body?.actions) ? (req.body.actions as AutomationAction[]) : [];
+  const rawActions = req.body?.actions !== undefined ? req.body.actions : [];
+  const actionsCheck = validateActions(rawActions);
+  if (!actionsCheck.ok) {
+    res.status(400).json({ detail: actionsCheck.error });
+    return;
+  }
+  if (automations.wouldCreateSceneCycle(null, actionsCheck.actions)) {
+    res.status(400).json({ detail: "Zyklische Szenenreferenz erkannt." });
+    return;
+  }
   const created = store.db.createScene({
     name,
     icon: req.body?.icon ? String(req.body.icon).slice(0, 32) : null,
     description: req.body?.description ? String(req.body.description).slice(0, 200) : null,
-    actions_json: JSON.stringify(actions),
+    actions_json: JSON.stringify(actionsCheck.actions),
   });
-  store.db.appendAudit({ user_id: admin.id, username: admin.name, action: "scene.created", target_type: "scene", target_id: String(created.id) });
+  store.db.appendAudit({ user_id: admin.id, username: admin.name, action: "scene.created", target_type: "scene", target_id: String(created.id), ip: req.ip || null });
   res.status(201).json({ scene: automations.parseSceneRow(created) });
 });
 
 app.patch("/api/scenes/:id", (req: Request, res: Response) => {
-  if (!requireAdmin(req, res)) return;
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
   const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ detail: "Ungültige Szenen-ID." });
+    return;
+  }
+  if (!store.db.getScene(id)) {
+    res.status(404).json({ detail: "Szene nicht gefunden." });
+    return;
+  }
+  let nextName: string | undefined;
+  if (req.body?.name !== undefined) {
+    nextName = String(req.body.name).trim().slice(0, 60);
+    if (!nextName) {
+      res.status(400).json({ detail: "Szenenname darf nicht leer sein." });
+      return;
+    }
+  }
+  let nextActionsJson: string | undefined;
+  if (req.body?.actions !== undefined) {
+    const actionsCheck = validateActions(req.body.actions);
+    if (!actionsCheck.ok) {
+      res.status(400).json({ detail: actionsCheck.error });
+      return;
+    }
+    if (automations.wouldCreateSceneCycle(id, actionsCheck.actions)) {
+      res.status(400).json({ detail: "Zyklische Szenenreferenz verhindert (Selbst-/Ringverweis)." });
+      return;
+    }
+    nextActionsJson = JSON.stringify(actionsCheck.actions);
+  }
   const updated = store.db.updateScene(id, {
-    name: req.body?.name !== undefined ? String(req.body.name).trim().slice(0, 60) : undefined,
+    name: nextName,
     icon: req.body?.icon !== undefined ? (req.body.icon ? String(req.body.icon).slice(0, 32) : null) : undefined,
     description: req.body?.description !== undefined ? (req.body.description ? String(req.body.description).slice(0, 200) : null) : undefined,
-    actions_json: Array.isArray(req.body?.actions) ? JSON.stringify(req.body.actions) : undefined,
+    actions_json: nextActionsJson,
   });
   if (!updated) {
     res.status(404).json({ detail: "Szene nicht gefunden." });
     return;
   }
+  store.db.appendAudit({ user_id: admin.id, username: admin.name, action: "scene.updated", target_type: "scene", target_id: String(id), ip: req.ip || null });
   res.json({ scene: automations.parseSceneRow(updated) });
 });
 
 app.delete("/api/scenes/:id", (req: Request, res: Response) => {
-  if (!requireAdmin(req, res)) return;
-  store.db.deleteScene(Number(req.params.id));
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ detail: "Ungültige Szenen-ID." });
+    return;
+  }
+  if (!store.db.getScene(id)) {
+    res.status(404).json({ detail: "Szene nicht gefunden." });
+    return;
+  }
+  store.db.deleteScene(id);
+  store.db.appendAudit({ user_id: admin.id, username: admin.name, action: "scene.deleted", target_type: "scene", target_id: String(id), ip: req.ip || null });
   res.json({ ok: true });
 });
 
@@ -4471,24 +4778,29 @@ app.post("/api/scenes/:id/activate", async (req: Request, res: Response) => {
   const user = requireAuth(req, res);
   if (!user) return;
   const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ detail: "Ungültige Szenen-ID." });
+    return;
+  }
   const row = store.db.getScene(id);
   if (!row) {
     res.status(404).json({ detail: "Szene nicht gefunden." });
     return;
   }
-  const scene = automations.parseSceneRow(row);
-  if (user.role !== "admin") {
-    for (const act of scene.actions) {
-      if (act.type === "bundle_control") {
-        const b = store.bundles.get(act.bundle_id);
-        if (!b || store.getLevelForBundle(user, b) < 2) {
-          res.status(403).json({ detail: "Keine Steuerungsberechtigung für mindestens ein Ziel dieser Szene." });
-          return;
-        }
-      }
-    }
+  let scene;
+  try {
+    scene = automations.parseSceneRow(row);
+  } catch {
+    res.status(500).json({ detail: "Szene enthält ungültige Aktionsdaten." });
+    return;
+  }
+  const perm = automations.canUserExecuteActions(user, scene.actions, new Set([id]));
+  if (!perm.ok) {
+    res.status(403).json({ detail: perm.error });
+    return;
   }
   const result = await automations.activateScene(id);
+  store.db.appendAudit({ user_id: user.id, username: user.name, action: "scene.activated", target_type: "scene", target_id: String(id), ip: req.ip || null });
   res.json(result);
 });
 
@@ -4499,22 +4811,46 @@ app.get("/api/solar", (req: Request, res: Response) => {
 });
 
 app.put("/api/admin/solar", (req: Request, res: Response) => {
-  if (!requireAdmin(req, res)) return;
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
   const lat = Number(req.body?.lat);
   const lon = Number(req.body?.lon);
   if (!Number.isFinite(lat) || lat < -90 || lat > 90 || !Number.isFinite(lon) || lon < -180 || lon > 180) {
     res.status(400).json({ detail: "Ungültige Koordinaten (lat: -90..90, lon: -180..180)." });
     return;
   }
+  let timezone: string | undefined;
+  if (req.body?.timezone !== undefined) {
+    const rawTz = String(req.body.timezone ?? "").trim();
+    if (rawTz.length > 0) {
+      if (!isValidIanaTimeZone(rawTz)) {
+        res.status(400).json({ detail: `Ungültige IANA-Zeitzone: '${rawTz}'. Beispiel: Europe/Berlin.` });
+        return;
+      }
+      timezone = rawTz;
+      store.settings.set("location_timezone", timezone);
+    } else {
+      store.settings.delete("location_timezone");
+    }
+  }
   store.settings.set("location_lat", String(lat));
   store.settings.set("location_lon", String(lon));
   store.save();
+  store.db.appendAudit({
+    user_id: admin.id,
+    username: admin.name,
+    action: "solar.config_updated",
+    details: { lat, lon, timezone: timezone || automations.getConfiguredTimeZone() },
+    ip: req.ip || null,
+  });
   res.json({ ok: true, ...automations.getSolarInfo() });
 });
 
 app.get("/api/automations", (req: Request, res: Response) => {
-  if (!requireAuth(req, res)) return;
-  res.json({ automations: automations.listAutomations(), solar: automations.getSolarInfo() });
+  const user = requireAuth(req, res);
+  if (!user) return;
+  const list = automations.listAutomations().filter((a) => automations.canUserViewAutomation(user, a));
+  res.json({ automations: list, solar: automations.getSolarInfo() });
 });
 
 app.get("/api/automations/runs", (req: Request, res: Response) => {
@@ -4526,53 +4862,149 @@ app.post("/api/automations", (req: Request, res: Response) => {
   const admin = requireAdmin(req, res);
   if (!admin) return;
   const name = String(req.body?.name ?? "").trim().slice(0, 80);
-  if (!name || !req.body?.trigger || typeof req.body.trigger !== "object") {
+  if (!name || !req.body?.trigger) {
     res.status(400).json({ detail: "Name und Auslöser (Trigger) sind erforderlich." });
     return;
   }
-  const trigger = req.body.trigger as TriggerType;
-  const conditions = Array.isArray(req.body?.conditions) ? (req.body.conditions as AutomationCondition[]) : [];
-  const actions = Array.isArray(req.body?.actions) ? (req.body.actions as AutomationAction[]) : [];
-  const cooldownS = Math.max(0, Math.min(86400, Number(req.body?.cooldown_s ?? 60)));
+  const trigCheck = validateTrigger(req.body.trigger);
+  if (!trigCheck.ok) {
+    res.status(400).json({ detail: trigCheck.error });
+    return;
+  }
+  const condCheck = validateConditions(req.body?.conditions !== undefined ? req.body.conditions : []);
+  if (!condCheck.ok) {
+    res.status(400).json({ detail: condCheck.error });
+    return;
+  }
+  const actCheck = validateActions(req.body?.actions !== undefined ? req.body.actions : []);
+  if (!actCheck.ok) {
+    res.status(400).json({ detail: actCheck.error });
+    return;
+  }
+  let cooldownS = 60;
+  if (req.body?.cooldown_s !== undefined && req.body.cooldown_s !== "") {
+    const parsedCooldown = Number(req.body.cooldown_s);
+    if (!Number.isFinite(parsedCooldown) || parsedCooldown < 0 || parsedCooldown > 86400) {
+      res.status(400).json({ detail: "Abkühlzeit (cooldown_s) muss eine Zahl zwischen 0 und 86400 sein." });
+      return;
+    }
+    cooldownS = Math.round(parsedCooldown);
+  }
   const created = store.db.createAutomation({
     name,
     enabled: req.body?.enabled !== false,
-    trigger_json: JSON.stringify(trigger),
-    conditions_json: JSON.stringify(conditions),
-    actions_json: JSON.stringify(actions),
+    trigger_json: JSON.stringify(trigCheck.trigger),
+    conditions_json: JSON.stringify(condCheck.conditions),
+    actions_json: JSON.stringify(actCheck.actions),
     cooldown_s: cooldownS,
   });
-  store.db.appendAudit({ user_id: admin.id, username: admin.name, action: "automation.created", target_type: "automation", target_id: String(created.id) });
+  store.db.appendAudit({ user_id: admin.id, username: admin.name, action: "automation.created", target_type: "automation", target_id: String(created.id), ip: req.ip || null });
   res.status(201).json({ automation: automations.parseAutomationRow(created) });
 });
 
 app.patch("/api/automations/:id", (req: Request, res: Response) => {
-  if (!requireAdmin(req, res)) return;
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
   const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ detail: "Ungültige Automations-ID." });
+    return;
+  }
+  if (!store.db.getAutomation(id)) {
+    res.status(404).json({ detail: "Automation nicht gefunden." });
+    return;
+  }
+  let nextName: string | undefined;
+  if (req.body?.name !== undefined) {
+    nextName = String(req.body.name).trim().slice(0, 80);
+    if (!nextName) {
+      res.status(400).json({ detail: "Automationsname darf nicht leer sein." });
+      return;
+    }
+  }
+  let nextTriggerJson: string | undefined;
+  if (req.body?.trigger !== undefined) {
+    const trigCheck = validateTrigger(req.body.trigger);
+    if (!trigCheck.ok) {
+      res.status(400).json({ detail: trigCheck.error });
+      return;
+    }
+    nextTriggerJson = JSON.stringify(trigCheck.trigger);
+  }
+  let nextConditionsJson: string | undefined;
+  if (req.body?.conditions !== undefined) {
+    const condCheck = validateConditions(req.body.conditions);
+    if (!condCheck.ok) {
+      res.status(400).json({ detail: condCheck.error });
+      return;
+    }
+    nextConditionsJson = JSON.stringify(condCheck.conditions);
+  }
+  let nextActionsJson: string | undefined;
+  if (req.body?.actions !== undefined) {
+    const actCheck = validateActions(req.body.actions);
+    if (!actCheck.ok) {
+      res.status(400).json({ detail: actCheck.error });
+      return;
+    }
+    nextActionsJson = JSON.stringify(actCheck.actions);
+  }
+  let nextCooldown: number | undefined;
+  if (req.body?.cooldown_s !== undefined) {
+    const parsedCooldown = Number(req.body.cooldown_s);
+    if (!Number.isFinite(parsedCooldown) || parsedCooldown < 0 || parsedCooldown > 86400) {
+      res.status(400).json({ detail: "Abkühlzeit (cooldown_s) muss eine Zahl zwischen 0 und 86400 sein." });
+      return;
+    }
+    nextCooldown = Math.round(parsedCooldown);
+  }
   const updated = store.db.updateAutomation(id, {
-    name: req.body?.name !== undefined ? String(req.body.name).trim().slice(0, 80) : undefined,
+    name: nextName,
     enabled: req.body?.enabled !== undefined ? Boolean(req.body.enabled) : undefined,
-    trigger_json: req.body?.trigger ? JSON.stringify(req.body.trigger) : undefined,
-    conditions_json: Array.isArray(req.body?.conditions) ? JSON.stringify(req.body.conditions) : undefined,
-    actions_json: Array.isArray(req.body?.actions) ? JSON.stringify(req.body.actions) : undefined,
-    cooldown_s: req.body?.cooldown_s !== undefined ? Math.max(0, Math.min(86400, Number(req.body.cooldown_s))) : undefined,
+    trigger_json: nextTriggerJson,
+    conditions_json: nextConditionsJson,
+    actions_json: nextActionsJson,
+    cooldown_s: nextCooldown,
   });
   if (!updated) {
     res.status(404).json({ detail: "Automation nicht gefunden." });
     return;
   }
+  store.db.appendAudit({ user_id: admin.id, username: admin.name, action: "automation.updated", target_type: "automation", target_id: String(id), ip: req.ip || null });
   res.json({ automation: automations.parseAutomationRow(updated) });
 });
 
 app.delete("/api/automations/:id", (req: Request, res: Response) => {
-  if (!requireAdmin(req, res)) return;
-  store.db.deleteAutomation(Number(req.params.id));
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ detail: "Ungültige Automations-ID." });
+    return;
+  }
+  if (!store.db.getAutomation(id)) {
+    res.status(404).json({ detail: "Automation nicht gefunden." });
+    return;
+  }
+  store.db.deleteAutomation(id);
+  store.db.appendAudit({ user_id: admin.id, username: admin.name, action: "automation.deleted", target_type: "automation", target_id: String(id), ip: req.ip || null });
   res.json({ ok: true });
 });
 
 app.post("/api/automations/:id/run", async (req: Request, res: Response) => {
-  if (!requireAdmin(req, res)) return;
-  const resRun = await automations.triggerAutomationNow(Number(req.params.id));
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ detail: "Ungültige Automations-ID." });
+    return;
+  }
+  if (!store.db.getAutomation(id)) {
+    res.status(404).json({ detail: "Automation nicht gefunden." });
+    return;
+  }
+  const resRun = await automations.triggerAutomationNow(id);
+  store.db.appendAudit({ user_id: admin.id, username: admin.name, action: "automation.manual_run", target_type: "automation", target_id: String(id), ip: req.ip || null });
   res.json(resRun);
 });
 
@@ -4593,12 +5025,12 @@ app.get("/api/admin/mqtt", (req: Request, res: Response) => {
   });
 });
 
-app.put("/api/admin/mqtt", (req: Request, res: Response) => {
+app.put("/api/admin/mqtt", async (req: Request, res: Response) => {
   const admin = requireAdmin(req, res);
   if (!admin) return;
   const broker = String(req.body?.broker_url ?? "").trim();
   if (broker) {
-    const check = validateOutboundUrl(broker, { allowLan: true, allowedProtocols: ["mqtt:", "mqtts:"] });
+    const check = await resolveAndValidateOutboundUrl(broker, { allowLan: true, allowedProtocols: ["mqtt:", "mqtts:"] });
     if (!check.ok) {
       res.status(400).json({ detail: check.error });
       return;
@@ -4621,7 +5053,7 @@ app.put("/api/admin/mqtt", (req: Request, res: Response) => {
   }
   store.save();
   comms.configureMqttFromStore();
-  store.db.appendAudit({ user_id: admin.id, username: admin.name, action: "mqtt.config_updated" });
+  store.db.appendAudit({ user_id: admin.id, username: admin.name, action: "mqtt.config_updated", ip: req.ip || null });
   res.json({ ok: true, connected: comms.mqtt.connected, last_error: comms.mqtt.lastError });
 });
 
@@ -4651,12 +5083,12 @@ app.get("/api/notifications/vapid-public-key", (req: Request, res: Response) => 
   res.json({ public_key: keys.publicKeyB64Url });
 });
 
-app.post("/api/notifications/subscribe", (req: Request, res: Response) => {
+app.post("/api/notifications/subscribe", async (req: Request, res: Response) => {
   const user = requireAuth(req, res);
   if (!user) return;
   const endpoint = String(req.body?.endpoint || "").trim();
   const keys = req.body?.keys;
-  const check = validateOutboundUrl(endpoint, { allowLan: false, allowedProtocols: ["https:"] });
+  const check = await resolveAndValidateOutboundUrl(endpoint, { allowLan: false, allowedProtocols: ["https:"] });
   if (!check.ok || !keys || typeof keys.p256dh !== "string" || typeof keys.auth !== "string") {
     res.status(400).json({ detail: check.ok ? "Ungültige Web-Push-Schlüssel." : check.error });
     return;
@@ -4719,9 +5151,10 @@ app.post("/api/admin/ota/releases", (req: Request, res: Response) => {
       board_id: req.body?.board_id ? String(req.body.board_id) : null,
       filename: String(req.body?.filename || "firmware.bin"),
       binaryBase64: String(req.body?.binary_base64 || ""),
+      expected_sha256: req.body?.expected_sha256 ? String(req.body.expected_sha256) : null,
       release_notes: req.body?.release_notes ? String(req.body.release_notes) : null,
     });
-    store.db.appendAudit({ user_id: admin.id, username: admin.name, action: "ota.release_uploaded", target_type: "release", target_id: String(rel.id) });
+    store.db.appendAudit({ user_id: admin.id, username: admin.name, action: "ota.release_uploaded", target_type: "release", target_id: String(rel.id), details: { version: rel.version, chip: rel.chip, sha256: rel.sha256 }, ip: req.ip || null });
     res.status(201).json({ release: rel });
   } catch (err) {
     res.status(400).json({ detail: err instanceof Error ? err.message : "Release ungültig." });
@@ -4729,11 +5162,15 @@ app.post("/api/admin/ota/releases", (req: Request, res: Response) => {
 });
 
 app.delete("/api/admin/ota/releases/:id", (req: Request, res: Response) => {
-  if (!requireAdmin(req, res)) return;
-  if (!ota.deleteRelease(Number(req.params.id))) {
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
+  const relId = Number(req.params.id);
+  const rel = store.db.getFirmwareRelease(relId);
+  if (!rel || !ota.deleteRelease(relId)) {
     res.status(404).json({ detail: "Release nicht gefunden." });
     return;
   }
+  store.db.appendAudit({ user_id: admin.id, username: admin.name, action: "ota.release_deleted", target_type: "release", target_id: String(relId), details: { version: rel.version, chip: rel.chip }, ip: req.ip || null });
   res.json({ ok: true });
 });
 
@@ -4755,7 +5192,7 @@ app.post("/api/admin/devices/:did/ota", (req: Request, res: Response) => {
     if (sent) {
       store.db.updateOtaJob(job.id, { status: "dispatched", progress: 10 });
     }
-    store.db.appendAudit({ user_id: admin.id, username: admin.name, action: "ota.deploy", target_type: "device", target_id: String(did), details: { release_id: releaseId } });
+    store.db.appendAudit({ user_id: admin.id, username: admin.name, action: "ota.deploy", target_type: "device", target_id: String(did), details: { release_id: releaseId, job_id: job.id, version: rel.version }, ip: req.ip || null });
     res.status(201).json({ ok: true, dispatched_ws: sent, job: store.db.getOtaJob(job.id) });
   } catch (err) {
     res.status(400).json({ detail: err instanceof Error ? err.message : "OTA-Start fehlgeschlagen." });
@@ -4775,8 +5212,30 @@ app.get("/api/ota/check", (req: Request, res: Response) => {
     return;
   }
   const currentFw = String(req.query?.fw || dev.fw_version || "0.0.0");
+
+  // 1) Prioritize an explicit pending deployment job for this device
+  const pendingJob = store.db
+    .listOtaJobs(dev.id, 10)
+    .find((j) => j.status === "queued" || j.status === "dispatched");
+  if (pendingJob) {
+    const jobRel = store.db.getFirmwareRelease(pendingJob.release_id);
+    if (jobRel && ota.isReleaseCompatibleWithDevice(jobRel, dev).ok && ota.verifyReleaseIntegrity(jobRel).ok) {
+      res.json({
+        update_available: true,
+        job_id: pendingJob.id,
+        release_id: jobRel.id,
+        version: jobRel.version,
+        sha256: jobRel.sha256,
+        size_bytes: jobRel.size_bytes,
+        download_path: `/api/ota/download/${jobRel.id}`,
+      });
+      return;
+    }
+  }
+
+  // 2) Otherwise check if a strictly newer compatible release exists
   const latest = ota.findLatestReleaseForDevice(dev.chip || "ESP32", dev.board_id);
-  if (!latest || latest.version === currentFw) {
+  if (!latest || compareVersions(latest.version, currentFw) <= 0 || !ota.verifyReleaseIntegrity(latest).ok) {
     res.json({ update_available: false, current_version: currentFw });
     return;
   }
@@ -4802,15 +5261,24 @@ app.get("/api/ota/download/:id", (req: Request, res: Response) => {
     res.status(404).json({ detail: "Firmware-Release nicht gefunden." });
     return;
   }
-  const filePath = ota.resolveReleaseFile(rel.filename);
-  if (!filePath) {
-    res.status(404).json({ detail: "Firmware-Binärdatei nicht gefunden." });
+  if (dev) {
+    const compat = ota.isReleaseCompatibleWithDevice(rel, dev);
+    if (!compat.ok) {
+      res.status(403).json({ detail: compat.error });
+      return;
+    }
+  }
+  const integrity = ota.verifyReleaseIntegrity(rel);
+  if (!integrity.ok) {
+    res.status(integrity.error.includes("nicht gefunden") ? 404 : 409).json({ detail: integrity.error });
     return;
   }
-  res.setHeader("X-Firmware-SHA256", rel.sha256);
+  res.setHeader("X-Firmware-SHA256", integrity.sha256);
   res.setHeader("Content-Type", "application/octet-stream");
-  res.sendFile(filePath);
+  res.sendFile(integrity.filePath);
 });
+
+const VALID_OTA_STATUSES = new Set(["queued", "dispatched", "downloading", "verifying", "flashing", "done", "error", "rolled_back"]);
 
 app.post("/api/ota/status", (req: Request, res: Response) => {
   const dev = authenticateDeviceBearer(req);
@@ -4818,27 +5286,46 @@ app.post("/api/ota/status", (req: Request, res: Response) => {
     res.status(401).json({ detail: "Ungültiger Geräte-Token." });
     return;
   }
-  const jobId = Number(req.body?.job_id);
-  const status = String(req.body?.status || "progress");
+  const jobId = req.body?.job_id !== undefined && req.body?.job_id !== null ? Number(req.body.job_id) : null;
+  const status = String(req.body?.status || "progress").trim();
+  if (!VALID_OTA_STATUSES.has(status)) {
+    res.status(400).json({ detail: "Ungültiger OTA-Status." });
+    return;
+  }
   const progress = Math.max(0, Math.min(100, Number(req.body?.progress || 0)));
-  const error = req.body?.error ? String(req.body.error) : null;
-  if (Number.isInteger(jobId)) {
+  const error = req.body?.error ? String(req.body.error).slice(0, 300) : null;
+  if (jobId !== null) {
+    if (!Number.isInteger(jobId) || jobId <= 0) {
+      res.status(400).json({ detail: "Ungültige job_id." });
+      return;
+    }
+    const existingJob = store.db.getOtaJob(jobId);
+    if (!existingJob || existingJob.device_id !== dev.id) {
+      res.status(403).json({ detail: "OTA-Job gehört nicht zu diesem Gerät." });
+      return;
+    }
     store.db.updateOtaJob(jobId, {
       status,
       progress,
       error,
-      finished_at: status === "done" || status === "error" ? new Date().toISOString() : undefined,
+      finished_at: status === "done" || status === "error" || status === "rolled_back" ? new Date().toISOString() : undefined,
     });
   }
   if (status === "done" && req.body?.version) {
-    dev.fw_version = String(req.body.version);
+    dev.fw_version = String(req.body.version).slice(0, 40);
     store.save();
-  } else if (status === "error") {
-    void notifications.dispatch({
-      eventType: "ota.error",
-      title: "OTA-Update fehlgeschlagen",
-      message: `${dev.name}: ${error || "Unbekannter OTA-Fehler"}`,
-    });
+    store.db.appendAudit({ user_id: null, username: `device:${dev.id}`, action: "ota.completed", target_type: "device", target_id: String(dev.id), details: { job_id: jobId, version: dev.fw_version }, ip: req.ip || null });
+  } else if (status === "error" || status === "rolled_back") {
+    store.db.appendAudit({ user_id: null, username: `device:${dev.id}`, action: status === "rolled_back" ? "ota.rolled_back" : "ota.failed", target_type: "device", target_id: String(dev.id), details: { job_id: jobId, error }, ip: req.ip || null });
+    notifications
+      .dispatch({
+        eventType: "ota.error",
+        title: status === "rolled_back" ? "OTA-Update zurückgerollt" : "OTA-Update fehlgeschlagen",
+        message: `${dev.name}: ${error || "Unbekannter OTA-Fehler"}`,
+      })
+      .catch((err) => {
+        console.error("[Notifications] OTA-Benachrichtigungsfehler:", err);
+      });
   }
   res.json({ ok: true });
 });
@@ -4964,10 +5451,11 @@ app.post("/api/admin/restore", (req: Request, res: Response) => {
   }
   const result = store.restoreBackupPayload(req.body);
   if (!result.ok) {
-    recordFail(`user:restore:${admin.id}`, 5);
+    recordFail(`user_ip:restore:${admin.id}:${ip}`, 5);
     res.status(400).json({ detail: result.error || "Backup konnte nicht wiederhergestellt werden." });
     return;
   }
+  store.fails.delete(`user_ip:restore:${admin.id}:${ip}`);
   comms.configureMqttFromStore();
   store.db.appendAudit({ user_id: admin.id, username: admin.name, action: "admin.backup_restored", ip });
   hub.refresh();
@@ -4985,12 +5473,39 @@ app.get(["/boards", "/boards/"], (_req: Request, res: Response) => {
 });
 app.use("/", express.static(publicDir));
 
+app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
+  const status = typeof (err as { status?: number })?.status === "number" ? (err as { status: number }).status : 500;
+  if (status >= 500) {
+    console.error(`[HTTP] Unbehandelter Fehler bei ${req.method} ${req.path}:`, err);
+  }
+  if (res.headersSent) return;
+  res.status(status).json({
+    detail:
+      status === 413
+        ? "Anfrage-Nutzlast zu groß."
+        : status === 400
+          ? "Ungültige Anfrage oder fehlerhaftes JSON."
+          : "Interner Serverfehler.",
+  });
+});
+
 // --- HTTP + WebSocket Server ---
 const server = http.createServer(app);
 const wssUi = new WebSocketServer({ noServer: true });
 const wssDev = new WebSocketServer({ noServer: true });
 
+wssUi.on("error", (err) => {
+  console.error("[WS-UI] Server-Fehler:", err);
+});
+
+wssDev.on("error", (err) => {
+  console.error("[WS-Device] Server-Fehler:", err);
+});
+
 wssUi.on("connection", (ws: WebSocket, uid: number) => {
+  ws.on("error", () => {
+    // ignore broken client socket errors
+  });
   const client = hub.add(ws, uid);
   hub.snapshot(client);
 
@@ -5067,6 +5582,9 @@ wssUi.on("connection", (ws: WebSocket, uid: number) => {
 });
 
 wssDev.on("connection", (ws: WebSocket, deviceId: number) => {
+  ws.on("error", () => {
+    // ignore broken device socket errors
+  });
   const prev = deviceSockets.get(deviceId);
   if (prev && prev !== ws) {
     try {
@@ -5163,7 +5681,7 @@ wssDev.on("connection", (ws: WebSocket, deviceId: number) => {
           );
           return;
         }
-        void executeMacropadEvent({
+        executeMacropadEvent({
           controllerId: msg.controller_id ? String(msg.controller_id) : undefined,
           deviceId,
           controlId: String(msg.control_id || ""),
@@ -5172,29 +5690,33 @@ wssDev.on("connection", (ws: WebSocket, deviceId: number) => {
           profileIndex: msg.profile_index !== undefined ? Number(msg.profile_index) : undefined,
           cmdId,
           source: "ws",
-        }).then((r) => {
-          if (ws.readyState === WebSocket.OPEN) {
-            ws.send(
-              JSON.stringify({
-                t: "macropad_ack",
-                cmd_id: cmdId || r.cmd_id,
-                lifecycle_stage: r.lifecycle_stage,
-                deduplicated: Boolean(r.deduplicated),
-                ok: r.ok,
-                controller_id: r.controller_id,
-                control_id: String(msg.control_id || ""),
-                trigger: String(msg.trigger || "click"),
-                active_profile: r.active_profile,
-                active_layers: r.active_layers,
-                active_encoder_mode: r.active_encoder_mode,
-                active_direct_target_id: r.active_direct_target_id,
-                active_smarthome_bundle_id: r.active_smarthome_bundle_id,
-                executed: r.executed,
-                message: r.message,
-              }),
-            );
-          }
-        });
+        })
+          .then((r) => {
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(
+                JSON.stringify({
+                  t: "macropad_ack",
+                  cmd_id: cmdId || r.cmd_id,
+                  lifecycle_stage: r.lifecycle_stage,
+                  deduplicated: Boolean(r.deduplicated),
+                  ok: r.ok,
+                  controller_id: r.controller_id,
+                  control_id: String(msg.control_id || ""),
+                  trigger: String(msg.trigger || "click"),
+                  active_profile: r.active_profile,
+                  active_layers: r.active_layers,
+                  active_encoder_mode: r.active_encoder_mode,
+                  active_direct_target_id: r.active_direct_target_id,
+                  active_smarthome_bundle_id: r.active_smarthome_bundle_id,
+                  executed: r.executed,
+                  message: r.message,
+                }),
+              );
+            }
+          })
+          .catch((err) => {
+            console.error(`[Macropad-WS] Fehler bei Event für Gerät #${deviceId}:`, err);
+          });
       }
     } catch {
       // ignore invalid device packet
@@ -5229,62 +5751,131 @@ wssDev.on("connection", (ws: WebSocket, deviceId: number) => {
   });
 });
 
-function handleWsUpgrade(req: http.IncomingMessage, socket: import("node:stream").Duplex, head: Buffer) {
-  const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
-  if (url.pathname === "/ws/ui") {
-    if (!isAllowedOrigin(req)) {
-      socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+function closeWsUpgradeSocket(socket: import("node:stream").Duplex, statusLine: string) {
+  try {
+    if (!socket.destroyed) {
+      socket.write(`${statusLine}\r\nConnection: close\r\n\r\n`);
       socket.destroy();
-      return;
     }
-    const cookies = parseCookieHeader(req.headers.cookie);
-    const auth = req.headers.authorization || "";
-    const bearer = auth.toLowerCase().startsWith("bearer ") ? auth.slice(7).trim() : undefined;
-    const token = cookies.sid || bearer || undefined;
-    const found = store.userForSession(token);
-    if (!found) {
-      socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
-      socket.destroy();
-      return;
-    }
-    wssUi.handleUpgrade(req, socket, head, (ws) => {
-      wssUi.emit("connection", ws, found.user.id);
-    });
-    return;
+  } catch {
+    // ignore
   }
+}
 
-  if (url.pathname === "/ws/device") {
-    const auth = req.headers.authorization || "";
-    const [scheme, token] = auth.split(" ");
-    const [devIdStr, secret] = (token || "").split(".");
-    const dev = devIdStr ? store.devices.get(Number(devIdStr)) : undefined;
-    if (
-      scheme?.toLowerCase() !== "bearer" ||
-      !dev ||
-      !secret ||
-      dev.token_revoked ||
-      !dev.token_hash ||
-      !safeTimingEqual(dev.token_hash, sha256(secret))
-    ) {
-      socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
-      socket.destroy();
+export function handleWsUpgrade(req: http.IncomingMessage, socket: import("node:stream").Duplex, head: Buffer) {
+  socket.on("error", () => {
+    // ignore abrupt client socket disconnect during upgrade
+  });
+
+  try {
+    let url: URL;
+    try {
+      const safeHost = typeof req.headers.host === "string" && req.headers.host.trim() ? req.headers.host.trim() : "localhost";
+      url = new URL(req.url || "/", `http://${safeHost}`);
+    } catch {
+      closeWsUpgradeSocket(socket, "HTTP/1.1 400 Bad Request");
       return;
     }
-    wssDev.handleUpgrade(req, socket, head, (ws) => {
-      wssDev.emit("connection", ws, dev.id);
-    });
-    return;
-  }
 
-  socket.destroy();
+    if (url.pathname === "/ws/ui") {
+      if (!isAllowedOrigin(req)) {
+        closeWsUpgradeSocket(socket, "HTTP/1.1 403 Forbidden");
+        return;
+      }
+      const cookies = parseCookieHeader(req.headers.cookie);
+      const auth = req.headers.authorization || "";
+      const bearer = auth.toLowerCase().startsWith("bearer ") ? auth.slice(7).trim() : undefined;
+      const token = (cookies.sid && cookies.sid.trim()) || bearer || undefined;
+      const found = token ? store.userForSession(token) : null;
+      if (!found) {
+        closeWsUpgradeSocket(socket, "HTTP/1.1 401 Unauthorized");
+        return;
+      }
+      wssUi.handleUpgrade(req, socket, head, (ws) => {
+        wssUi.emit("connection", ws, found.user.id);
+      });
+      return;
+    }
+
+    if (url.pathname === "/ws/device") {
+      const auth = req.headers.authorization || "";
+      const [scheme, token] = auth.split(" ");
+      const [devIdStr, secret] = (token || "").split(".");
+      const dev = devIdStr ? store.devices.get(Number(devIdStr)) : undefined;
+      if (
+        scheme?.toLowerCase() !== "bearer" ||
+        !dev ||
+        !secret ||
+        dev.token_revoked ||
+        !dev.token_hash ||
+        !safeTimingEqual(dev.token_hash, sha256(secret))
+      ) {
+        closeWsUpgradeSocket(socket, "HTTP/1.1 403 Forbidden");
+        return;
+      }
+      wssDev.handleUpgrade(req, socket, head, (ws) => {
+        wssDev.emit("connection", ws, dev.id);
+      });
+      return;
+    }
+
+    closeWsUpgradeSocket(socket, "HTTP/1.1 404 Not Found");
+  } catch (err) {
+    console.error("[WS-Upgrade] Unerwarteter Fehler beim Upgrade:", err);
+    closeWsUpgradeSocket(socket, "HTTP/1.1 400 Bad Request");
+  }
 }
 
 server.on("upgrade", handleWsUpgrade);
 
-server.on("close", () => {
+let httpsServerInstance: https.Server | null = null;
+
+function shutdownServices() {
   comms.stopHealthMonitor();
   automations.stop();
   comms.mqtt.disconnect();
+}
+
+server.on("close", () => {
+  shutdownServices();
+});
+
+let fatalShuttingDown = false;
+function handleFatalProcessError(kind: string, err: unknown) {
+  console.error(`[Process] Kritischer Prozessfehler (${kind}) – leite sauberen Shutdown ein:`, err);
+  if (fatalShuttingDown) return;
+  fatalShuttingDown = true;
+  try {
+    shutdownServices();
+  } catch {
+    // ignore
+  }
+  try {
+    store.save();
+  } catch {
+    // ignore
+  }
+  const forceTimer = setTimeout(() => {
+    process.exit(1);
+  }, 1500);
+  forceTimer.unref?.();
+  try {
+    httpsServerInstance?.close();
+    server.close(() => {
+      clearTimeout(forceTimer);
+      process.exit(1);
+    });
+  } catch {
+    process.exit(1);
+  }
+}
+
+process.on("unhandledRejection", (reason) => {
+  console.error("[Process] Unbehandelte Promise-Rejection:", reason);
+});
+
+process.on("uncaughtException", (err) => {
+  handleFatalProcessError("uncaughtException", err);
 });
 
 let listenHost = HOST;
@@ -5307,26 +5898,29 @@ server.once("listening", () => {
   console.log(`Smarthome (${INSTANCE_MODE}) running on http://${listenHost}:${PORT}`);
 });
 
-server.listen(PORT, listenHost);
+if (process.env.SMARTHOME_NO_LISTEN !== "1") {
+  server.listen(PORT, listenHost);
 
-// Optional native HTTPS listener for Web Bluetooth / Web Serial in LAN without external reverse proxy
-const httpsPort = Number(process.env.SMARTHOME_HTTPS_PORT || 0);
-const tlsCertPath = (process.env.SMARTHOME_TLS_CERT || "").trim();
-const tlsKeyPath = (process.env.SMARTHOME_TLS_KEY || "").trim();
-if (httpsPort > 0 && tlsCertPath && tlsKeyPath && fs.existsSync(tlsCertPath) && fs.existsSync(tlsKeyPath)) {
-  try {
-    const httpsServer = https.createServer(
-      {
-        cert: fs.readFileSync(tlsCertPath),
-        key: fs.readFileSync(tlsKeyPath),
-      },
-      app,
-    );
-    httpsServer.on("upgrade", handleWsUpgrade);
-    httpsServer.listen(httpsPort, listenHost, () => {
-      console.log(`Smarthome (${INSTANCE_MODE}) HTTPS running on https://${listenHost}:${httpsPort}`);
-    });
-  } catch (err) {
-    console.warn(`WARNUNG: HTTPS-Server auf Port ${httpsPort} konnte nicht gestartet werden:`, err);
+  // Optional native HTTPS listener for Web Bluetooth / Web Serial in LAN without external reverse proxy
+  const httpsPort = Number(process.env.SMARTHOME_HTTPS_PORT || 0);
+  const tlsCertPath = (process.env.SMARTHOME_TLS_CERT || "").trim();
+  const tlsKeyPath = (process.env.SMARTHOME_TLS_KEY || "").trim();
+  if (httpsPort > 0 && tlsCertPath && tlsKeyPath && fs.existsSync(tlsCertPath) && fs.existsSync(tlsKeyPath)) {
+    try {
+      const httpsServer = https.createServer(
+        {
+          cert: fs.readFileSync(tlsCertPath),
+          key: fs.readFileSync(tlsKeyPath),
+        },
+        app,
+      );
+      httpsServerInstance = httpsServer;
+      httpsServer.on("upgrade", handleWsUpgrade);
+      httpsServer.listen(httpsPort, listenHost, () => {
+        console.log(`Smarthome (${INSTANCE_MODE}) HTTPS running on https://${listenHost}:${httpsPort}`);
+      });
+    } catch (err) {
+      console.warn(`WARNUNG: HTTPS-Server auf Port ${httpsPort} konnte nicht gestartet werden:`, err);
+    }
   }
 }

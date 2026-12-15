@@ -112,7 +112,7 @@ run_root() {
 }
 
 create_backup() {
-  local ts archive
+  local ts archive db_file
   local sources=()
   [ -d "$DATA_DIR" ] && sources+=("$DATA_DIR")
   [ -f "$ENV_FILE" ] && sources+=("$ENV_FILE")
@@ -120,12 +120,23 @@ create_backup() {
     warn "Keine Daten unter $DATA_DIR oder $ENV_FILE für Backup gefunden."
     return 0
   fi
+  db_file="${DATA_DIR}/smarthome.db"
+  if [ -f "$db_file" ] && node_version_ok; then
+    run_root node -e "const { DatabaseSync } = require('node:sqlite'); const db = new DatabaseSync(process.argv[1]); db.exec('PRAGMA wal_checkpoint(TRUNCATE);'); db.close();" "$db_file" >/dev/null 2>&1 || true
+  fi
   ts="$(date +%Y%m%d-%H%M%S)"
   archive="${BACKUP_DIR}/smarthome-backup-${ts}.tar.gz"
   run_root mkdir -p "$BACKUP_DIR"
   run_root tar -czf "$archive" "${sources[@]}"
   run_root chmod 600 "$archive"
   ok "Backup erstellt: $archive"
+}
+
+node_version_ok() {
+  if ! command -v node >/dev/null 2>&1; then
+    return 1
+  fi
+  node -e 'const [maj, min] = process.versions.node.split(".").map(Number); process.exit(maj > 22 || (maj === 22 && min >= 13) ? 0 : 1);' >/dev/null 2>&1
 }
 
 if [ "$DO_BACKUP" -eq 1 ] && [ "$DO_UPDATE" -eq 0 ]; then
@@ -189,23 +200,13 @@ ensure_base_tools() {
   fi
 }
 
-node_major_version() {
-  if ! command -v node >/dev/null 2>&1; then
-    echo "0"
-    return
-  fi
-  node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo "0"
-}
-
 ensure_nodejs() {
-  local major
-  major="$(node_major_version)"
-  if [ "$major" -ge 20 ] && command -v npm >/dev/null 2>&1; then
-    ok "Node.js $(node -v) gefunden."
+  if node_version_ok && command -v npm >/dev/null 2>&1; then
+    ok "Node.js $(node -v) (>= 22.13) gefunden."
     return
   fi
 
-  log "Installiere Node.js 22 LTS..."
+  log "Installiere/aktualisiere Node.js 22 LTS (>= 22.13 für node:sqlite)..."
   case "$PKG_MGR" in
     apt)
       install_packages ca-certificates curl gnupg
@@ -224,13 +225,12 @@ ensure_nodejs() {
       install_packages nodejs npm
       ;;
     *)
-      fail "Bitte Node.js >= 20 manuell installieren und Skript erneut starten."
+      fail "Bitte Node.js >= 22.13 manuell installieren und Skript erneut starten."
       ;;
   esac
 
-  major="$(node_major_version)"
-  if [ "$major" -lt 20 ] || ! command -v npm >/dev/null 2>&1; then
-    fail "Node.js >= 20 konnte nicht installiert werden (gefunden: $(node -v 2>/dev/null || echo keine))."
+  if ! node_version_ok || ! command -v npm >/dev/null 2>&1; then
+    fail "Node.js >= 22.13 (erforderlich für node:sqlite) konnte nicht installiert werden (gefunden: $(node -v 2>/dev/null || echo keine))."
   fi
   ok "Node.js $(node -v) bereit."
 }
@@ -324,17 +324,16 @@ fetch_sources() {
 }
 
 ensure_service_user() {
-  if id -u "$SERVICE_USER" >/dev/null 2>&1; then
-    return
-  fi
-  log "Lege Systembenutzer '$SERVICE_USER' an..."
-  if command -v useradd >/dev/null 2>&1; then
-    run_root useradd --system --home-dir "$DATA_DIR" --shell /usr/sbin/nologin "$SERVICE_USER" || \
-      run_root useradd --system --home-dir "$DATA_DIR" --shell /bin/false "$SERVICE_USER"
-  elif command -v adduser >/dev/null 2>&1; then
-    run_root adduser -S -D -H -h "$DATA_DIR" "$SERVICE_USER"
-  else
-    fail "Weder useradd noch adduser gefunden."
+  if ! id -u "$SERVICE_USER" >/dev/null 2>&1; then
+    log "Lege Systembenutzer '$SERVICE_USER' an..."
+    if command -v useradd >/dev/null 2>&1; then
+      run_root useradd --system --home-dir "$DATA_DIR" --shell /usr/sbin/nologin "$SERVICE_USER" || \
+        run_root useradd --system --home-dir "$DATA_DIR" --shell /bin/false "$SERVICE_USER"
+    elif command -v adduser >/dev/null 2>&1; then
+      run_root adduser -S -D -H -h "$DATA_DIR" "$SERVICE_USER"
+    else
+      fail "Weder useradd noch adduser gefunden."
+    fi
   fi
   if getent group dialout >/dev/null 2>&1; then
     run_root usermod -aG dialout "$SERVICE_USER" >/dev/null 2>&1 || true
@@ -348,10 +347,6 @@ log "Starte Smarthome-Installation..."
 ensure_base_tools
 ensure_nodejs
 
-if [ "$DO_UPDATE" -eq 1 ]; then
-  create_backup
-fi
-
 fetch_sources
 
 HAS_SYSTEMD=0
@@ -359,15 +354,19 @@ if [ "$NO_SERVICE" -eq 0 ] && command -v systemctl >/dev/null 2>&1 && [ -d /run/
   HAS_SYSTEMD=1
   ensure_service_user
   if run_root systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; then
-    log "Stoppe laufenden Dienst für Update..."
+    log "Stoppe laufenden Dienst vor Backup/Update..."
     run_root systemctl stop "$SERVICE_NAME"
   fi
+fi
+
+if [ "$DO_UPDATE" -eq 1 ]; then
+  create_backup
 fi
 
 log "Installiere Programmdateien nach $INSTALL_DIR ..."
 run_root mkdir -p "$INSTALL_DIR" "$DATA_DIR" "$(dirname "$ENV_FILE")"
 
-for item in boards public server shared deploy docs macropad-app dist-macropad package.json tsconfig.json .env.example metadata.json install.sh; do
+for item in boards public server shared deploy docs macropad-app dist-macropad package.json package-lock.json tsconfig.json .env.example metadata.json install.sh; do
   if [ -e "$SRC_DIR/$item" ]; then
     run_root rm -rf "${INSTALL_DIR:?}/$item"
     run_root cp -R "$SRC_DIR/$item" "$INSTALL_DIR/$item"
@@ -392,6 +391,7 @@ if ! run_root test -f "$ENV_FILE"; then
   log "Erstelle Konfigurationsdatei $ENV_FILE ..."
   {
     printf 'NODE_ENV=production\n'
+    printf 'TZ=%s\n' "${TZ:-Europe/Berlin}"
     printf 'HOST=%s\n' "$HOST"
     printf 'SMARTHOME_HOST=%s\n' "$HOST"
     printf 'PORT=%s\n' "$PORT"
@@ -402,6 +402,7 @@ if ! run_root test -f "$ENV_FILE"; then
       printf 'SMARTHOME_TLS_KEY=%s\n' "$TLS_KEY_FILE"
     fi
     printf 'SMARTHOME_DATA_DIR=%s\n' "$DATA_DIR"
+    printf 'SMARTHOME_TRUST_PROXY=0\n'
     if [ -n "$ADMIN_PASSWORD" ]; then
       printf 'SMARTHOME_ADMIN_PASSWORD=%s\n' "$ADMIN_PASSWORD"
     fi
@@ -411,6 +412,12 @@ else
   ok "Bestehende Konfiguration $ENV_FILE wird beibehalten."
   if ! run_root grep -q '^NODE_ENV=' "$ENV_FILE"; then
     printf '\nNODE_ENV=production\n' | run_root tee -a "$ENV_FILE" >/dev/null
+  fi
+  if ! run_root grep -q '^SMARTHOME_HOST=' "$ENV_FILE"; then
+    printf 'SMARTHOME_HOST=%s\n' "$HOST" | run_root tee -a "$ENV_FILE" >/dev/null
+  fi
+  if ! run_root grep -q '^TZ=' "$ENV_FILE"; then
+    printf 'TZ=%s\n' "${TZ:-Europe/Berlin}" | run_root tee -a "$ENV_FILE" >/dev/null
   fi
   if [ "$HTTPS_PORT" -gt 0 ] && run_root test -f "$TLS_CERT_FILE" && ! run_root grep -q '^SMARTHOME_TLS_CERT=' "$ENV_FILE"; then
     {
@@ -422,7 +429,11 @@ else
 fi
 
 log "Installiere Node-Abhängigkeiten & prüfe TypeScript-Build..."
-run_root npm --prefix "$INSTALL_DIR" install --omit=dev --no-audit --no-fund
+if run_root test -f "$INSTALL_DIR/package-lock.json"; then
+  run_root npm --prefix "$INSTALL_DIR" ci --omit=dev --no-audit --no-fund
+else
+  run_root npm --prefix "$INSTALL_DIR" install --omit=dev --no-audit --no-fund
+fi
 run_root npm --prefix "$INSTALL_DIR" run build
 
 if [ "$SKIP_APP_BUILD" -eq 0 ] && run_root test -f "$INSTALL_DIR/macropad-app/build-exe.ts"; then
@@ -454,6 +465,7 @@ User=${SERVICE_USER}
 Group=${SERVICE_USER}
 WorkingDirectory=${INSTALL_DIR}
 Environment=NODE_ENV=production
+Environment=TZ=${TZ:-Europe/Berlin}
 Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 EnvironmentFile=-${ENV_FILE}
 ExecStart=${NODE_BIN} ${INSTALL_DIR}/node_modules/.bin/tsx ${INSTALL_DIR}/server/index.ts

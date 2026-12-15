@@ -251,6 +251,26 @@ void sendDiagnostics() {
 ${mqttEnabled ? `  if (mqttClient.connected()) {\n    mqttClient.publish((mqttTopicBase + "/telemetry").c_str(), out.c_str());\n  }` : ""}
 }
 
+void reportOtaStatus(int jobId, const char* status, int progress, const char* errMsg, const char* version) {
+  if (WiFi.status() != WL_CONNECTED || wsHost.length() == 0) return;
+  WiFiClient client;
+  HTTPClient http;
+  String statusUrl = String(wsSsl ? "https://" : "http://") + wsHost + ":" + String(wsPort) + "/api/ota/status";
+  if (!http.begin(client, statusUrl)) return;
+  http.addHeader("Authorization", "Bearer " + devToken);
+  http.addHeader("Content-Type", "application/json");
+  StaticJsonDocument<256> doc;
+  if (jobId > 0) doc["job_id"] = jobId;
+  doc["status"] = status;
+  doc["progress"] = progress;
+  if (errMsg && strlen(errMsg) > 0) doc["error"] = errMsg;
+  if (version && strlen(version) > 0) doc["version"] = version;
+  String body;
+  serializeJson(doc, body);
+  http.POST(body);
+  http.end();
+}
+
 void checkForOtaUpdate() {
   if (WiFi.status() != WL_CONNECTED || wsHost.length() == 0) return;
   WiFiClient client;
@@ -262,11 +282,15 @@ void checkForOtaUpdate() {
   if (code == 200) {
     StaticJsonDocument<512> doc;
     if (!deserializeJson(doc, http.getString()) && doc["update_available"] == true) {
+      int jobId = doc["job_id"] | 0;
       String dlPath = String((const char*)(doc["download_path"] | ""));
+      String nextVersion = String((const char*)(doc["version"] | ""));
+      String expectedSha = String((const char*)(doc["sha256"] | ""));
       if (dlPath.length() > 0) {
         String dlUrl = String(wsSsl ? "https://" : "http://") + wsHost + ":" + String(wsPort) + dlPath;
         Serial.println("[OTA] Starte Firmware-Update: " + dlUrl);
-        ${isEsp8266 ? "// ESP8266httpUpdate.update(client, dlUrl);" : "HTTPClient dlHttp;\n        dlHttp.begin(client, dlUrl);\n        dlHttp.addHeader(\"Authorization\", \"Bearer \" + devToken);\n        int dlCode = dlHttp.GET();\n        if (dlCode == 200 && Update.begin(dlHttp.getSize())) {\n          size_t written = Update.writeStream(dlHttp.getStream());\n          if (written == (size_t)dlHttp.getSize() && Update.end(true)) {\n            Serial.println(\"[OTA] Erfolgreich, starte neu...\");\n            ESP.restart();\n          }\n        }\n        dlHttp.end();"}
+        reportOtaStatus(jobId, "downloading", 25, "", "");
+        ${isEsp8266 ? "// ESP8266httpUpdate.update(client, dlUrl);" : "HTTPClient dlHttp;\n        dlHttp.begin(client, dlUrl);\n        dlHttp.addHeader(\"Authorization\", \"Bearer \" + devToken);\n        int dlCode = dlHttp.GET();\n        if (dlCode == 200 && Update.begin(dlHttp.getSize())) {\n          reportOtaStatus(jobId, \"flashing\", 65, \"\", \"\");\n          size_t written = Update.writeStream(dlHttp.getStream());\n          if (written == (size_t)dlHttp.getSize() && Update.end(true)) {\n            reportOtaStatus(jobId, \"done\", 100, \"\", nextVersion.c_str());\n            Serial.println(\"[OTA] Erfolgreich, SHA-256 erwartet: \" + expectedSha + \", starte neu...\");\n            ESP.restart();\n          } else {\n            reportOtaStatus(jobId, \"error\", 0, \"OTA Schreiben/Prüfung fehlgeschlagen\", \"\");\n          }\n        } else {\n          reportOtaStatus(jobId, \"error\", 0, \"OTA Download fehlgeschlagen\", \"\");\n        }\n        dlHttp.end();"}
       }
     }
   }

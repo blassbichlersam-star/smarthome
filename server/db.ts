@@ -354,13 +354,17 @@ export class SmarthomeDatabase {
       );
   }
 
-  querySensorHistory(opts: {
+  querySensorHistoryPaged(opts: {
     device_id?: number;
     bundle_id?: number;
     metric?: string;
     since?: string;
     limit?: number;
-  }): SensorHistoryRow[] {
+    offset?: number;
+    restrict_to_allowed?: boolean;
+    allowed_bundle_ids?: number[];
+    allowed_device_ids?: number[];
+  }): { rows: SensorHistoryRow[]; total: number; limit: number; offset: number; has_more: boolean } {
     const clauses: string[] = [];
     const params: Array<string | number> = [];
     if (opts.device_id !== undefined) {
@@ -379,16 +383,59 @@ export class SmarthomeDatabase {
       clauses.push("recorded_at >= ?");
       params.push(opts.since);
     }
+    if (opts.restrict_to_allowed) {
+      const bIds = (opts.allowed_bundle_ids || []).filter((id) => Number.isInteger(id));
+      const dIds = (opts.allowed_device_ids || []).filter((id) => Number.isInteger(id));
+      const permParts: string[] = [];
+      if (bIds.length > 0) {
+        permParts.push(`(bundle_id IS NOT NULL AND bundle_id IN (${bIds.map(() => "?").join(",")}))`);
+        params.push(...bIds);
+      }
+      if (dIds.length > 0) {
+        permParts.push(`(bundle_id IS NULL AND device_id IN (${dIds.map(() => "?").join(",")}))`);
+        params.push(...dIds);
+      }
+      if (permParts.length === 0) {
+        return {
+          rows: [],
+          total: 0,
+          limit: Math.max(1, Math.min(2000, Number(opts.limit || 240))),
+          offset: Math.max(0, Number(opts.offset || 0)),
+          has_more: false,
+        };
+      }
+      clauses.push(`(${permParts.join(" OR ")})`);
+    }
     const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
-    const limit = Math.max(1, Math.min(2000, Number(opts.limit || 240)));
-    params.push(limit);
+    const limit = Math.max(1, Math.min(2000, Math.floor(Number(opts.limit || 240))));
+    const offset = Math.max(0, Math.floor(Number(opts.offset || 0)));
+    const countRow = this.db
+      .prepare(`SELECT COUNT(*) AS total FROM sensor_history ${where}`)
+      .get(...params) as { total?: number } | undefined;
+    const total = Number(countRow?.total || 0);
     const rows = this.db
       .prepare(
         `SELECT id, device_id, bundle_id, metric, value_num, value_text, unit, recorded_at
-         FROM sensor_history ${where} ORDER BY recorded_at DESC, id DESC LIMIT ?`,
+         FROM sensor_history ${where} ORDER BY recorded_at DESC, id DESC LIMIT ? OFFSET ?`,
       )
-      .all(...params) as unknown as SensorHistoryRow[];
-    return rows.reverse();
+      .all(...params, limit, offset) as unknown as SensorHistoryRow[];
+    return {
+      rows: rows.reverse(),
+      total,
+      limit,
+      offset,
+      has_more: offset + rows.length < total,
+    };
+  }
+
+  querySensorHistory(opts: {
+    device_id?: number;
+    bundle_id?: number;
+    metric?: string;
+    since?: string;
+    limit?: number;
+  }): SensorHistoryRow[] {
+    return this.querySensorHistoryPaged(opts).rows;
   }
 
   insertEnergyReading(input: {
@@ -417,7 +464,16 @@ export class SmarthomeDatabase {
       );
   }
 
-  queryEnergyReadings(opts: { device_id?: number; bundle_id?: number; since?: string; limit?: number }): EnergyReadingRow[] {
+  queryEnergyReadingsPaged(opts: {
+    device_id?: number;
+    bundle_id?: number;
+    since?: string;
+    limit?: number;
+    offset?: number;
+    restrict_to_allowed?: boolean;
+    allowed_bundle_ids?: number[];
+    allowed_device_ids?: number[];
+  }): { rows: EnergyReadingRow[]; total: number; limit: number; offset: number; has_more: boolean } {
     const clauses: string[] = [];
     const params: Array<string | number> = [];
     if (opts.device_id !== undefined) {
@@ -432,16 +488,53 @@ export class SmarthomeDatabase {
       clauses.push("recorded_at >= ?");
       params.push(opts.since);
     }
+    if (opts.restrict_to_allowed) {
+      const bIds = (opts.allowed_bundle_ids || []).filter((id) => Number.isInteger(id));
+      const dIds = (opts.allowed_device_ids || []).filter((id) => Number.isInteger(id));
+      const permParts: string[] = [];
+      if (bIds.length > 0) {
+        permParts.push(`(bundle_id IS NOT NULL AND bundle_id IN (${bIds.map(() => "?").join(",")}))`);
+        params.push(...bIds);
+      }
+      if (dIds.length > 0) {
+        permParts.push(`(bundle_id IS NULL AND device_id IN (${dIds.map(() => "?").join(",")}))`);
+        params.push(...dIds);
+      }
+      if (permParts.length === 0) {
+        return {
+          rows: [],
+          total: 0,
+          limit: Math.max(1, Math.min(2000, Number(opts.limit || 240))),
+          offset: Math.max(0, Number(opts.offset || 0)),
+          has_more: false,
+        };
+      }
+      clauses.push(`(${permParts.join(" OR ")})`);
+    }
     const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
-    const limit = Math.max(1, Math.min(2000, Number(opts.limit || 240)));
-    params.push(limit);
+    const limit = Math.max(1, Math.min(2000, Math.floor(Number(opts.limit || 240))));
+    const offset = Math.max(0, Math.floor(Number(opts.offset || 0)));
+    const countRow = this.db
+      .prepare(`SELECT COUNT(*) AS total FROM energy_readings ${where}`)
+      .get(...params) as { total?: number } | undefined;
+    const total = Number(countRow?.total || 0);
     const rows = this.db
       .prepare(
         `SELECT id, device_id, bundle_id, power_w, voltage_v, current_a, energy_kwh, recorded_at
-         FROM energy_readings ${where} ORDER BY recorded_at DESC, id DESC LIMIT ?`,
+         FROM energy_readings ${where} ORDER BY recorded_at DESC, id DESC LIMIT ? OFFSET ?`,
       )
-      .all(...params) as unknown as EnergyReadingRow[];
-    return rows.reverse();
+      .all(...params, limit, offset) as unknown as EnergyReadingRow[];
+    return {
+      rows: rows.reverse(),
+      total,
+      limit,
+      offset,
+      has_more: offset + rows.length < total,
+    };
+  }
+
+  queryEnergyReadings(opts: { device_id?: number; bundle_id?: number; since?: string; limit?: number }): EnergyReadingRow[] {
+    return this.queryEnergyReadingsPaged(opts).rows;
   }
 
   // --- Audit Logs ---
@@ -776,31 +869,172 @@ export class SmarthomeDatabase {
   exportSqliteTables() {
     return {
       automations: this.listAutomations(),
+      automation_runs: this.db
+        .prepare(`SELECT id, automation_id, ts, status, summary FROM automation_runs ORDER BY id ASC`)
+        .all() as unknown as AutomationRunRow[],
       scenes: this.listScenes(),
+      favorites: this.db
+        .prepare(`SELECT user_id, item_type, item_id, sort_order FROM favorites ORDER BY user_id ASC, sort_order ASC`)
+        .all() as unknown as FavoriteRow[],
+      push_subscriptions: this.db
+        .prepare(`SELECT id, user_id, endpoint, keys_json, created_at FROM push_subscriptions ORDER BY id ASC`)
+        .all() as unknown as PushSubscriptionRow[],
+      notifications_log: this.db
+        .prepare(`SELECT id, ts, channel, event_type, title, message, ok, error FROM notifications_log ORDER BY id ASC`)
+        .all() as unknown as NotificationLogRow[],
       firmware_releases: this.listFirmwareReleases(),
+      ota_jobs: this.db
+        .prepare(`SELECT id, device_id, release_id, status, progress, error, started_at, finished_at FROM ota_jobs ORDER BY id ASC`)
+        .all() as unknown as OtaJobRow[],
+      sensor_history: this.db
+        .prepare(`SELECT id, device_id, bundle_id, metric, value_num, value_text, unit, recorded_at FROM sensor_history ORDER BY id ASC`)
+        .all() as unknown as SensorHistoryRow[],
+      energy_readings: this.db
+        .prepare(`SELECT id, device_id, bundle_id, power_w, voltage_v, current_a, energy_kwh, recorded_at FROM energy_readings ORDER BY id ASC`)
+        .all() as unknown as EnergyReadingRow[],
+      audit_logs: this.db
+        .prepare(`SELECT id, ts, user_id, username, action, target_type, target_id, ip, details_json FROM audit_logs ORDER BY id ASC`)
+        .all() as unknown as AuditLogRow[],
     };
   }
 
-  importSqliteTables(data: { automations?: AutomationRow[]; scenes?: SceneRow[] }) {
-    if (Array.isArray(data.automations)) {
-      this.db.exec("DELETE FROM automations;");
-      const stmt = this.db.prepare(
-        `INSERT INTO automations (id, name, enabled, trigger_json, conditions_json, actions_json, cooldown_s, last_triggered_at, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      );
-      for (const a of data.automations) {
-        stmt.run(a.id, a.name, a.enabled, a.trigger_json, a.conditions_json, a.actions_json, a.cooldown_s, a.last_triggered_at, a.created_at, a.updated_at);
-      }
+  importSqliteTables(data: {
+    automations?: AutomationRow[];
+    automation_runs?: AutomationRunRow[];
+    scenes?: SceneRow[];
+    favorites?: FavoriteRow[];
+    push_subscriptions?: PushSubscriptionRow[];
+    notifications_log?: NotificationLogRow[];
+    firmware_releases?: FirmwareReleaseRow[];
+    ota_jobs?: OtaJobRow[];
+    sensor_history?: SensorHistoryRow[];
+    energy_readings?: EnergyReadingRow[];
+    audit_logs?: AuditLogRow[];
+  }) {
+    if (!data || typeof data !== "object") {
+      throw new Error("Ungültige SQLite-Backupdaten.");
     }
-    if (Array.isArray(data.scenes)) {
-      this.db.exec("DELETE FROM scenes;");
-      const stmt = this.db.prepare(
-        `INSERT INTO scenes (id, name, icon, description, actions_json, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      );
-      for (const s of data.scenes) {
-        stmt.run(s.id, s.name, s.icon, s.description, s.actions_json, s.created_at, s.updated_at);
+    this.db.exec("BEGIN IMMEDIATE;");
+    try {
+      if (Array.isArray(data.automations)) {
+        this.db.exec("DELETE FROM automations;");
+        const stmt = this.db.prepare(
+          `INSERT INTO automations (id, name, enabled, trigger_json, conditions_json, actions_json, cooldown_s, last_triggered_at, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        );
+        for (const a of data.automations) {
+          stmt.run(a.id, a.name, a.enabled, a.trigger_json, a.conditions_json, a.actions_json, a.cooldown_s, a.last_triggered_at ?? null, a.created_at, a.updated_at);
+        }
       }
+      if (Array.isArray(data.automation_runs)) {
+        this.db.exec("DELETE FROM automation_runs;");
+        const stmt = this.db.prepare(
+          `INSERT INTO automation_runs (id, automation_id, ts, status, summary) VALUES (?, ?, ?, ?, ?)`,
+        );
+        for (const r of data.automation_runs) {
+          stmt.run(r.id, r.automation_id, r.ts, r.status, r.summary ?? null);
+        }
+      }
+      if (Array.isArray(data.scenes)) {
+        this.db.exec("DELETE FROM scenes;");
+        const stmt = this.db.prepare(
+          `INSERT INTO scenes (id, name, icon, description, actions_json, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        );
+        for (const s of data.scenes) {
+          stmt.run(s.id, s.name, s.icon ?? null, s.description ?? null, s.actions_json, s.created_at, s.updated_at);
+        }
+      }
+      if (Array.isArray(data.favorites)) {
+        this.db.exec("DELETE FROM favorites;");
+        const stmt = this.db.prepare(
+          `INSERT INTO favorites (user_id, item_type, item_id, sort_order) VALUES (?, ?, ?, ?)`,
+        );
+        for (const f of data.favorites) {
+          stmt.run(f.user_id, f.item_type, f.item_id, f.sort_order ?? 0);
+        }
+      }
+      if (Array.isArray(data.push_subscriptions)) {
+        this.db.exec("DELETE FROM push_subscriptions;");
+        const stmt = this.db.prepare(
+          `INSERT INTO push_subscriptions (id, user_id, endpoint, keys_json, created_at) VALUES (?, ?, ?, ?, ?)`,
+        );
+        for (const p of data.push_subscriptions) {
+          stmt.run(p.id, p.user_id, p.endpoint, p.keys_json, p.created_at);
+        }
+      }
+      if (Array.isArray(data.notifications_log)) {
+        this.db.exec("DELETE FROM notifications_log;");
+        const stmt = this.db.prepare(
+          `INSERT INTO notifications_log (id, ts, channel, event_type, title, message, ok, error) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        );
+        for (const n of data.notifications_log) {
+          stmt.run(n.id, n.ts, n.channel, n.event_type, n.title, n.message, n.ok ? 1 : 0, n.error ?? null);
+        }
+      }
+      if (Array.isArray(data.firmware_releases)) {
+        this.db.exec("DELETE FROM firmware_releases;");
+        const stmt = this.db.prepare(
+          `INSERT INTO firmware_releases (id, version, chip, board_id, filename, sha256, size_bytes, release_notes, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        );
+        for (const fw of data.firmware_releases) {
+          stmt.run(fw.id, fw.version, fw.chip, fw.board_id ?? null, fw.filename, fw.sha256, fw.size_bytes, fw.release_notes ?? null, fw.created_at);
+        }
+      }
+      if (Array.isArray(data.ota_jobs)) {
+        this.db.exec("DELETE FROM ota_jobs;");
+        const stmt = this.db.prepare(
+          `INSERT INTO ota_jobs (id, device_id, release_id, status, progress, error, started_at, finished_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        );
+        for (const j of data.ota_jobs) {
+          stmt.run(j.id, j.device_id, j.release_id, j.status, j.progress ?? 0, j.error ?? null, j.started_at, j.finished_at ?? null);
+        }
+      }
+      if (Array.isArray(data.sensor_history)) {
+        this.db.exec("DELETE FROM sensor_history;");
+        const stmt = this.db.prepare(
+          `INSERT INTO sensor_history (id, device_id, bundle_id, metric, value_num, value_text, unit, recorded_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        );
+        for (const s of data.sensor_history) {
+          stmt.run(s.id, s.device_id, s.bundle_id ?? null, s.metric, s.value_num ?? null, s.value_text ?? null, s.unit ?? null, s.recorded_at);
+        }
+      }
+      if (Array.isArray(data.energy_readings)) {
+        this.db.exec("DELETE FROM energy_readings;");
+        const stmt = this.db.prepare(
+          `INSERT INTO energy_readings (id, device_id, bundle_id, power_w, voltage_v, current_a, energy_kwh, recorded_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        );
+        for (const e of data.energy_readings) {
+          stmt.run(e.id, e.device_id, e.bundle_id ?? null, e.power_w ?? null, e.voltage_v ?? null, e.current_a ?? null, e.energy_kwh ?? null, e.recorded_at);
+        }
+      }
+      if (Array.isArray(data.audit_logs)) {
+        this.db.exec("DELETE FROM audit_logs;");
+        const stmt = this.db.prepare(
+          `INSERT INTO audit_logs (id, ts, user_id, username, action, target_type, target_id, ip, details_json)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        );
+        for (const a of data.audit_logs) {
+          stmt.run(a.id, a.ts, a.user_id ?? null, a.username ?? null, a.action, a.target_type ?? null, a.target_id ?? null, a.ip ?? null, a.details_json ?? null);
+        }
+      }
+
+      const integrityRow = this.db.prepare("PRAGMA integrity_check;").get() as { integrity_check?: string } | undefined;
+      if (integrityRow?.integrity_check !== "ok") {
+        throw new Error(`SQLite Integritätsprüfung fehlgeschlagen: ${integrityRow?.integrity_check || "unbekannt"}`);
+      }
+      this.db.exec("COMMIT;");
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK;");
+      } catch {
+        // ignore rollback error if transaction wasn't active
+      }
+      throw err;
     }
   }
 

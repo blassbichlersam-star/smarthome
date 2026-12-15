@@ -630,6 +630,19 @@
 
       const latIn = h("input", { type: "number", step: "0.0001", value: String(solar.lat ?? 52.52) });
       const lonIn = h("input", { type: "number", step: "0.0001", value: String(solar.lon ?? 13.405) });
+      const tzIn = h("input", {
+        type: "text",
+        value: String(solar.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone || "Europe/Berlin"),
+        placeholder: "Europe/Berlin",
+        list: "smarthome-tz-list",
+      });
+      const tzList = h(
+        "datalist",
+        { id: "smarthome-tz-list" },
+        ["Europe/Berlin", "Europe/Vienna", "Europe/Zurich", "UTC", "Europe/London", "America/New_York"].map((tz) =>
+          h("option", { value: tz }),
+        ),
+      );
 
       setChildren(
         $("#view"),
@@ -653,7 +666,13 @@
             { class: "kpi-grid" },
             h("div", { class: "kpi-card" }, h("span", { class: "kpi-label" }, t("sunrise")), h("span", { class: "kpi-value" }, solar.sunrise_hhmm || solar.sunrise || "–")),
             h("div", { class: "kpi-card" }, h("span", { class: "kpi-label" }, t("sunset")), h("span", { class: "kpi-value" }, solar.sunset_hhmm || solar.sunset || "–")),
-            h("div", { class: "kpi-card" }, h("span", { class: "kpi-label" }, "Standort"), h("span", { class: "kpi-value" }, `${Number(solar.lat ?? 0).toFixed(2)}, ${Number(solar.lon ?? 0).toFixed(2)}`)),
+            h(
+              "div",
+              { class: "kpi-card" },
+              h("span", { class: "kpi-label" }, "Standort & Zeitzone"),
+              h("span", { class: "kpi-value" }, `${Number(solar.lat ?? 0).toFixed(2)}, ${Number(solar.lon ?? 0).toFixed(2)}`),
+              h("span", { class: "small muted mono" }, solar.timezone || "UTC"),
+            ),
           ),
           isAdmin
             ? h(
@@ -662,14 +681,20 @@
                   class: "inline",
                   onsubmit: act(async (e) => {
                     e.preventDefault();
-                    await api("/api/admin/solar", "PUT", { lat: Number(latIn.value), lon: Number(lonIn.value) });
-                    toast("Standortkoordinaten für Sonnenberechnung aktualisiert.");
+                    await api("/api/admin/solar", "PUT", {
+                      lat: Number(latIn.value),
+                      lon: Number(lonIn.value),
+                      timezone: tzIn.value.trim(),
+                    });
+                    toast("Standortkoordinaten & Zeitzone aktualisiert.");
                     loadAutomationsView();
                   }),
                 },
                 field("Breitengrad", latIn),
                 field("Längengrad", lonIn),
-                h("button", { type: "submit", class: "sm" }, "Koordinaten speichern"),
+                field("Zeitzone (IANA)", tzIn),
+                tzList,
+                h("button", { type: "submit", class: "sm" }, "Speichern"),
               )
             : null,
         ),
