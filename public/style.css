@@ -2126,3 +2126,210 @@ textarea:focus {
   }
 }
 
+/* Split Devices Section (BLE vs Microcontroller) */
+.devices-split-section {
+  display: grid;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: color-mix(in srgb, var(--surf-alt) 55%, var(--surf));
+}
+.devices-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.devices-section-head h3 {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--ink);
+  margin: 0;
+}
+
+/* Multi-select BLE Scan Items & Batch Action Bar */
+.scan-item-multi {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--surf);
+}
+.scan-item-multi.selected {
+  border-color: var(--acc);
+  background: color-mix(in srgb, var(--acc-soft) 55%, var(--surf));
+}
+.scan-item-multi.is-existing {
+  border-style: dashed;
+}
+.scan-item-main {
+  min-width: 0;
+  display: grid;
+  gap: 4px;
+}
+.scan-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--fs-xs);
+  color: var(--mute);
+}
+.scan-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.badge-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 11.5px;
+  font-weight: 600;
+  border: 1px solid var(--line);
+  background: var(--surf-alt);
+  color: var(--ink);
+}
+.badge-chip.ok {
+  border-color: color-mix(in srgb, var(--ok) 45%, transparent);
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+.badge-chip.warn {
+  border-color: color-mix(in srgb, var(--amber) 45%, transparent);
+  background: var(--amber-soft);
+  color: var(--amber);
+}
+.badge-chip.acc {
+  border-color: color-mix(in srgb, var(--acc) 45%, transparent);
+  background: var(--acc-soft);
+  color: var(--acc);
+}
+.batch-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--acc) 45%, var(--line));
+  border-radius: var(--r-md);
+  background: var(--acc-soft);
+}
+
+/* 5-Step Macrocontroller Setup Wizard */
+.wizard-steps {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 6px;
+}
+.wizard-step {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 9px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line);
+  background: var(--surf-alt);
+  color: var(--mute);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  text-align: left;
+  min-width: 0;
+}
+.wizard-step .ws-num {
+  width: 20px;
+  height: 20px;
+  border-radius: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--surf);
+  border: 1px solid var(--line);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  flex: none;
+}
+.wizard-step .ws-lbl {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.wizard-step.active {
+  border-color: var(--acc);
+  background: var(--acc-soft);
+  color: var(--acc);
+}
+.wizard-step.active .ws-num {
+  background: var(--acc);
+  border-color: var(--acc);
+  color: #fff;
+}
+.wizard-step.done {
+  border-color: color-mix(in srgb, var(--ok) 45%, var(--line));
+  color: var(--ok);
+}
+.wizard-family-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+  gap: 10px;
+}
+.wizard-family-card {
+  display: grid;
+  gap: 4px;
+  padding: 12px;
+  text-align: left;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--surf);
+  cursor: pointer;
+  white-space: normal;
+  align-items: start;
+  justify-content: stretch;
+}
+.wizard-family-card:hover {
+  border-color: var(--acc);
+}
+.wizard-family-card.selected {
+  border-color: var(--acc);
+  background: var(--acc-soft);
+}
+.wizard-progress-bar {
+  width: 100%;
+  height: 8px;
+  border-radius: 4px;
+  background: var(--surf-alt);
+  border: 1px solid var(--line);
+  overflow: hidden;
+}
+.wizard-progress-fill {
+  height: 100%;
+  background: var(--acc);
+  transition: width 0.2s ease;
+}
+
+@media (max-width: 760px) {
+  .wizard-steps {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .scan-item-multi {
+    grid-template-columns: auto 1fr;
+  }
+  .scan-actions {
+    grid-column: 1 / -1;
+    justify-content: flex-end;
+  }
+}
+
+

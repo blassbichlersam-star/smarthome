@@ -3,6 +3,7 @@ import fs from "node:fs";
 import { WebSocket } from "ws";
 import {
   disconnectBleDevice,
+  enableBleNotifications,
   ensureBleConnection,
   findTestBlePeripheral,
   probeTcpEndpoint,
@@ -12,7 +13,7 @@ import {
   testBridge,
   writeBleCharacteristic,
 } from "./adapters.js";
-import { BLE_PLUGINS, BleChangedFields, GOVEE_KEEPALIVE_HEX } from "./ble.js";
+import { BLE_PLUGINS, BleChangedFields, GOVEE_KEEPALIVE_HEX, GOVEE_KEEPALIVE_INTERVAL_MS, isRandomMacPlugin } from "./ble.js";
 import { clean, CONTROL, toPins } from "./bundles.js";
 import {
   CommandStage,
@@ -103,12 +104,16 @@ interface HeldBleConnection {
   deviceId: number;
   address: string;
   pluginId: string;
+  bleName: string;
   enteredAt: number;
   lastActivityAt: number;
   expiresAt: number;
   svcUuid: string;
   charUuid: string;
   sendGoveeKeepAlive: boolean;
+  keepAliveInFlight: boolean;
+  notifySubscribed: boolean;
+  tickMs: number;
   timer: NodeJS.Timeout;
 }
 
@@ -378,6 +383,10 @@ export class DeviceCommsManager {
       device_id: e.deviceId,
       address: e.address,
       plugin_id: e.pluginId,
+      ble_name: e.bleName,
+      send_govee_keepalive: e.sendGoveeKeepAlive,
+      keepalive_interval_ms: e.tickMs,
+      notify_subscribed: e.notifySubscribed,
       entered_at: new Date(e.enteredAt).toISOString(),
       last_activity_at: new Date(e.lastActivityAt).toISOString(),
       expires_at: e.expiresAt === Number.MAX_SAFE_INTEGER ? null : new Date(e.expiresAt).toISOString(),
@@ -448,11 +457,37 @@ export class DeviceCommsManager {
     }
   }
 
+  private resolvePrimaryWriteCharacteristic(dev: Device): { svcUuid: string; charUuid: string; notifySvcUuid?: string; notifyCharUuid?: string } {
+    const pluginId = dev.ble?.plugin_id || dev.ble_plugin || "generic_gatt";
+    const plugin = BLE_PLUGINS[pluginId] || BLE_PLUGINS.generic_gatt;
+    const services = dev.ble?.services?.length ? dev.ble.services : plugin.default_services;
+    const wSvc = services.find((s) =>
+      s.characteristics?.some((c) =>
+        c.properties?.some((p) => p.toLowerCase() === "write" || p.toLowerCase() === "writewithoutresponse"),
+      ),
+    );
+    const wChar = wSvc?.characteristics.find((c) =>
+      c.properties?.some((p) => p.toLowerCase() === "write" || p.toLowerCase() === "writewithoutresponse"),
+    );
+    const nSvc = services.find((s) =>
+      s.characteristics?.some((c) => c.properties?.some((p) => p.toLowerCase() === "notify" || p.toLowerCase() === "indicate")),
+    );
+    const nChar = nSvc?.characteristics.find((c) =>
+      c.properties?.some((p) => p.toLowerCase() === "notify" || p.toLowerCase() === "indicate"),
+    );
+    return {
+      svcUuid: wSvc?.uuid || "",
+      charUuid: wChar?.uuid || "",
+      notifySvcUuid: nSvc?.uuid,
+      notifyCharUuid: nChar?.uuid,
+    };
+  }
+
   private holdBleConnection(
     dev: Device,
     svcUuid = "",
     charUuid = "",
-    opts?: { sendGoveeKeepAlive?: boolean },
+    opts?: { sendGoveeKeepAlive?: boolean; notifySubscribed?: boolean },
   ) {
     if (dev.kind !== "ble") return;
     const { holdMs } = this.getBlePoolLimits();
@@ -460,17 +495,46 @@ export class DeviceCommsManager {
     const expiresAt = holdMs > 0 ? now + holdMs : Number.MAX_SAFE_INTEGER;
     const pluginId = dev.ble?.plugin_id || dev.ble_plugin || "generic_gatt";
     const addr = dev.address || dev.ble_address || "";
+    const normAddr = normalizeMac(addr);
+    const bleName = (dev.ble?.advertised_name || dev.ble_name || "").trim();
+    const resolvedIds = !svcUuid || !charUuid ? this.resolvePrimaryWriteCharacteristic(dev) : null;
+    const effectiveSvc = svcUuid || resolvedIds?.svcUuid || "";
+    const effectiveChar = charUuid || resolvedIds?.charUuid || "";
+    const keepAliveFlag = opts?.sendGoveeKeepAlive ?? pluginId === "govee_h617a";
+
+    // Enforce max 1 active held BLE connection per physical strip (same MAC or same random-MAC name+plugin)
+    for (const [otherId, other] of Array.from(this.heldBleConnections.entries())) {
+      if (otherId === dev.id) continue;
+      const sameMac = Boolean(normAddr && normalizeMac(other.address) === normAddr);
+      const sameRandomStrip = Boolean(
+        bleName &&
+          isRandomMacPlugin(pluginId) &&
+          other.pluginId === pluginId &&
+          other.bleName.toLowerCase() === bleName.toLowerCase(),
+      );
+      if (sameMac || sameRandomStrip) {
+        this.releaseBleConnection(otherId, {
+          disconnect: !sameMac,
+          reason: `Doppelte BLE-Verbindung (${other.address}) zugunsten von Gerät #${dev.id} bereinigt.`,
+        });
+      }
+    }
+
     const existing = this.heldBleConnections.get(dev.id);
     if (existing) {
       // Preserve FIFO insertion order ("longest held in pool") while extending active retention window
       existing.address = addr || existing.address;
       existing.pluginId = pluginId;
+      if (bleName) existing.bleName = bleName;
       existing.lastActivityAt = now;
       existing.expiresAt = expiresAt;
-      if (svcUuid) existing.svcUuid = svcUuid;
-      if (charUuid) existing.charUuid = charUuid;
+      if (effectiveSvc) existing.svcUuid = effectiveSvc;
+      if (effectiveChar) existing.charUuid = effectiveChar;
       if (opts?.sendGoveeKeepAlive !== undefined) {
         existing.sendGoveeKeepAlive = opts.sendGoveeKeepAlive;
+      }
+      if (opts?.notifySubscribed !== undefined) {
+        existing.notifySubscribed = opts.notifySubscribed;
       }
       return;
     }
@@ -478,7 +542,7 @@ export class DeviceCommsManager {
     // Ensure maximum pool capacity is never exceeded (FIFO eviction of longest-held entry)
     this.evictOldestBleIfNeeded(dev.id, true);
 
-    const tickMs = !this.isTestInstance && pluginId === "govee_h617a" ? 3500 : 10_000;
+    const tickMs = pluginId === "govee_h617a" ? GOVEE_KEEPALIVE_INTERVAL_MS : 10_000;
     const timer = setInterval(() => {
       const current = this.heldBleConnections.get(dev.id);
       const liveDev = this.store.devices.get(dev.id);
@@ -493,14 +557,21 @@ export class DeviceCommsManager {
         });
         return;
       }
-      if (this.isTestInstance || !current.sendGoveeKeepAlive || !liveDev.online || !current.svcUuid || !current.charUuid) {
+      const allowTestKeepAlive = Boolean(this.store.bleConfig.test_keepalive);
+      if (
+        (this.isTestInstance && !allowTestKeepAlive) ||
+        !current.sendGoveeKeepAlive ||
+        !liveDev.online ||
+        !current.svcUuid ||
+        !current.charUuid ||
+        current.keepAliveInFlight
+      ) {
         return;
       }
-      // Do not queue behind active user commands
-      if (this.bleDeviceQueues.has(dev.id)) return;
+      current.keepAliveInFlight = true;
       this.enqueueBleTask(dev.id, async () => {
         const res = await writeBleCharacteristic(
-          false,
+          this.isTestInstance,
           liveDev.address || liveDev.ble_address || "",
           current.svcUuid,
           current.charUuid,
@@ -512,7 +583,12 @@ export class DeviceCommsManager {
         if (!res.ok && res.code === "DISCONNECTED") {
           this.releaseBleConnection(dev.id);
         }
-      }).catch(() => undefined);
+      })
+        .catch(() => undefined)
+        .finally(() => {
+          const stillThere = this.heldBleConnections.get(dev.id);
+          if (stillThere) stillThere.keepAliveInFlight = false;
+        });
     }, tickMs);
     timer.unref?.();
 
@@ -520,12 +596,16 @@ export class DeviceCommsManager {
       deviceId: dev.id,
       address: addr,
       pluginId,
+      bleName,
       enteredAt: now,
       lastActivityAt: now,
       expiresAt,
-      svcUuid,
-      charUuid,
-      sendGoveeKeepAlive: Boolean(opts?.sendGoveeKeepAlive),
+      svcUuid: effectiveSvc,
+      charUuid: effectiveChar,
+      sendGoveeKeepAlive: keepAliveFlag,
+      keepAliveInFlight: false,
+      notifySubscribed: Boolean(opts?.notifySubscribed),
+      tickMs,
       timer,
     });
   }
@@ -851,16 +931,36 @@ export class DeviceCommsManager {
             if (periph.services?.length) dev.ble.services = periph.services;
           }
           if (!opts.isBackgroundSweep) {
-            this.holdBleConnection(dev);
+            const pId = dev.ble?.plugin_id || dev.ble_plugin || "generic_gatt";
+            const ids = this.resolvePrimaryWriteCharacteristic(dev);
+            this.holdBleConnection(dev, ids.svcUuid, ids.charUuid, {
+              sendGoveeKeepAlive: pId === "govee_h617a",
+            });
           }
           return this.applyHealthSuccess(dev, Date.now() - started, !wasConnected);
         }
 
         if (!opts.isBackgroundSweep) {
           await this.prepareBleConnectionSlot(dev);
+          const pId = dev.ble?.plugin_id || dev.ble_plugin || "generic_gatt";
           const conn = await ensureBleConnection(false, dev.address, this.store.bleConfig.adapter);
           if (conn.ok) {
-            this.holdBleConnection(dev);
+            const ids = this.resolvePrimaryWriteCharacteristic(dev);
+            let notifySubscribed = false;
+            if (pId === "govee_h617a" && ids.notifySvcUuid && ids.notifyCharUuid && dev.ble?.notifications_enabled !== false) {
+              const notifyRes = await enableBleNotifications(
+                false,
+                dev.address,
+                ids.notifySvcUuid,
+                ids.notifyCharUuid,
+                this.store.bleConfig.adapter,
+              ).catch(() => ({ ok: false, subscribed: false }));
+              notifySubscribed = Boolean(notifyRes.subscribed);
+            }
+            this.holdBleConnection(dev, ids.svcUuid, ids.charUuid, {
+              sendGoveeKeepAlive: pId === "govee_h617a",
+              notifySubscribed,
+            });
             return this.applyHealthSuccess(dev, Date.now() - started, Boolean(conn.reconnected));
           }
           return this.applyHealthMiss(
@@ -893,7 +993,15 @@ export class DeviceCommsManager {
           );
         }
         const devNorm = normalizeMac(dev.address);
-        const found = bt.items.find((i) => normalizeMac(i.address) === devNorm);
+        const pId = dev.ble?.plugin_id || dev.ble_plugin || "";
+        const bleName = (dev.ble?.advertised_name || dev.ble_name || "").trim();
+        let found = bt.items.find((i) => normalizeMac(i.address) === devNorm);
+        if (!found && isRandomMacPlugin(pId) && bleName) {
+          found = bt.items.find((i) => i.name && i.name.trim().toLowerCase() === bleName.toLowerCase());
+          if (found && normalizeMac(found.address) !== devNorm) {
+            this.store.rebindBleAddress(dev.id, found.address, found.name || bleName);
+          }
+        }
         if (!found) {
           return this.applyHealthMiss(
             dev,
@@ -1349,9 +1457,24 @@ export class DeviceCommsManager {
       attempts = writeRes.attempts;
       lastErr = writeRes.lastErr;
 
+      let notifySubscribed = this.heldBleConnections.get(dev.id)?.notifySubscribed ?? false;
       if (succeeded) {
+        if (!this.isTestInstance && plugin.id === "govee_h617a" && !notifySubscribed && dev.ble.notifications_enabled !== false) {
+          const ids = this.resolvePrimaryWriteCharacteristic(dev);
+          if (ids.notifySvcUuid && ids.notifyCharUuid) {
+            const subRes = await enableBleNotifications(
+              false,
+              bleAddr,
+              ids.notifySvcUuid,
+              ids.notifyCharUuid,
+              this.store.bleConfig.adapter,
+            ).catch(() => ({ ok: false, subscribed: false }));
+            notifySubscribed = Boolean(subRes.subscribed);
+          }
+        }
         this.holdBleConnection(dev, targetSvc.uuid, targetChar.uuid, {
-          sendGoveeKeepAlive: plugin.id === "govee_h617a" && Boolean(nextState.on),
+          sendGoveeKeepAlive: plugin.id === "govee_h617a",
+          notifySubscribed,
         });
       }
 
@@ -1398,17 +1521,31 @@ export class DeviceCommsManager {
       dev.ble_last_hex = hexStr;
       dev.ble.last_packet_hex = hexStr;
 
-      // Determine whether BLE device provides real status feedback (notify/indicate or readable status verification)
-      const hasNotifyChar = dev.ble.services.some((s) =>
+      // Determine whether BLE device actually provided confirmed feedback (active notify subscription, test bridge, or read-back verification)
+      const notifySvc = dev.ble.services.find((s) =>
         s.characteristics.some((c) => c.properties.includes("notify") || c.properties.includes("indicate")),
       );
+      const notifyChar = notifySvc?.characteristics.find(
+        (c) => c.properties.includes("notify") || c.properties.includes("indicate"),
+      );
+      const hasNotifyChar = Boolean(notifyChar);
       const notifyEnabled = dev.ble.notifications_enabled !== false;
 
       let feedbackConfirmed = false;
-      if (notifyEnabled && hasNotifyChar) {
+      if (this.isTestInstance && notifyEnabled && hasNotifyChar) {
         feedbackConfirmed = true;
+      } else if (notifyEnabled && hasNotifyChar && notifySubscribed) {
+        feedbackConfirmed = true;
+      } else if (notifyEnabled && notifyChar?.properties.includes("read")) {
+        const readBack = await readBleCharacteristic(
+          this.isTestInstance,
+          bleAddr,
+          notifySvc!.uuid,
+          notifyChar.uuid,
+          this.store.bleConfig.adapter,
+        );
+        feedbackConfirmed = Boolean(readBack.ok);
       } else if (notifyEnabled && targetChar.properties.includes("read")) {
-        // Attempt GATT read-back verification when characteristic supports read
         const readBack = await readBleCharacteristic(
           this.isTestInstance,
           bleAddr,
@@ -1424,7 +1561,9 @@ export class DeviceCommsManager {
       if (!feedbackConfirmed) {
         const reason = !notifyEnabled
           ? "BLE-Notifications sind deaktiviert."
-          : "Das BLE-GATT-Profil besitzt keine Notify-/Status-Characteristic.";
+          : hasNotifyChar
+            ? "BLE-Notify-Subscription konnte nicht bestätigt werden (kein Status-Readback)."
+            : "Das BLE-GATT-Profil besitzt keine Notify-/Status-Characteristic (Write-Without-Response).";
         dev.warning_fingerprint = `no_status_feedback:ble:${plugin.id}:${reason}`;
       } else {
         dev.warning_fingerprint = null;

@@ -1,8 +1,12 @@
 import fs from "node:fs";
 import path from "node:path";
 import { PinAssignment } from "./boards.js";
+import { platformIoBoardFor } from "./firmware-modules/hal.js";
+import { SMARTHOME_PROTOCOL_VERSION } from "./firmware-modules/protocol-v2.js";
 import { getSensorDriver } from "./sensors.js";
 import { Device } from "./store.js";
+
+export { platformIoBoardFor };
 
 export interface GeneratedFirmwareBundle {
   filename: string;
@@ -31,49 +35,6 @@ function parseWsUrl(wsUrl: string): { host: string; port: number; path: string; 
   } catch {
     return { host: "192.168.1.100", port: 3000, path: "/ws/device", ssl: false };
   }
-}
-
-export function platformIoBoardFor(boardId: string, chip: string): { platform: string; board: string } {
-  const c = `${boardId} ${chip}`.toLowerCase();
-  if (c.includes("esp-01s")) return { platform: "espressif8266", board: "esp01_1m" };
-  if (c.includes("esp8266") || c.includes("nodemcu") || c.includes("esp8266-d1-mini")) {
-    return { platform: "espressif8266", board: c.includes("d1") ? "d1_mini" : "nodemcuv2" };
-  }
-  if (c.includes("esp32-cam")) return { platform: "espressif32", board: "esp32cam" };
-  if (c.includes("esp32-wrover")) return { platform: "espressif32", board: "esp-wrover-kit" };
-  if (c.includes("esp32-wroom-d1-mini")) return { platform: "espressif32", board: "wemos_d1_mini32" };
-  if (c.includes("m5stack-atoms3")) return { platform: "espressif32", board: "m5stack-atoms3" };
-  if (c.includes("m5stack-atom")) return { platform: "espressif32", board: "m5stack-atom" };
-  if (c.includes("m5stack-stickc")) return { platform: "espressif32", board: "m5stick-c" };
-  if (c.includes("m5stack-core")) return { platform: "espressif32", board: "m5stack-core-esp32" };
-  if (c.includes("lilygo-t-display-s3")) return { platform: "espressif32", board: "lilygo-t-display-s3" };
-  if (c.includes("adafruit-feather-esp32-s3")) return { platform: "espressif32", board: "adafruit_feather_esp32s3" };
-  if (c.includes("lolin-s3")) return { platform: "espressif32", board: "lolin_s3" };
-  if (c.includes("arduino-nano-esp32")) return { platform: "espressif32", board: "arduino_nano_esp32" };
-  if (c.includes("esp32s3-xiao")) return { platform: "espressif32", board: "seeed_xiao_esp32s3" };
-  if (c.includes("esp32c3-xiao")) return { platform: "espressif32", board: "seeed_xiao_esp32c3" };
-  if (c.includes("esp32c6-xiao")) return { platform: "espressif32", board: "seeed_xiao_esp32c6" };
-  if (c.includes("h2") || c.includes("esp32h2")) return { platform: "espressif32", board: "esp32-h2-devkitm-1" };
-  if (c.includes("s3")) return { platform: "espressif32", board: "esp32-s3-devkitc-1" };
-  if (c.includes("s2")) return { platform: "espressif32", board: "lolin_s2_mini" };
-  if (c.includes("c3")) return { platform: "espressif32", board: "esp32-c3-devkitm-1" };
-  if (c.includes("c6")) return { platform: "espressif32", board: "esp32-c6-devkitc-1" };
-  if (c.includes("uno-r4") || c.includes("ra4m1")) return { platform: "renesas-ra", board: "uno_r4_wifi" };
-  if (c.includes("mega") || c.includes("2560")) return { platform: "atmelavr", board: "megaatmega2560" };
-  if (c.includes("arduino-uno")) return { platform: "atmelavr", board: "uno" };
-  if (c.includes("arduino-nano-matter") || c.includes("mgm240s")) {
-    return { platform: "siliconlabsefm32", board: "arduino_nano_matter" };
-  }
-  if (c.includes("arduino-nano")) return { platform: "atmelavr", board: "nanoatmega328" };
-  if (c.includes("seeed-xiao-rp2040")) return { platform: "raspberrypi", board: "seeed_xiao_rp2040" };
-  if (c.includes("pico-2-w") || c.includes("rp2350w")) return { platform: "raspberrypi", board: "rpipico2w" };
-  if (c.includes("pico-2") || c.includes("rp2350")) return { platform: "raspberrypi", board: "rpipico2" };
-  if (c.includes("pico")) return { platform: "raspberrypi", board: "rpipicow" };
-  if (c.includes("nrf52840")) return { platform: "nordicnrf52", board: "nrf52840_dk" };
-  if (c.includes("teensy-41")) return { platform: "teensy", board: "teensy41" };
-  if (c.includes("teensy-40") || c.includes("imxrt1062")) return { platform: "teensy", board: "teensy40" };
-  if (c.includes("stm32")) return { platform: "ststm32", board: "blackpill_f411ce" };
-  return { platform: "espressif32", board: "esp32dev" };
 }
 
 export function generateMicrocontrollerFirmware(opts: {
@@ -298,12 +259,16 @@ void checkForOtaUpdate() {
 }
 
 void sendHello() {
-  StaticJsonDocument<256> doc;
+  StaticJsonDocument<320> doc;
   doc["t"] = "hello";
-  doc["proto"] = 1;
+  doc["proto"] = ${SMARTHOME_PROTOCOL_VERSION};
   doc["mac"] = WiFi.macAddress();
   doc["chip"] = DEVICE_CHIP;
   doc["fw"] = FW_VERSION;
+  JsonArray caps = doc.createNestedArray("caps");
+  caps.add("ota");
+  caps.add("serial_info");
+  caps.add("pins");
   String out;
   serializeJson(doc, out);
   webSocket.sendTXT(out);
@@ -394,7 +359,9 @@ ${mqttEnabled ? `    if (mqttHost.length() > 0) {\n      mqttClient.setServer(mq
 
 void handleSerialLine(const String& line) {
   if (line == "SMARTHOME_INFO") {
-    StaticJsonDocument<256> info;
+    StaticJsonDocument<320> info;
+    info["proto"] = ${SMARTHOME_PROTOCOL_VERSION};
+    info["kind"] = "smarthome_mcu";
     info["chip"] = DEVICE_CHIP;
     info["fw"] = FW_VERSION;
     info["mac"] = WiFi.macAddress();

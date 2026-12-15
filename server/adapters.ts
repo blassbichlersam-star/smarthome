@@ -4,6 +4,7 @@ import net from "node:net";
 import { promisify } from "node:util";
 import { BleAdvert } from "./ble.js";
 import { BleDataFormat, BleServiceConfig, ConnectionType, DeviceType, normalizeMac } from "./devices.js";
+import { discoverSerialPorts } from "./ports.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -123,6 +124,21 @@ export function expandUuid128(raw: string): string {
     return `${clean}-0000-1000-8000-00805f9b34fb`;
   }
   return clean;
+}
+
+const bleAdapterQueues = new Map<string, Promise<unknown>>();
+
+export function enqueueBleAdapterOp<T>(adapterName: string, fn: () => Promise<T>): Promise<T> {
+  const key = (adapterName || "default").trim() || "default";
+  const prev = bleAdapterQueues.get(key) || Promise.resolve();
+  const run = prev.catch(() => undefined).then(fn);
+  const tracked = run.finally(() => {
+    if (bleAdapterQueues.get(key) === tracked) {
+      bleAdapterQueues.delete(key);
+    }
+  });
+  bleAdapterQueues.set(key, tracked);
+  return run;
 }
 
 function resolveBluezAdapterName(adapterName = ""): string {
@@ -916,37 +932,39 @@ export async function scanRealBluetoothAsync(adapterName = "", durationSec = 6):
     return { available: false, reason: adapter.reason, items: [] };
   }
   const clampedSec = Math.max(2, Math.min(30, Math.round(durationSec || 6)));
-  try {
-    const liveScanOut = await runActiveBleScanSession(clampedSec).catch(() => "");
-    await stopBluezDiscovery(adapterName).catch(() => {});
-    const [{ stdout: devicesOut }, busctlOut] = await Promise.all([
-      execFileAsync("bluetoothctl", ["devices"], {
-        timeout: 3000,
-        encoding: "utf8",
-        maxBuffer: 8 * 1024 * 1024,
-      }).catch(() => ({ stdout: "" })),
-      execFileAsync(
-        "busctl",
-        ["--json=short", "call", "org.bluez", "/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects"],
-        { timeout: 3500, encoding: "utf8", maxBuffer: 8 * 1024 * 1024 },
-      )
-        .then((r) => r.stdout)
-        .catch(() => ""),
-    ]);
+  return enqueueBleAdapterOp(adapterName, async () => {
+    try {
+      const liveScanOut = await runActiveBleScanSession(clampedSec).catch(() => "");
+      await stopBluezDiscovery(adapterName).catch(() => {});
+      const [{ stdout: devicesOut }, busctlOut] = await Promise.all([
+        execFileAsync("bluetoothctl", ["devices"], {
+          timeout: 3000,
+          encoding: "utf8",
+          maxBuffer: 8 * 1024 * 1024,
+        }).catch(() => ({ stdout: "" })),
+        execFileAsync(
+          "busctl",
+          ["--json=short", "call", "org.bluez", "/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects"],
+          { timeout: 3500, encoding: "utf8", maxBuffer: 8 * 1024 * 1024 },
+        )
+          .then((r) => r.stdout)
+          .catch(() => ""),
+      ]);
 
-    const busctlItems = busctlOut ? parseBusctlDiscoveredDevices(busctlOut, adapterName) : [];
-    const ctlItems = parseBluetoothctlScanOutput(`${liveScanOut}\n${devicesOut}`);
-    return {
-      available: true,
-      items: mergeBleAdverts(ctlItems, busctlItems),
-    };
-  } catch {
-    return {
-      available: false,
-      reason: "Bluetooth-Dienst (bluez/bluetoothctl) ist nicht aktiv oder Berechtigung fehlt.",
-      items: [],
-    };
-  }
+      const busctlItems = busctlOut ? parseBusctlDiscoveredDevices(busctlOut, adapterName) : [];
+      const ctlItems = parseBluetoothctlScanOutput(`${liveScanOut}\n${devicesOut}`);
+      return {
+        available: true,
+        items: mergeBleAdverts(ctlItems, busctlItems),
+      };
+    } catch {
+      return {
+        available: false,
+        reason: "Bluetooth-Dienst (bluez/bluetoothctl) ist nicht aktiv oder Berechtigung fehlt.",
+        items: [],
+      };
+    }
+  });
 }
 
 export function disconnectBleDevice(isTestInstance: boolean, address: string): void {
@@ -962,93 +980,32 @@ export function disconnectBleDevice(isTestInstance: boolean, address: string): v
   }
   const adapter = checkBluetoothAdapter();
   if (!adapter.available) return;
-  try {
-    execFileSync("bluetoothctl", ["disconnect", cleanAddr], { timeout: 3000, encoding: "utf8" });
-  } catch {
-    // Ignore if already disconnected or not known to BlueZ
-  }
+  enqueueBleAdapterOp("", async () => {
+    try {
+      await execFileAsync("bluetoothctl", ["disconnect", cleanAddr], { timeout: 3000, encoding: "utf8" });
+    } catch {
+      // Ignore if already disconnected or not known to BlueZ
+    }
+  }).catch(() => {});
 }
 
 export function scanRealSerialPorts(): HardwareScanResult<DiscoveredMcu> {
-  const items: DiscoveredMcu[] = [];
-  const seen = new Set<string>();
-  const pushPort = (port: string, label: string, chipHint = "ESP32 / Seriell", isUsb = true) => {
-    const clean = port.trim();
-    if (!clean || seen.has(clean.toUpperCase())) return;
-    seen.add(clean.toUpperCase());
-    items.push({
-      id: `serial:${clean}`,
-      name: label || `Serielles Gerät (${clean})`,
-      board_id: chipHint.toLowerCase().includes("s3") ? "esp32s3-devkitc-1" : "esp32-devkit-30",
-      chip: chipHint,
-      manufacturer: "USB-Seriell",
-      architecture: "ESP32 / Seriell",
-      connection_type: isUsb ? "usb" : "serial",
-      address: clean,
-      source: isUsb ? "usb" : "serial",
-      supported_protocols: ["usb", "serial", "gpio", "uart"],
-    });
-  };
-
-  if (process.platform === "win32") {
-    try {
-      const psOut = execFileSync(
-        "powershell",
-        [
-          "-NoProfile",
-          "-Command",
-          "Get-CimInstance Win32_PnPEntity | Where-Object { $_.Name -match '\\(COM\\d+\\)' } | Select-Object Name | ForEach-Object { $_.Name }",
-        ],
-        { timeout: 3500, encoding: "utf8", windowsHide: true },
-      );
-      for (const line of String(psOut || "").split(/\r?\n/)) {
-        const trimmed = line.trim();
-        const m = trimmed.match(/\((COM\d+)\)/i);
-        if (m) {
-          pushPort(m[1].toUpperCase(), trimmed, trimmed.includes("S3") ? "ESP32-S3" : "ESP32 / COM", true);
-        }
-      }
-    } catch {
-      // fall back to registry query below
-    }
-    if (items.length === 0) {
-      try {
-        const regOut = execFileSync("reg", ["query", "HKLM\\HARDWARE\\DEVICEMAP\\SERIALCOMM"], {
-          timeout: 2500,
-          encoding: "utf8",
-          windowsHide: true,
-        });
-        for (const line of String(regOut || "").split(/\r?\n/)) {
-          const m = line.match(/\b(COM\d+)\b/i);
-          if (m) pushPort(m[1].toUpperCase(), `USB-Seriell (${m[1].toUpperCase()})`, "ESP32 / COM", true);
-        }
-      } catch {
-        // registry unavailable
-      }
-    }
-    return {
-      available: items.length > 0,
-      reason: items.length === 0 ? "Keine COM-Ports erkannt. ESP32 per USB-Datenkabel anschließen." : undefined,
-      items,
-    };
-  }
-
-  try {
-    const devFiles = fs
-      .readdirSync("/dev")
-      .filter((f) =>
-        process.platform === "darwin" ? /^(cu\.(usbserial|usbmodem|SLAB_USBtoUART).*)$/.test(f) : /^(ttyUSB|ttyACM)\d+$/.test(f),
-      );
-    for (const f of devFiles) {
-      const port = `/dev/${f}`;
-      pushPort(port, `Serielles Gerät (${f})`, "ESP32 / Seriell", f.includes("ttyACM") || f.includes("usbmodem"));
-    }
-  } catch {
-    // /dev not readable or empty
-  }
+  const res = discoverSerialPorts();
+  const items: DiscoveredMcu[] = res.ports.map((p) => ({
+    id: `serial:${p.port}`,
+    name: p.name,
+    board_id: p.board_id,
+    chip: p.chip,
+    manufacturer: p.manufacturer,
+    architecture: p.family === "arduino" ? "Arduino / AVR" : p.family === "rp2040" ? "RP2040 / Pico" : "ESP32 / Seriell",
+    connection_type: p.connection_type,
+    address: p.port,
+    source: p.connection_type === "usb" ? "usb" : "serial",
+    supported_protocols: ["usb", "serial", "gpio", "uart"],
+  }));
   return {
     available: items.length > 0,
-    reason: items.length === 0 ? "Keine seriellen USB-Geräte (/dev/ttyUSB*, /dev/ttyACM*) erkannt." : undefined,
+    reason: res.reason,
     items,
   };
 }
@@ -1201,20 +1158,18 @@ async function findBluezDevicePath(btAddr: string, adapterName = ""): Promise<st
   return directPath;
 }
 
-export async function ensureBleConnection(
-  isTestInstance: boolean,
+async function ensureBleConnectionUnlocked(
   address: string,
   adapterName = "",
 ): Promise<{ ok: boolean; reconnected?: boolean; rssi?: number; services?: BleServiceConfig[]; error?: string; code?: string }> {
-  if (!isTestInstance) {
-    const adapter = checkBluetoothAdapter(adapterName);
-    if (!adapter.available) {
-      return {
-        ok: false,
-        code: "NO_BLE_ADAPTER",
-        error: adapter.reason || "Kein Bluetooth-Adapter verfügbar.",
-      };
-    }
+  const adapter = checkBluetoothAdapter(adapterName);
+  if (!adapter.available) {
+    return {
+      ok: false,
+      code: "NO_BLE_ADAPTER",
+      error: adapter.reason || "Kein Bluetooth-Adapter verfügbar.",
+    };
+  }
     const resolvedAdapter = resolveBluezAdapterName(adapterName);
     const btAddr = normalizeMac(address) || address.trim();
     let devPath = await findBluezDevicePath(btAddr, resolvedAdapter);
@@ -1360,11 +1315,20 @@ export async function ensureBleConnection(
       break;
     }
 
-    return {
-      ok: false,
-      code: lastMappedError.code,
-      error: lastMappedError.error,
-    };
+  return {
+    ok: false,
+    code: lastMappedError.code,
+    error: lastMappedError.error,
+  };
+}
+
+export async function ensureBleConnection(
+  isTestInstance: boolean,
+  address: string,
+  adapterName = "",
+): Promise<{ ok: boolean; reconnected?: boolean; rssi?: number; services?: BleServiceConfig[]; error?: string; code?: string }> {
+  if (!isTestInstance) {
+    return enqueueBleAdapterOp(adapterName, () => ensureBleConnectionUnlocked(address, adapterName));
   }
 
   const periph = findTestBlePeripheral(address);
@@ -1383,6 +1347,40 @@ export async function ensureBleConnection(
   return { ok: true, reconnected, rssi: periph.rssi, services: periph.services };
 }
 
+export async function enableBleNotifications(
+  isTestInstance: boolean,
+  address: string,
+  serviceUuid: string,
+  charUuid: string,
+  adapterName = "",
+): Promise<{ ok: boolean; subscribed: boolean; error?: string }> {
+  if (isTestInstance) {
+    const periph = findTestBlePeripheral(address);
+    return { ok: Boolean(periph && periph.fault_mode !== "disconnect"), subscribed: Boolean(periph) };
+  }
+  return enqueueBleAdapterOp(adapterName, async () => {
+    const btAddr = normalizeMac(address) || address.trim();
+    const resolved = await resolveBluezCharacteristic(btAddr, serviceUuid, charUuid);
+    if (!resolved.attr) {
+      return { ok: false, subscribed: false, error: "Notify-Characteristic nicht gefunden." };
+    }
+    try {
+      await execFileAsync(
+        "busctl",
+        ["call", "org.bluez", resolved.attr.path, "org.bluez.GattCharacteristic1", "StartNotify"],
+        { timeout: 2500, encoding: "utf8" },
+      );
+      return { ok: true, subscribed: true };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/Already notifying|NotPermitted/i.test(msg)) {
+        return { ok: /Already notifying/i.test(msg), subscribed: /Already notifying/i.test(msg), error: msg };
+      }
+      return { ok: false, subscribed: false, error: msg };
+    }
+  });
+}
+
 export async function readBleCharacteristic(
   isTestInstance: boolean,
   address: string,
@@ -1391,11 +1389,12 @@ export async function readBleCharacteristic(
   adapterName = "",
 ): Promise<{ ok: boolean; hex?: string; error?: string; code?: string }> {
   if (!isTestInstance) {
-    const conn = await ensureBleConnection(false, address, adapterName);
-    if (!conn.ok) return { ok: false, error: conn.error, code: conn.code };
+    return enqueueBleAdapterOp(adapterName, async () => {
+      const conn = await ensureBleConnectionUnlocked(address, adapterName);
+      if (!conn.ok) return { ok: false, error: conn.error, code: conn.code };
 
-    const btAddr = normalizeMac(address) || address.trim();
-    const resolved = await resolveBluezCharacteristic(btAddr, serviceUuid, charUuid);
+      const btAddr = normalizeMac(address) || address.trim();
+      const resolved = await resolveBluezCharacteristic(btAddr, serviceUuid, charUuid);
     if (!resolved.attr) {
       return {
         ok: false,
@@ -1466,6 +1465,7 @@ export async function readBleCharacteristic(
       code: "BLE_READ_FAILED",
       error: `GATT-Lesevorgang für ${btAddr} fehlgeschlagen.`,
     };
+    });
   }
 
   const conn = await ensureBleConnection(isTestInstance, address);
@@ -1490,9 +1490,10 @@ export async function writeBleCharacteristic(
   opts?: { skipConnect?: boolean; preferWithoutResponse?: boolean },
 ): Promise<{ ok: boolean; reconnected?: boolean; error?: string; code?: string }> {
   if (!isTestInstance) {
+    return enqueueBleAdapterOp(adapterName, async () => {
     let reconnected = false;
     if (!opts?.skipConnect) {
-      const conn = await ensureBleConnection(false, address, adapterName);
+      const conn = await ensureBleConnectionUnlocked(address, adapterName);
       if (!conn.ok) return { ok: false, error: conn.error, code: conn.code };
       reconnected = Boolean(conn.reconnected);
     }
@@ -1654,6 +1655,7 @@ export async function writeBleCharacteristic(
     }
 
     return { ok: false, code: lastErr.code, error: lastErr.error };
+    });
   }
 
   const periph = findTestBlePeripheral(address);

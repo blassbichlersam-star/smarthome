@@ -4879,6 +4879,7 @@ async function scanWebBluetoothDevice(onTargetAdded) {
   const protoDefaults = {
     govee_h617a: { svc: "00010203-0405-0607-0809-0a0b0c0d1910", chr: "00010203-0405-0607-0809-0a0b0c0d2b11" },
     duoco_strip: { svc: "0000fff0-0000-1000-8000-00805f9b34fb", chr: "0000fff3-0000-1000-8000-00805f9b34fb" },
+    magic_lantern: { svc: "0000fff0-0000-1000-8000-00805f9b34fb", chr: "0000fff3-0000-1000-8000-00805f9b34fb" },
     switchbot_relay: { svc: "00001815-0000-1000-8000-00805f9b34fb", chr: "00002a56-0000-1000-8000-00805f9b34fb" },
     generic_gatt: { svc: "0000ffe0-0000-1000-8000-00805f9b34fb", chr: "0000ffe1-0000-1000-8000-00805f9b34fb" },
   };
@@ -4896,11 +4897,13 @@ async function scanWebBluetoothDevice(onTargetAdded) {
     const lower = label.toLowerCase();
     let proto = lower.includes("govee") || lower.includes("ihoment") || lower.includes("h61")
       ? "govee_h617a"
-      : lower.includes("elk") || lower.includes("bledom") || lower.includes("duoco")
-        ? "duoco_strip"
-        : lower.includes("switchbot")
-          ? "switchbot_relay"
-          : "generic_gatt";
+      : lower.includes("melk") || lower.includes("magic lantern")
+        ? "magic_lantern"
+        : lower.includes("elk") || lower.includes("bledom") || lower.includes("duoco") || lower.includes("shy-")
+          ? "duoco_strip"
+          : lower.includes("switchbot")
+            ? "switchbot_relay"
+            : "generic_gatt";
 
     let resolvedMac = "";
     let resolvedSvc = protoDefaults[proto].svc;
@@ -6334,11 +6337,27 @@ function renderHardwareModal(root) {
             "div",
             { class: "ble-scan-list" },
             bleScanResults.map((item) => {
-              const exists = (project.direct_targets || []).some((t) => (t.ble_mac || "").toUpperCase() === item.address.toUpperCase());
+              const exists = (project.direct_targets || []).some(
+                (t) =>
+                  ((t.ble_mac || "").toUpperCase() === (item.address || "").toUpperCase()) ||
+                  (item.name && t.name && t.name.trim().toLowerCase() === item.name.trim().toLowerCase() && t.ble_protocol === item.ble_protocol),
+              );
               return h(
                 "div",
                 { class: `ble-scan-item${exists ? " selected" : ""}` },
-                h("div", {}, h("strong", {}, item.name), h("div", { class: "meta-line mono" }, `${item.address} · ${item.plugin_label}`)),
+                h(
+                  "div",
+                  {},
+                  h("strong", {}, item.name),
+                  h(
+                    "div",
+                    { class: "meta-line mono" },
+                    `${item.address} · ${item.plugin_label || item.ble_protocol}${item.confidence ? ` · ${item.confidence}` : ""}`,
+                  ),
+                  item.ambiguous && item.ambiguity_reason
+                    ? h("div", { class: "meta-line", style: "color:var(--amber, #d97706);" }, `Hinweis: ${item.ambiguity_reason}`)
+                    : null,
+                ),
                 h(
                   "div",
                   { class: "row-inline" },
@@ -6429,7 +6448,8 @@ function renderHardwareModal(root) {
                 },
                 [
                   ["govee_h617a", "Govee H617A / H167"],
-                  ["duoco_strip", "ELK-BLEDOM / duoCo Strip"],
+                  ["duoco_strip", "duoCo Strip (ELK-BLEDOM · RGB)"],
+                  ["magic_lantern", "Magic Lantern (MELK-OA21 · GRB)"],
                   ["switchbot_relay", "SwitchBot / Relais"],
                   ["generic_gatt", "Generisches BLE GATT"],
                 ].map(([v, l]) => h("option", { value: v, selected: t.ble_protocol === v }, l)),
@@ -7748,11 +7768,27 @@ function renderWizardModal(root) {
             "div",
             { class: "ble-scan-list" },
             bleScanResults.map((item) => {
-              const exists = d.direct_targets.some((t) => (t.ble_mac || "").toUpperCase() === item.address.toUpperCase());
+              const exists = d.direct_targets.some(
+                (t) =>
+                  ((t.ble_mac || "").toUpperCase() === (item.address || "").toUpperCase()) ||
+                  (item.name && t.name && t.name.trim().toLowerCase() === item.name.trim().toLowerCase() && t.ble_protocol === item.ble_protocol),
+              );
               return h(
                 "div",
                 { class: `ble-scan-item${exists ? " selected" : ""}` },
-                h("div", {}, h("strong", {}, item.name), h("div", { class: "meta-line mono" }, `${item.address} · ${item.plugin_label}`)),
+                h(
+                  "div",
+                  {},
+                  h("strong", {}, item.name),
+                  h(
+                    "div",
+                    { class: "meta-line mono" },
+                    `${item.address} · ${item.plugin_label || item.ble_protocol}${item.confidence ? ` · ${item.confidence}` : ""}`,
+                  ),
+                  item.ambiguous && item.ambiguity_reason
+                    ? h("div", { class: "meta-line", style: "color:var(--amber, #d97706);" }, `Hinweis: ${item.ambiguity_reason}`)
+                    : null,
+                ),
                 h(
                   "button",
                   {
@@ -7829,7 +7865,8 @@ function renderWizardModal(root) {
                 },
                 [
                   ["govee_h617a", "Govee H617A / H167"],
-                  ["duoco_strip", "ELK-BLEDOM / duoCo"],
+                  ["duoco_strip", "duoCo Strip (ELK-BLEDOM · RGB)"],
+                  ["magic_lantern", "Magic Lantern (MELK-OA21 · GRB)"],
                   ["switchbot_relay", "SwitchBot"],
                   ["generic_gatt", "Generisch"],
                 ].map(([v, l]) => h("option", { value: v, selected: t.ble_protocol === v }, l)),

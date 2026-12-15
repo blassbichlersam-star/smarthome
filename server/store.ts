@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { BundleOptions, BundleState, BundleType, defaultState } from "./bundles.js";
 import { HardwareProtocol, PinAssignment } from "./boards.js";
+import { isRandomMacPlugin } from "./ble.js";
 import { SecretVault } from "./crypto.js";
 import { SmarthomeDatabase } from "./db.js";
 import { MacropadController, normalizeMacropadController } from "./macropad.js";
@@ -90,11 +91,13 @@ export interface Device {
   mac?: string;
   chip?: string;
   fw_version?: string;
+  protocol_version?: number;
   token_hash?: string;
   token_revoked?: boolean;
   last_seen?: string;
   ble_address?: string;
   ble_plugin?: string;
+  ble_name?: string;
   ble_last_hex?: string;
 }
 
@@ -265,6 +268,7 @@ export class Store {
     adapter: "",
     max_connections: 5,
     hold_ms: 3_600_000,
+    test_keepalive: false,
   };
   bleStatus: "idle" | "scanning" | "no_bluetooth" | "no_permission" | "error" = "no_bluetooth";
   bleDiscovered = new Map<
@@ -277,6 +281,10 @@ export class Store {
       plugin_label: string;
       device_type: DeviceType;
       manufacturer: string;
+      confidence?: "high" | "medium" | "low";
+      ambiguous?: boolean;
+      reason?: string;
+      candidates?: Array<{ id: string; label: string; device_type: DeviceType }>;
       service_uuids?: string[];
       services?: BleDeviceConfig["services"];
     }
@@ -634,10 +642,15 @@ export class Store {
     address?: string;
     mac?: string;
     connection?: ConnectionConfig;
+    plugin_id?: string;
+    ble_name?: string;
   }): Device | undefined {
     const candidateKey = computeCanonicalDeviceKey(input);
     const candidateMac = normalizeMac(input.mac);
     const candidateAddr = String(input.address || "").trim().toLowerCase();
+    const candidateNormAddr = normalizeMac(input.address);
+    const candidatePlugin = String(input.plugin_id || "").trim();
+    const candidateBleName = String(input.ble_name || "").trim().toLowerCase();
 
     for (const d of this.devices.values()) {
       if (input.device_uid && d.device_uid === input.device_uid) return d;
@@ -654,7 +667,17 @@ export class Store {
 
       if (input.kind === "ble" && d.kind === "ble") {
         const dAddr = (d.ble_address || d.address || "").trim().toLowerCase();
+        const dNorm = normalizeMac(d.ble_address || d.address);
         if (candidateAddr && dAddr && dAddr === candidateAddr) return d;
+        if (candidateNormAddr && dNorm && dNorm === candidateNormAddr) return d;
+
+        if (candidateBleName && isRandomMacPlugin(candidatePlugin || d.ble?.plugin_id || d.ble_plugin)) {
+          const dPlugin = d.ble?.plugin_id || d.ble_plugin || "";
+          const dBleName = (d.ble?.advertised_name || d.ble_name || "").trim().toLowerCase();
+          if (dPlugin === candidatePlugin && dBleName && dBleName === candidateBleName) {
+            return d;
+          }
+        }
       }
 
       if (candidateMac && d.mac && normalizeMac(d.mac) === candidateMac) {
@@ -662,6 +685,28 @@ export class Store {
       }
     }
     return undefined;
+  }
+
+  rebindBleAddress(deviceId: number, newAddress: string, advertisedName?: string): Device | undefined {
+    const dev = this.devices.get(deviceId);
+    if (!dev || dev.kind !== "ble") return undefined;
+    const norm = normalizeMac(newAddress) || newAddress.trim();
+    if (!norm) return dev;
+    dev.address = norm;
+    dev.ble_address = norm;
+    dev.mac = norm;
+    dev.canonical_key = computeCanonicalDeviceKey({
+      kind: "ble",
+      connection_type: "ble",
+      address: norm,
+      mac: norm,
+    });
+    if (advertisedName) {
+      dev.ble_name = advertisedName;
+      if (dev.ble) dev.ble.advertised_name = advertisedName;
+    }
+    this.save();
+    return dev;
   }
 
   evaluateDeviceWarning(dev: Device): { active: boolean; acknowledged: boolean; info: WarningInfo | null } {

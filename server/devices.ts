@@ -71,6 +71,7 @@ export interface BleServiceConfig {
 
 export interface BleDeviceConfig {
   plugin_id: string;
+  advertised_name?: string;
   rssi?: number;
   services: BleServiceConfig[];
   notifications_enabled?: boolean;

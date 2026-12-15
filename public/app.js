@@ -2677,7 +2677,7 @@ const loadDevicesView = act(async () => {
   }
 
   function renderDevicesBox() {
-    const tiles = devices.map((d) => {
+    const buildTile = (d) => {
       const sm = statusMeta(d);
       const grpText = d.secondary_group_name
         ? `${d.group_name} · Sekundär: ${d.secondary_group_name}`
@@ -2709,7 +2709,10 @@ const loadDevicesView = act(async () => {
         h("div", { class: "dt-row2" }, `Gruppe: ${grpText}`),
         h("div", { class: "dt-row3" }, formatAddr(d)),
       );
-    });
+    };
+
+    const bleDevices = devices.filter((d) => d.kind === "ble");
+    const mcuDevices = devices.filter((d) => d.kind !== "ble");
 
     setChildren(
       outerBox,
@@ -2717,10 +2720,47 @@ const loadDevicesView = act(async () => {
         "div",
         { class: "devices-outer-head" },
         h("h2", {}, "Verbundene & konfigurierte Geräte"),
-        h("span", { class: "meta-inline" }, `${devices.length} Gerät${devices.length === 1 ? "" : "e"}`),
+        h("span", { class: "meta-inline" }, `${devices.length} Gerät${devices.length === 1 ? "" : "e"} (${bleDevices.length} BLE · ${mcuDevices.length} Mikrocontroller)`),
       ),
       devices.length
-        ? h("div", { class: "devices-grid" }, tiles)
+        ? [
+            h(
+              "section",
+              { class: "devices-split-section", "aria-label": "BLE-Geräte" },
+              h(
+                "div",
+                { class: "devices-section-head" },
+                h("h3", {}, svgIcon("bluetooth", 16), `BLE-Geräte (${bleDevices.length})`),
+                h(
+                  "button",
+                  { type: "button", class: "sm", onclick: () => openAddBlePopup() },
+                  svgIcon("plus", 14),
+                  "BLE-Gerät hinzufügen",
+                ),
+              ),
+              bleDevices.length
+                ? h("div", { class: "devices-grid" }, bleDevices.map(buildTile))
+                : h("p", { class: "empty" }, "Noch keine BLE-LED-Streifen oder BLE-Sensoren gekoppelt."),
+            ),
+            h(
+              "section",
+              { class: "devices-split-section", "aria-label": "Mikrocontroller" },
+              h(
+                "div",
+                { class: "devices-section-head" },
+                h("h3", {}, svgIcon("cpu", 16), `Mikrocontroller & Steuer-Hardware (${mcuDevices.length})`),
+                h(
+                  "button",
+                  { type: "button", class: "sm", onclick: () => openAddMcuPopup() },
+                  svgIcon("plus", 14),
+                  "Angeschlossenen Microcontroller hinzufügen",
+                ),
+              ),
+              mcuDevices.length
+                ? h("div", { class: "devices-grid" }, mcuDevices.map(buildTile))
+                : h("p", { class: "empty" }, "Noch keine Mikrocontroller eingerichtet."),
+            ),
+          ]
         : h(
             "p",
             { class: "empty" },
@@ -2880,14 +2920,20 @@ const loadDevicesView = act(async () => {
     let scanMsg = "";
     let isScanning = false;
     let filterText = "";
+    const selectedAddrs = new Set();
+    const overridePlugins = new Map();
+    const defaultGid = groups.find((g) => g.id !== UNASSIGNED_ID)?.id ?? UNASSIGNED_ID;
+    let batchGroupId = defaultGid;
 
     const body = h("div", { style: "display:grid;gap:14px" });
     const msgCenter = createModalMessageCenter();
     msgCenter.bindAsActiveSink();
 
-    async function renderPopup() {
-      const defaultGid = groups.find((g) => g.id !== UNASSIGNED_ID)?.id ?? UNASSIGNED_ID;
+    function itemPluginId(item) {
+      return overridePlugins.get(item.address) || item.plugin_id || item.plugin || "generic_gatt";
+    }
 
+    async function renderPopup() {
       const tabBar = h(
         "div",
         { class: "tabs", role: "tablist" },
@@ -2902,7 +2948,7 @@ const loadDevicesView = act(async () => {
               renderPopup();
             },
           },
-          "BLE-Scan & Koppeln",
+          "BLE-Scan & Mehrfachauswahl",
         ),
         h(
           "button",
@@ -2922,18 +2968,81 @@ const loadDevicesView = act(async () => {
       if (tab === "scan") {
         const listBox = h("div", { class: "scan-list" });
         const countEl = h("div", { class: "small muted" });
+        const batchWrap = h("div");
+
+        function renderBatchBar() {
+          if (!selectedAddrs.size) {
+            setChildren(batchWrap, null);
+            return;
+          }
+          const grpSel = sel(groupOptions(false), batchGroupId, (val) => {
+            batchGroupId = +val;
+          });
+          setChildren(
+            batchWrap,
+            h(
+              "div",
+              { class: "batch-bar" },
+              h("strong", {}, `${selectedAddrs.size} BLE-Gerät(e) zur Sammelübernahme gewählt`),
+              h(
+                "div",
+                { class: "btns" },
+                grpSel,
+                h(
+                  "button",
+                  {
+                    type: "button",
+                    class: "primary sm",
+                    onclick: act(async () => {
+                      msgCenter.clear();
+                      const chosen = foundList.filter((x) => selectedAddrs.has(x.address) && !x.already_added);
+                      if (!chosen.length) {
+                        msgCenter.add("warning", "Keine neuen Geräte ausgewählt.");
+                        return;
+                      }
+                      const payload = chosen.map((item) => ({
+                        name: item.name || item.address,
+                        address: item.address,
+                        plugin_id: itemPluginId(item),
+                        group_id: batchGroupId,
+                        device_type: item.device_type,
+                        manufacturer: item.manufacturer,
+                      }));
+                      const r = await api("/api/devices/ble/batch", "POST", { items: payload, default_group_id: batchGroupId });
+                      selectedAddrs.clear();
+                      const addedCount = (r.created || r.added || []).length;
+                      const skippedCount = r.skipped?.length || 0;
+                      await refreshDevices();
+                      toast(`${addedCount} BLE-Gerät(e) hinzugefügt${skippedCount ? `, ${skippedCount} übersprungen` : ""}.`);
+                      if (addedCount > 0 && !skippedCount) {
+                        dlg.close();
+                      } else {
+                        msgCenter.add("info", `${addedCount} hinzugefügt, ${skippedCount} übersprungen (bereits vorhanden oder ungültig).`);
+                        const scanRes = await api("/api/ble/scan", "POST", {}).catch(() => null);
+                        if (scanRes) foundList = scanRes.all_devices || scanRes.discovered || [];
+                        renderPopup();
+                      }
+                    }),
+                  },
+                  `Ausgewählte hinzufügen (${selectedAddrs.size})`,
+                ),
+              ),
+            ),
+          );
+        }
 
         function renderScanItems() {
           const q = filterText.trim().toLowerCase();
           const filtered = q
             ? foundList.filter((item) =>
-                `${item.name || ""} ${item.address || ""} ${item.plugin_label || ""}`.toLowerCase().includes(q),
+                `${item.name || ""} ${item.address || ""} ${item.plugin_label || ""} ${item.manufacturer || ""}`.toLowerCase().includes(q),
               )
             : foundList;
+          const newCount = foundList.filter((x) => !x.already_added).length;
           countEl.textContent = foundList.length
             ? q
-              ? `${filtered.length} von ${foundList.length} BLE-Geräten angezeigt`
-              : `${foundList.length} BLE-Gerät(e) in der Liste`
+              ? `${filtered.length} von ${foundList.length} BLE-Geräten angezeigt (${newCount} neu)`
+              : `${foundList.length} kompatible BLE-Geräte gefunden (${newCount} neu verfügbar)`
             : "";
 
           if (!filtered.length) {
@@ -2943,46 +3052,116 @@ const loadDevicesView = act(async () => {
                 ? h("p", { class: "muted small", style: "padding:8px" }, "Kein BLE-Gerät entspricht dem Filter.")
                 : null,
             );
+            renderBatchBar();
             return;
           }
 
           setChildren(
             listBox,
-            filtered.map((item) =>
-              h(
+            filtered.map((item) => {
+              const curPid = itemPluginId(item);
+              const isSelected = selectedAddrs.has(item.address);
+              const isExisting = Boolean(item.already_added);
+              const chk = h("input", {
+                type: "checkbox",
+                checked: isSelected,
+                disabled: isExisting,
+                "aria-label": `${item.name || item.address} auswählen`,
+                onchange: (e) => {
+                  if (e.target.checked) selectedAddrs.add(item.address);
+                  else selectedAddrs.delete(item.address);
+                  renderScanItems();
+                  renderBatchBar();
+                },
+              });
+              const profSel = sel(
+                profiles.ble_plugins.map((p) => [p.id, p.label]),
+                curPid,
+                (pid) => {
+                  overridePlugins.set(item.address, pid);
+                  if (selectedAdv?.address === item.address && probeResult) {
+                    const p = profiles.ble_plugins.find((x) => x.id === pid);
+                    if (p) {
+                      probeResult.plugin_id = p.id;
+                      probeResult.services = JSON.parse(JSON.stringify(p.default_services));
+                      probeResult.device_type = p.device_type;
+                      probeResult.manufacturer = p.manufacturer;
+                      renderPopup();
+                    }
+                  }
+                },
+              );
+              profSel.style.maxWidth = "210px";
+              profSel.disabled = isExisting;
+
+              return h(
                 "div",
-                { class: "scan-item" + (selectedAdv?.address === item.address ? " selected" : "") },
+                { class: `scan-item-multi${isSelected || selectedAdv?.address === item.address ? " selected" : ""}${isExisting ? " is-existing" : ""}` },
+                chk,
                 h(
                   "div",
-                  {},
-                  h("strong", {}, item.name || item.address),
+                  { class: "scan-item-main" },
                   h(
                     "div",
-                    { class: "mono small muted" },
-                    `${item.address}${typeof item.rssi === "number" && item.rssi < 0 ? ` · ${item.rssi} dBm` : ""} · ${item.plugin_label}`,
+                    { class: "row-inline", style: "display:flex;flex-wrap:wrap;gap:6px;align-items:center;" },
+                    h("strong", {}, item.name || item.address),
+                    isExisting
+                      ? h("span", { class: "badge-chip ok" }, "Bereits hinzugefügt")
+                      : item.connected
+                        ? h("span", { class: "badge-chip acc" }, "Verbunden")
+                        : h("span", { class: "badge-chip" }, "Bereit"),
+                    typeof item.rssi === "number" && item.rssi < 0 ? h("span", { class: "badge-chip mono" }, `${item.rssi} dBm`) : null,
+                    item.ambiguous ? h("span", { class: "badge-chip warn" }, "Protokoll prüfen") : null,
                   ),
+                  h(
+                    "div",
+                    { class: "scan-meta-row mono" },
+                    `${item.address}${item.manufacturer ? ` · ${item.manufacturer}` : ""}${item.confidence ? ` · Erkennung: ${item.confidence}` : ""}`,
+                  ),
+                  item.ambiguous && (item.ambiguity_reason || item.reason)
+                    ? h("div", { class: "small", style: "color:var(--amber);" }, item.ambiguity_reason || item.reason)
+                    : null,
                 ),
                 h(
-                  "button",
-                  {
-                    type: "button",
-                    class: "primary sm",
-                    onclick: act(async () => {
-                      msgCenter.clear();
-                      selectedAdv = item;
-                      probeResult = await api("/api/ble/probe", "POST", {
-                        address: item.address,
-                        name: item.name,
-                        plugin_id: item.plugin,
-                      });
-                      renderPopup();
-                    }),
-                  },
-                  selectedAdv?.address === item.address ? "Ausgewählt" : "Verbinden & Prüfen",
+                  "div",
+                  { class: "scan-actions" },
+                  profSel,
+                  isExisting && item.existing_device_id
+                    ? h(
+                        "button",
+                        {
+                          type: "button",
+                          class: "sm",
+                          onclick: () => {
+                            dlg.close();
+                            openDeviceConfigModal(item.existing_device_id);
+                          },
+                        },
+                        "Konfigurieren",
+                      )
+                    : h(
+                        "button",
+                        {
+                          type: "button",
+                          class: "primary sm",
+                          onclick: act(async () => {
+                            msgCenter.clear();
+                            selectedAdv = item;
+                            probeResult = await api("/api/ble/probe", "POST", {
+                              address: item.address,
+                              name: item.name,
+                              plugin_id: itemPluginId(item),
+                            });
+                            renderPopup();
+                          }),
+                        },
+                        selectedAdv?.address === item.address ? "Ausgewählt" : "Einzeln konfigurieren",
+                      ),
                 ),
-              ),
-            ),
+              );
+            }),
           );
+          renderBatchBar();
         }
         renderScanItems();
 
@@ -2990,7 +3169,7 @@ const loadDevicesView = act(async () => {
           ? h("input", {
               type: "search",
               value: filterText,
-              placeholder: "Gefundene BLE-Geräte filtern (Name, MAC, Profil)…",
+              placeholder: "Gefundene BLE-Geräte filtern (Name, MAC, Hersteller, Profil)…",
               oninput: (e) => {
                 filterText = e.target.value;
                 renderScanItems();
@@ -3007,6 +3186,7 @@ const loadDevicesView = act(async () => {
             (pid) => {
               const p = profiles.ble_plugins.find((x) => x.id === pid);
               if (p) {
+                overridePlugins.set(selectedAdv.address, p.id);
                 probeResult.plugin_id = p.id;
                 probeResult.services = JSON.parse(JSON.stringify(p.default_services));
                 probeResult.device_type = p.device_type;
@@ -3055,7 +3235,7 @@ const loadDevicesView = act(async () => {
                 }
               },
             },
-            h("h3", {}, `Konfiguration: ${selectedAdv.address}`),
+            h("h3", {}, `Einzelkonfiguration: ${selectedAdv.name || selectedAdv.address} (${selectedAdv.address})`),
             h("div", { class: "cfg-grid" }, field("Gerätename", nameIn), field("BLE-Profil / Plugin", pluginSel)),
             h("div", { class: "cfg-grid" }, field("Primäre Gruppe (Pflicht)", grpSel), field("Sekundäre Gruppe (optional)", secSel)),
             h("div", { class: "cfg-grid" }, field("Datenformat", fmtSel), h("label", { class: "check" }, notifyChk, "Notifications / Indications aktiv")),
@@ -3065,6 +3245,7 @@ const loadDevicesView = act(async () => {
           );
         }
 
+        const selectableNew = foundList.filter((x) => !x.already_added);
         setChildren(
           body,
           h("div", { class: "dlg-head" }, h("h2", {}, "BLE-Gerät hinzufügen"), h("button", { type: "button", class: "ghost sm", "aria-label": "Dialog schließen", onclick: () => dlg.close() }, svgIcon("close", 18))),
@@ -3086,8 +3267,9 @@ const loadDevicesView = act(async () => {
                   renderPopup();
                   try {
                     const r = await api("/api/ble/scan", "POST", {});
-                    foundList = r.discovered || [];
+                    foundList = r.all_devices || r.discovered || [];
                     scanMsg = r.message || "";
+                    selectedAddrs.clear();
                     if (selectedAdv && !foundList.some((x) => x.address === selectedAdv.address)) {
                       selectedAdv = null;
                       probeResult = null;
@@ -3103,6 +3285,20 @@ const loadDevicesView = act(async () => {
               svgIcon("refresh", 16),
               isScanning ? "Scanne BLE-Geräte…" : "BLE-Geräte scannen",
             ),
+            selectableNew.length > 1
+              ? h(
+                  "button",
+                  {
+                    type: "button",
+                    onclick: () => {
+                      if (selectedAddrs.size === selectableNew.length) selectedAddrs.clear();
+                      else selectableNew.forEach((x) => selectedAddrs.add(x.address));
+                      renderScanItems();
+                    },
+                  },
+                  selectedAddrs.size === selectableNew.length ? "Auswahl aufheben" : `Alle neuen wählen (${selectableNew.length})`,
+                )
+              : null,
             navigator.bluetooth
               ? h(
                   "button",
@@ -3110,13 +3306,32 @@ const loadDevicesView = act(async () => {
                     type: "button",
                     onclick: async () => {
                       try {
-                        const dev = await navigator.bluetooth.requestDevice({ acceptAllDevices: true });
+                        const dev = await navigator.bluetooth.requestDevice({
+                          acceptAllDevices: true,
+                          optionalServices: [
+                            "00010203-0405-0607-0809-0a0b0c0d1910",
+                            "0000fff0-0000-1000-8000-00805f9b34fb",
+                            "0000ffe0-0000-1000-8000-00805f9b34fb",
+                          ],
+                        });
+                        const lower = (dev.name || "").toLowerCase();
+                        const guessedPlugin =
+                          lower.includes("govee") || lower.includes("h617")
+                            ? "govee_h617a"
+                            : lower.includes("melk") || lower.includes("magic")
+                              ? "magic_lantern"
+                              : lower.includes("shy-") || lower.includes("duoco") || lower.includes("elk") || lower.includes("bledom")
+                                ? "duoco_strip"
+                                : "generic_gatt";
+                        const label = profiles.ble_plugins.find((p) => p.id === guessedPlugin)?.label || "Generisches GATT-Profil";
                         foundList = foundList.concat({
                           address: dev.id || "WEB-BLE",
                           name: dev.name || "Web-Bluetooth-Gerät",
                           rssi: null,
-                          plugin: "generic_gatt",
-                          plugin_label: "Generisches GATT-Profil",
+                          plugin: guessedPlugin,
+                          plugin_id: guessedPlugin,
+                          plugin_label: label,
+                          already_added: false,
                         });
                         renderPopup();
                       } catch (e) {
@@ -3131,11 +3346,12 @@ const loadDevicesView = act(async () => {
           scanMsg ? h("div", { class: "notice-box" + (foundList.length ? "" : " warn") }, scanMsg) : null,
           filterInput,
           foundList.length ? countEl : null,
+          batchWrap,
           listBox,
           configForm,
         );
       } else {
-        const nameIn = h("input", { placeholder: "z. B. Wohnzimmer BLE Sensor", maxlength: 60, required: true });
+        const nameIn = h("input", { placeholder: "z. B. Wohnzimmer LED-Streifen", maxlength: 60, required: true });
         const addrIn = h("input", { class: "mono", placeholder: "AA:BB:CC:DD:EE:FF", required: true });
         const profileOpts = [
           ...profiles.ble_plugins.map((p) => [`plugin:${p.id}`, `${p.label} (${p.manufacturer})`]),
@@ -3228,252 +3444,396 @@ const loadDevicesView = act(async () => {
     dlg.showModal();
   }
 
-  // --- Popup 2: Angeschlossenen Microcontroller hinzufügen ---
+  // --- Popup 2: Geführter 5-Schritte-Assistent für Makrocontroller & Mikrocontroller ---
   function openAddMcuPopup() {
     const dlg = $("#dlg");
     dlg.className = "dlg-wide";
-    let tab = "search";
-    let foundMcus = [];
-    let searchMsg = "";
-    let selectedMcu = null;
-
     const body = h("div", { style: "display:grid;gap:14px" });
     const msgCenter = createModalMessageCenter();
     msgCenter.bindAsActiveSink();
     const defaultGid = groups.find((g) => g.id !== UNASSIGNED_ID)?.id ?? UNASSIGNED_ID;
 
-    function showTokenResultInModal(res, openEditorOnContinue) {
-      setChildren(
-        body,
-        h(
-          "div",
-          { class: "dlg-head" },
-          h("h2", {}, `Mikrocontroller „${res.device.name}“ gespeichert`),
-          h("button", { type: "button", class: "ghost sm", "aria-label": "Dialog schließen", onclick: () => dlg.close() }, svgIcon("close", 18)),
-        ),
-        h(
-          "div",
-          { class: "modal-msg-item success", role: "status" },
-          h("div", { class: "modal-msg-head" }, "Erfolg"),
-          h("div", { class: "modal-msg-text" }, "Gerät wurde registriert. Diesen Token einmalig in die Mikrocontroller-Firmware (/ws/device) übernehmen:"),
-        ),
-        h("pre", { class: "modal-tech-pre", style: "font-size:13px" }, res.token),
-        h(
-          "div",
-          { class: "btns", style: "justify-content:flex-end" },
+    const FAMILIES = [
+      { id: "esp32", title: "ESP32-Familie", desc: "ESP32, ESP32-S3, C3, C6, H2, ESP8266 (WLAN + optional BLE)" },
+      { id: "arduino", title: "Arduino", desc: "Uno R4 WiFi, Nano ESP32, Nano, Mega 2560" },
+      { id: "rp2040", title: "Raspberry Pi Pico", desc: "Pico, Pico W, Pico 2 / RP2350, XIAO RP2040" },
+      { id: "other", title: "Weitere Controller", desc: "STM32, Teensy, nRF52840, Raspberry Pi" },
+    ];
+
+    function boardFamily(b) {
+      const id = String(b.id || "").toLowerCase();
+      const arch = String(b.architecture || "").toLowerCase();
+      const mfg = String(b.manufacturer || "").toLowerCase();
+      if (id.startsWith("arduino") || mfg.includes("arduino")) return "arduino";
+      if (id.includes("pico") || id.includes("rp2040") || arch.includes("rp2040") || arch.includes("rp2350")) return "rp2040";
+      if (id.startsWith("esp") || arch.includes("esp32") || arch.includes("esp8266") || id.includes("m5stack") || id.includes("lilygo") || id.includes("lolin") || id.includes("waveshare") || id.includes("feather-esp32")) return "esp32";
+      return "other";
+    }
+
+    function inferFamilyFromBoardId(boardId) {
+      const b = profiles.boards.find((x) => x.id === boardId);
+      return b ? boardFamily(b) : "esp32";
+    }
+
+    const firstBoard = profiles.boards[0] || { id: "esp32-devkit-30", variants: [{ id: "a", name: "Standard" }], connection_types: ["websocket", "usb"], supported_protocols: ["wifi", "usb", "serial"] };
+
+    const wiz = {
+      step: 1,
+      family: inferFamilyFromBoardId(firstBoard.id),
+      boardId: firstBoard.id,
+      variant: firstBoard.variants?.[0]?.id || "a",
+      name: "",
+      groupId: defaultGid,
+      secondaryGroupId: "",
+      connectionType: firstBoard.connection_types?.[0] || "usb",
+      address: "/dev/ttyUSB0",
+      host: "",
+      portNum: "81",
+      baudRate: "115200",
+      mqttTopic: "",
+      mac: "",
+      wifiSsid: "",
+      wifiPass: "",
+      selectedBin: "",
+      usbSessionId: null,
+      webSerialInfo: null,
+      ports: [],
+      portsReason: "",
+      probeInfo: null,
+      toolchain: null,
+      firmwareBins: [],
+      firmwareVariants: [],
+      busy: false,
+      flashProgress: 0,
+      flashStatusText: "",
+      createdResult: null,
+      firmwareCodeResult: null,
+    };
+
+    function triggerTextDownload(filename, content) {
+      const blob = new Blob([content], { type: "text/plain;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+
+    function currentBoard() {
+      return profiles.boards.find((b) => b.id === wiz.boardId) || profiles.boards[0];
+    }
+
+    function syncBoardSelection(boardId) {
+      const b = profiles.boards.find((x) => x.id === boardId);
+      if (!b) return;
+      wiz.boardId = b.id;
+      wiz.family = boardFamily(b);
+      if (!b.variants?.some((v) => v.id === wiz.variant)) {
+        wiz.variant = b.variants?.[0]?.id || "a";
+      }
+      const conns = b.connection_types || ["usb", "serial"];
+      if (!conns.includes(wiz.connectionType)) {
+        wiz.connectionType = conns[0];
+      }
+    }
+
+    async function loadHardwareEnvironment() {
+      try {
+        const [portsRes, fwRes, binsRes] = await Promise.all([
+          api("/api/ports").catch(() => null),
+          api("/api/admin/firmware").catch(() => null),
+          api("/api/admin/firmware/bins").catch(() => null),
+        ]);
+        if (portsRes) {
+          wiz.ports = portsRes.ports || [];
+          wiz.portsReason = portsRes.reason || "";
+          if (portsRes.toolchain) wiz.toolchain = portsRes.toolchain;
+          if (wiz.ports.length && (wiz.address === "/dev/ttyUSB0" || !wiz.address)) {
+            const p0 = wiz.ports[0];
+            wiz.address = p0.port;
+            if (p0.board_id) syncBoardSelection(p0.board_id);
+          }
+        }
+        if (fwRes) {
+          wiz.firmwareVariants = fwRes.variants || [];
+          if (fwRes.toolchain) wiz.toolchain = fwRes.toolchain;
+        }
+        if (binsRes) {
+          wiz.firmwareBins = binsRes.bins || [];
+          if (wiz.firmwareBins.length && !wiz.selectedBin) {
+            wiz.selectedBin = wiz.firmwareBins[0].name;
+          }
+        }
+      } catch {
+        // handled individually
+      }
+    }
+
+    function matchFirmwareVariant() {
+      const b = currentBoard();
+      if (!wiz.firmwareVariants.length || !b) return "";
+      const byBoard = wiz.firmwareVariants.find((v) => v.board_id === b.id);
+      if (byBoard) return byBoard.name;
+      const chipLow = String(b.chip || "").toLowerCase();
+      const byChip = wiz.firmwareVariants.find((v) => chipLow.includes(String(v.chip || "").toLowerCase()));
+      return byChip?.name || wiz.firmwareVariants[0]?.name || "";
+    }
+
+    async function registerDeviceRecordOnly() {
+      const b = currentBoard();
+      const effectiveName = wiz.name.trim() || `${b?.name || "Controller"}`;
+      const effectiveAddr =
+        wiz.connectionType === "usb" || wiz.connectionType === "serial"
+          ? wiz.address.trim() || "WebSerial"
+          : wiz.host.trim() || wiz.address.trim() || "auto";
+      const res = await api("/api/devices/microcontroller", "POST", {
+        name: effectiveName,
+        board_id: wiz.boardId,
+        variant: wiz.variant,
+        group_id: +wiz.groupId,
+        secondary_group_id: wiz.secondaryGroupId ? +wiz.secondaryGroupId : null,
+        connection_type: wiz.connectionType,
+        address: effectiveAddr,
+        mac: wiz.mac || undefined,
+        connection: {
+          host: wiz.host.trim() || undefined,
+          port: wiz.portNum ? +wiz.portNum : undefined,
+          serial_port: wiz.address.trim() || undefined,
+          baud_rate: +wiz.baudRate || 115200,
+          mqtt_topic: wiz.mqttTopic.trim() || undefined,
+        },
+      });
+      wiz.createdResult = res;
+      if (res.device?.id) {
+        wiz.firmwareCodeResult = await api(`/api/admin/devices/${res.device.id}/firmware`).catch(() => null);
+      }
+      await refreshDevices();
+      return res;
+    }
+
+    function renderStepper() {
+      const labels = [
+        [1, "Controller"],
+        [2, "Modell & Name"],
+        [3, "Port & Prüfen"],
+        [4, "Firmware & Flash"],
+        [5, "Abschluss"],
+      ];
+      return h(
+        "div",
+        { class: "wizard-steps", role: "navigation", "aria-label": "Einrichtungsschritte" },
+        labels.map(([num, label]) =>
           h(
             "button",
             {
               type: "button",
-              class: "primary",
+              class: `wizard-step${wiz.step === num ? " active" : wiz.step > num ? " done" : ""}`,
+              disabled: num === 5 && !wiz.createdResult,
               onclick: () => {
-                dlg.close();
-                if (openEditorOnContinue) go({ type: "boards", deviceId: res.device.id });
+                if (num < 5 || wiz.createdResult) {
+                  wiz.step = num;
+                  renderWizard();
+                }
               },
             },
-            openEditorOnContinue ? "Zum Platinen-Editor" : "OK",
+            h("span", { class: "ws-num" }, wiz.step > num ? "✓" : String(num)),
+            h("span", { class: "ws-lbl" }, label),
           ),
         ),
       );
     }
 
-    function buildMcuForm(preset) {
-      const initialBoardId = preset?.board_id && profiles.boards.some((b) => b.id === preset.board_id)
-        ? preset.board_id
-        : profiles.boards[0]?.id || "esp32-devkit-30";
-      const nameIn = h("input", { value: preset?.name || "", placeholder: "z. B. Flur ESP32", maxlength: 60, required: true });
-      const boardSel = h(
-        "select",
-        {},
-        profiles.boards.map((b) =>
-          h("option", { value: b.id, selected: b.id === initialBoardId }, `${b.name} (${b.manufacturer})${b.verified ? " · Verifiziert" : " · Ungeprüft"}`),
-        ),
-      );
-      const varSel = h("select", {});
-      const connSel = h("select", {});
-      const protoInfo = h("div", { class: "notice-box" });
-      const addrIn = h("input", { class: "mono", value: preset?.address || "/dev/ttyUSB0", required: true });
-      const hostIn = h("input", { class: "mono", value: preset?.address && !preset.address.startsWith("/dev") ? preset.address : "", placeholder: "192.168.1.50" });
-      const portIn = h("input", { type: "number", value: "81", placeholder: "81 / 1883" });
-      const baudIn = h("input", { type: "number", value: "115200" });
-      const mqttTopicIn = h("input", { class: "mono", placeholder: "smarthome/mcu1" });
-      const grpSel = sel(groupOptions(false), defaultGid, () => {});
-      const secSel = sel(groupOptions(true), "", () => {});
-      const openEdChk = h("input", { type: "checkbox", checked: true });
-      const probeBtn = h("button", { type: "button", class: "sm" }, "Verbindung prüfen");
-      const probeStatus = h("span", { class: "small muted" });
+    function renderWizard() {
+      const b = currentBoard();
+      let stepContent = null;
 
-      const syncBoardMeta = () => {
-        const b = profiles.boards.find((x) => x.id === boardSel.value);
-        if (!b) return;
-        setChildren(varSel, b.variants.map((v) => h("option", { value: v.id }, `${v.id}: ${v.name}`)));
-        const connTypes = b.connection_types || ["usb", "serial"];
-        const curConn = preset?.connection_type && connTypes.includes(preset.connection_type) ? preset.connection_type : connTypes[0];
-        setChildren(connSel, connTypes.map((c) => h("option", { value: c, selected: c === curConn }, c.toUpperCase())));
-        const missingNote =
-          !b.supported_protocols.includes("wifi") && !b.supported_protocols.includes("ble")
-            ? " Hinweis: Diese Hardware hat nativ kein WLAN und kein BLE – nur USB/Seriell verfügbar."
-            : !b.supported_protocols.includes("ble")
-              ? " Hinweis: Diese Hardware unterstützt kein BLE."
-              : "";
-        protoInfo.textContent = `Architektur: ${b.architecture} · Unterstützte Protokolle: ${b.supported_protocols.join(", ").toUpperCase()}.${missingNote}`;
-      };
-      boardSel.onchange = syncBoardMeta;
-      syncBoardMeta();
-
-      probeBtn.onclick = async () => {
-        probeStatus.textContent = "Prüfe…";
-        probeStatus.className = "small muted";
-        try {
-          const r = await api("/api/discovery/microcontrollers/probe", "POST", {
-            connection_type: connSel.value,
-            host: hostIn.value || addrIn.value,
-            port: +portIn.value || undefined,
-            serial_port: addrIn.value,
-          });
-          probeStatus.textContent = r.reachable ? "Erreichbar" : r.error || "Nicht erreichbar";
-          probeStatus.className = r.reachable ? "small meta-ok" : "small meta-warn";
-          if (r.reachable) {
-            msgCenter.add("success", `Verbindungsprüfung über ${connSel.value.toUpperCase()} erfolgreich.`);
-          } else {
-            msgCenter.add("error", r.error || "Verbindung zum Mikrocontroller fehlgeschlagen.", r.error_details || {
-              cause: r.error || "Gerät nicht erreichbar",
-              code: "PROBE_FAILED",
-              protocol: connSel.value,
-              address: hostIn.value || addrIn.value,
-              timestamp: new Date().toISOString(),
-            });
-          }
-        } catch (e) {
-          probeStatus.textContent = e.message;
-          probeStatus.className = "small meta-warn";
-          msgCenter.add("error", e.message, e.error_details);
-        }
-      };
-
-      return h(
-        "form",
-        {
-          class: "cfg-section",
-          onsubmit: async (e) => {
-            e.preventDefault();
-            msgCenter.clear();
-            try {
-              const res = await api("/api/devices/microcontroller", "POST", {
-                name: nameIn.value.trim(),
-                board_id: boardSel.value,
-                variant: varSel.value,
-                group_id: +grpSel.value,
-                secondary_group_id: secSel.value ? +secSel.value : null,
-                connection_type: connSel.value,
-                address: addrIn.value.trim(),
-                mac: preset?.mac,
-                discovery_id: preset?.id,
-                connection: {
-                  host: hostIn.value.trim() || undefined,
-                  port: portIn.value ? +portIn.value : undefined,
-                  serial_port: addrIn.value.trim(),
-                  baud_rate: +baudIn.value || 115200,
-                  mqtt_topic: mqttTopicIn.value.trim() || undefined,
-                },
-              });
-              await refreshDevices();
-              if (res.token) {
-                showTokenResultInModal(res, openEdChk.checked);
-              } else {
-                dlg.close();
-                toast(`Mikrocontroller „${res.device.name}“ gespeichert.`);
-                if (openEdChk.checked) go({ type: "boards", deviceId: res.device.id });
-              }
-            } catch (err) {
-              msgCenter.add("error", err.message, err.error_details || {
-                cause: err.message,
-                code: err.code || `HTTP_${err.status || "ERR"}`,
-                protocol: connSel.value,
-                address: addrIn.value.trim(),
-                timestamp: new Date().toISOString(),
-              });
-            }
-          },
-        },
-        h("div", { class: "cfg-grid" }, field("Gerätename", nameIn), field("Platine / Modell", boardSel), field("Variante", varSel)),
-        protoInfo,
-        h("div", { class: "cfg-grid" }, field("Verbindungsart", connSel), field("Adresse (Port / Host / ID)", addrIn)),
-        h("div", { class: "cfg-grid" }, field("Host / IP (optional)", hostIn), field("Port", portIn), field("Baudrate", baudIn), field("MQTT-Topic (optional)", mqttTopicIn)),
-        h("div", { class: "btns" }, probeBtn, probeStatus),
-        h("div", { class: "cfg-grid" }, field("Primäre Gruppe (Pflicht)", grpSel), field("Sekundäre Gruppe (optional)", secSel)),
-        h("label", { class: "check" }, openEdChk, "Nach dem Speichern direkt im Platinen-Editor öffnen"),
-        h("div", { class: "btns", style: "justify-content:flex-end" }, h("button", { type: "submit", class: "primary" }, "Speichern")),
-      );
-    }
-
-    function renderMcuPopup() {
-      const tabBar = h(
-        "div",
-        { class: "tabs", role: "tablist" },
-        h(
-          "button",
-          {
-            type: "button",
-            role: "tab",
-            "aria-selected": String(tab === "search"),
-            onclick: () => {
-              tab = "search";
-              renderMcuPopup();
-            },
-          },
-          "Geräte suchen & verbinden",
-        ),
-        h(
-          "button",
-          {
-            type: "button",
-            role: "tab",
-            "aria-selected": String(tab === "manual"),
-            onclick: () => {
-              tab = "manual";
-              renderMcuPopup();
-            },
-          },
-          "Manuell konfigurieren",
-        ),
-      );
-
-      if (tab === "search") {
-        const listBox = h("div", { class: "scan-list" });
-        setChildren(
-          listBox,
-          foundMcus.map((m) =>
-            h(
-              "div",
-              { class: "scan-item" + (selectedMcu?.id === m.id ? " selected" : "") },
-              h(
-                "div",
-                {},
-                h("strong", {}, m.name),
-                h("div", { class: "mono small muted" }, `${m.chip} · ${m.connection_type.toUpperCase()} · ${m.address}`),
-              ),
-              h(
+      if (wiz.step === 1) {
+        const famBoards = profiles.boards.filter((x) => boardFamily(x) === wiz.family);
+        stepContent = h(
+          "div",
+          { class: "cfg-section" },
+          h("h3", {}, "Schritt 1: Controller-Familie wählen"),
+          h(
+            "div",
+            { class: "wizard-family-grid" },
+            FAMILIES.map((f) => {
+              const count = profiles.boards.filter((x) => boardFamily(x) === f.id).length;
+              return h(
                 "button",
                 {
                   type: "button",
-                  class: "primary sm",
+                  class: `wizard-family-card${wiz.family === f.id ? " selected" : ""}`,
                   onclick: () => {
-                    selectedMcu = m;
-                    renderMcuPopup();
+                    wiz.family = f.id;
+                    const firstInFam = profiles.boards.find((x) => boardFamily(x) === f.id);
+                    if (firstInFam) syncBoardSelection(firstInFam.id);
+                    renderWizard();
                   },
                 },
-                selectedMcu?.id === m.id ? "Ausgewählt" : "Auswählen",
-              ),
+                h("strong", {}, `${f.title} (${count})`),
+                h("span", { class: "small muted" }, f.desc),
+              );
+            }),
+          ),
+          h(
+            "div",
+            { class: "notice-box" },
+            `${famBoards.length} Board-Profil(e) in der gewählten Familie verfügbar. Falls der Controller bereits per USB angesteckt ist, kannst du ihn im dritten Schritt auch direkt auslesen.`,
+          ),
+          h(
+            "div",
+            { class: "btns", style: "justify-content:flex-end" },
+            h(
+              "button",
+              {
+                type: "button",
+                class: "primary",
+                onclick: () => {
+                  wiz.step = 2;
+                  renderWizard();
+                },
+              },
+              "Weiter zu Modell & Variante",
             ),
           ),
         );
+      } else if (wiz.step === 2) {
+        const famBoards = profiles.boards.filter((x) => boardFamily(x) === wiz.family);
+        const list = famBoards.length ? famBoards : profiles.boards;
+        const boardSel = sel(
+          list.map((x) => [x.id, `${x.name} (${x.chip || x.architecture})${x.verified ? " · Verifiziert" : ""}`]),
+          wiz.boardId,
+          (id) => {
+            syncBoardSelection(id);
+            renderWizard();
+          },
+        );
+        const varSel = sel(
+          (b?.variants || [{ id: "a", name: "Standard" }]).map((v) => [v.id, `${v.id}: ${v.name}`]),
+          wiz.variant,
+          (val) => {
+            wiz.variant = val;
+          },
+        );
+        const nameIn = h("input", {
+          value: wiz.name,
+          placeholder: `z. B. Wohnzimmer ${b?.chip || "Controller"}`,
+          maxlength: 60,
+          oninput: (e) => {
+            wiz.name = e.target.value;
+          },
+        });
+        const grpSel = sel(groupOptions(false), wiz.groupId, (val) => {
+          wiz.groupId = +val;
+        });
+        const secSel = sel(groupOptions(true), wiz.secondaryGroupId, (val) => {
+          wiz.secondaryGroupId = val;
+        });
+        const missingNote =
+          b && !b.supported_protocols.includes("wifi") && !b.supported_protocols.includes("ble")
+            ? " Hinweis: Kein natives WLAN/BLE — nur USB/Seriell."
+            : b && !b.supported_protocols.includes("ble")
+              ? " Hinweis: Kein integriertes BLE."
+              : "";
 
-        setChildren(
-          body,
-          h("div", { class: "dlg-head" }, h("h2", {}, "Angeschlossenen Microcontroller hinzufügen"), h("button", { type: "button", class: "ghost sm", "aria-label": "Dialog schließen", onclick: () => dlg.close() }, svgIcon("close", 18))),
-          tabBar,
-          msgCenter.el,
+        stepContent = h(
+          "div",
+          { class: "cfg-section" },
+          h("h3", {}, "Schritt 2: Modell, Name & Gruppe festlegen"),
+          h("div", { class: "cfg-grid" }, field("Platine / Modell", boardSel), field("Variante", varSel)),
+          b
+            ? h("div", { class: "notice-box" }, `Architektur: ${b.architecture} · Protokolle: ${(b.supported_protocols || []).join(", ").toUpperCase()}.${missingNote}`)
+            : null,
+          h("div", { class: "cfg-grid" }, field("Gerätename", nameIn), field("Primäre Gruppe (Pflicht)", grpSel), field("Sekundäre Gruppe (optional)", secSel)),
+          h(
+            "div",
+            { class: "btns", style: "justify-content:space-between" },
+            h("button", { type: "button", onclick: () => { wiz.step = 1; renderWizard(); } }, "Zurück"),
+            h(
+              "button",
+              {
+                type: "button",
+                class: "primary",
+                onclick: async () => {
+                  wiz.step = 3;
+                  await loadHardwareEnvironment();
+                  renderWizard();
+                },
+              },
+              "Weiter zu Verbindung & Port",
+            ),
+          ),
+        );
+      } else if (wiz.step === 3) {
+        const connTypes = b?.connection_types || ["usb", "serial"];
+        const connSel = sel(
+          connTypes.map((c) => [c, c.toUpperCase()]),
+          wiz.connectionType,
+          (c) => {
+            wiz.connectionType = c;
+            renderWizard();
+          },
+        );
+        const portOpts = wiz.ports.map((p) => [p.port, p.label || `${p.port} (${p.chip})`]);
+        const portSel = wiz.ports.length
+          ? sel(
+              portOpts,
+              wiz.ports.some((p) => p.port === wiz.address) ? wiz.address : wiz.ports[0].port,
+              (val) => {
+                wiz.address = val;
+                const matched = wiz.ports.find((p) => p.port === val);
+                if (matched?.board_id) syncBoardSelection(matched.board_id);
+                renderWizard();
+              },
+            )
+          : null;
+        const addrIn = h("input", {
+          class: "mono",
+          value: wiz.address,
+          placeholder: "/dev/ttyUSB0 oder COM3",
+          oninput: (e) => {
+            wiz.address = e.target.value;
+          },
+        });
+        const hostIn = h("input", {
+          class: "mono",
+          value: wiz.host,
+          placeholder: "192.168.1.50",
+          oninput: (e) => {
+            wiz.host = e.target.value;
+          },
+        });
+        const portNumIn = h("input", {
+          type: "number",
+          value: wiz.portNum,
+          oninput: (e) => {
+            wiz.portNum = e.target.value;
+          },
+        });
+        const baudIn = h("input", {
+          type: "number",
+          value: wiz.baudRate,
+          oninput: (e) => {
+            wiz.baudRate = e.target.value;
+          },
+        });
+        const mqttIn = h("input", {
+          class: "mono",
+          value: wiz.mqttTopic,
+          placeholder: "smarthome/mcu1",
+          oninput: (e) => {
+            wiz.mqttTopic = e.target.value;
+          },
+        });
+
+        stepContent = h(
+          "div",
+          { class: "cfg-section" },
+          h("h3", {}, "Schritt 3: Verbindung & USB-Port prüfen"),
+          h("div", { class: "cfg-grid" }, field("Verbindungsart", connSel), portSel ? field("Erkannter Server-Port", portSel) : null, field("Port / Geräteadresse", addrIn)),
           h(
             "div",
             { class: "btns" },
@@ -3481,64 +3841,354 @@ const loadDevicesView = act(async () => {
               "button",
               {
                 type: "button",
-                class: "primary",
+                class: "sm",
                 onclick: act(async () => {
                   msgCenter.clear();
-                  const r = await api("/api/discovery/microcontrollers");
-                  foundMcus = r.items || [];
-                  searchMsg = r.reason || `${foundMcus.length} Gerät(e) gefunden.`;
-                  if (!foundMcus.length && r.reason) {
-                    msgCenter.add("info", r.reason);
-                  }
-                  renderMcuPopup();
+                  await loadHardwareEnvironment();
+                  msgCenter.add(wiz.ports.length ? "success" : "info", wiz.portsReason || `${wiz.ports.length} Port(s) gefunden.`);
+                  renderWizard();
                 }),
               },
-              svgIcon("refresh", 16),
-              "Angeschlossene Geräte suchen",
+              svgIcon("refresh", 14),
+              "Ports neu scannen",
             ),
-            navigator.serial
+            h(
+              "button",
+              {
+                type: "button",
+                class: "sm",
+                onclick: act(async () => {
+                  msgCenter.clear();
+                  const r = await api("/api/ports/probe", "POST", { port: wiz.address.trim() });
+                  wiz.probeInfo = r;
+                  if (r.reachable) {
+                    if (r.smarthome_info?.board_id) syncBoardSelection(r.smarthome_info.board_id);
+                    if (r.smarthome_info?.mac) wiz.mac = r.smarthome_info.mac;
+                    msgCenter.add("success", `Controller am Port ${r.port} erkannt (${r.detected_chip}${r.smarthome_info?.fw ? `, FW ${r.smarthome_info.fw}` : ""}).`);
+                  } else {
+                    msgCenter.add("error", r.error?.detail || "Controller konnte am Port nicht angesprochen werden.", r.error);
+                  }
+                  renderWizard();
+                }),
+              },
+              "Port prüfen (SMARTHOME_INFO)",
+            ),
+            window.SHWebSerial?.isSupported()
               ? h(
                   "button",
                   {
                     type: "button",
-                    onclick: async () => {
-                      try {
-                        await navigator.serial.requestPort();
-                        foundMcus = foundMcus.concat({
-                          id: `webserial:${Date.now()}`,
-                          name: "Web-Serial Mikrocontroller",
-                          board_id: "esp32-devkit-30",
-                          chip: "ESP32 / Seriell",
-                          connection_type: "usb",
-                          address: "WebSerial",
-                        });
-                        renderMcuPopup();
-                      } catch (e) {
-                        msgCenter.add("warning", e.message || "Web-Serial-Auswahl abgebrochen.");
-                      }
-                    },
+                    class: "sm",
+                    onclick: act(async () => {
+                      msgCenter.clear();
+                      const det = await window.SHWebSerial.detectUsbMcu();
+                      wiz.webSerialInfo = det;
+                      wiz.usbSessionId = det.sessionId;
+                      if (det.board_id) syncBoardSelection(det.board_id);
+                      if (det.mac) wiz.mac = det.mac;
+                      if (!wiz.name) wiz.name = det.chip || "";
+                      msgCenter.add("success", `Browser-WebSerial erkannt: ${det.chip} (${det.manufacturer})${det.mac ? ` · MAC ${det.mac}` : ""}`);
+                      renderWizard();
+                    }),
                   },
-                  "Browser Web Serial",
+                  "Browser WebSerial erkennen",
                 )
               : null,
           ),
-          searchMsg ? h("div", { class: "notice-box" + (foundMcus.length ? "" : " warn") }, searchMsg) : null,
-          listBox,
-          selectedMcu ? buildMcuForm(selectedMcu) : null,
+          wiz.portsReason ? h("div", { class: "notice-box" + (wiz.ports.length ? "" : " warn") }, wiz.portsReason) : null,
+          wiz.webSerialInfo
+            ? h("div", { class: "notice-box" }, `WebSerial aktiv: ${wiz.webSerialInfo.chip} (${wiz.webSerialInfo.board_id})${wiz.webSerialInfo.fw_version ? ` · Firmware ${wiz.webSerialInfo.fw_version}` : ""}`)
+            : null,
+          h("div", { class: "cfg-grid" }, field("Host / IP (für WLAN/HTTP/WS)", hostIn), field("Netzwerk-Port", portNumIn), field("Baudrate", baudIn), field("MQTT-Topic (optional)", mqttIn)),
+          h(
+            "div",
+            { class: "btns", style: "justify-content:space-between" },
+            h("button", { type: "button", onclick: () => { wiz.step = 2; renderWizard(); } }, "Zurück"),
+            h(
+              "button",
+              {
+                type: "button",
+                class: "primary",
+                onclick: () => {
+                  wiz.step = 4;
+                  renderWizard();
+                },
+              },
+              "Weiter zu Firmware & Flashen",
+            ),
+          ),
+        );
+      } else if (wiz.step === 4) {
+        const ssidIn = h("input", {
+          value: wiz.wifiSsid,
+          placeholder: "WLAN-Name (SSID)",
+          oninput: (e) => {
+            wiz.wifiSsid = e.target.value;
+          },
+        });
+        const passIn = h("input", {
+          type: "password",
+          value: wiz.wifiPass,
+          placeholder: "WLAN-Passwort",
+          oninput: (e) => {
+            wiz.wifiPass = e.target.value;
+          },
+        });
+        const binSel = wiz.firmwareBins.length
+          ? sel(
+              wiz.firmwareBins.map((bin) => [bin.name, `${bin.name} (${bin.chip}, ${Math.round(bin.size / 1024)} KB)`]),
+              wiz.selectedBin,
+              (val) => {
+                wiz.selectedBin = val;
+              },
+            )
+          : null;
+
+        const tc = wiz.toolchain;
+        const tcText = tc
+          ? tc.available
+            ? `Aktive Server-Toolchains: ${tc.tools.join(", ")}`
+            : `Keine Server-Flash-Toolchain installiert (${tc.missing_hint || "arduino-cli / pio / esptool fehlen"}).`
+          : "Toolchain-Status wird geladen…";
+
+        stepContent = h(
+          "div",
+          { class: "cfg-section" },
+          h("h3", {}, "Schritt 4: Firmware bereitstellen oder flashen"),
+          h("div", { class: "notice-box" + (tc && !tc.available ? " warn" : "") }, tcText),
+          h("div", { class: "cfg-grid" }, field("WLAN SSID (optional für Wi-Fi-Firmware)", ssidIn), field("WLAN Passwort", passIn)),
+          binSel ? field("Vorkompilierte .bin-Datei (für WebSerial Flash)", binSel) : null,
+          wiz.busy
+            ? h(
+                "div",
+                { style: "display:grid;gap:6px;" },
+                h("div", { class: "small" }, wiz.flashStatusText || "Vorgang läuft…"),
+                h("div", { class: "wizard-progress-bar" }, h("div", { class: "wizard-progress-fill", style: `width:${wiz.flashProgress}%` })),
+              )
+            : null,
+          h(
+            "div",
+            { class: "btns", style: "flex-wrap:wrap;" },
+            h(
+              "button",
+              {
+                type: "button",
+                class: "primary",
+                disabled: wiz.busy || (tc && !tc.available),
+                onclick: act(async () => {
+                  msgCenter.clear();
+                  wiz.busy = true;
+                  wiz.flashProgress = 20;
+                  wiz.flashStatusText = "Starte Flash-Vorgang auf dem Server…";
+                  renderWizard();
+                  try {
+                    const variant = matchFirmwareVariant() || wiz.boardId;
+                    const r = await api("/api/admin/flash", "POST", {
+                      port: wiz.address.trim(),
+                      variant,
+                      board_id: wiz.boardId,
+                      name: wiz.name.trim() || undefined,
+                      group_id: +wiz.groupId,
+                      wifi_ssid: wiz.wifiSsid.trim() || undefined,
+                      wifi_pass: wiz.wifiPass,
+                    });
+                    if (r.job) {
+                      wiz.flashProgress = 55;
+                      wiz.flashStatusText = "Flash-Job aktiv…";
+                      renderWizard();
+                      let doneJob = null;
+                      for (let i = 0; i < 30; i++) {
+                        await new Promise((res) => setTimeout(res, 250));
+                        const st = await api(`/api/admin/flash/${encodeURIComponent(r.job)}`);
+                        wiz.flashProgress = st.pct || 75;
+                        wiz.flashStatusText = st.msg || "Übertrage Firmware…";
+                        renderWizard();
+                        if (st.state === "done" || st.state === "error") {
+                          doneJob = st;
+                          break;
+                        }
+                      }
+                      if (!doneJob || doneJob.state !== "done") {
+                        throw new Error(doneJob?.msg || "Flash-Vorgang nicht abgeschlossen.");
+                      }
+                      await refreshDevices();
+                      const createdDev = devices.find((x) => x.id === doneJob.device) || { id: doneJob.device, name: wiz.name || wiz.boardId };
+                      wiz.createdResult = { device: createdDev, token: doneJob.token };
+                    } else {
+                      await refreshDevices();
+                      wiz.createdResult = { device: r.device, token: r.token, serial_provisioning: r.serial_provisioning };
+                    }
+                    wiz.flashProgress = 100;
+                    wiz.step = 5;
+                  } catch (err) {
+                    msgCenter.add("error", err.message, err.error_details);
+                  } finally {
+                    wiz.busy = false;
+                    renderWizard();
+                  }
+                }),
+              },
+              "Direkt über Server flashen",
+            ),
+            window.SHWebSerial?.isSupported() && wiz.usbSessionId && wiz.selectedBin
+              ? h(
+                  "button",
+                  {
+                    type: "button",
+                    class: "primary",
+                    disabled: wiz.busy,
+                    onclick: act(async () => {
+                      msgCenter.clear();
+                      wiz.busy = true;
+                      wiz.flashProgress = 10;
+                      wiz.flashStatusText = "Lade .bin-Firmware…";
+                      renderWizard();
+                      try {
+                        const binUrl = `/firmware/${encodeURIComponent(wiz.selectedBin)}`;
+                        await window.SHWebSerial.flashFirmwareBin(wiz.usbSessionId, binUrl, {
+                          onProgress: (pct, msg) => {
+                            wiz.flashProgress = pct;
+                            wiz.flashStatusText = msg;
+                            renderWizard();
+                          },
+                        });
+                        const regRes = await registerDeviceRecordOnly();
+                        if (wiz.firmwareCodeResult?.serial_provisioning && wiz.usbSessionId) {
+                          await window.SHWebSerial.provisionSerialConfig(wiz.usbSessionId, wiz.firmwareCodeResult.serial_provisioning).catch(() => {});
+                        }
+                        wiz.createdResult = regRes;
+                        wiz.flashProgress = 100;
+                        wiz.step = 5;
+                      } catch (err) {
+                        msgCenter.add("error", err.message || "WebSerial-Flash fehlgeschlagen.");
+                      } finally {
+                        wiz.busy = false;
+                        renderWizard();
+                      }
+                    }),
+                  },
+                  "Per Browser-WebSerial (.bin) flashen",
+                )
+              : null,
+            h(
+              "button",
+              {
+                type: "button",
+                disabled: wiz.busy,
+                onclick: act(async () => {
+                  msgCenter.clear();
+                  wiz.busy = true;
+                  renderWizard();
+                  try {
+                    await registerDeviceRecordOnly();
+                    wiz.step = 5;
+                  } catch (err) {
+                    msgCenter.add("error", err.message, err.error_details);
+                  } finally {
+                    wiz.busy = false;
+                    renderWizard();
+                  }
+                }),
+              },
+              "Gerät anlegen & Firmware (.ino) herunterladen",
+            ),
+          ),
+          h(
+            "div",
+            { class: "btns", style: "justify-content:flex-start" },
+            h("button", { type: "button", onclick: () => { wiz.step = 3; renderWizard(); } }, "Zurück"),
+          ),
         );
       } else {
-        setChildren(
-          body,
-          h("div", { class: "dlg-head" }, h("h2", {}, "Microcontroller manuell konfigurieren"), h("button", { type: "button", class: "ghost sm", "aria-label": "Dialog schließen", onclick: () => dlg.close() }, svgIcon("close", 18))),
-          tabBar,
-          msgCenter.el,
-          buildMcuForm(null),
+        const res = wiz.createdResult;
+        const dev = res?.device;
+        const fw = wiz.firmwareCodeResult;
+        stepContent = h(
+          "div",
+          { class: "cfg-section" },
+          h("h3", {}, `Schritt 5: Controller „${dev?.name || "Unbekannt"}“ eingerichtet`),
+          res?.token
+            ? [
+                h(
+                  "div",
+                  { class: "modal-msg-item success", role: "status" },
+                  h("div", { class: "modal-msg-head" }, "Erfolg"),
+                  h("div", { class: "modal-msg-text" }, "Controller gespeichert. Geräte-Token für /ws/device:"),
+                ),
+                h("pre", { class: "modal-tech-pre", style: "font-size:13px" }, res.token),
+              ]
+            : h("div", { class: "notice-box" }, "Controller wurde erfolgreich gespeichert."),
+          fw?.code
+            ? h(
+                "div",
+                { class: "btns" },
+                h(
+                  "button",
+                  {
+                    type: "button",
+                    class: "sm",
+                    onclick: () => triggerTextDownload(fw.filename || "smarthome-controller.ino", fw.code),
+                  },
+                  `${fw.filename || "Firmware (.ino)"} herunterladen`,
+                ),
+                fw.platformio_ini
+                  ? h(
+                      "button",
+                      {
+                        type: "button",
+                        class: "sm",
+                        onclick: () => triggerTextDownload("platformio.ini", fw.platformio_ini),
+                      },
+                      "platformio.ini herunterladen",
+                    )
+                  : null,
+              )
+            : null,
+          h(
+            "div",
+            { class: "btns", style: "justify-content:flex-end" },
+            h(
+              "button",
+              {
+                type: "button",
+                onclick: () => dlg.close(),
+              },
+              "Fertig",
+            ),
+            dev?.id
+              ? h(
+                  "button",
+                  {
+                    type: "button",
+                    class: "primary",
+                    onclick: () => {
+                      dlg.close();
+                      go({ type: "boards", deviceId: dev.id });
+                    },
+                  },
+                  "Platinen-Editor & Pins öffnen",
+                )
+              : null,
+          ),
         );
       }
+
+      setChildren(
+        body,
+        h(
+          "div",
+          { class: "dlg-head" },
+          h("h2", {}, "Makrocontroller einrichten (5 Schritte)"),
+          h("button", { type: "button", class: "ghost sm", "aria-label": "Dialog schließen", onclick: () => dlg.close() }, svgIcon("close", 18)),
+        ),
+        renderStepper(),
+        msgCenter.el,
+        stepContent,
+      );
     }
 
     setChildren(dlg, body);
-    renderMcuPopup();
+    renderWizard();
     dlg.showModal();
   }
 

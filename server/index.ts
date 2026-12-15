@@ -35,7 +35,9 @@ import {
 import {
   BLE_PLUGINS,
   decodeBleValue,
+  detectBleProfile,
   encodeBleValue,
+  isRandomMacPlugin,
   matchPlugin,
   STANDARD_GATT_PROFILES,
 } from "./ble.js";
@@ -53,8 +55,16 @@ import {
   normalizeMac,
   TechnicalErrorDetails,
 } from "./devices.js";
-import { generateMicrocontrollerFirmware } from "./firmware.js";
+import { generateMicrocontrollerFirmware, listFirmwareBins } from "./firmware.js";
+import { inferControllerFamily } from "./firmware-modules/hal.js";
 import { bus, FIRMWARE_VARIANTS, flashJobs } from "./flasher.js";
+import {
+  detectFlashToolchains,
+  discoverSerialPorts,
+  executeRealToolchainFlash,
+  formatStructuredPortError,
+  probeSerialController,
+} from "./ports.js";
 import {
   probeThirdPartyHttpDevice,
   scanZigbeeCoordinators,
@@ -521,6 +531,7 @@ function deviceFullView(d: Device) {
     pins: d.pins,
     ble_plugin: d.ble_plugin || null,
     ble_last_hex: d.ble_last_hex || null,
+    protocol_version: d.protocol_version ?? null,
   };
 }
 
@@ -2559,12 +2570,92 @@ app.put("/api/admin/settings/wifi", (req: Request, res: Response) => {
   res.json({ ok: true });
 });
 
+app.get("/api/ports", (req: Request, res: Response) => {
+  if (!requireAdmin(req, res)) return;
+  const scanned = discoverSerialPorts();
+  const ports = [...scanned.ports];
+
+  if (IS_TEST_INSTANCE) {
+    for (const m of testBridge.mcuDevices.values()) {
+      if ((m.connection_type === "usb" || m.connection_type === "serial") && !ports.some((p) => p.port === m.address)) {
+        ports.push({
+          port: m.address,
+          path: m.address,
+          name: m.name,
+          label: `${m.name} (${m.chip})`,
+          chip: m.chip,
+          board_id: m.board_id,
+          family: inferControllerFamily(m.board_id, m.chip),
+          manufacturer: m.manufacturer,
+          connection_type: m.connection_type === "serial" ? "serial" : "usb",
+        });
+      }
+    }
+  }
+
+  res.json({
+    available: ports.length > 0,
+    reason: ports.length === 0 ? scanned.reason : undefined,
+    ports,
+    toolchain: detectFlashToolchains(),
+  });
+});
+
+app.post("/api/ports/probe", async (req: Request, res: Response) => {
+  if (!requireAdmin(req, res)) return;
+  const port = String(req.body?.port || "").trim();
+  if (!port) {
+    res.status(400).json({ ok: false, error: formatStructuredPortError("NO_CONTROLLER") });
+    return;
+  }
+
+  if (IS_TEST_INSTANCE) {
+    const testMcu = Array.from(testBridge.mcuDevices.values()).find((m) => m.address === port);
+    if (testMcu) {
+      if (!testMcu.online) {
+        res.json({
+          ok: false,
+          port,
+          reachable: false,
+          error: formatStructuredPortError("CONNECTION_FAILED", port),
+        });
+        return;
+      }
+      res.json({
+        ok: true,
+        port,
+        reachable: true,
+        detected_chip: testMcu.chip,
+        detected_family: inferControllerFamily(testMcu.board_id, testMcu.chip),
+        smarthome_info: {
+          proto: 2,
+          kind: "smarthome_mcu",
+          chip: testMcu.chip,
+          fw: "2.0.0",
+          mac: testMcu.mac || "",
+          wifi: true,
+        },
+      });
+      return;
+    }
+  }
+
+  const probe = await probeSerialController(port, { timeoutMs: Number(req.body?.timeout_ms) || 1200 });
+  res.json(probe);
+});
+
 app.get("/api/admin/firmware", (req: Request, res: Response) => {
   if (!requireAdmin(req, res)) return;
   res.json({
     version: "2.0.0",
     variants: FIRMWARE_VARIANTS.map(({ name, chip, label, board_id }) => ({ name, chip, label, board_id })),
+    toolchain: detectFlashToolchains(),
   });
+});
+
+app.get("/api/admin/firmware/bins", (req: Request, res: Response) => {
+  if (!requireAdmin(req, res)) return;
+  res.json({ bins: listFirmwareBins() });
 });
 
 app.get("/api/admin/devices/:did/firmware", (req: Request, res: Response) => {
@@ -2602,18 +2693,43 @@ app.get("/api/admin/devices/:did/firmware", (req: Request, res: Response) => {
   res.json({ ...bundle, token });
 });
 
-app.post("/api/admin/flash", (req: Request, res: Response) => {
-  if (!requireAdmin(req, res)) return;
+app.post("/api/admin/flash", async (req: Request, res: Response) => {
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
   const port = String(req.body?.port ?? "").trim();
   const variantName = String(req.body?.variant ?? "").trim();
-  const fwVar = FIRMWARE_VARIANTS.find((v) => v.name === variantName);
-  const realPortExists = Boolean(port) && fs.existsSync(port);
+  const reqBoardId = String(req.body?.board_id ?? "").trim();
+  const customName = req.body?.name ? String(req.body.name).trim() : "";
+  const reqGroupId = req.body?.group_id !== undefined ? Number(req.body.group_id) : UNASSIGNED_GROUP_ID;
+
+  let fwVar = FIRMWARE_VARIANTS.find((v) => v.name === variantName);
+  if (!fwVar && reqBoardId && boards[reqBoardId]) {
+    const b = boards[reqBoardId];
+    fwVar = {
+      name: variantName || b.chip.toLowerCase(),
+      chip: b.chip,
+      board_id: b.id,
+      label: b.name,
+    };
+  }
+  if (!fwVar) {
+    const errObj = formatStructuredPortError("UNSUPPORTED_CONTROLLER", port);
+    res.status(400).json({ ...errObj, detail: "Firmware-Variante oder Board wird für direktes Flashen nicht unterstützt." });
+    return;
+  }
+
+  const realPortExists =
+    Boolean(port) &&
+    (process.platform === "win32"
+      ? discoverSerialPorts().ports.some((p) => p.port.toUpperCase() === port.toUpperCase())
+      : fs.existsSync(port));
   const testMcu = IS_TEST_INSTANCE
     ? Array.from(testBridge.mcuDevices.values()).find((m) => m.address === port)
     : undefined;
 
-  if (!fwVar || (!realPortExists && !testMcu)) {
-    res.status(400).json({ detail: "Serieller Port nicht angeschlossen oder Firmware-Variante ungültig." });
+  if (!realPortExists && !testMcu) {
+    const errObj = formatStructuredPortError("NO_CONTROLLER", port);
+    res.status(400).json(errObj);
     return;
   }
 
@@ -2628,10 +2744,98 @@ app.post("/api/admin/flash", (req: Request, res: Response) => {
     return;
   }
 
-  if (!IS_TEST_INSTANCE && realPortExists) {
-    // In production, without an installed PlatformIO/esptool binary, fail honestly rather than faking a flash job
-    res.status(501).json({
-      detail: "Für das USB-Flashen auf diesem Host ist PlatformIO/esptool nicht konfiguriert. Lege den Mikrocontroller über die direkte Verbindungskonfiguration an.",
+  if (!testMcu) {
+    const toolchain = detectFlashToolchains();
+    if (!toolchain.available) {
+      const errObj = formatStructuredPortError("NO_FLASH_TOOLCHAIN", port);
+      res.status(501).json({ ...errObj, toolchain });
+      return;
+    }
+
+    const tempId = Math.max(900000, Date.now() % 10000000);
+    const board = boards[fwVar.board_id];
+    const proto = isHttpsRequest(req) ? "wss" : "ws";
+    const host = req.headers.host || `127.0.0.1:${PORT}`;
+    const provisionalDevice: Device = {
+      id: tempId,
+      device_uid: `provisional-${tempId}`,
+      name: customName || `${fwVar.chip} (${port})`,
+      kind: "microcontroller",
+      device_type: "microcontroller",
+      manufacturer: board?.manufacturer || "Espressif",
+      model: board?.name || fwVar.label,
+      connection_type: "websocket",
+      status: "offline",
+      online: false,
+      group_id: store.groups.has(reqGroupId) ? reqGroupId : UNASSIGNED_GROUP_ID,
+      secondary_group_id: null,
+      address: port,
+      address_type: "serial",
+      capabilities: [],
+      supported_protocols: ["wifi", "websocket", "usb", "serial"],
+      connection: { host, serial_port: port },
+      board_id: fwVar.board_id,
+      variant: "a",
+      pins: [],
+      chip: fwVar.chip,
+    };
+
+    const tempSecret = crypto.randomBytes(16).toString("hex");
+    const fwBundle = generateMicrocontrollerFirmware({
+      device: provisionalDevice,
+      token: `${tempId}.${tempSecret}`,
+      serverWsUrl: `${proto}://${host}/ws/device`,
+      wifiSsid: ssid,
+      wifiPass: store.getSecretSetting("wifi_pass") || "",
+      boardName: board?.name || fwVar.label,
+      chip: fwVar.chip,
+    });
+
+    const flashResult = await executeRealToolchainFlash({
+      port,
+      chip: fwVar.chip,
+      boardId: fwVar.board_id,
+      sketchIno: fwBundle.code,
+      platformioIni: fwBundle.platformio_ini,
+    });
+
+    if (!flashResult.ok) {
+      const errObj = flashResult.error || formatStructuredPortError("FLASH_CANNOT_START", port);
+      res.status(errObj.code === "UNSUPPORTED_CONTROLLER" ? 400 : 500).json({
+        ...errObj,
+        raw_log: flashResult.log.slice(-2000),
+      });
+      return;
+    }
+
+    // Only create/persist device record AFTER flash has genuinely succeeded
+    const created = createMicrocontrollerRecord({
+      name: customName || `${fwVar.chip} (${port})`,
+      board_id: fwVar.board_id,
+      variant: "a",
+      group_id: store.groups.has(reqGroupId) ? reqGroupId : UNASSIGNED_GROUP_ID,
+      secondary_group_id: null,
+      connection_type: "websocket",
+      address: port,
+      online: false,
+    });
+    const issuedToken = store.issueDeviceToken(created.device.id);
+    store.db.appendAudit({
+      user_id: admin.id,
+      username: admin.name,
+      action: "device.flashed",
+      target_type: "device",
+      target_id: String(created.device.id),
+      ip: req.ip || null,
+    });
+    res.json({
+      ok: true,
+      tool: flashResult.tool,
+      device_id: created.device.id,
+      device: created.device,
+      token: issuedToken,
+      serial_provisioning: fwBundle.serial_provisioning.replace(`${tempId}.${tempSecret}`, issuedToken),
+      log: flashResult.log,
     });
     return;
   }
@@ -2641,7 +2845,7 @@ app.post("/api/admin/flash", (req: Request, res: Response) => {
   const job = {
     id: jobId,
     port,
-    variant: variantName,
+    variant: variantName || fwVar.name,
     state: "running" as "running" | "done" | "error",
     stage: "probe",
     pct: 10,
@@ -2665,10 +2869,10 @@ app.post("/api/admin/flash", (req: Request, res: Response) => {
       dev.last_seen = new Date().toISOString();
     } else {
       dev = createMicrocontrollerRecord({
-        name: testMcu.name || `${fwVar.chip} (${port})`,
+        name: customName || testMcu.name || `${fwVar.chip} (${port})`,
         board_id: fwVar.board_id,
         variant: "a",
-        group_id: UNASSIGNED_GROUP_ID,
+        group_id: store.groups.has(reqGroupId) ? reqGroupId : UNASSIGNED_GROUP_ID,
         secondary_group_id: null,
         connection_type: "websocket",
         address: port,
@@ -2717,6 +2921,7 @@ app.put("/api/ble/config", (req: Request, res: Response) => {
     adapter: String(req.body?.adapter ?? store.bleConfig.adapter),
     max_connections: Math.max(1, Math.min(20, Number.isFinite(maxConn) ? Math.round(maxConn) : 5)),
     hold_ms: Math.max(0, Math.min(86_400_000, Number.isFinite(holdMs) ? Math.round(holdMs) : 3_600_000)),
+    test_keepalive: Boolean(req.body?.test_keepalive ?? store.bleConfig.test_keepalive),
   };
   store.save();
   comms.enforceBlePoolLimit();
@@ -2774,17 +2979,7 @@ async function runBleDiscoveryScan(activeScan = true, durationOverride?: number)
     }
   }
 
-  const alreadyAdded = new Set<string>();
-  for (const d of store.devices.values()) {
-    for (const raw of [d.ble_address, d.address, d.mac]) {
-      const s = String(raw || "").trim();
-      if (!s) continue;
-      alreadyAdded.add(s.toLowerCase());
-      const nm = normalizeMac(s);
-      if (nm) alreadyAdded.add(nm);
-    }
-  }
-
+  const heldDeviceIds = new Set(comms.getHeldBleConnections().map((h) => h.device_id));
   const ignoredSet = new Set<string>();
   for (const ign of store.bleIgnored.values()) {
     ignoredSet.add(ign.toLowerCase());
@@ -2795,20 +2990,62 @@ async function runBleDiscoveryScan(activeScan = true, durationOverride?: number)
   store.bleDiscovered.clear();
   let alreadyAddedCount = 0;
 
+  type ScannedBleItem = {
+    address: string;
+    name: string;
+    rssi: number;
+    plugin: string;
+    plugin_label: string;
+    device_type: DeviceType;
+    manufacturer: string;
+    confidence: "high" | "medium" | "low";
+    ambiguous: boolean;
+    reason: string;
+    candidates: Array<{ id: string; label: string; device_type: DeviceType }>;
+    already_added: boolean;
+    existing_device_id: number | null;
+    connected: boolean;
+    ignored: boolean;
+    service_uuids: string[];
+    services: BleServiceConfig[];
+  };
+  const allDevices: ScannedBleItem[] = [];
+  const seenKeys = new Set<string>();
+
   for (const adv of adverts) {
     const normAddr = normalizeMac(adv.address);
-    const isAdded = alreadyAdded.has(adv.address.toLowerCase()) || (Boolean(normAddr) && alreadyAdded.has(normAddr));
-    if (isAdded) {
-      alreadyAddedCount++;
-      continue;
-    }
-    const isIgnored = ignoredSet.has(adv.address.toLowerCase()) || (Boolean(normAddr) && ignoredSet.has(normAddr));
-    if (isIgnored) continue;
-
-    const plugin = matchPlugin(adv);
-    const bridgeItem = IS_TEST_INSTANCE ? findTestBlePeripheral(adv.address) : undefined;
     const key = normAddr || adv.address;
-    store.bleDiscovered.set(key, {
+    if (seenKeys.has(key.toLowerCase())) continue;
+    seenKeys.add(key.toLowerCase());
+
+    const detection = detectBleProfile(adv);
+    const plugin = detection.plugin;
+    const bridgeItem = IS_TEST_INSTANCE ? findTestBlePeripheral(adv.address) : undefined;
+    const advName = String(adv.name || "").trim();
+
+    let existingDev = store.findDuplicateDevice({
+      kind: "ble",
+      connection_type: "ble",
+      address: key,
+      mac: key,
+      plugin_id: plugin.id,
+      ble_name: advName && advName.toUpperCase() !== key.toUpperCase() ? advName : undefined,
+    });
+
+    // Transparently rebind rotating random-MAC addresses for duoCo / Magic Lantern strips
+    if (existingDev && isRandomMacPlugin(existingDev.ble?.plugin_id || existingDev.ble_plugin)) {
+      if (normAddr && normalizeMac(existingDev.address) !== normAddr) {
+        existingDev = store.rebindBleAddress(existingDev.id, normAddr, advName || existingDev.ble_name) || existingDev;
+      }
+    }
+
+    const isAdded = Boolean(existingDev);
+    const isIgnored = ignoredSet.has(adv.address.toLowerCase()) || (Boolean(normAddr) && ignoredSet.has(normAddr));
+    const isConnected = existingDev
+      ? existingDev.online || heldDeviceIds.has(existingDev.id) || Boolean(bridgeItem?.connected)
+      : Boolean(bridgeItem?.connected);
+
+    const item: ScannedBleItem = {
       address: key,
       name: adv.name || key,
       rssi: adv.rssi,
@@ -2816,20 +3053,55 @@ async function runBleDiscoveryScan(activeScan = true, durationOverride?: number)
       plugin_label: plugin.label,
       device_type: bridgeItem?.device_type || plugin.device_type,
       manufacturer: bridgeItem?.manufacturer || plugin.manufacturer,
+      confidence: detection.confidence,
+      ambiguous: detection.ambiguous,
+      reason: detection.reason,
+      candidates: detection.candidates,
+      already_added: isAdded,
+      existing_device_id: existingDev?.id ?? null,
+      connected: isConnected,
+      ignored: isIgnored,
       service_uuids: adv.service_uuids || [],
       services: bridgeItem?.services?.length ? bridgeItem.services : plugin.default_services,
+    };
+    allDevices.push(item);
+
+    if (isAdded) {
+      alreadyAddedCount++;
+      continue;
+    }
+    if (isIgnored) continue;
+
+    store.bleDiscovered.set(key, {
+      address: key,
+      name: item.name,
+      rssi: item.rssi,
+      plugin: item.plugin,
+      plugin_label: item.plugin_label,
+      device_type: item.device_type,
+      manufacturer: item.manufacturer,
+      confidence: item.confidence,
+      ambiguous: item.ambiguous,
+      reason: item.reason,
+      candidates: item.candidates,
+      service_uuids: item.service_uuids,
+      services: item.services,
     });
   }
 
-  const discovered = Array.from(store.bleDiscovered.values()).sort((a, b) => {
-    const aKnown = a.plugin !== "generic_gatt" ? 1 : 0;
-    const bKnown = b.plugin !== "generic_gatt" ? 1 : 0;
-    if (aKnown !== bKnown) return bKnown - aKnown;
-    const aNamed = a.name && a.name !== a.address ? 1 : 0;
-    const bNamed = b.name && b.name !== b.address ? 1 : 0;
-    if (aNamed !== bNamed) return bNamed - aNamed;
-    return (b.rssi ?? -99) - (a.rssi ?? -99);
-  });
+  const sortScanned = <T extends { plugin: string; name: string; address: string; rssi: number }>(list: T[]): T[] =>
+    list.sort((a, b) => {
+      const aKnown = a.plugin !== "generic_gatt" ? 1 : 0;
+      const bKnown = b.plugin !== "generic_gatt" ? 1 : 0;
+      if (aKnown !== bKnown) return bKnown - aKnown;
+      const aNamed = a.name && a.name !== a.address ? 1 : 0;
+      const bNamed = b.name && b.name !== b.address ? 1 : 0;
+      if (aNamed !== bNamed) return bNamed - aNamed;
+      return (b.rssi ?? -99) - (a.rssi ?? -99);
+    });
+
+  const discovered = sortScanned(Array.from(store.bleDiscovered.values()));
+  sortScanned(allDevices);
 
   store.bleStatus = hw.available || IS_TEST_INSTANCE ? "idle" : "no_bluetooth";
   return {
@@ -2838,6 +3110,14 @@ async function runBleDiscoveryScan(activeScan = true, durationOverride?: number)
     reason: !hw.available && !IS_TEST_INSTANCE ? hw.reason : undefined,
     already_added_count: alreadyAddedCount,
     discovered,
+    all_devices: allDevices,
+    plugins: Object.values(BLE_PLUGINS).map((p) => ({
+      id: p.id,
+      label: p.label,
+      manufacturer: p.manufacturer,
+      device_type: p.device_type,
+      bundle: p.bundle,
+    })),
   };
 }
 
@@ -2855,7 +3135,7 @@ app.post("/api/ble/scan", async (req: Request, res: Response) => {
     ...result,
     message:
       result.discovered.length > 0
-        ? `${result.discovered.length} BLE-Gerät(e) gefunden.`
+        ? `${result.discovered.length} neue(s) BLE-Gerät(e) gefunden (${result.all_devices.length} kompatible Geräte insgesamt).`
         : result.reason
           ? result.reason
           : result.already_added_count > 0
@@ -2875,10 +3155,16 @@ app.post("/api/ble/probe", (req: Request, res: Response) => {
   const pluginId = String(req.body?.plugin_id || "");
   const disc = findBleDiscovered(address);
   const bridgeItem = IS_TEST_INSTANCE ? findTestBlePeripheral(address) : undefined;
+  const detection = detectBleProfile({
+    address,
+    name: disc?.name || req.body?.name || null,
+    rssi: disc?.rssi ?? -65,
+    service_uuids: disc?.service_uuids,
+  });
   const plugin =
     (pluginId && BLE_PLUGINS[pluginId]) ||
     (disc && BLE_PLUGINS[disc.plugin]) ||
-    matchPlugin({ address, name: disc?.name || req.body?.name || null, rssi: disc?.rssi ?? -65, service_uuids: disc?.service_uuids });
+    detection.plugin;
 
   if (bridgeItem?.fault_mode === "disconnect" || bridgeItem?.fault_mode === "timeout") {
     res.status(502).json({ detail: "BLE-Verbindung beim Abfragen der GATT-Dienste fehlgeschlagen." });
@@ -2898,6 +3184,9 @@ app.post("/api/ble/probe", (req: Request, res: Response) => {
     plugin_label: plugin.label,
     device_type: bridgeItem?.device_type || disc?.device_type || plugin.device_type,
     manufacturer: bridgeItem?.manufacturer || disc?.manufacturer || plugin.manufacturer,
+    confidence: disc?.confidence || detection.confidence,
+    ambiguous: disc?.ambiguous ?? detection.ambiguous,
+    candidates: disc?.candidates || detection.candidates,
     capabilities: plugin.capabilities(),
     services,
   });
@@ -2906,6 +3195,7 @@ app.post("/api/ble/probe", (req: Request, res: Response) => {
 function createBleDeviceRecord(input: {
   name: string;
   address: string;
+  ble_name?: string;
   plugin_id: string;
   group_id: number;
   secondary_group_id: number | null;
@@ -2934,6 +3224,7 @@ function createBleDeviceRecord(input: {
           : plugin.bundle);
 
   const notificationsEnabled = input.notifications_enabled ?? true;
+  const advertisedName = (input.ble_name || "").trim() || undefined;
   const dev = store.createDevice({
     name: input.name,
     kind: "ble",
@@ -2956,6 +3247,7 @@ function createBleDeviceRecord(input: {
     connection: {},
     ble: {
       plugin_id: plugin.id,
+      advertised_name: advertisedName,
       rssi: input.rssi,
       services,
       notifications_enabled: notificationsEnabled,
@@ -2968,6 +3260,7 @@ function createBleDeviceRecord(input: {
     mac: input.address,
     ble_address: input.address,
     ble_plugin: plugin.id,
+    ble_name: advertisedName,
     last_seen: input.online ? new Date().toISOString() : undefined,
   });
 
@@ -3002,32 +3295,41 @@ app.post("/api/devices/ble", async (req: Request, res: Response) => {
     return;
   }
 
+  const disc = findBleDiscovered(address);
+  const bridgeItem = IS_TEST_INSTANCE ? findTestBlePeripheral(address) : undefined;
+  const pluginId = String(req.body?.plugin_id || disc?.plugin || "generic_gatt");
+  const advName = String(
+    req.body?.ble_name || disc?.name || bridgeItem?.name || (isRandomMacPlugin(pluginId) ? name : ""),
+  ).trim();
+  const bleName = advName && advName.toUpperCase() !== address.toUpperCase() ? advName : undefined;
+
   const dup = store.findDuplicateDevice({
     kind: "ble",
     connection_type: "ble",
     address,
     mac: address,
+    plugin_id: pluginId,
+    ble_name: bleName,
   });
   if (dup) {
     sendDuplicateError(res, dup, "ble", address);
     return;
   }
 
-  const pluginId = String(req.body?.plugin_id || "generic_gatt");
-  const disc = findBleDiscovered(address);
-  const bridgeItem = IS_TEST_INSTANCE ? findTestBlePeripheral(address) : undefined;
-
+  const plugin = BLE_PLUGINS[pluginId] || BLE_PLUGINS.generic_gatt;
+  const usePluginServices = Boolean(req.body?.plugin_id && disc && req.body.plugin_id !== disc.plugin);
   const { dev, bundle } = createBleDeviceRecord({
     name,
     address,
-    plugin_id: pluginId,
+    ble_name: bleName,
+    plugin_id: plugin.id,
     group_id: grpCheck.groupId,
     secondary_group_id: grpCheck.secondaryGroupId,
-    device_type: req.body?.device_type,
-    manufacturer: req.body?.manufacturer || disc?.manufacturer,
+    device_type: req.body?.device_type || (usePluginServices ? plugin.device_type : undefined),
+    manufacturer: req.body?.manufacturer || (usePluginServices ? plugin.manufacturer : disc?.manufacturer),
     model: req.body?.model,
     rssi: disc?.rssi ?? bridgeItem?.rssi,
-    services: Array.isArray(req.body?.services) ? req.body.services : disc?.services,
+    services: Array.isArray(req.body?.services) ? req.body.services : usePluginServices ? plugin.default_services : disc?.services,
     data_format: req.body?.data_format,
     notifications_enabled: req.body?.notifications_enabled,
     bundle_type: req.body?.bundle_type,
@@ -3036,8 +3338,123 @@ app.post("/api/devices/ble", async (req: Request, res: Response) => {
   });
 
   const healthCheck = await comms.checkDeviceConnection(dev);
-  store.db.appendAudit({ user_id: admin.id, username: admin.name, action: "device.created", target_type: "device", target_id: String(dev.id), details: { kind: "ble", plugin_id: pluginId }, ip: req.ip || null });
+  store.db.appendAudit({ user_id: admin.id, username: admin.name, action: "device.created", target_type: "device", target_id: String(dev.id), details: { kind: "ble", plugin_id: plugin.id }, ip: req.ip || null });
   res.status(201).json({ device: deviceFullView(dev), bundle_id: bundle.id, health_check: healthCheck });
+});
+
+app.post("/api/devices/ble/batch", async (req: Request, res: Response) => {
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
+  const rawItems = Array.isArray(req.body?.items)
+    ? req.body.items
+    : Array.isArray(req.body?.devices)
+      ? req.body.devices
+      : [];
+  if (rawItems.length === 0) {
+    res.status(422).json({ detail: "Mindestens ein BLE-Gerät zur Auswahl angeben." });
+    return;
+  }
+  const defaultGroupId = req.body?.default_group_id ?? req.body?.group_id ?? UNASSIGNED_GROUP_ID;
+
+  const created: Array<{ device: ReturnType<typeof deviceFullView>; bundle_id: number; health_check: unknown }> = [];
+  const skipped: Array<{ address: string; name?: string; existing_device_id?: number; reason: string }> = [];
+  const errors: Array<{ address: string; reason: string }> = [];
+
+  for (const raw of rawItems as Array<Record<string, unknown>>) {
+    const rawAddr = String(raw?.address ?? "").trim().slice(0, 60);
+    const address = normalizeMac(rawAddr) || rawAddr;
+    const disc = address ? findBleDiscovered(address) : undefined;
+    const bridgeItem = IS_TEST_INSTANCE && address ? findTestBlePeripheral(address) : undefined;
+    const name = String(raw?.name ?? disc?.name ?? bridgeItem?.name ?? address).trim().slice(0, 60);
+    if (!address || !name) {
+      errors.push({ address: rawAddr || "unbekannt", reason: "Gerätename und BLE-Adresse erforderlich." });
+      continue;
+    }
+
+    const grpCheck = parseGroupPair(raw?.group_id ?? defaultGroupId, raw?.secondary_group_id);
+    if (!grpCheck.ok) {
+      errors.push({ address, reason: grpCheck.detail });
+      continue;
+    }
+
+    const requestedPluginId = String(raw?.plugin_id || disc?.plugin || "generic_gatt");
+    const plugin = BLE_PLUGINS[requestedPluginId] || BLE_PLUGINS.generic_gatt;
+    const advName = String(
+      raw?.ble_name || disc?.name || bridgeItem?.name || (isRandomMacPlugin(plugin.id) ? name : ""),
+    ).trim();
+    const bleName = advName && advName.toUpperCase() !== address.toUpperCase() ? advName : undefined;
+
+    const dup = store.findDuplicateDevice({
+      kind: "ble",
+      connection_type: "ble",
+      address,
+      mac: address,
+      plugin_id: plugin.id,
+      ble_name: bleName,
+    });
+    if (dup) {
+      skipped.push({
+        address,
+        name,
+        existing_device_id: dup.id,
+        reason: `Bereits als „${dup.name}“ (#${dup.id}) vorhanden.`,
+      });
+      continue;
+    }
+
+    let createdId: number | null = null;
+    try {
+      const usePluginServices = Boolean(raw?.plugin_id && disc && raw.plugin_id !== disc.plugin);
+      const { dev, bundle } = createBleDeviceRecord({
+        name,
+        address,
+        ble_name: bleName,
+        plugin_id: plugin.id,
+        group_id: grpCheck.groupId,
+        secondary_group_id: grpCheck.secondaryGroupId,
+        device_type: (raw?.device_type as DeviceType | undefined) || (usePluginServices ? plugin.device_type : undefined),
+        manufacturer: (raw?.manufacturer as string | undefined) || (usePluginServices ? plugin.manufacturer : disc?.manufacturer),
+        rssi: disc?.rssi ?? bridgeItem?.rssi,
+        services: Array.isArray(raw?.services)
+          ? (raw.services as BleServiceConfig[])
+          : usePluginServices
+            ? plugin.default_services
+            : disc?.services,
+        notifications_enabled: raw?.notifications_enabled as boolean | undefined,
+        online: false,
+      });
+      createdId = dev.id;
+      const healthCheck = await comms.checkDeviceConnection(dev);
+      store.db.appendAudit({
+        user_id: admin.id,
+        username: admin.name,
+        action: "device.created",
+        target_type: "device",
+        target_id: String(dev.id),
+        details: { kind: "ble", plugin_id: plugin.id, batch: true },
+        ip: req.ip || null,
+      });
+      created.push({ device: deviceFullView(dev), bundle_id: bundle.id, health_check: healthCheck });
+    } catch (err) {
+      if (createdId !== null) {
+        deleteDeviceById(createdId);
+      }
+      errors.push({
+        address,
+        reason: err instanceof Error ? err.message : "BLE-Gerät konnte nicht hinzugefügt werden.",
+      });
+    }
+  }
+
+  const statusCode = created.length > 0 ? 201 : skipped.length > 0 && errors.length === 0 ? 409 : 422;
+  res.status(statusCode).json({
+    ok: created.length > 0,
+    created,
+    added: created.map((c) => c.device),
+    skipped,
+    errors,
+    message: `${created.length} BLE-Gerät(e) hinzugefügt${skipped.length ? `, ${skipped.length} übersprungen` : ""}${errors.length ? `, ${errors.length} fehlgeschlagen` : ""}.`,
+  });
 });
 
 app.post("/api/ble/discovered/:address/add", async (req: Request, res: Response) => {
@@ -3054,31 +3471,38 @@ app.post("/api/ble/discovered/:address/add", async (req: Request, res: Response)
     res.status(400).json({ detail: grpCheck.detail });
     return;
   }
+  const pluginId = String(req.body?.plugin_id || found.plugin || "generic_gatt");
+  const plugin = BLE_PLUGINS[pluginId] || BLE_PLUGINS.generic_gatt;
+  const advName = found.name && found.name.toUpperCase() !== found.address.toUpperCase() ? found.name : undefined;
   const dup = store.findDuplicateDevice({
     kind: "ble",
     connection_type: "ble",
     address: found.address,
     mac: found.address,
+    plugin_id: plugin.id,
+    ble_name: advName,
   });
   if (dup) {
     sendDuplicateError(res, dup, "ble", found.address);
     return;
   }
   const name = String(req.body?.name ?? found.name).trim().slice(0, 60) || found.name;
+  const overrideServices = plugin.id !== found.plugin;
   const { dev, bundle } = createBleDeviceRecord({
     name,
     address: found.address,
-    plugin_id: found.plugin,
+    ble_name: advName,
+    plugin_id: plugin.id,
     group_id: grpCheck.groupId,
     secondary_group_id: grpCheck.secondaryGroupId,
-    device_type: found.device_type,
-    manufacturer: found.manufacturer,
+    device_type: overrideServices ? plugin.device_type : found.device_type,
+    manufacturer: overrideServices ? plugin.manufacturer : found.manufacturer,
     rssi: found.rssi,
-    services: found.services,
+    services: overrideServices ? plugin.default_services : found.services,
     online: false,
   });
   await comms.checkDeviceConnection(dev);
-  store.db.appendAudit({ user_id: admin.id, username: admin.name, action: "device.created", target_type: "device", target_id: String(dev.id), details: { kind: "ble", plugin_id: found.plugin }, ip: req.ip || null });
+  store.db.appendAudit({ user_id: admin.id, username: admin.name, action: "device.created", target_type: "device", target_id: String(dev.id), details: { kind: "ble", plugin_id: plugin.id }, ip: req.ip || null });
   res.json({ id: dev.id, bundle_id: bundle.id, device: deviceFullView(dev) });
 });
 
@@ -5610,7 +6034,7 @@ wssDev.on("connection", (ws: WebSocket, deviceId: number) => {
     try {
       const msg = JSON.parse(data.toString());
       if (!welcomed) {
-        if (msg?.t !== "hello" || msg?.proto !== 1 || !dev) {
+        if (msg?.t !== "hello" || (msg?.proto !== 1 && msg?.proto !== 2) || !dev) {
           ws.close(4002);
           return;
         }
@@ -5622,6 +6046,7 @@ wssDev.on("connection", (ws: WebSocket, deviceId: number) => {
         clearTimeout(helloTimeout);
         dev.chip = msg.chip || dev.chip;
         dev.fw_version = msg.fw || dev.fw_version;
+        dev.protocol_version = Number(msg.proto) || 1;
         comms.recordDeviceHeartbeat(deviceId);
         pushConfigToDevice(dev);
         for (const b of store.bundles.values()) {
@@ -5673,6 +6098,7 @@ wssDev.on("connection", (ws: WebSocket, deviceId: number) => {
           ws.send(
             JSON.stringify({
               t: "macropad_ack",
+              proto: 2,
               cmd_id: cmdId,
               ok: false,
               code: "MACROPAD_PLUGIN_DISABLED",
@@ -5696,10 +6122,12 @@ wssDev.on("connection", (ws: WebSocket, deviceId: number) => {
               ws.send(
                 JSON.stringify({
                   t: "macropad_ack",
+                  proto: 2,
                   cmd_id: cmdId || r.cmd_id,
                   lifecycle_stage: r.lifecycle_stage,
                   deduplicated: Boolean(r.deduplicated),
                   ok: r.ok,
+                  code: r.ok ? "OK" : "EXECUTION_ERROR",
                   controller_id: r.controller_id,
                   control_id: String(msg.control_id || ""),
                   trigger: String(msg.trigger || "click"),

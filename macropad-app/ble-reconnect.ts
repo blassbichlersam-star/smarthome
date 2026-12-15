@@ -127,13 +127,34 @@ export function buildPairedDeviceKey(input: {
   return `name:${name || "unknown"}`;
 }
 
+export function isRandomMacBleProtocol(protocol?: string | null, name?: string | null): boolean {
+  const proto = String(protocol || "").trim().toLowerCase();
+  if (proto === "duoco" || proto === "duoco_strip" || proto === "magic_lantern" || proto === "melk_oa21") {
+    return true;
+  }
+  const upper = String(name || "").trim().toUpperCase();
+  return upper.startsWith("SHY-") || upper.startsWith("MELK-") || upper.includes("ELK-BLEDOM");
+}
+
 export function matchesBleAdvertisement(
-  paired: Pick<PairedBleDeviceRecord, "bleMac" | "name" | "bleServiceUuid">,
+  paired: Pick<PairedBleDeviceRecord, "bleMac" | "name" | "bleServiceUuid" | "bleProtocol">,
   adv: BleScanAdvertisement,
 ): boolean {
+  const randomMacStrip =
+    isRandomMacBleProtocol(paired.bleProtocol, paired.name) ||
+    isRandomMacBleProtocol(adv.ble_protocol, adv.name);
+
+  if (isUsableBleName(paired.name) && isUsableBleName(adv.name)) {
+    const want = paired.name.trim().toLowerCase();
+    const got = String(adv.name || "").trim().toLowerCase();
+    if (got === want || (randomMacStrip && (got.startsWith(want) || want.startsWith(got)))) {
+      return true;
+    }
+  }
+
   const pairedMac = normalizeBleMac(paired.bleMac);
   const advMac = normalizeBleMac(adv.address);
-  if (pairedMac && advMac) {
+  if (!randomMacStrip && pairedMac && advMac) {
     return pairedMac === advMac;
   }
 
@@ -143,6 +164,10 @@ export function matchesBleAdvertisement(
     if (got === want || got.startsWith(want) || want.startsWith(got)) {
       return true;
     }
+  }
+
+  if (randomMacStrip && pairedMac && advMac && pairedMac === advMac) {
+    return true;
   }
 
   const wantSvc = String(paired.bleServiceUuid || "").trim().toLowerCase();
@@ -227,10 +252,15 @@ export function reconcilePairedDevicesWithScan(
       return rec;
     }
 
-    const hadMissingMac = !normalizeBleMac(rec.bleMac);
+    const prevMac = normalizeBleMac(rec.bleMac);
+    const hadMissingMac = !prevMac;
     const resolvedMac = normalizeBleMac(match.address);
+    const isRandomStrip =
+      isRandomMacBleProtocol(rec.bleProtocol, rec.name) ||
+      isRandomMacBleProtocol(match.ble_protocol, match.name);
+    const macChanged = Boolean(isRandomStrip && resolvedMac && prevMac && resolvedMac !== prevMac);
     const nextMac = resolvedMac || rec.bleMac;
-    if (hadMissingMac && resolvedMac) {
+    if ((hadMissingMac || macChanged) && resolvedMac) {
       resolvedMacs.push({ key: rec.key, bleMac: resolvedMac });
     }
 

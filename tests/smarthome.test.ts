@@ -1126,8 +1126,8 @@ test("LED strip commands work reliably via both /ws/ui WebSocket and HTTP fallba
     uiWs.close();
 
     const writeLog = (await (await fetch(`${srv.baseUrl}/api/test-bridge/ble/writes`, { headers: { "X-Test-Api-Key": testKey } })).json()) as Array<{ hex: string }>;
-    assert.ok(writeLog.some((w) => w.hex.startsWith("7e 04 04 01")), "duoCo power-ON hex must be written");
-    assert.ok(writeLog.some((w) => w.hex.startsWith("7e 04 04 00")), "duoCo power-OFF hex must be written");
+    assert.ok(writeLog.some((w) => w.hex === "7e 07 04 ff 00 01 02 01 ef"), "duoCo power-ON hex must be written");
+    assert.ok(writeLog.some((w) => w.hex === "7e 07 04 00 00 00 02 01 ef"), "duoCo power-OFF hex must be written");
   } finally {
     for (const b of bleSim.list()) bleSim.stopAutoStream(b.address);
     await srv.stop();

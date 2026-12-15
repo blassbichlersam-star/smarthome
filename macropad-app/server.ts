@@ -4,8 +4,9 @@ import os from "node:os";
 import path from "node:path";
 import express, { Request, Response } from "express";
 import { scanRealBluetoothAsync, scanRealSerialPorts } from "../server/adapters.js";
-import { matchPlugin } from "../server/ble.js";
+import { detectBleProfile, matchPlugin } from "../server/ble.js";
 import { effectivePins, loadBoards } from "../server/boards.js";
+import { discoverSerialPorts } from "../server/ports.js";
 import {
   autoAssignMacropadPins,
   buildMacropadFirmwareFiles,
@@ -1399,7 +1400,12 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
   }
 
   function mapBleProto(pluginId: string): DirectBleLedProtocol {
-    if (pluginId === "govee_h617a" || pluginId === "duoco_strip" || pluginId === "switchbot_relay") {
+    if (
+      pluginId === "govee_h617a" ||
+      pluginId === "duoco_strip" ||
+      pluginId === "magic_lantern" ||
+      pluginId === "switchbot_relay"
+    ) {
       return pluginId;
     }
     return "generic_gatt";
@@ -1757,7 +1763,8 @@ try {
         manufacturer_data: "manufacturer_data" in adv ? adv.manufacturer_data : undefined,
         services: "services" in adv ? adv.services : undefined,
       };
-      const plugin = matchPlugin(normalizedAdv);
+      const detection = detectBleProfile(normalizedAdv);
+      const plugin = detection.plugin;
       const writeSvc = plugin.default_services.find((s) =>
         s.characteristics?.some((c) => c.properties?.includes("write") || c.properties?.includes("writeWithoutResponse")),
       );
@@ -1772,6 +1779,10 @@ try {
         plugin_label: plugin.label,
         manufacturer: plugin.manufacturer,
         device_type: plugin.device_type,
+        confidence: detection.confidence,
+        ambiguous: detection.ambiguous,
+        ambiguity_reason: detection.reason || null,
+        candidates: detection.candidates,
         ble_protocol: mapBleProto(plugin.id),
         ble_service_uuid: writeSvc?.uuid || null,
         ble_char_uuid: writeChar?.uuid || null,
@@ -2030,11 +2041,24 @@ try {
   });
 
   app.get("/api/serial/ports", (_req: Request, res: Response) => {
+    const detailed = discoverSerialPorts();
     const serial = scanRealSerialPorts();
+    const enriched = serial.items.map((item) => {
+      const match = detailed.ports.find((p) => p.port.toUpperCase() === item.address.toUpperCase());
+      return match
+        ? {
+            ...item,
+            family: match.family,
+            vid: match.vid || null,
+            pid: match.pid || null,
+            by_id: match.by_id || null,
+          }
+        : item;
+    });
     res.json({
       available: serial.available,
       reason: serial.reason || null,
-      ports: serial.items,
+      ports: enriched,
       toolchain: detectFlashToolchain(),
       bridge: serialBridgeState,
     });
