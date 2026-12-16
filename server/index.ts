@@ -55,11 +55,11 @@ import {
   normalizeMac,
   TechnicalErrorDetails,
 } from "./devices.js";
-import { generateMicrocontrollerFirmware, listFirmwareBins } from "./firmware.js";
+import { generateMicrocontrollerFirmware, listFirmwareBins, resolveFirmwareBinPath } from "./firmware.js";
 import { inferControllerFamily } from "./firmware-modules/hal.js";
-import { bus, FIRMWARE_VARIANTS, flashJobs } from "./flasher.js";
+import { activeFlashControls, activePortJobs, bus, FIRMWARE_VARIANTS, flashJobs, normalizePortKey } from "./flasher.js";
 import {
-  detectFlashToolchains,
+  detectFlashToolchainsAsync,
   discoverSerialPorts,
   executeRealToolchainFlash,
   formatStructuredPortError,
@@ -2583,7 +2583,7 @@ app.put("/api/admin/settings/wifi", (req: Request, res: Response) => {
   res.json({ ok: true });
 });
 
-app.get("/api/ports", (req: Request, res: Response) => {
+app.get("/api/ports", async (req: Request, res: Response) => {
   if (!requireAdmin(req, res)) return;
   const scanned = discoverSerialPorts();
   const ports = [...scanned.ports];
@@ -2610,7 +2610,7 @@ app.get("/api/ports", (req: Request, res: Response) => {
     available: ports.length > 0,
     reason: ports.length === 0 ? scanned.reason : undefined,
     ports,
-    toolchain: detectFlashToolchains(),
+    toolchain: await detectFlashToolchainsAsync(),
   });
 });
 
@@ -2657,18 +2657,32 @@ app.post("/api/ports/probe", async (req: Request, res: Response) => {
   res.json(probe);
 });
 
-app.get("/api/admin/firmware", (req: Request, res: Response) => {
+app.get("/api/admin/firmware", async (req: Request, res: Response) => {
   if (!requireAdmin(req, res)) return;
   res.json({
     version: "2.0.0",
     variants: FIRMWARE_VARIANTS.map(({ name, chip, label, board_id }) => ({ name, chip, label, board_id })),
-    toolchain: detectFlashToolchains(),
+    toolchain: await detectFlashToolchainsAsync(),
   });
 });
 
 app.get("/api/admin/firmware/bins", (req: Request, res: Response) => {
   if (!requireAdmin(req, res)) return;
   res.json({ bins: listFirmwareBins() });
+});
+
+app.get("/api/admin/firmware/bins/:name", (req: Request, res: Response) => {
+  if (!requireAdmin(req, res)) return;
+  const rawName = String(req.params.name || "");
+  const safeName = path.basename(rawName);
+  const allowed = safeName === rawName && listFirmwareBins().some((b) => b.name === safeName);
+  const resolved = allowed ? resolveFirmwareBinPath(safeName) : null;
+  if (!resolved) {
+    res.status(404).json({ detail: "Firmware-Binärdatei nicht gefunden." });
+    return;
+  }
+  res.setHeader("Content-Type", "application/octet-stream");
+  res.sendFile(resolved);
 });
 
 app.get("/api/admin/devices/:did/firmware", (req: Request, res: Response) => {
@@ -2733,9 +2747,7 @@ app.post("/api/admin/flash", async (req: Request, res: Response) => {
 
   const realPortExists =
     Boolean(port) &&
-    (process.platform === "win32"
-      ? discoverSerialPorts().ports.some((p) => p.port.toUpperCase() === port.toUpperCase())
-      : fs.existsSync(port));
+    discoverSerialPorts().ports.some((p) => p.port.toUpperCase() === port.toUpperCase());
   const testMcu = IS_TEST_INSTANCE
     ? Array.from(testBridge.mcuDevices.values()).find((m) => m.address === port)
     : undefined;
@@ -2744,6 +2756,22 @@ app.post("/api/admin/flash", async (req: Request, res: Response) => {
     const errObj = formatStructuredPortError("NO_CONTROLLER", port);
     res.status(400).json(errObj);
     return;
+  }
+
+  const portKey = normalizePortKey(port);
+  const existingJobId = activePortJobs.get(portKey);
+  if (existingJobId) {
+    const existingJob = flashJobs.get(existingJobId);
+    if (existingJob && existingJob.state === "running") {
+      res.status(409).json({
+        code: "PORT_BUSY",
+        port,
+        detail: `Auf Port '${port}' läuft bereits ein aktiver Flash-Vorgang.`,
+        hint: "Bitte warten bis der laufende Flash-Vorgang abgeschlossen ist oder ihn zuerst abbrechen.",
+      });
+      return;
+    }
+    activePortJobs.delete(portKey);
   }
 
   let ssid = store.settings.get("wifi_ssid") || "";
@@ -2757,46 +2785,34 @@ app.post("/api/admin/flash", async (req: Request, res: Response) => {
     return;
   }
 
+  const validGroupId = store.groups.has(reqGroupId) ? reqGroupId : UNASSIGNED_GROUP_ID;
+
   if (!testMcu) {
-    const toolchain = detectFlashToolchains();
+    const toolchain = await detectFlashToolchainsAsync();
     if (!toolchain.available) {
       const errObj = formatStructuredPortError("NO_FLASH_TOOLCHAIN", port);
       res.status(501).json({ ...errObj, toolchain });
       return;
     }
 
-    const tempId = Math.max(900000, Date.now() % 10000000);
     const board = boards[fwVar.board_id];
     const proto = isHttpsRequest(req) ? "wss" : "ws";
     const host = req.headers.host || `127.0.0.1:${PORT}`;
-    const provisionalDevice: Device = {
-      id: tempId,
-      device_uid: `provisional-${tempId}`,
+    const created = createMicrocontrollerRecord({
       name: customName || `${fwVar.chip} (${port})`,
-      kind: "microcontroller",
-      device_type: "microcontroller",
-      manufacturer: board?.manufacturer || "Espressif",
-      model: board?.name || fwVar.label,
-      connection_type: "websocket",
-      status: "offline",
-      online: false,
-      group_id: store.groups.has(reqGroupId) ? reqGroupId : UNASSIGNED_GROUP_ID,
-      secondary_group_id: null,
-      address: port,
-      address_type: "serial",
-      capabilities: [],
-      supported_protocols: ["wifi", "websocket", "usb", "serial"],
-      connection: { host, serial_port: port },
       board_id: fwVar.board_id,
       variant: "a",
-      pins: [],
-      chip: fwVar.chip,
-    };
-
-    const tempSecret = crypto.randomBytes(16).toString("hex");
+      group_id: validGroupId,
+      secondary_group_id: null,
+      connection_type: "websocket",
+      address: port,
+      connection: { host, serial_port: port },
+      online: false,
+    });
+    const issuedToken = store.issueDeviceToken(created.device.id);
     const fwBundle = generateMicrocontrollerFirmware({
-      device: provisionalDevice,
-      token: `${tempId}.${tempSecret}`,
+      device: created.device,
+      token: issuedToken,
       serverWsUrl: `${proto}://${host}/ws/device`,
       wifiSsid: ssid,
       wifiPass: store.getSecretSetting("wifi_pass") || "",
@@ -2804,52 +2820,127 @@ app.post("/api/admin/flash", async (req: Request, res: Response) => {
       chip: fwVar.chip,
     });
 
-    const flashResult = await executeRealToolchainFlash({
+    const jobId = crypto.randomBytes(6).toString("hex");
+    const job = {
+      id: jobId,
       port,
-      chip: fwVar.chip,
-      boardId: fwVar.board_id,
-      sketchIno: fwBundle.code,
-      platformioIni: fwBundle.platformio_ini,
-    });
+      variant: variantName || fwVar.name,
+      state: "running" as "running" | "done" | "error" | "cancelled",
+      stage: "compile",
+      pct: 5,
+      msg: "Flash-Job gestartet (Vorbereitung & Kompilierung)…",
+      device: null as number | null,
+    };
+    flashJobs.set(jobId, job);
+    activePortJobs.set(portKey, jobId);
 
-    if (!flashResult.ok) {
-      const errObj = flashResult.error || formatStructuredPortError("FLASH_CANNOT_START", port);
-      res.status(errObj.code === "UNSUPPORTED_CONTROLLER" ? 400 : 500).json({
-        ...errObj,
-        raw_log: flashResult.log.slice(-2000),
-      });
-      return;
-    }
+    const abortCtrl = new AbortController();
+    activeFlashControls.set(jobId, {
+      cancel: () => {
+        abortCtrl.abort();
+      },
+      child: null,
+    });
+    bus.publish("flash", job);
 
-    // Only create/persist device record AFTER flash has genuinely succeeded
-    const created = createMicrocontrollerRecord({
-      name: customName || `${fwVar.chip} (${port})`,
-      board_id: fwVar.board_id,
-      variant: "a",
-      group_id: store.groups.has(reqGroupId) ? reqGroupId : UNASSIGNED_GROUP_ID,
-      secondary_group_id: null,
-      connection_type: "websocket",
-      address: port,
-      online: false,
-    });
-    const issuedToken = store.issueDeviceToken(created.device.id);
-    store.db.appendAudit({
-      user_id: admin.id,
-      username: admin.name,
-      action: "device.flashed",
-      target_type: "device",
-      target_id: String(created.device.id),
-      ip: req.ip || null,
-    });
-    res.json({
-      ok: true,
-      tool: flashResult.tool,
-      device_id: created.device.id,
-      device: created.device,
-      token: issuedToken,
-      serial_provisioning: fwBundle.serial_provisioning.replace(`${tempId}.${tempSecret}`, issuedToken),
-      log: flashResult.log,
-    });
+    void (async () => {
+      try {
+        const flashResult = await executeRealToolchainFlash({
+          port,
+          chip: fwVar.chip,
+          boardId: fwVar.board_id,
+          sketchIno: fwBundle.code,
+          platformioIni: fwBundle.platformio_ini,
+          signal: abortCtrl.signal,
+          onChildProcess: (child) => {
+            const ctrl = activeFlashControls.get(jobId);
+            if (ctrl) ctrl.child = child;
+          },
+          onProgress: (stage, pct, msg) => {
+            const cur = flashJobs.get(jobId);
+            if (!cur || cur.state !== "running") return;
+            cur.stage = stage;
+            cur.pct = pct;
+            cur.msg = msg;
+            bus.publish("flash", cur);
+          },
+        });
+
+        const cur = flashJobs.get(jobId);
+        if (!cur) {
+          deleteDeviceById(created.device.id);
+          return;
+        }
+
+        if (abortCtrl.signal.aborted || cur.state === "cancelled" || flashResult.error?.code === "FLASH_CANCELLED") {
+          deleteDeviceById(created.device.id);
+          cur.state = "cancelled";
+          cur.stage = "cancelled";
+          cur.device = null;
+          cur.token = undefined;
+          cur.error_code = "FLASH_CANCELLED";
+          cur.msg = "Flash-Vorgang durch Benutzer abgebrochen.";
+          cur.raw_log = flashResult.log.slice(-4000);
+          bus.publish("flash", cur);
+          return;
+        }
+
+        if (!flashResult.ok) {
+          deleteDeviceById(created.device.id);
+          const errObj = flashResult.error || formatStructuredPortError("FLASH_CANNOT_START", port);
+          cur.state = "error";
+          cur.stage = errObj.code.startsWith("COMPILE") ? "compile" : "upload";
+          cur.device = null;
+          cur.token = undefined;
+          cur.error_code = errObj.code;
+          cur.msg = errObj.detail;
+          cur.raw_log = flashResult.log.slice(-4000);
+          bus.publish("flash", cur);
+          return;
+        }
+
+        cur.state = "done";
+        cur.stage = "done";
+        cur.pct = 100;
+        cur.device = created.device.id;
+        cur.token = issuedToken;
+        cur.msg = `Firmware erfolgreich geflasht (${flashResult.tool}).`;
+        cur.raw_log = flashResult.log.slice(-4000);
+        store.db.appendAudit({
+          user_id: admin.id,
+          username: admin.name,
+          action: "device.flashed",
+          target_type: "device",
+          target_id: String(created.device.id),
+          ip: req.ip || null,
+        });
+        bus.publish("flash", cur);
+        hub.refresh();
+      } catch (err) {
+        deleteDeviceById(created.device.id);
+        const cur = flashJobs.get(jobId);
+        if (cur) {
+          cur.state = abortCtrl.signal.aborted ? "cancelled" : "error";
+          cur.stage = cur.state;
+          cur.device = null;
+          cur.token = undefined;
+          cur.error_code = abortCtrl.signal.aborted ? "FLASH_CANCELLED" : "FLASH_CANNOT_START";
+          cur.msg = abortCtrl.signal.aborted
+            ? "Flash-Vorgang durch Benutzer abgebrochen."
+            : err instanceof Error
+              ? err.message
+              : "Unerwarteter Fehler beim Flashen.";
+          bus.publish("flash", cur);
+        }
+      } finally {
+        if (activePortJobs.get(portKey) === jobId) {
+          activePortJobs.delete(portKey);
+        }
+        activeFlashControls.delete(jobId);
+      }
+    })();
+
+    res.json({ job: jobId });
     return;
   }
 
@@ -2859,18 +2950,23 @@ app.post("/api/admin/flash", async (req: Request, res: Response) => {
     id: jobId,
     port,
     variant: variantName || fwVar.name,
-    state: "running" as "running" | "done" | "error",
+    state: "running" as "running" | "done" | "error" | "cancelled",
     stage: "probe",
     pct: 10,
     msg: "Test-Firmware wird auf virtuellen Port geflasht...",
     device: null as number | null,
   };
   flashJobs.set(jobId, job);
+  activePortJobs.set(portKey, jobId);
   bus.publish("flash", job);
 
-  setTimeout(() => {
+  const timer = setTimeout(() => {
     const cur = flashJobs.get(jobId);
-    if (!cur || !testMcu) return;
+    if (activePortJobs.get(portKey) === jobId) {
+      activePortJobs.delete(portKey);
+    }
+    activeFlashControls.delete(jobId);
+    if (!cur || cur.state !== "running" || !testMcu) return;
     const mac = testMcu.mac || "";
     const existingId = mac ? findDeviceByMac(mac) : null;
     let dev: Device;
@@ -2885,7 +2981,7 @@ app.post("/api/admin/flash", async (req: Request, res: Response) => {
         name: customName || testMcu.name || `${fwVar.chip} (${port})`,
         board_id: fwVar.board_id,
         variant: "a",
-        group_id: store.groups.has(reqGroupId) ? reqGroupId : UNASSIGNED_GROUP_ID,
+        group_id: validGroupId,
         secondary_group_id: null,
         connection_type: "websocket",
         address: port,
@@ -2903,6 +2999,25 @@ app.post("/api/admin/flash", async (req: Request, res: Response) => {
     hub.refresh();
   }, 450);
 
+  activeFlashControls.set(jobId, {
+    cancel: () => {
+      clearTimeout(timer);
+      if (activePortJobs.get(portKey) === jobId) {
+        activePortJobs.delete(portKey);
+      }
+      activeFlashControls.delete(jobId);
+      const cur = flashJobs.get(jobId);
+      if (cur && cur.state === "running") {
+        cur.state = "cancelled";
+        cur.stage = "cancelled";
+        cur.error_code = "FLASH_CANCELLED";
+        cur.msg = "Flash-Vorgang durch Benutzer abgebrochen.";
+        bus.publish("flash", cur);
+      }
+    },
+    child: null,
+  });
+
   res.json({ job: jobId });
 });
 
@@ -2914,6 +3029,25 @@ app.get("/api/admin/flash/:job", (req: Request, res: Response) => {
     return;
   }
   res.json(j);
+});
+
+app.post("/api/admin/flash/:job/cancel", (req: Request, res: Response) => {
+  if (!requireAdmin(req, res)) return;
+  const jobId = String(req.params.job || "");
+  const j = flashJobs.get(jobId);
+  if (!j) {
+    res.status(404).json({ detail: "Job nicht gefunden." });
+    return;
+  }
+  if (j.state === "running") {
+    j.state = "cancelled";
+    j.stage = "cancelled";
+    j.error_code = "FLASH_CANCELLED";
+    j.msg = "Flash-Vorgang wird abgebrochen…";
+    activeFlashControls.get(jobId)?.cancel();
+    bus.publish("flash", j);
+  }
+  res.json({ ok: true, job: j });
 });
 
 // --- BLE Discovery, GATT Profiles & Unified Creation ---

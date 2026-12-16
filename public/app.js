@@ -85,7 +85,13 @@ async function api(path, method = "GET", body) {
     err.status = r.status;
     err.detail = d.detail;
     err.code = d.code || d.error_details?.code || null;
-    err.error_details = d.error_details || d.detail?.error_details || (typeof d.detail === "object" && d.detail ? d.detail : null);
+    err.error_details =
+      d.error_details ||
+      d.detail?.error_details ||
+      (typeof d.detail === "object" && d.detail ? d.detail : null) ||
+      (d.code || d.hint || d.raw_log
+        ? { code: d.code, cause: raw, hint: d.hint, address: d.port, raw_log: d.raw_log }
+        : null);
     err.existing_device = d.existing_device || null;
     throw err;
   }
@@ -174,6 +180,8 @@ function createModalMessageCenter() {
     if (details.timeout_ms != null) lines.push(`Timeout: ${details.timeout_ms} ms`);
     if (details.attempts != null) lines.push(`Versuche: ${details.attempts}`);
     if (details.timestamp) lines.push(`Zeitpunkt: ${details.timestamp}`);
+    if (details.hint) lines.push(`Hinweis: ${details.hint}`);
+    if (details.raw_log) lines.push(`\n--- Auszug ---\n${details.raw_log}`);
     if (!lines.length) {
       try {
         return JSON.stringify(details, null, 2);
@@ -3539,7 +3547,11 @@ const loadDevicesView = act(async () => {
       toolchain: null,
       firmwareBins: [],
       firmwareVariants: [],
+      serverWifiConfigured: false,
       busy: false,
+      cancelling: false,
+      activeFlashJobId: null,
+      flashAbortController: null,
       flashProgress: 0,
       flashStatusText: "",
       createdResult: null,
@@ -3578,10 +3590,11 @@ const loadDevicesView = act(async () => {
 
     async function loadHardwareEnvironment() {
       try {
-        const [portsRes, fwRes, binsRes] = await Promise.all([
+        const [portsRes, fwRes, binsRes, wifiRes] = await Promise.all([
           api("/api/ports").catch(() => null),
           api("/api/admin/firmware").catch(() => null),
           api("/api/admin/firmware/bins").catch(() => null),
+          api("/api/admin/settings/wifi").catch(() => null),
         ]);
         if (portsRes) {
           wiz.ports = portsRes.ports || [];
@@ -3602,6 +3615,9 @@ const loadDevicesView = act(async () => {
           if (wiz.firmwareBins.length && !wiz.selectedBin) {
             wiz.selectedBin = wiz.firmwareBins[0].name;
           }
+        }
+        if (wifiRes) {
+          wiz.serverWifiConfigured = Boolean(wifiRes.configured);
         }
       } catch {
         // handled individually
@@ -3981,25 +3997,60 @@ const loadDevicesView = act(async () => {
           : null;
 
         const tc = wiz.toolchain;
+        const activeTools = tc
+          ? tc.tools ||
+            [tc.arduino_cli ? "arduino-cli" : null, tc.platformio ? "platformio" : null, tc.esptool ? "esptool" : null].filter(Boolean)
+          : [];
         const tcText = tc
           ? tc.available
-            ? `Aktive Server-Toolchains: ${tc.tools.join(", ")}`
-            : `Keine Server-Flash-Toolchain installiert (${tc.missing_hint || "arduino-cli / pio / esptool fehlen"}).`
+            ? `Aktive Server-Toolchains: ${activeTools.join(", ") || tc.preferred || "verfügbar"}`
+            : tc.reason || `Keine Server-Flash-Toolchain installiert (${tc.missing_hint || "arduino-cli / pio / esptool fehlen"}).`
           : "Toolchain-Status wird geladen…";
+
+        const ssidLabel = wiz.serverWifiConfigured
+          ? "WLAN SSID (gespeichert – optional überschreiben)"
+          : "WLAN SSID (erforderlich für Wi-Fi-Firmware)";
+
+        const cancelWarningText =
+          "Ein Abbruch während des Uploads kann das Gerät in einem unfertigen Zustand lassen. Ggf. BOOT-Taste halten und neu flashen.";
 
         stepContent = h(
           "div",
           { class: "cfg-section" },
           h("h3", {}, "Schritt 4: Firmware bereitstellen oder flashen"),
           h("div", { class: "notice-box" + (tc && !tc.available ? " warn" : "") }, tcText),
-          h("div", { class: "cfg-grid" }, field("WLAN SSID (optional für Wi-Fi-Firmware)", ssidIn), field("WLAN Passwort", passIn)),
+          h("div", { class: "cfg-grid" }, field(ssidLabel, ssidIn), field("WLAN Passwort", passIn)),
           binSel ? field("Vorkompilierte .bin-Datei (für WebSerial Flash)", binSel) : null,
           wiz.busy
             ? h(
                 "div",
-                { style: "display:grid;gap:6px;" },
-                h("div", { class: "small" }, wiz.flashStatusText || "Vorgang läuft…"),
+                { style: "display:grid;gap:8px;" },
+                h(
+                  "div",
+                  { style: "display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;" },
+                  h("div", { class: "small" }, wiz.flashStatusText || "Vorgang läuft…"),
+                  h(
+                    "button",
+                    {
+                      type: "button",
+                      class: "sm danger",
+                      disabled: wiz.cancelling || (!wiz.activeFlashJobId && !wiz.flashAbortController),
+                      onclick: act(async () => {
+                        wiz.cancelling = true;
+                        wiz.flashStatusText = "Breche Flash-Vorgang ab…";
+                        renderWizard();
+                        if (wiz.activeFlashJobId) {
+                          await api(`/api/admin/flash/${encodeURIComponent(wiz.activeFlashJobId)}/cancel`, "POST", {});
+                        } else if (wiz.flashAbortController) {
+                          wiz.flashAbortController.abort();
+                        }
+                      }),
+                    },
+                    wiz.cancelling ? "Bricht ab…" : "Abbrechen",
+                  ),
+                ),
                 h("div", { class: "wizard-progress-bar" }, h("div", { class: "wizard-progress-fill", style: `width:${wiz.flashProgress}%` })),
+                h("div", { class: "small muted" }, cancelWarningText),
               )
             : null,
           h(
@@ -4014,7 +4065,10 @@ const loadDevicesView = act(async () => {
                 onclick: act(async () => {
                   msgCenter.clear();
                   wiz.busy = true;
-                  wiz.flashProgress = 20;
+                  wiz.cancelling = false;
+                  wiz.activeFlashJobId = null;
+                  wiz.flashAbortController = null;
+                  wiz.flashProgress = 5;
                   wiz.flashStatusText = "Starte Flash-Vorgang auf dem Server…";
                   renderWizard();
                   try {
@@ -4029,26 +4083,45 @@ const loadDevicesView = act(async () => {
                       wifi_pass: wiz.wifiPass,
                     });
                     if (r.job) {
-                      wiz.flashProgress = 55;
+                      wiz.activeFlashJobId = r.job;
+                      wiz.flashProgress = 8;
                       wiz.flashStatusText = "Flash-Job aktiv…";
                       renderWizard();
                       let doneJob = null;
-                      for (let i = 0; i < 30; i++) {
-                        await new Promise((res) => setTimeout(res, 250));
+                      const deadline = Date.now() + 18 * 60 * 1000;
+                      while (Date.now() < deadline) {
+                        await new Promise((res) => setTimeout(res, 500));
                         const st = await api(`/api/admin/flash/${encodeURIComponent(r.job)}`);
-                        wiz.flashProgress = st.pct || 75;
-                        wiz.flashStatusText = st.msg || "Übertrage Firmware…";
+                        if (Number.isFinite(st.pct)) wiz.flashProgress = st.pct;
+                        if (st.msg) wiz.flashStatusText = st.msg;
                         renderWizard();
-                        if (st.state === "done" || st.state === "error") {
+                        if (st.state === "done" || st.state === "error" || st.state === "cancelled") {
                           doneJob = st;
                           break;
                         }
                       }
-                      if (!doneJob || doneJob.state !== "done") {
-                        throw new Error(doneJob?.msg || "Flash-Vorgang nicht abgeschlossen.");
+                      if (!doneJob) {
+                        throw new Error("Flash-Job hat das Zeitlimit (18 Minuten) überschritten.");
+                      }
+                      if (doneJob.state === "cancelled") {
+                        msgCenter.add("info", `Flash-Vorgang abgebrochen. ${cancelWarningText}`);
+                        return;
+                      }
+                      if (doneJob.state !== "done") {
+                        const jobErr = new Error(doneJob.msg || "Flash-Vorgang fehlgeschlagen.");
+                        jobErr.error_details = {
+                          code: doneJob.error_code || "FLASH_FAILED",
+                          cause: doneJob.msg,
+                          address: doneJob.port,
+                          raw_log: doneJob.raw_log || undefined,
+                        };
+                        throw jobErr;
                       }
                       await refreshDevices();
                       const createdDev = devices.find((x) => x.id === doneJob.device) || { id: doneJob.device, name: wiz.name || wiz.boardId };
+                      if (doneJob.device) {
+                        wiz.firmwareCodeResult = await api(`/api/admin/devices/${doneJob.device}/firmware`).catch(() => null);
+                      }
                       wiz.createdResult = { device: createdDev, token: doneJob.token };
                     } else {
                       await refreshDevices();
@@ -4060,6 +4133,8 @@ const loadDevicesView = act(async () => {
                     msgCenter.add("error", err.message, err.error_details);
                   } finally {
                     wiz.busy = false;
+                    wiz.cancelling = false;
+                    wiz.activeFlashJobId = null;
                     renderWizard();
                   }
                 }),
@@ -4076,15 +4151,30 @@ const loadDevicesView = act(async () => {
                     onclick: act(async () => {
                       msgCenter.clear();
                       wiz.busy = true;
-                      wiz.flashProgress = 10;
-                      wiz.flashStatusText = "Lade .bin-Firmware…";
+                      wiz.cancelling = false;
+                      wiz.activeFlashJobId = null;
+                      wiz.flashAbortController = new AbortController();
+                      wiz.flashProgress = 5;
+                      wiz.flashStatusText = "Lade .bin-Firmware vom Server…";
                       renderWizard();
                       try {
-                        const binUrl = `/firmware/${encodeURIComponent(wiz.selectedBin)}`;
-                        await window.SHWebSerial.flashFirmwareBin(wiz.usbSessionId, binUrl, {
-                          onProgress: (pct, msg) => {
+                        const binUrl = `/api/admin/firmware/bins/${encodeURIComponent(wiz.selectedBin)}`;
+                        const binResp = await fetch(binUrl, {
+                          credentials: "same-origin",
+                          signal: wiz.flashAbortController.signal,
+                        });
+                        if (!binResp.ok) {
+                          throw new Error(`Firmware-Download fehlgeschlagen (HTTP ${binResp.status}).`);
+                        }
+                        const binBuf = await binResp.arrayBuffer();
+                        wiz.flashProgress = 10;
+                        wiz.flashStatusText = "Übertrage Firmware per WebSerial…";
+                        renderWizard();
+                        await window.SHWebSerial.flashFirmwareBin(wiz.usbSessionId, binBuf, {
+                          signal: wiz.flashAbortController.signal,
+                          onProgress: (pct) => {
                             wiz.flashProgress = pct;
-                            wiz.flashStatusText = msg;
+                            wiz.flashStatusText = `Übertrage Firmware per WebSerial (${pct}%)…`;
                             renderWizard();
                           },
                         });
@@ -4096,9 +4186,15 @@ const loadDevicesView = act(async () => {
                         wiz.flashProgress = 100;
                         wiz.step = 5;
                       } catch (err) {
-                        msgCenter.add("error", err.message || "WebSerial-Flash fehlgeschlagen.");
+                        if (err?.name === "AbortError") {
+                          msgCenter.add("info", `WebSerial-Flash abgebrochen. ${cancelWarningText}`);
+                        } else {
+                          msgCenter.add("error", err.message || "WebSerial-Flash fehlgeschlagen.", err.error_details);
+                        }
                       } finally {
                         wiz.busy = false;
+                        wiz.cancelling = false;
+                        wiz.flashAbortController = null;
                         renderWizard();
                       }
                     }),
@@ -4132,7 +4228,7 @@ const loadDevicesView = act(async () => {
           h(
             "div",
             { class: "btns", style: "justify-content:flex-start" },
-            h("button", { type: "button", onclick: () => { wiz.step = 3; renderWizard(); } }, "Zurück"),
+            h("button", { type: "button", disabled: wiz.busy, onclick: () => { wiz.step = 3; renderWizard(); } }, "Zurück"),
           ),
         );
       } else {

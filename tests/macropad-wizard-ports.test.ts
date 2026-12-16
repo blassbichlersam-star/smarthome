@@ -8,11 +8,16 @@ import WebSocket from "ws";
 import { prepareStudioFirmwareFiles } from "../macropad-app/firmware-helper.js";
 import { buildMacropadFirmwareFiles, normalizeMacropadController } from "../server/macropad.js";
 import {
+  DEFAULT_COMPILE_TIMEOUT_MS,
+  DEFAULT_UPLOAD_TIMEOUT_MS,
   detectFlashToolchains,
+  detectFlashToolchainsAsync,
   extractVidPidFromText,
   formatStructuredPortError,
   lookupUsbVidPid,
   parseSmarthomeInfoLine,
+  probeSerialController,
+  resolveFlashTimeouts,
 } from "../server/ports.js";
 import { TestBridgeClient } from "../test-suite/bridge-client.js";
 import { McuSimulatorManager } from "../test-suite/simulators/mcu-sim.js";
@@ -157,6 +162,46 @@ test("Cross-OS serial helpers detect USB VID/PID, parse SMARTHOME_INFO, and retu
   assert.equal(typeof tc.available, "boolean");
 });
 
+test("Flash timeouts allow >300s via env vars and probeSerialController rejects non-serial files safely", async () => {
+  const prevCompile = process.env.SMARTHOME_FLASH_COMPILE_TIMEOUT_MS;
+  const prevUpload = process.env.SMARTHOME_FLASH_UPLOAD_TIMEOUT_MS;
+  try {
+    delete process.env.SMARTHOME_FLASH_COMPILE_TIMEOUT_MS;
+    delete process.env.SMARTHOME_FLASH_UPLOAD_TIMEOUT_MS;
+    const defs = resolveFlashTimeouts();
+    assert.equal(defs.compileTimeoutMs, DEFAULT_COMPILE_TIMEOUT_MS);
+    assert.equal(defs.uploadTimeoutMs, DEFAULT_UPLOAD_TIMEOUT_MS);
+    assert.equal(defs.compileTimeoutMs, 900_000);
+    assert.equal(defs.uploadTimeoutMs, 180_000);
+
+    process.env.SMARTHOME_FLASH_COMPILE_TIMEOUT_MS = "1200000";
+    process.env.SMARTHOME_FLASH_UPLOAD_TIMEOUT_MS = "420000";
+    const custom = resolveFlashTimeouts();
+    assert.equal(custom.compileTimeoutMs, 1_200_000);
+    assert.equal(custom.uploadTimeoutMs, 420_000);
+  } finally {
+    if (prevCompile === undefined) delete process.env.SMARTHOME_FLASH_COMPILE_TIMEOUT_MS;
+    else process.env.SMARTHOME_FLASH_COMPILE_TIMEOUT_MS = prevCompile;
+    if (prevUpload === undefined) delete process.env.SMARTHOME_FLASH_UPLOAD_TIMEOUT_MS;
+    else process.env.SMARTHOME_FLASH_UPLOAD_TIMEOUT_MS = prevUpload;
+  }
+
+  const tcAsync = await detectFlashToolchainsAsync();
+  assert.equal(typeof tcAsync.available, "boolean");
+
+  // Security: probeSerialController must NOT open or write to arbitrary existing files
+  const tmpFile = path.join(os.tmpdir(), `sh-probe-guard-${Date.now()}.txt`);
+  fs.writeFileSync(tmpFile, "ORIGINAL_CONTENT", "utf8");
+  try {
+    const probeGuard = await probeSerialController(tmpFile);
+    assert.equal(probeGuard.ok, false);
+    assert.equal(probeGuard.error?.code, "NO_CONTROLLER");
+    assert.equal(fs.readFileSync(tmpFile, "utf8"), "ORIGINAL_CONTENT");
+  } finally {
+    fs.rmSync(tmpFile, { force: true });
+  }
+});
+
 test("Protocol v2 WebSocket handshake, /api/ports, /api/ports/probe, and /api/admin/flash work properly without phantom devices", async () => {
   const testKey = "wizard-ports-test-key-2026";
   const srv = await startServer(testKey);
@@ -252,6 +297,50 @@ test("Protocol v2 WebSocket handshake, /api/ports, /api/ports/probe, and /api/ad
     ws.close();
     const devCheck = (await (await fetch(`${srv.baseUrl}/api/admin/devices`, { headers: hdrs })).json()) as Array<{ id: number; protocol_version?: number }>;
     assert.equal(devCheck.find((d) => d.id === regJson.device.id)?.protocol_version, 2);
+
+    // 5. Protected firmware bin route blocks traversal and unknown names
+    const travRes = await fetch(`${srv.baseUrl}/api/admin/firmware/bins/..%2Fpackage.json`, { headers: hdrs });
+    assert.equal(travRes.status, 404);
+    const missingBinRes = await fetch(`${srv.baseUrl}/api/admin/firmware/bins/does-not-exist.bin`, { headers: hdrs });
+    assert.equal(missingBinRes.status, 404);
+
+    // 6. Per-port flash lock (409) & POST /api/admin/flash/:job/cancel lifecycle
+    const f1 = await fetch(`${srv.baseUrl}/api/admin/flash`, {
+      method: "POST",
+      headers: hdrs,
+      body: JSON.stringify({ port: "/dev/ttyUSB9", variant: "esp32s3", wifi_ssid: "TestNet", wifi_pass: "TestPass" }),
+    });
+    assert.equal(f1.status, 200);
+    const f1Json = (await f1.json()) as { job: string };
+    assert.ok(f1Json.job);
+
+    // Second flash on same port while job is running must return 409 PORT_BUSY
+    const f2 = await fetch(`${srv.baseUrl}/api/admin/flash`, {
+      method: "POST",
+      headers: hdrs,
+      body: JSON.stringify({ port: "/dev/ttyUSB9", variant: "esp32s3", wifi_ssid: "TestNet", wifi_pass: "TestPass" }),
+    });
+    assert.equal(f2.status, 409);
+    const f2Json = (await f2.json()) as { code: string };
+    assert.equal(f2Json.code, "PORT_BUSY");
+
+    // Cancel running job -> state becomes cancelled and port lock is freed
+    const cancelRes = await fetch(`${srv.baseUrl}/api/admin/flash/${encodeURIComponent(f1Json.job)}/cancel`, {
+      method: "POST",
+      headers: hdrs,
+      body: "{}",
+    });
+    assert.equal(cancelRes.status, 200);
+    const cancelJson = (await cancelRes.json()) as { ok: boolean; job: { state: string } };
+    assert.equal(cancelJson.ok, true);
+    assert.equal(cancelJson.job.state, "cancelled");
+
+    const f3 = await fetch(`${srv.baseUrl}/api/admin/flash`, {
+      method: "POST",
+      headers: hdrs,
+      body: JSON.stringify({ port: "/dev/ttyUSB9", variant: "esp32s3", wifi_ssid: "TestNet", wifi_pass: "TestPass" }),
+    });
+    assert.equal(f3.status, 200);
   } finally {
     await srv.stop();
   }

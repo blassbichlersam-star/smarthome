@@ -438,9 +438,12 @@ fi
 if [ "$LOCK_SUPPORTS_ARCH" -eq 1 ]; then
   run_root npm --prefix "$INSTALL_DIR" ci --omit=dev --no-audit --no-fund
 else
-  if run_root test -f "$INSTALL_DIR/package-lock.json"; then
+  if run_root test -f "$INSTALL_DIR/package-lock.json" || run_root test -f "$INSTALL_DIR/node_modules/.package-lock.json"; then
     log "Architektur '$HOST_NODE_ARCH' nicht im Lockfile – installiere plattformspezifische Pakete..."
-    run_root rm -f "$INSTALL_DIR/package-lock.json"
+    run_root rm -f "$INSTALL_DIR/package-lock.json" "$INSTALL_DIR/node_modules/.package-lock.json"
+  fi
+  if ! run_root test -d "$INSTALL_DIR/node_modules/@typescript/typescript-linux-${HOST_NODE_ARCH}"; then
+    run_root rm -rf "$INSTALL_DIR/node_modules/typescript" "$INSTALL_DIR/node_modules/@typescript"
   fi
   run_root npm --prefix "$INSTALL_DIR" install --omit=dev --no-package-lock --no-audit --no-fund
 fi
@@ -462,6 +465,9 @@ fi
 if [ "$SKIP_APP_BUILD" -eq 0 ] && run_root test -f "$INSTALL_DIR/macropad-app/build-exe.ts"; then
   if [ "$REBUILD_APPS" -eq 1 ] || [ ! -f "$SRC_DIR/dist-macropad/Macropad-Studio-win.exe" ] || ! run_root test -f "$INSTALL_DIR/dist-macropad/Macropad-Studio-win.exe"; then
     log "Erstelle ausführbare Macropad Studio App (.exe / Linux)..."
+    if ! run_root test -d "$INSTALL_DIR/node_modules/@esbuild/linux-${HOST_NODE_ARCH}"; then
+      run_root rm -rf "$INSTALL_DIR/node_modules/esbuild" "$INSTALL_DIR/node_modules/@esbuild"
+    fi
     if run_root npm --prefix "$INSTALL_DIR" install --no-save --no-package-lock --no-audit --no-fund esbuild @yao-pkg/pkg >/dev/null 2>&1; then
       run_root npm --prefix "$INSTALL_DIR" run build:macropad-exe || warn "Macropad-App Build übersprungen (später mit: cd $INSTALL_DIR && npm run build:macropad-exe)."
     else
