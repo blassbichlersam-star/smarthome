@@ -1,11 +1,20 @@
 import assert from "node:assert/strict";
 import { ChildProcess, spawn } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import vm from "node:vm";
 import WebSocket from "ws";
-import { prepareStudioFirmwareFiles } from "../macropad-app/firmware-helper.js";
+import {
+  DEFAULT_MACROPAD_COMPILE_TIMEOUT_MS,
+  DEFAULT_MACROPAD_UPLOAD_TIMEOUT_MS,
+  formatStudioFlashError,
+  prepareStudioFirmwareFiles,
+  resolveMacropadFlashTimeouts,
+} from "../macropad-app/firmware-helper.js";
+import { createMacropadApp } from "../macropad-app/server.js";
 import { buildMacropadFirmwareFiles, normalizeMacropadController } from "../server/macropad.js";
 import {
   DEFAULT_COMPILE_TIMEOUT_MS,
@@ -343,5 +352,157 @@ test("Protocol v2 WebSocket handshake, /api/ports, /api/ports/probe, and /api/ad
     assert.equal(f3.status, 200);
   } finally {
     await srv.stop();
+  }
+});
+
+test("Macropad Studio raises compile limit above 5 minutes and aborts running compile cleanly with exit_code 0", async () => {
+  const mpTimeouts = resolveMacropadFlashTimeouts();
+  assert.equal(mpTimeouts.compileTimeoutMs, DEFAULT_MACROPAD_COMPILE_TIMEOUT_MS);
+  assert.equal(mpTimeouts.uploadTimeoutMs, DEFAULT_MACROPAD_UPLOAD_TIMEOUT_MS);
+  assert.ok(mpTimeouts.compileTimeoutMs > 300_000, "Compile timeout must exceed the legacy 5-minute limit");
+
+  const prevCompile = process.env.MACROPAD_FLASH_COMPILE_TIMEOUT_MS;
+  process.env.MACROPAD_FLASH_COMPILE_TIMEOUT_MS = "1500000";
+  try {
+    assert.equal(resolveMacropadFlashTimeouts().compileTimeoutMs, 1_500_000);
+  } finally {
+    if (prevCompile === undefined) delete process.env.MACROPAD_FLASH_COMPILE_TIMEOUT_MS;
+    else process.env.MACROPAD_FLASH_COMPILE_TIMEOUT_MS = prevCompile;
+  }
+
+  assert.ok(formatStudioFlashError("MACROPAD_FLASH_CANCELLED").includes("Exit-Code 0"));
+  assert.equal(formatStudioFlashError("FLASH_COMPILE_TIMEOUT").includes("über 5 Minuten"), false);
+
+  const mpUiJs = fs.readFileSync(path.resolve(process.cwd(), "macropad-app", "public", "app.js"), "utf8");
+  new vm.Script(mpUiJs, { filename: "macropad-app/public/app.js" });
+  assert.ok(mpUiJs.includes("Abbrechen (Exit 0)"));
+  assert.ok(mpUiJs.includes("/api/macropads/flash-jobs/"));
+
+  // Integration check with a stub arduino-cli process that stays running during compile until cancelled
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "mp-cancel-test-"));
+  const binDir = path.join(tmpRoot, "bin");
+  const dataDir = path.join(tmpRoot, "data");
+  fs.mkdirSync(binDir, { recursive: true });
+  fs.mkdirSync(dataDir, { recursive: true });
+
+  const pidFile = path.join(tmpRoot, "compile.pid");
+  const fakeCliPath = path.join(binDir, "arduino-cli");
+  fs.writeFileSync(
+    fakeCliPath,
+    `#!/usr/bin/env bash
+if [[ "$1" == "core" && "$2" == "list" ]]; then
+  echo '[{"id":"esp32:esp32","installed":"3.3.13"}]'
+  exit 0
+fi
+if [[ "$1" == "lib" && "$2" == "list" ]]; then
+  echo '[{"library":{"name":"WebSockets"}},{"library":{"name":"ArduinoJson"}},{"library":{"name":"Adafruit NeoPixel"}}]'
+  exit 0
+fi
+if [[ "$1" == "compile" ]]; then
+  echo $$ > "${pidFile}"
+  echo "Compiling fake ESP32 sketch..."
+  sleep 30
+  exit 0
+fi
+exit 0
+`,
+    { mode: 0o755 },
+  );
+
+  const prevPath = process.env.PATH || "";
+  const prevDataDir = process.env.MACROPAD_DATA_DIR;
+  process.env.PATH = `${binDir}${path.delimiter}${prevPath}`;
+  process.env.MACROPAD_DATA_DIR = dataDir;
+
+  const mpApp = createMacropadApp({ desktop: false });
+  const srv = http.createServer(mpApp);
+  await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", resolve));
+  const addr = srv.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    const created = (await (
+      await fetch(`${baseUrl}/api/macropads`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: "Cancel Test Pad", board_id: "esp32s3-devkitc-1", cols: 2, rows: 2 }),
+      })
+    ).json()) as { id: string };
+
+    const autoPinned = (await (
+      await fetch(`${baseUrl}/api/macropads/${encodeURIComponent(created.id)}/auto-pins`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      })
+    ).json()) as { controller: Record<string, unknown> };
+
+    const startRes = await fetch(`${baseUrl}/api/macropads/${encodeURIComponent(created.id)}/upload`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        controller: autoPinned.controller,
+        port: "/dev/ttyUSB77",
+        async: true,
+        wifi_ssid: "TestWifi",
+        wifi_pass: "TestPass",
+      }),
+    });
+    assert.equal(startRes.status, 200);
+    const startJson = (await startRes.json()) as { ok: boolean; job: string };
+    assert.equal(startJson.ok, true);
+    assert.ok(startJson.job);
+
+    // Wait until fake arduino-cli compile enters sleep
+    for (let i = 0; i < 40 && !fs.existsSync(pidFile); i++) {
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.ok(fs.existsSync(pidFile), "Fake arduino-cli compile process should have started");
+    const compilePid = Number(fs.readFileSync(pidFile, "utf8").trim());
+    assert.ok(compilePid > 0);
+
+    // Cancel running job -> must return exit_code 0 & terminate compile child process
+    const cancelRes = await fetch(`${baseUrl}/api/macropads/flash-jobs/${encodeURIComponent(startJson.job)}/cancel`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    });
+    assert.equal(cancelRes.status, 200);
+    const cancelJson = (await cancelRes.json()) as { ok: boolean; cancelled: boolean; exit_code: number; job: { state: string; exit_code: number } };
+    assert.equal(cancelJson.ok, true);
+    assert.equal(cancelJson.cancelled, true);
+    assert.equal(cancelJson.exit_code, 0);
+
+    // Poll until finalized
+    let finalState = "";
+    let finalExit: number | null = null;
+    for (let i = 0; i < 30; i++) {
+      const st = (await (await fetch(`${baseUrl}/api/macropads/flash-jobs/${encodeURIComponent(startJson.job)}`)).json()) as {
+        state: string;
+        exit_code: number | null;
+      };
+      finalState = st.state;
+      finalExit = st.exit_code;
+      if (st.state === "cancelled") break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.equal(finalState, "cancelled");
+    assert.equal(finalExit, 0);
+
+    // Verify compile child process was terminated
+    await new Promise((r) => setTimeout(r, 150));
+    let stillAlive = true;
+    try {
+      process.kill(compilePid, 0);
+    } catch {
+      stillAlive = false;
+    }
+    assert.equal(stillAlive, false, "Cancelled compile child process must no longer be running");
+  } finally {
+    srv.close();
+    process.env.PATH = prevPath;
+    if (prevDataDir === undefined) delete process.env.MACROPAD_DATA_DIR;
+    else process.env.MACROPAD_DATA_DIR = prevDataDir;
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });

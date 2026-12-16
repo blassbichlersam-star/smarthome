@@ -447,9 +447,13 @@ let serialToolchain = { arduino_cli: false, platformio: false, managed_ready: fa
 let serialScanMsg = "";
 let webSerialDeviceInfo = null;
 let flashRunning = false;
+let flashCancelling = false;
+let activeFlashJobId = null;
+let flashAbortController = null;
 let flashLogText = "";
 let flashErrorText = "";
 let flashSuccessText = "";
+let flashCancelledText = "";
 let wizardState = null;
 let appCapabilities = {};
 let flashWifiSsid = "";
@@ -5000,6 +5004,7 @@ function openFlashModal() {
   flashLogText = "";
   flashErrorText = "";
   flashSuccessText = "";
+  flashCancelledText = "";
   flashPreviewMeta = null;
   initFlashConfigFromProject(project, appCapabilities);
   renderModal();
@@ -5670,32 +5675,114 @@ function renderFlashModal(root) {
                     return;
                   }
                   flashRunning = true;
+                  flashCancelling = false;
+                  activeFlashJobId = null;
+                  flashAbortController = new AbortController();
                   flashErrorText = "";
                   flashSuccessText = "";
-                  flashLogText = "Prüfe ESP32-Flash-Toolchain & kompiliere Firmware (beim ersten Mal ggf. 1–2 Min.)...";
+                  flashCancelledText = "";
+                  flashLogText = "Prüfe ESP32-Flash-Toolchain & kompiliere Firmware (beim ersten Mal ggf. einige Minuten)...";
                   renderModal();
                   try {
                     await saveProject(true);
-                    const res = await api(
-                      `/api/macropads/${encodeURIComponent(project.id)}/upload`,
-                      "POST",
-                      buildFirmwarePayload({ port: chosenPort, auto_install: true }),
-                    );
-                    flashSuccessText = `✓ Firmware erfolgreich auf ${chosenPort} geflasht! Der ESP32 startet jetzt neu.`;
-                    flashLogText = res.log || "ESP32 erfolgreich geflasht!";
-                    toast("ESP32 erfolgreich geflasht!");
-                    refreshSerialPorts();
+                    const startRes = await fetch(`/api/macropads/${encodeURIComponent(project.id)}/upload`, {
+                      method: "POST",
+                      headers: { "Content-Type": "application/json" },
+                      signal: flashAbortController.signal,
+                      body: JSON.stringify(buildFirmwarePayload({ port: chosenPort, auto_install: true, async: true })),
+                    });
+                    const startData = await startRes.json().catch(() => ({}));
+                    if (!startRes.ok) {
+                      const err = new Error(formatStudioError(startData.detail || startData.message || startRes.statusText, startRes.status));
+                      err.data = startData;
+                      throw err;
+                    }
+                    if (startData.job) {
+                      activeFlashJobId = startData.job;
+                      renderModal();
+                      const deadline = Date.now() + 25 * 60 * 1000;
+                      let finalJob = null;
+                      while (Date.now() < deadline) {
+                        await new Promise((r) => setTimeout(r, 450));
+                        const st = await api(`/api/macropads/flash-jobs/${encodeURIComponent(startData.job)}`);
+                        if (st.log) flashLogText = st.log;
+                        else if (st.msg) flashLogText = st.msg;
+                        renderModal();
+                        if (st.state === "done" || st.state === "error" || st.state === "cancelled") {
+                          finalJob = st;
+                          break;
+                        }
+                      }
+                      if (!finalJob) {
+                        throw new Error("Zeitüberschreitung bei der Flash-Statusabfrage.");
+                      }
+                      if (finalJob.state === "cancelled") {
+                        flashCancelledText = finalJob.msg || "Kompilier-/Flash-Vorgang abgebrochen (Exit-Code 0).";
+                        toast("Vorgang abgebrochen (Exit-Code 0).");
+                      } else if (finalJob.state !== "done") {
+                        const err = new Error(finalJob.detail || finalJob.msg || "Upload auf ESP32 fehlgeschlagen.");
+                        err.data = { raw_log: finalJob.log };
+                        throw err;
+                      } else {
+                        flashSuccessText = `✓ Firmware erfolgreich auf ${chosenPort} geflasht! Der ESP32 startet jetzt neu.`;
+                        flashLogText = finalJob.log || "ESP32 erfolgreich geflasht!";
+                        toast("ESP32 erfolgreich geflasht!");
+                        refreshSerialPorts();
+                      }
+                    } else if (startData.cancelled) {
+                      flashCancelledText = startData.detail || "Kompilier-/Flash-Vorgang abgebrochen (Exit-Code 0).";
+                      toast("Vorgang abgebrochen (Exit-Code 0).");
+                    } else {
+                      flashSuccessText = `✓ Firmware erfolgreich auf ${chosenPort} geflasht! Der ESP32 startet jetzt neu.`;
+                      flashLogText = startData.log || "ESP32 erfolgreich geflasht!";
+                      toast("ESP32 erfolgreich geflasht!");
+                      refreshSerialPorts();
+                    }
                   } catch (err) {
-                    flashErrorText = err.message;
-                    flashLogText = err.data?.raw_log || err.message;
+                    if (err?.name === "AbortError") {
+                      flashCancelledText = "Kompilier-/Flash-Vorgang abgebrochen (Exit-Code 0).";
+                      toast("Vorgang abgebrochen (Exit-Code 0).");
+                    } else {
+                      flashErrorText = err.message;
+                      flashLogText = err.data?.raw_log || err.message;
+                    }
                   } finally {
                     flashRunning = false;
+                    flashCancelling = false;
+                    activeFlashJobId = null;
+                    flashAbortController = null;
                     renderModal();
                   }
                 },
               },
               flashRunning ? "Flashe auf ESP32..." : "Direkt auf ESP32 flashen",
             ),
+            flashRunning
+              ? h(
+                  "button",
+                  {
+                    type: "button",
+                    class: "sm danger",
+                    disabled: flashCancelling,
+                    title: "Laufenden Kompilier-/Flash-Vorgang sauber mit Exit-Code 0 abbrechen",
+                    onclick: async () => {
+                      flashCancelling = true;
+                      flashLogText = flashLogText ? `${flashLogText}\nBreche Vorgang ab (Exit-Code 0)...` : "Breche Vorgang ab (Exit-Code 0)...";
+                      renderModal();
+                      try {
+                        if (activeFlashJobId) {
+                          await api(`/api/macropads/flash-jobs/${encodeURIComponent(activeFlashJobId)}/cancel`, "POST", {});
+                        } else if (flashAbortController) {
+                          flashAbortController.abort();
+                        }
+                      } catch {
+                        // poll loop or abort handles completion
+                      }
+                    },
+                  },
+                  flashCancelling ? "Bricht ab..." : "Abbrechen (Exit 0)",
+                )
+              : null,
             h(
               "span",
               { class: "meta-line" },
@@ -5705,6 +5792,7 @@ function renderFlashModal(root) {
             ),
           ),
           flashSuccessText ? h("div", { class: "status-banner ok" }, flashSuccessText) : null,
+          flashCancelledText ? h("div", { class: "status-banner info" }, flashCancelledText) : null,
           flashErrorText ? h("div", { class: "status-banner err" }, flashErrorText) : null,
           flashLogText
             ? flashSuccessText
@@ -8066,36 +8154,123 @@ function renderWizardModal(root) {
                     }
                     applyWizardDefaultsToDraft();
                     flashRunning = true;
+                    flashCancelling = false;
+                    activeFlashJobId = null;
+                    flashAbortController = new AbortController();
                     flashErrorText = "";
                     flashSuccessText = "";
-                    flashLogText = "Richte Flash-Toolchain ein & übertrage Firmware...";
+                    flashCancelledText = "";
+                    flashLogText = "Richte Flash-Toolchain ein & kompiliere Firmware...";
                     renderModal();
                     try {
-                      const res = await api(`/api/macropads/${encodeURIComponent(d.id)}/upload`, "POST", {
-                        controller: d,
-                        port: chosen,
-                        auto_install: true,
-                        wifi_ssid: flashWifiSsid.trim(),
-                        wifi_pass: flashWifiPass,
-                        server_host: flashServerHost.trim() || appCapabilities.smarthome?.lan_ipv4 || "",
-                        server_port: Number(flashServerPort) || 3000,
+                      const startRes = await fetch(`/api/macropads/${encodeURIComponent(d.id)}/upload`, {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        signal: flashAbortController.signal,
+                        body: JSON.stringify({
+                          controller: d,
+                          port: chosen,
+                          auto_install: true,
+                          async: true,
+                          wifi_ssid: flashWifiSsid.trim(),
+                          wifi_pass: flashWifiPass,
+                          server_host: flashServerHost.trim() || appCapabilities.smarthome?.lan_ipv4 || "",
+                          server_port: Number(flashServerPort) || 3000,
+                        }),
                       });
-                      flashSuccessText = `✓ Firmware erfolgreich auf ${chosen} geflasht! Der ESP32 startet jetzt neu.`;
-                      flashLogText = res.log || "Firmware erfolgreich übertragen!";
-                      toast("Firmware erfolgreich geflasht!");
+                      const startData = await startRes.json().catch(() => ({}));
+                      if (!startRes.ok) {
+                        const err = new Error(formatStudioError(startData.detail || startData.message || startRes.statusText, startRes.status));
+                        err.data = startData;
+                        throw err;
+                      }
+                      if (startData.job) {
+                        activeFlashJobId = startData.job;
+                        renderModal();
+                        const deadline = Date.now() + 25 * 60 * 1000;
+                        let finalJob = null;
+                        while (Date.now() < deadline) {
+                          await new Promise((r) => setTimeout(r, 450));
+                          const st = await api(`/api/macropads/flash-jobs/${encodeURIComponent(startData.job)}`);
+                          if (st.log) flashLogText = st.log;
+                          else if (st.msg) flashLogText = st.msg;
+                          renderModal();
+                          if (st.state === "done" || st.state === "error" || st.state === "cancelled") {
+                            finalJob = st;
+                            break;
+                          }
+                        }
+                        if (!finalJob) {
+                          throw new Error("Zeitüberschreitung bei der Flash-Statusabfrage.");
+                        }
+                        if (finalJob.state === "cancelled") {
+                          flashCancelledText = finalJob.msg || "Kompilier-/Flash-Vorgang abgebrochen (Exit-Code 0).";
+                          toast("Vorgang abgebrochen (Exit-Code 0).");
+                        } else if (finalJob.state !== "done") {
+                          const err = new Error(finalJob.detail || finalJob.msg || "Upload auf ESP32 fehlgeschlagen.");
+                          err.data = { raw_log: finalJob.log };
+                          throw err;
+                        } else {
+                          flashSuccessText = `✓ Firmware erfolgreich auf ${chosen} geflasht! Der ESP32 startet jetzt neu.`;
+                          flashLogText = finalJob.log || "Firmware erfolgreich übertragen!";
+                          toast("Firmware erfolgreich geflasht!");
+                        }
+                      } else if (startData.cancelled) {
+                        flashCancelledText = startData.detail || "Kompilier-/Flash-Vorgang abgebrochen (Exit-Code 0).";
+                        toast("Vorgang abgebrochen (Exit-Code 0).");
+                      } else {
+                        flashSuccessText = `✓ Firmware erfolgreich auf ${chosen} geflasht! Der ESP32 startet jetzt neu.`;
+                        flashLogText = startData.log || "Firmware erfolgreich übertragen!";
+                        toast("Firmware erfolgreich geflasht!");
+                      }
                     } catch (err) {
-                      flashErrorText = err.message;
-                      flashLogText = err.data?.raw_log || err.message;
+                      if (err?.name === "AbortError") {
+                        flashCancelledText = "Kompilier-/Flash-Vorgang abgebrochen (Exit-Code 0).";
+                        toast("Vorgang abgebrochen (Exit-Code 0).");
+                      } else {
+                        flashErrorText = err.message;
+                        flashLogText = err.data?.raw_log || err.message;
+                      }
                     } finally {
                       flashRunning = false;
+                      flashCancelling = false;
+                      activeFlashJobId = null;
+                      flashAbortController = null;
                       renderModal();
                     }
                   },
                 },
                 flashRunning ? "Flashe..." : "Jetzt auf Controller flashen",
               ),
+              flashRunning
+                ? h(
+                    "button",
+                    {
+                      type: "button",
+                      class: "sm danger",
+                      disabled: flashCancelling,
+                      title: "Laufenden Kompilier-/Flash-Vorgang sauber mit Exit-Code 0 abbrechen",
+                      onclick: async () => {
+                        flashCancelling = true;
+                        flashLogText = flashLogText ? `${flashLogText}\nBreche Vorgang ab (Exit-Code 0)...` : "Breche Vorgang ab (Exit-Code 0)...";
+                        renderModal();
+                        try {
+                          if (activeFlashJobId) {
+                            await api(`/api/macropads/flash-jobs/${encodeURIComponent(activeFlashJobId)}/cancel`, "POST", {});
+                          } else if (flashAbortController) {
+                            flashAbortController.abort();
+                          }
+                        } catch {
+                          // poll loop handles completion
+                        }
+                      },
+                    },
+                    flashCancelling ? "Bricht ab..." : "Abbrechen (Exit 0)",
+                  )
+                : null,
             ),
             flashSuccessText ? h("div", { class: "status-banner ok" }, flashSuccessText) : null,
+            flashCancelledText ? h("div", { class: "status-banner info" }, flashCancelledText) : null,
             flashErrorText ? h("div", { class: "status-banner err" }, flashErrorText) : null,
             flashLogText
               ? flashSuccessText

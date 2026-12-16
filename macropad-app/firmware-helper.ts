@@ -227,10 +227,34 @@ export function prepareStudioFirmwareFiles<
   };
 }
 
+export const DEFAULT_MACROPAD_COMPILE_TIMEOUT_MS = 900_000;
+export const DEFAULT_MACROPAD_UPLOAD_TIMEOUT_MS = 180_000;
+
+function parseTimeoutEnv(raw: string | undefined, fallbackMs: number, minMs = 15_000): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return fallbackMs;
+  return Math.max(minMs, Math.round(n));
+}
+
+export function resolveMacropadFlashTimeouts(): { compileTimeoutMs: number; uploadTimeoutMs: number } {
+  const compileTimeoutMs = parseTimeoutEnv(
+    process.env.MACROPAD_FLASH_COMPILE_TIMEOUT_MS || process.env.SMARTHOME_FLASH_COMPILE_TIMEOUT_MS,
+    DEFAULT_MACROPAD_COMPILE_TIMEOUT_MS,
+  );
+  const uploadTimeoutMs = parseTimeoutEnv(
+    process.env.MACROPAD_FLASH_UPLOAD_TIMEOUT_MS || process.env.SMARTHOME_FLASH_UPLOAD_TIMEOUT_MS,
+    DEFAULT_MACROPAD_UPLOAD_TIMEOUT_MS,
+  );
+  return { compileTimeoutMs, uploadTimeoutMs };
+}
+
 export function formatStudioFlashError(rawInput: string): string {
   const raw = stripAnsiCodes(rawInput).trim();
+  if (/MACROPAD_FLASH_CANCELLED|FLASH_CANCELLED/i.test(raw)) {
+    return "Kompilier-/Flash-Vorgang durch Benutzer abgebrochen (Exit-Code 0).";
+  }
   if (/FLASH_COMPILE_TIMEOUT/i.test(raw)) {
-    return "Zeitüberschreitung beim Kompilieren der ESP32-Firmware (über 5 Minuten). Falls ein Virenscanner (z. B. Windows Defender) die Dateien in AppData\\Roaming\\MacropadStudio prüft, bitte kurz warten oder erneut starten.";
+    return "Zeitüberschreitung beim Kompilieren der ESP32-Firmware (Kompilierungs-Limit überschritten). Falls ein Virenscanner (z. B. Windows Defender) die Dateien in AppData\\Roaming\\MacropadStudio prüft, bitte kurz warten oder Limit über MACROPAD_FLASH_COMPILE_TIMEOUT_MS erhöhen.";
   }
   if (/FLASH_UPLOAD_TIMEOUT/i.test(raw)) {
     return "Zeitüberschreitung beim Übertragen auf den ESP32 (Kompilierung war erfolgreich, Upload auf den USB-Port hing). Halte am ESP32 beim Starten kurz die BOOT-Taste gedrückt, schließe andere Programme (Serial Monitor / Arduino IDE / Browser-WebSerial) oder stecke das USB-Kabel kurz neu an.";

@@ -1,4 +1,5 @@
-import { execFile, execFileSync, spawn } from "node:child_process";
+import { ChildProcess, execFile, execFileSync, spawn } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -33,6 +34,7 @@ import {
   pickCompatibleEsp32CoreVersion,
   prepareStudioFirmwareFiles,
   resolveEsp32Fqbn,
+  resolveMacropadFlashTimeouts,
   stripAnsiCodes,
 } from "./firmware-helper.js";
 import {
@@ -1148,55 +1150,165 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
     };
   }
 
-  function killProcessTree(pid: number | undefined): void {
-    if (!pid) return;
-    if (process.platform === "win32") {
-      try {
-        const killer = spawn("taskkill", ["/pid", String(pid), "/T", "/F"], {
-          stdio: "ignore",
-          windowsHide: true,
-        });
-        killer.on("error", () => {});
+  class FlashCancelledError extends Error {
+    readonly exitCode = 0;
+    readonly combinedLog: string;
+    constructor(combinedLog = "") {
+      super("MACROPAD_FLASH_CANCELLED");
+      this.name = "FlashCancelledError";
+      this.combinedLog = combinedLog;
+    }
+  }
+
+  class TailBuffer {
+    private chunks: Buffer[] = [];
+    private bytes = 0;
+    private readonly maxBytes: number;
+    constructor(maxBytes = 2 * 1024 * 1024) {
+      this.maxBytes = maxBytes;
+    }
+    append(data: Buffer | string) {
+      const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
+      if (buf.length === 0) return;
+      if (buf.length >= this.maxBytes) {
+        this.chunks = [buf.subarray(buf.length - this.maxBytes)];
+        this.bytes = this.maxBytes;
         return;
-      } catch {
-        // fallback below
+      }
+      this.chunks.push(buf);
+      this.bytes += buf.length;
+      while (this.bytes > this.maxBytes && this.chunks.length > 1) {
+        const dropped = this.chunks.shift()!;
+        this.bytes -= dropped.length;
+      }
+      if (this.bytes > this.maxBytes && this.chunks.length === 1) {
+        const only = this.chunks[0];
+        this.chunks[0] = only.subarray(only.length - this.maxBytes);
+        this.bytes = this.maxBytes;
       }
     }
-    try {
-      process.kill(pid, "SIGTERM");
-    } catch {
-      // already exited
+    toString(): string {
+      return Buffer.concat(this.chunks).toString("utf8");
     }
+  }
+
+  async function killProcessTree(target: ChildProcess | number | undefined): Promise<void> {
+    if (!target) return;
+    const child = typeof target === "number" ? null : target;
+    const pid = typeof target === "number" ? target : target.pid;
+    if (!pid) return;
+
+    const waitClose = child
+      ? new Promise<void>((resolve) => {
+          if (child.exitCode !== null || child.killed) {
+            resolve();
+            return;
+          }
+          const t = setTimeout(resolve, 2000);
+          child.once("close", () => {
+            clearTimeout(t);
+            resolve();
+          });
+        })
+      : Promise.resolve();
+
+    if (process.platform === "win32") {
+      await new Promise<void>((resolve) => {
+        try {
+          const killer = spawn("taskkill", ["/pid", String(pid), "/T", "/F"], {
+            stdio: "ignore",
+            windowsHide: true,
+          });
+          const t = setTimeout(resolve, 2500);
+          killer.once("error", () => {
+            clearTimeout(t);
+            resolve();
+          });
+          killer.once("close", () => {
+            clearTimeout(t);
+            resolve();
+          });
+        } catch {
+          resolve();
+        }
+      });
+      try {
+        child?.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+      await waitClose;
+      return;
+    }
+
+    try {
+      process.kill(-pid, "SIGKILL");
+    } catch {
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {
+        // already exited
+      }
+    }
+    await waitClose;
   }
 
   function runExecDetailed(
     cmd: string,
     args: string[],
-    opts: { cwd?: string; timeout?: number; env?: NodeJS.ProcessEnv; timeoutMarker?: string } = {},
+    opts: {
+      cwd?: string;
+      timeout?: number;
+      env?: NodeJS.ProcessEnv;
+      timeoutMarker?: string;
+      signal?: AbortSignal;
+      onChildProcess?: (child: ChildProcess) => void;
+      onOutput?: (chunkText: string) => void;
+    } = {},
   ): Promise<{ stdout: string; stderr: string; combined: string }> {
     return new Promise((resolve, reject) => {
+      if (opts.signal?.aborted) {
+        reject(new FlashCancelledError(""));
+        return;
+      }
       const timeoutMs = opts.timeout ?? 180_000;
       const child = spawn(cmd, args, {
         cwd: opts.cwd,
         env: opts.env ?? arduinoEnv(),
         stdio: ["ignore", "pipe", "pipe"],
         windowsHide: true,
+        detached: process.platform !== "win32",
       });
+      opts.onChildProcess?.(child);
 
-      const outChunks: Buffer[] = [];
-      const errChunks: Buffer[] = [];
-      let totalBytes = 0;
-      const maxBytes = 16 * 1024 * 1024;
+      const outBuf = new TailBuffer();
+      const errBuf = new TailBuffer();
+      const combinedBuf = new TailBuffer();
       let timedOut = false;
+      let cancelRequested = false;
       let settled = false;
+
+      const onAbort = () => {
+        if (cancelRequested || settled) return;
+        cancelRequested = true;
+        void killProcessTree(child).then(() => {
+          finish(null);
+        });
+      };
+      opts.signal?.addEventListener("abort", onAbort, { once: true });
 
       const finish = (err: Error | null) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        const cleanOut = stripAnsiCodes(Buffer.concat(outChunks).toString("utf8")).trim();
-        const cleanErr = stripAnsiCodes(Buffer.concat(errChunks).toString("utf8")).trim();
-        const combined = [cleanOut, cleanErr].filter(Boolean).join("\n").trim();
+        opts.signal?.removeEventListener("abort", onAbort);
+        const cleanOut = stripAnsiCodes(outBuf.toString()).trim();
+        const cleanErr = stripAnsiCodes(errBuf.toString()).trim();
+        const combined = stripAnsiCodes(combinedBuf.toString()).trim() || [cleanOut, cleanErr].filter(Boolean).join("\n").trim();
+        if (cancelRequested || opts.signal?.aborted) {
+          reject(new FlashCancelledError(combined));
+          return;
+        }
         if (timedOut) {
           const marker = opts.timeoutMarker || "FLASH_EXEC_TIMEOUT";
           reject(new Error([marker, combined].filter(Boolean).join("\n")));
@@ -1209,29 +1321,31 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
         resolve({ stdout: cleanOut, stderr: cleanErr, combined });
       };
 
-      const appendChunk = (target: Buffer[], chunk: Buffer | string) => {
+      const appendChunk = (target: TailBuffer, chunk: Buffer | string) => {
         const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-        if (totalBytes >= maxBytes) return;
-        totalBytes += buf.length;
-        target.push(buf);
+        target.append(buf);
+        combinedBuf.append(buf);
+        if (opts.onOutput) {
+          const txt = stripAnsiCodes(buf.toString("utf8"));
+          if (txt) opts.onOutput(txt);
+        }
       };
 
-      child.stdout?.on("data", (d) => appendChunk(outChunks, d));
-      child.stderr?.on("data", (d) => appendChunk(errChunks, d));
+      child.stdout?.on("data", (d) => appendChunk(outBuf, d));
+      child.stderr?.on("data", (d) => appendChunk(errBuf, d));
 
       const timer = setTimeout(() => {
         timedOut = true;
-        killProcessTree(child.pid);
-        try {
-          child.kill("SIGKILL");
-        } catch {
-          // ignore
-        }
+        void killProcessTree(child).then(() => {
+          finish(null);
+        });
       }, timeoutMs);
 
       child.once("error", (err) => finish(err));
       child.once("close", (code, signal) => {
-        if (code === 0 && !timedOut) {
+        if (cancelRequested || opts.signal?.aborted) {
+          finish(null);
+        } else if (code === 0 && !timedOut) {
           finish(null);
         } else {
           finish(new Error(`Prozess beendet (Code ${code ?? "null"}${signal ? `, Signal ${signal}` : ""})`));
@@ -1243,7 +1357,15 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
   function runExec(
     cmd: string,
     args: string[],
-    opts: { cwd?: string; timeout?: number; env?: NodeJS.ProcessEnv; timeoutMarker?: string } = {},
+    opts: {
+      cwd?: string;
+      timeout?: number;
+      env?: NodeJS.ProcessEnv;
+      timeoutMarker?: string;
+      signal?: AbortSignal;
+      onChildProcess?: (child: ChildProcess) => void;
+      onOutput?: (chunkText: string) => void;
+    } = {},
   ): Promise<string> {
     return runExecDetailed(cmd, args, opts).then((r) => r.combined);
   }
@@ -1279,18 +1401,35 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
     return bad;
   }
 
-  async function readInstalledEsp32Version(bin: string): Promise<string | null> {
-    const jsonRes = await runExecDetailed(bin, ["core", "list", "--no-color", "--format", "json"]).catch(() => null);
+  async function readInstalledEsp32Version(bin: string, signal?: AbortSignal): Promise<string | null> {
+    const jsonRes = await runExecDetailed(bin, ["core", "list", "--no-color", "--format", "json"], { signal }).catch(() => null);
     if (jsonRes?.stdout) {
       const parsed = parseInstalledEsp32CoreVersion(jsonRes.stdout);
       if (parsed) return parsed;
     }
-    const textRes = await runExecDetailed(bin, ["core", "list", "--no-color"]).catch(() => null);
+    const textRes = await runExecDetailed(bin, ["core", "list", "--no-color"], { signal }).catch(() => null);
     return textRes ? parseInstalledEsp32CoreVersion(textRes.stdout || textRes.combined) : null;
   }
 
-  async function ensureArduinoCliAndEsp32(neededLibs: string[]): Promise<{ bin: string; setupLog: string[] }> {
+  async function ensureArduinoCliAndEsp32(
+    neededLibs: string[],
+    opts: {
+      signal?: AbortSignal;
+      onChildProcess?: (child: ChildProcess) => void;
+      onLog?: (line: string) => void;
+      compileTimeoutMs?: number;
+    } = {},
+  ): Promise<{ bin: string; setupLog: string[] }> {
     const setupLog: string[] = [];
+    const pushSetup = (line: string) => {
+      setupLog.push(line);
+      opts.onLog?.(line);
+    };
+    const assertNotAborted = () => {
+      if (opts.signal?.aborted) throw new FlashCancelledError(setupLog.join("\n"));
+    };
+
+    assertNotAborted();
     let bin = resolveArduinoCliBin();
 
     if (!bin) {
@@ -1310,8 +1449,12 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
         dlUrl = `https://downloads.arduino.cc/arduino-cli/arduino-cli_latest_Linux_${arch}.tar.gz`;
       }
 
-      setupLog.push(`Lade arduino-cli herunter (${dlUrl})...`);
-      const resp = await fetch(dlUrl, { signal: AbortSignal.timeout(90_000) });
+      pushSetup(`Lade arduino-cli herunter (${dlUrl})...`);
+      const dlSignal = opts.signal
+        ? AbortSignal.any([opts.signal, AbortSignal.timeout(90_000)])
+        : AbortSignal.timeout(90_000);
+      const resp = await fetch(dlUrl, { signal: dlSignal });
+      assertNotAborted();
       if (!resp.ok) {
         throw new Error(`arduino-cli Download fehlgeschlagen (HTTP ${resp.status}).`);
       }
@@ -1319,13 +1462,20 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
       fs.writeFileSync(archivePath, Buffer.from(await resp.arrayBuffer()));
 
       if (process.platform === "win32") {
-        await runExec("powershell", [
-          "-NoProfile",
-          "-Command",
-          `Expand-Archive -LiteralPath '${archivePath.replace(/'/g, "''")}' -DestinationPath '${managedToolchainDir.replace(/'/g, "''")}' -Force`,
-        ]);
+        await runExec(
+          "powershell",
+          [
+            "-NoProfile",
+            "-Command",
+            `Expand-Archive -LiteralPath '${archivePath.replace(/'/g, "''")}' -DestinationPath '${managedToolchainDir.replace(/'/g, "''")}' -Force`,
+          ],
+          { signal: opts.signal, onChildProcess: opts.onChildProcess },
+        );
       } else {
-        await runExec("tar", ["-xzf", archivePath, "-C", managedToolchainDir]);
+        await runExec("tar", ["-xzf", archivePath, "-C", managedToolchainDir], {
+          signal: opts.signal,
+          onChildProcess: opts.onChildProcess,
+        });
         fs.chmodSync(managedArduinoBin, 0o755);
       }
       try {
@@ -1337,66 +1487,87 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
         throw new Error("arduino-cli wurde entpackt, aber die ausführbare Datei fehlt.");
       }
       bin = managedArduinoBin;
-      setupLog.push("arduino-cli erfolgreich eingerichtet.");
+      pushSetup("arduino-cli erfolgreich eingerichtet.");
     }
 
+    assertNotAborted();
     // Ensure compatible ESP32 core (3.x; core 4.x removed BLEDevice.h)
-    const installedEsp32Version = await readInstalledEsp32Version(bin);
+    const installedEsp32Version = await readInstalledEsp32Version(bin, opts.signal);
     const incompatibleDiskDirs = listDiskIncompatibleEsp32Dirs();
 
     if (needsEsp32CoreSwitch(installedEsp32Version) || incompatibleDiskDirs.length > 0) {
       const esp32IndexUrl = "https://espressif.github.io/arduino-esp32/package_esp32_index.json";
-      await runExec(bin, ["core", "update-index", "--no-color", "--additional-urls", esp32IndexUrl]);
-      const searchOut = await runExecDetailed(bin, [
-        "core",
-        "search",
-        "esp32:esp32",
-        "--all",
-        "--no-color",
-        "--format",
-        "json",
-        "--additional-urls",
-        esp32IndexUrl,
-      ]).catch(() => ({ stdout: "", stderr: "", combined: "" }));
+      await runExec(bin, ["core", "update-index", "--no-color", "--additional-urls", esp32IndexUrl], {
+        signal: opts.signal,
+        onChildProcess: opts.onChildProcess,
+      });
+      const searchOut = await runExecDetailed(
+        bin,
+        ["core", "search", "esp32:esp32", "--all", "--no-color", "--format", "json", "--additional-urls", esp32IndexUrl],
+        { signal: opts.signal, onChildProcess: opts.onChildProcess },
+      ).catch((err) => {
+        if (err instanceof FlashCancelledError || opts.signal?.aborted) throw err;
+        return { stdout: "", stderr: "", combined: "" };
+      });
       const targetCoreVersion = pickCompatibleEsp32CoreVersion(searchOut.stdout || searchOut.combined, "3.3.13");
 
       const detectedBadVersion = installedEsp32Version || incompatibleDiskDirs.join(", ");
       if (detectedBadVersion) {
-        setupLog.push(
+        pushSetup(
           `Inkompatibles ESP32-Core ${detectedBadVersion} erkannt – wechsle automatisch auf kompatibles ESP32-Core ${targetCoreVersion}...`,
         );
-        await runExec(bin, ["core", "uninstall", "--no-color", "esp32:esp32"]).catch(() => "");
+        await runExec(bin, ["core", "uninstall", "--no-color", "esp32:esp32"], {
+          signal: opts.signal,
+          onChildProcess: opts.onChildProcess,
+        }).catch((err) => {
+          if (err instanceof FlashCancelledError || opts.signal?.aborted) throw err;
+          return "";
+        });
         removeDiskIncompatibleEsp32Dirs();
       } else {
-        setupLog.push(`Installiere kompatibles ESP32-Platinenpaket (esp32:esp32@${targetCoreVersion})...`);
+        pushSetup(`Installiere kompatibles ESP32-Platinenpaket (esp32:esp32@${targetCoreVersion})...`);
       }
 
+      const installTimeout = Math.max(420_000, opts.compileTimeoutMs ?? 900_000);
       await runExec(
         bin,
         ["core", "install", "--no-color", `esp32:esp32@${targetCoreVersion}`, "--additional-urls", esp32IndexUrl],
-        { timeout: 420_000 },
+        { timeout: installTimeout, signal: opts.signal, onChildProcess: opts.onChildProcess },
       );
 
       // Final safeguard: ensure no 4.x directory or active core remains
       removeDiskIncompatibleEsp32Dirs();
-      const verifiedVersion = await readInstalledEsp32Version(bin);
+      const verifiedVersion = await readInstalledEsp32Version(bin, opts.signal);
       if (needsEsp32CoreSwitch(verifiedVersion)) {
         throw new Error(
           `Wechsel auf ESP32-Core 3.x (${targetCoreVersion}) fehlgeschlagen (aktuell: ${verifiedVersion || "unbekannt"}). Bitte Internetverbindung prüfen oder Ordner '${getEsp32HardwareDir()}' bereinigen.`,
         );
       }
-      setupLog.push(`ESP32-Core ${verifiedVersion || targetCoreVersion} aktiv.`);
+      pushSetup(`ESP32-Core ${verifiedVersion || targetCoreVersion} aktiv.`);
     }
 
+    assertNotAborted();
     if (neededLibs.length > 0) {
-      const libsRes = await runExecDetailed(bin, ["lib", "list", "--no-color", "--format", "json"]).catch(() =>
-        runExecDetailed(bin, ["lib", "list", "--no-color"]).catch(() => ({ stdout: "", stderr: "", combined: "" })),
-      );
+      const libsRes = await runExecDetailed(bin, ["lib", "list", "--no-color", "--format", "json"], {
+        signal: opts.signal,
+        onChildProcess: opts.onChildProcess,
+      }).catch((err) => {
+        if (err instanceof FlashCancelledError || opts.signal?.aborted) throw err;
+        return runExecDetailed(bin, ["lib", "list", "--no-color"], {
+          signal: opts.signal,
+          onChildProcess: opts.onChildProcess,
+        }).catch(() => ({ stdout: "", stderr: "", combined: "" }));
+      });
       const installedSet = parseInstalledArduinoLibs(libsRes.stdout || libsRes.combined);
       for (const lib of neededLibs) {
+        assertNotAborted();
         if (!installedSet.has(lib.toLowerCase())) {
-          setupLog.push(`Installiere Bibliothek: ${lib}...`);
-          await runExec(bin, ["lib", "install", "--no-color", lib], { timeout: 120_000 });
+          pushSetup(`Installiere Bibliothek: ${lib}...`);
+          await runExec(bin, ["lib", "install", "--no-color", lib], {
+            timeout: 180_000,
+            signal: opts.signal,
+            onChildProcess: opts.onChildProcess,
+          });
         }
       }
     }
@@ -2156,6 +2327,28 @@ try {
     }
   });
 
+  interface MacropadFlashJob {
+    id: string;
+    controller_id: string;
+    port: string;
+    tool: string;
+    state: "running" | "done" | "error" | "cancelled";
+    stage: "setup" | "compile" | "upload" | "done" | "error" | "cancelled";
+    pct: number;
+    exit_code: number | null;
+    msg: string;
+    detail?: string;
+    log: string;
+    includedModules: string[];
+  }
+
+  const studioFlashJobs = new Map<string, MacropadFlashJob>();
+  const activePortFlashJobs = new Map<string, string>();
+  const activeFlashCancels = new Map<string, () => void>();
+
+  const normalizeFlashPortKey = (port: string) =>
+    process.platform === "win32" ? String(port || "").trim().toUpperCase() : String(port || "").trim();
+
   app.post("/api/macropads/:id/upload", async (req: Request, res: Response) => {
     const id = String(req.params.id);
     const saved = projects.get(id);
@@ -2231,59 +2424,256 @@ try {
       return;
     }
 
-    const neededLibs = files.requiredLibraries.map((l) => l.name);
+    const fqbnInfo = usePio && !autoInstall ? { supported: true, fqbn: "" } : resolveEsp32Fqbn(board.chip);
+    if (!fqbnInfo.supported) {
+      res.status(400).json({ detail: fqbnInfo.reason || "Board wird beim direkten USB-Flash nicht unterstützt." });
+      return;
+    }
 
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mp-flash-"));
-    try {
-      let tool = "arduino-cli";
-      const setupLogs: string[] = [];
-      let combinedLog = "";
-
-      if (usePio && !autoInstall) {
-        tool = "platformio";
-        fs.mkdirSync(path.join(tmpDir, "src"), { recursive: true });
-        fs.writeFileSync(path.join(tmpDir, "platformio.ini"), files.platformioIni, "utf8");
-        fs.writeFileSync(path.join(tmpDir, "src", "main.cpp"), files.sketchIno, "utf8");
-        const pioLog = await runExec("pio", ["run", "-t", "upload", "--upload-port", port], {
-          cwd: tmpDir,
-          timeout: 300_000,
-          timeoutMarker: "FLASH_UPLOAD_TIMEOUT",
+    const portKey = normalizeFlashPortKey(port);
+    const existingJobId = activePortFlashJobs.get(portKey);
+    if (existingJobId) {
+      const existing = studioFlashJobs.get(existingJobId);
+      if (existing && existing.state === "running") {
+        res.status(409).json({
+          code: "PORT_BUSY",
+          detail: `Auf Port '${port}' läuft bereits ein Kompilier-/Flash-Vorgang.`,
         });
-        combinedLog = [...setupLogs, pioLog].filter(Boolean).join("\n");
-      } else {
-        const fqbnInfo = resolveEsp32Fqbn(board.chip);
-        if (!fqbnInfo.supported) {
-          res.status(400).json({ detail: fqbnInfo.reason || "Board wird beim direkten USB-Flash nicht unterstützt." });
+        return;
+      }
+      activePortFlashJobs.delete(portKey);
+    }
+
+    const neededLibs = files.requiredLibraries.map((l) => l.name);
+    const { compileTimeoutMs, uploadTimeoutMs } = resolveMacropadFlashTimeouts();
+    const jobId = crypto.randomBytes(6).toString("hex");
+    const abortCtrl = new AbortController();
+
+    const job: MacropadFlashJob = {
+      id: jobId,
+      controller_id: id,
+      port,
+      tool: usePio && !autoInstall ? "platformio" : "arduino-cli",
+      state: "running",
+      stage: "setup",
+      pct: 5,
+      exit_code: null,
+      msg: "Richte Flash-Toolchain ein & bereite Kompilierung vor...",
+      log: "",
+      includedModules: files.includedModules,
+    };
+    studioFlashJobs.set(jobId, job);
+    activePortFlashJobs.set(portKey, jobId);
+    activeFlashCancels.set(jobId, () => {
+      abortCtrl.abort();
+    });
+
+    const appendJobLog = (text: string) => {
+      if (!text) return;
+      const merged = job.log ? `${job.log}\n${text}` : text;
+      job.log = merged.length > 60_000 ? merged.slice(-60_000) : merged;
+    };
+
+    const runFlashPipeline = async () => {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mp-flash-"));
+      try {
+        let tool = "arduino-cli";
+        const setupLogs: string[] = [];
+        let combinedLog = "";
+
+        if (usePio && !autoInstall) {
+          tool = "platformio";
+          job.stage = "compile";
+          job.pct = 15;
+          job.msg = "Kompiliere & übertrage Firmware (PlatformIO)...";
+          fs.mkdirSync(path.join(tmpDir, "src"), { recursive: true });
+          fs.writeFileSync(path.join(tmpDir, "platformio.ini"), files.platformioIni, "utf8");
+          fs.writeFileSync(path.join(tmpDir, "src", "main.cpp"), files.sketchIno, "utf8");
+          let pioUploadStarted = false;
+          const pioLog = await runExec("pio", ["run", "-t", "upload", "--upload-port", port], {
+            cwd: tmpDir,
+            timeout: compileTimeoutMs + uploadTimeoutMs,
+            timeoutMarker: "FLASH_COMPILE_TIMEOUT",
+            signal: abortCtrl.signal,
+            onOutput: (chunk) => {
+              appendJobLog(chunk.trimEnd());
+              if (!pioUploadStarted && /uploading|connecting\.\.\.|writing at 0x/i.test(chunk)) {
+                pioUploadStarted = true;
+                job.stage = "upload";
+                job.pct = 65;
+                job.msg = `Übertrage Firmware auf ${port}...`;
+              } else if (job.stage === "compile" && job.pct < 58) {
+                job.pct = Math.min(58, job.pct + 2);
+              } else if (job.stage === "upload" && job.pct < 95) {
+                job.pct = Math.min(95, job.pct + 2);
+              }
+            },
+          });
+          combinedLog = [...setupLogs, pioLog].filter(Boolean).join("\n");
+        } else {
+          job.stage = "setup";
+          job.pct = 10;
+          job.msg = "Prüfe arduino-cli, ESP32-Core & Bibliotheken...";
+          const ensured = await ensureArduinoCliAndEsp32(neededLibs, {
+            signal: abortCtrl.signal,
+            compileTimeoutMs,
+            onLog: (line) => {
+              appendJobLog(line);
+              job.msg = line;
+            },
+          });
+          setupLogs.push(...ensured.setupLog);
+
+          const sketchDir = path.join(tmpDir, "macropad_fw");
+          const buildOutDir = path.join(tmpDir, "build");
+          fs.mkdirSync(sketchDir, { recursive: true });
+          fs.mkdirSync(buildOutDir, { recursive: true });
+          fs.writeFileSync(path.join(sketchDir, "macropad_fw.ino"), files.sketchIno, "utf8");
+
+          job.stage = "compile";
+          job.pct = 20;
+          job.msg = "Kompiliere ESP32-Firmware (arduino-cli)...";
+          const compileLog = await runExec(
+            ensured.bin,
+            ["compile", "--no-color", "--fqbn", fqbnInfo.fqbn, "--output-dir", buildOutDir, sketchDir],
+            {
+              cwd: sketchDir,
+              timeout: compileTimeoutMs,
+              timeoutMarker: "FLASH_COMPILE_TIMEOUT",
+              signal: abortCtrl.signal,
+              onOutput: (chunk) => {
+                appendJobLog(chunk.trimEnd());
+                if (job.pct < 60) job.pct = Math.min(60, job.pct + 1);
+              },
+            },
+          );
+
+          job.stage = "upload";
+          job.pct = 65;
+          job.msg = `Übertrage Firmware auf ${port}...`;
+          const uploadLog = await runExec(
+            ensured.bin,
+            ["upload", "--no-color", "--fqbn", fqbnInfo.fqbn, "-p", port, "--input-dir", buildOutDir],
+            {
+              cwd: sketchDir,
+              timeout: uploadTimeoutMs,
+              timeoutMarker: "FLASH_UPLOAD_TIMEOUT",
+              signal: abortCtrl.signal,
+              onOutput: (chunk) => {
+                appendJobLog(chunk.trimEnd());
+                const pctMatch = chunk.match(/\((\d{1,3})\s*%\)/);
+                if (pctMatch) {
+                  const devPct = Math.max(0, Math.min(100, Number(pctMatch[1])));
+                  job.pct = Math.min(98, Math.round(65 + (devPct / 100) * 33));
+                  job.msg = `Übertrage Firmware auf ${port} (${devPct}%)...`;
+                } else if (job.pct < 95) {
+                  job.pct = Math.min(95, job.pct + 2);
+                }
+              },
+            },
+          );
+          combinedLog = [...setupLogs, compileLog, uploadLog].filter(Boolean).join("\n");
+        }
+
+        job.tool = tool;
+        job.state = "done";
+        job.stage = "done";
+        job.pct = 100;
+        job.exit_code = 0;
+        job.msg = "Firmware erfolgreich übertragen!";
+        job.log = combinedLog || job.log;
+      } catch (err) {
+        if (err instanceof FlashCancelledError || abortCtrl.signal.aborted || job.state === "cancelled") {
+          job.state = "cancelled";
+          job.stage = "cancelled";
+          job.exit_code = 0;
+          job.msg = "Kompilier-/Flash-Vorgang abgebrochen (Exit-Code 0).";
+          if (err instanceof FlashCancelledError && err.combinedLog) {
+            job.log = err.combinedLog;
+          }
           return;
         }
-        const ensured = await ensureArduinoCliAndEsp32(neededLibs);
-        setupLogs.push(...ensured.setupLog);
-        const sketchDir = path.join(tmpDir, "macropad_fw");
-        const buildOutDir = path.join(tmpDir, "build");
-        fs.mkdirSync(sketchDir, { recursive: true });
-        fs.mkdirSync(buildOutDir, { recursive: true });
-        fs.writeFileSync(path.join(sketchDir, "macropad_fw.ino"), files.sketchIno, "utf8");
-
-        const compileLog = await runExec(
-          ensured.bin,
-          ["compile", "--no-color", "--fqbn", fqbnInfo.fqbn, "--output-dir", buildOutDir, sketchDir],
-          { cwd: sketchDir, timeout: 300_000, timeoutMarker: "FLASH_COMPILE_TIMEOUT" },
-        );
-        const uploadLog = await runExec(
-          ensured.bin,
-          ["upload", "--no-color", "--fqbn", fqbnInfo.fqbn, "-p", port, "--input-dir", buildOutDir],
-          { cwd: sketchDir, timeout: 90_000, timeoutMarker: "FLASH_UPLOAD_TIMEOUT" },
-        );
-        combinedLog = [...setupLogs, compileLog, uploadLog].filter(Boolean).join("\n");
+        const raw = err instanceof Error ? err.message : "Upload auf ESP32 fehlgeschlagen.";
+        job.state = "error";
+        job.stage = "error";
+        job.exit_code = 1;
+        job.detail = formatFlashError(raw);
+        job.msg = job.detail;
+        job.log = stripAnsiCodes(raw);
+      } finally {
+        if (activePortFlashJobs.get(portKey) === jobId) {
+          activePortFlashJobs.delete(portKey);
+        }
+        activeFlashCancels.delete(jobId);
+        fs.rmSync(tmpDir, { recursive: true, force: true });
       }
+    };
 
-      res.json({ ok: true, tool, port, log: combinedLog, includedModules: files.includedModules });
-    } catch (err) {
-      const raw = err instanceof Error ? err.message : "Upload auf ESP32 fehlgeschlagen.";
-      res.status(500).json({ detail: formatFlashError(raw), raw_log: stripAnsiCodes(raw) });
-    } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+    const useAsyncJob = req.body?.async === true;
+    const jobPromise = runFlashPipeline();
+
+    if (useAsyncJob) {
+      void jobPromise;
+      res.json({ ok: true, job: jobId });
+      return;
     }
+
+    await jobPromise;
+    if (job.state === "cancelled") {
+      res.json({
+        ok: false,
+        cancelled: true,
+        exit_code: 0,
+        job: jobId,
+        port,
+        detail: job.msg,
+        log: job.log,
+        includedModules: files.includedModules,
+      });
+      return;
+    }
+    if (job.state === "error") {
+      res.status(500).json({
+        detail: job.detail || job.msg,
+        raw_log: job.log,
+        exit_code: job.exit_code ?? 1,
+      });
+      return;
+    }
+    res.json({
+      ok: true,
+      exit_code: 0,
+      tool: job.tool,
+      port,
+      log: job.log,
+      includedModules: files.includedModules,
+    });
+  });
+
+  app.get("/api/macropads/flash-jobs/:jobId", (req: Request, res: Response) => {
+    const job = studioFlashJobs.get(String(req.params.jobId || ""));
+    if (!job) {
+      res.status(404).json({ detail: "Flash-Job nicht gefunden." });
+      return;
+    }
+    res.json(job);
+  });
+
+  app.post("/api/macropads/flash-jobs/:jobId/cancel", (req: Request, res: Response) => {
+    const jobId = String(req.params.jobId || "");
+    const job = studioFlashJobs.get(jobId);
+    if (!job) {
+      res.status(404).json({ detail: "Flash-Job nicht gefunden." });
+      return;
+    }
+    if (job.state === "running") {
+      job.state = "cancelled";
+      job.stage = "cancelled";
+      job.exit_code = 0;
+      job.msg = "Kompilier-/Flash-Vorgang wird abgebrochen (Exit-Code 0)...";
+      activeFlashCancels.get(jobId)?.();
+    }
+    res.json({ ok: true, cancelled: true, exit_code: 0, job });
   });
 
   // --- Server-Side Proxy for SmartHome Plugin Communication (avoids browser CORS issues) ---
