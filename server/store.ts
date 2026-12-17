@@ -94,6 +94,9 @@ export interface Device {
   protocol_version?: number;
   token_hash?: string;
   token_revoked?: boolean;
+  allow_tokenless?: boolean;
+  approved_at?: string;
+  approved_by?: string;
   last_seen?: string;
   ble_address?: string;
   ble_plugin?: string;
@@ -777,6 +780,28 @@ export class Store {
     dev.token_revoked = false;
     this.save();
     return `${dev.id}.${secret}`;
+  }
+
+  approveDeviceConnection(
+    deviceId: number,
+    opts?: { adminName?: string; mac?: string; issueIfMissing?: boolean },
+  ): string | undefined {
+    const dev = this.devices.get(deviceId);
+    if (!dev) throw new Error("Gerät nicht gefunden.");
+    const hadRevoked = Boolean(dev.token_revoked);
+    dev.token_revoked = false;
+    dev.allow_tokenless = true;
+    dev.approved_at = new Date().toISOString();
+    if (opts?.adminName) dev.approved_by = opts.adminName;
+    if (opts?.mac && !dev.mac) dev.mac = opts.mac;
+    let issued: string | undefined;
+    if (opts?.issueIfMissing !== false && (!dev.token_hash || hadRevoked)) {
+      const secret = crypto.randomBytes(24).toString("base64url");
+      dev.token_hash = sha256(secret);
+      issued = `${dev.id}.${secret}`;
+    }
+    this.save();
+    return issued;
   }
 
   createBundle(input: Omit<Bundle, "id" | "state">): Bundle {

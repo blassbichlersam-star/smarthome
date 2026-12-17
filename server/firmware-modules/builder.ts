@@ -165,7 +165,7 @@ export function buildModularMacropadFirmware(
   const serverHost = opts.serverHost || "192.168.178.10";
   const serverPort = opts.serverPort || 3000;
   const serverUseTls = Boolean(opts.useTls ?? (controller.smarthome_url?.trim().toLowerCase().startsWith("https://") || serverPort === 443));
-  const deviceToken = opts.deviceToken || controller.device_token || "DEVICE_ID.SECRET_HIER_EINSETZEN";
+  const deviceToken = opts.deviceToken || controller.device_token || "";
   const pluginEnabled = Boolean(controller.plugin_connected && isNetworked);
 
   const directTargets = controller.direct_targets || [];
@@ -536,9 +536,11 @@ export function buildModularMacropadFirmware(
     return `{ "${cEscape(t.id)}", "${cEscape(t.name)}", ${transportCode}, "${cEscape(t.ble_mac || "")}", ${bleDef.protoCode}, "${cEscape(bleDef.svc)}", "${cEscape(bleDef.chr)}", "${cEscape(t.http_url || "")}", ${t.gpio_r ?? -1}, ${t.gpio_g ?? -1}, ${t.gpio_b ?? -1}, ${t.gpio_w ?? -1}, ${t.neopixel_pin ?? -1}, ${t.neopixel_count ?? 12}, false, 100, 255, 180, 90, 30, 0 }`;
   });
 
+  const supportsPrefs = chip.startsWith("esp32") || !chip.includes("8266");
   const bleIncludesBlock = [
     useBleDevice ? "#include <BLEDevice.h>\n#include <BLEUtils.h>" : "",
-    useDirectBle ? "#include <BLEClient.h>\n#include <BLEScan.h>\n#include <BLEAdvertisedDevice.h>\n#include <Preferences.h>" : "",
+    useDirectBle ? "#include <BLEClient.h>\n#include <BLEScan.h>\n#include <BLEAdvertisedDevice.h>" : "",
+    (useDirectBle || pluginEnabled) && supportsPrefs ? "#include <Preferences.h>" : "",
     wantsBleHid ? "#include <BLEServer.h>\n#include <BLEHIDDevice.h>\n#include <HIDTypes.h>\n#include <BLESecurity.h>\n#define BLE_HID_ENABLED 1" : "",
   ]
     .filter(Boolean)
@@ -580,7 +582,9 @@ export function buildModularMacropadFirmware(
   const protocolV2WsModule = generateProtocolV2WsCpp({
     chip: cEscape(chip),
     controllerId: cEscape(controller.id),
+    controllerName: cEscape(controller.name),
     pluginEnabled,
+    supportsPreferences: supportsPrefs,
   });
   const serialInfoModule = generateMacropadSerialInfoCpp({
     chip: cEscape(chip),
@@ -646,10 +650,10 @@ const char* WIFI_PASS = "${cEscape(opts.wifiPass || "DEIN_WLAN_PASSWORT")}";
 const char* SH_HOST = "${cEscape(serverHost)}";
 const uint16_t SH_PORT = ${serverPort};
 const bool SH_USE_TLS = ${serverUseTls ? "true" : "false"};
-const char* DEVICE_TOKEN = "${cEscape(deviceToken)}";
+const char* DEVICE_TOKEN = "${cEscape(deviceToken)}"; // Optional – ohne gueltiges Token erfolgt Freigabe ueber Admin-Meldung auf der Website
 WebSocketsClient ws;
 bool wsReady = false;
-bool wsTokenValid = false;
+String wsActiveToken = "";
 String wsAuthHeader = "";
 uint32_t lastWifiRetryMs = 0;
 `
@@ -1657,16 +1661,27 @@ ${
     : "  setLedHealth(LED_OK);"
 }
 #if SMARTHOME_PLUGIN_ENABLED
-  wsTokenValid = (strlen(DEVICE_TOKEN) >= 5 &&
-                  strcmp(DEVICE_TOKEN, "DEVICE_ID.SECRET_HIER_EINSETZEN") != 0 &&
-                  strchr(DEVICE_TOKEN, '.') != nullptr);
-  if (!wsTokenValid) {
-    setLedHealth(LED_ERROR, "Kein gueltiges SmartHome DEVICE_TOKEN konfiguriert");
-    Serial.println("[SmartHome-WS FEHLER] Kein gueltiges DEVICE_TOKEN in der Firmware! Bitte im Macropad Studio unter Pins & LEDs -> SmartHome synchronisieren und neu flashen.");
-  } else {
-    wsAuthHeader = String("Authorization: Bearer ") + DEVICE_TOKEN;
+  {
+    String initialToken = String(DEVICE_TOKEN);
+    initialToken.trim();
+    if (initialToken == "DEVICE_ID.SECRET_HIER_EINSETZEN") initialToken = "";
+${
+  supportsPrefs
+    ? `    Preferences shPrefs;
+    if (shPrefs.begin("smarthome", true)) {
+      String savedTok = shPrefs.getString("token", "");
+      shPrefs.end();
+      savedTok.trim();
+      if (savedTok.length() > 0) initialToken = savedTok;
+    }`
+    : ""
+}
+    wsActiveToken = initialToken;
     ws.onEvent(onWsEvent);
-    ws.setExtraHeaders(wsAuthHeader.c_str());
+    if (wsActiveToken.length() > 0) {
+      wsAuthHeader = String("Authorization: Bearer ") + wsActiveToken;
+      ws.setExtraHeaders(wsAuthHeader.c_str());
+    }
     ws.setReconnectInterval(3000);
     ws.enableHeartbeat(15000, 3000, 2);
     Serial.printf("[SmartHome-WS] Verbinde mit %s://%s:%u/ws/device ...\\n",
@@ -1691,7 +1706,7 @@ ${
     : ""
 }
 #if SMARTHOME_PLUGIN_ENABLED
-  if (wsTokenValid && WiFi.status() == WL_CONNECTED) {
+  if (WiFi.status() == WL_CONNECTED) {
     ws.loop();
     maintainSmartHomeWs(now);
   }

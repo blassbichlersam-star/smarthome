@@ -3,12 +3,32 @@ export const SMARTHOME_PROTOCOL_VERSION = 2;
 export function generateProtocolV2WsCpp(opts: {
   chip: string;
   controllerId: string;
+  controllerName?: string;
   pluginEnabled: boolean;
+  supportsPreferences?: boolean;
 }): string {
   if (!opts.pluginEnabled) return "";
+  const hasPrefs = opts.supportsPreferences !== false;
   return `bool wsEverConnected = false;
+bool wsPendingApproval = false;
 uint16_t wsDisconnectCount = 0;
 uint32_t lastWsPingSentMs = 0;
+
+void saveSmartHomeToken(const String& tok) {
+  if (tok.length() == 0) return;
+  wsActiveToken = tok;
+  wsAuthHeader = String("Authorization: Bearer ") + tok;
+  ws.setExtraHeaders(wsAuthHeader.c_str());
+${
+  hasPrefs
+    ? `  Preferences prefs;
+  if (prefs.begin("smarthome", false)) {
+    prefs.putString("token", tok);
+    prefs.end();
+  }`
+    : ""
+}
+}
 
 void maintainSmartHomeWs(uint32_t now) {
   if (!wsReady) return;
@@ -27,6 +47,7 @@ void onWsEvent(WStype_t type, uint8_t* payload, size_t len) {
   if (type == WStype_CONNECTED) {
     wsReady = true;
     wsEverConnected = true;
+    wsPendingApproval = false;
     wsDisconnectCount = 0;
     lastWsPingSentMs = millis();
     Serial.printf("[SmartHome-WS] Verbunden mit %s:%u/ws/device\\n", SH_HOST, SH_PORT);
@@ -35,6 +56,7 @@ void onWsEvent(WStype_t type, uint8_t* payload, size_t len) {
     hello["proto"] = ${SMARTHOME_PROTOCOL_VERSION};
     hello["chip"] = "${opts.chip}";
     hello["controller_id"] = "${opts.controllerId}";
+    hello["name"] = CONTROLLER_NAME;
     hello["fw"] = "macropad-3.1.0";
     hello["mac"] = WiFi.macAddress();
     String out;
@@ -43,6 +65,7 @@ void onWsEvent(WStype_t type, uint8_t* payload, size_t len) {
     setLedHealth(LED_TX_OK);
   } else if (type == WStype_DISCONNECTED) {
     wsReady = false;
+    wsPendingApproval = false;
     wsDisconnectCount++;
     Serial.printf("[SmartHome-WS] Getrennt von %s:%u/ws/device (Versuch #%u)\\n",
                   SH_HOST, SH_PORT, (unsigned)wsDisconnectCount);
@@ -66,6 +89,22 @@ void onWsEvent(WStype_t type, uint8_t* payload, size_t len) {
         String out;
         serializeJson(pong, out);
         ws.sendTXT(out);
+      } else if (strcmp(t, "pending_approval") == 0) {
+        wsPendingApproval = true;
+        setLedHealth(LED_CONNECTING, doc["message"] | "Warte auf Administrator-Bestätigung");
+        Serial.println("[SmartHome-WS] Verbindung wartet auf Administrator-Freigabe auf der Website.");
+      } else if (strcmp(t, "approved") == 0) {
+        wsPendingApproval = false;
+        const char* tok = doc["token"] | "";
+        if (strlen(tok) > 0) {
+          saveSmartHomeToken(String(tok));
+        }
+        setLedHealth(LED_TX_OK);
+        Serial.printf("[SmartHome-WS] Von Administrator freigegeben (Gerät #%d).\\n", doc["device_id"] | 0);
+      } else if (strcmp(t, "rejected") == 0) {
+        wsPendingApproval = false;
+        setLedHealth(LED_ERROR, doc["message"] | "Verbindung vom Administrator abgelehnt");
+        Serial.println("[SmartHome-WS] Verbindung vom Administrator abgelehnt.");
       } else if (strcmp(t, "macropad_ack") == 0) {
         bool ok = doc["ok"] | false;
         if (doc["active_profile"].is<int>()) {

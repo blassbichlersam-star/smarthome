@@ -5749,11 +5749,11 @@ function renderFlashModal(root) {
         project?.plugin_connected && (!hasValidDeviceToken(project?.device_token) || flashPreviewMeta?.missingDeviceToken)
           ? h(
               "div",
-              { class: "status-banner warn row-inline", style: "justify-content:space-between;" },
+              { class: "status-banner info row-inline", style: "justify-content:space-between;" },
               h(
                 "span",
                 {},
-                "Kein SmartHome-Geräte-Token gespeichert – ohne gültiges Token lehnt SmartHome den WebSocket (HTTP 403) ab und der ESP32 blinkt rot.",
+                "Kein Geräte-Token gespeichert – beim ersten Verbinden erscheint automatisch eine Freigabe-Meldung auf der SmartHome-Website für den Administrator (optional vorab synchronisierbar).",
               ),
               h(
                 "button",
@@ -5775,7 +5775,7 @@ function renderFlashModal(root) {
                     }
                   },
                 },
-                "Jetzt mit SmartHome synchronisieren & Token holen",
+                "Optional: Jetzt synchronisieren",
               ),
             )
           : null,
@@ -6881,10 +6881,10 @@ function renderHardwareModal(root) {
       project.plugin_connected
         ? h(
             "div",
-            { class: hasValidDeviceToken(project.device_token) ? "status-banner ok" : "status-banner warn" },
+            { class: hasValidDeviceToken(project.device_token) ? "status-banner ok" : "status-banner info" },
             hasValidDeviceToken(project.device_token)
               ? `✓ Mit SmartHome verbunden & Geräte-Token gespeichert (${smarthomeTargets.bundles?.length || 0} Geräte, ${smarthomeTargets.groups?.length || 0} Gruppen).`
-              : "⚠ Mit SmartHome verbunden, aber noch kein Geräte-Token gespeichert – bitte synchronisieren oder neues Token erzeugen, sonst blinkt der ESP32 rot.",
+              : "ℹ Mit SmartHome verbunden (kein Token erforderlich) – bei der ersten Verbindung auf der SmartHome-Website einfach als Administrator auf „Annehmen“ klicken.",
           )
         : h("div", { class: "status-banner info" }, "Verbinde dich mit deinem SmartHome-Server, um Geräte, Gruppen & Szenen auf Tasten zu legen."),
       h(

@@ -106,6 +106,8 @@ uint16_t wsPort = ${parsed.port};
 String wsPath   = "${escapeCString(parsed.path)}";
 bool wsSsl      = ${parsed.ssl ? "true" : "false"};
 String devToken = "${escapeCString(token)}";
+String wsAuthHeader = "";
+const char* DEVICE_NAME = "${escapeCString(device.name)}";
 const char* DEVICE_CHIP = "${escapeCString(chip)}";
 const char* FW_VERSION  = "2.0.0";
 const int BATTERY_ADC_PIN = ${batteryAdcPin};
@@ -259,11 +261,12 @@ void checkForOtaUpdate() {
 }
 
 void sendHello() {
-  StaticJsonDocument<320> doc;
+  StaticJsonDocument<360> doc;
   doc["t"] = "hello";
   doc["proto"] = ${SMARTHOME_PROTOCOL_VERSION};
   doc["mac"] = WiFi.macAddress();
   doc["chip"] = DEVICE_CHIP;
+  doc["name"] = DEVICE_NAME;
   doc["fw"] = FW_VERSION;
   JsonArray caps = doc.createNestedArray("caps");
   caps.add("ota");
@@ -299,6 +302,24 @@ void onWsEvent(WStype_t type, uint8_t * payload, size_t length) {
     String out;
     serializeJson(pong, out);
     webSocket.sendTXT(out);
+    return;
+  }
+  if (strcmp(msgType, "pending_approval") == 0) {
+    Serial.println("[SmartHome] Warte auf Administrator-Bestätigung auf der Website...");
+    return;
+  }
+  if (strcmp(msgType, "approved") == 0) {
+    const char* tok = doc["token"] | "";
+    if (strlen(tok) > 0) {
+      devToken = String(tok);
+      wsAuthHeader = "Authorization: Bearer " + devToken;
+      webSocket.setExtraHeaders(wsAuthHeader.c_str());
+    }
+    Serial.println("[SmartHome] Gerät durch Administrator freigegeben.");
+    return;
+  }
+  if (strcmp(msgType, "rejected") == 0) {
+    Serial.println("[SmartHome] Verbindung durch Administrator abgelehnt.");
     return;
   }
   if (strcmp(msgType, "ota") == 0) {
@@ -344,8 +365,10 @@ void connectWifiAndWs() {
     if (MDNS.begin("smarthome-mcu")) {
       MDNS.addService("smarthome", "tcp", 80);
     }
-    String authHeader = "Authorization: Bearer " + devToken;
-    webSocket.setExtraHeaders(authHeader.c_str());
+    if (devToken.length() > 0) {
+      wsAuthHeader = "Authorization: Bearer " + devToken;
+      webSocket.setExtraHeaders(wsAuthHeader.c_str());
+    }
     if (wsSsl) {
       webSocket.beginSSL(wsHost.c_str(), wsPort, wsPath.c_str());
     } else {

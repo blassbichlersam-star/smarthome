@@ -1182,7 +1182,7 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
     const missingDeviceToken = Boolean(files.pluginEnabled && !isValidDeviceToken(effectiveToken));
     if (missingDeviceToken) {
       validation.warnings.push(
-        "Kein gültiges SmartHome-Geräte-Token vorhanden – bitte im Tab „SmartHome“ synchronisieren oder neues Token erzeugen.",
+        "Kein SmartHome-Geräte-Token hinterlegt – das Gerät kann sich direkt verbinden und muss einmalig auf der SmartHome-Website vom Administrator angenommen werden.",
       );
     }
     res.json({

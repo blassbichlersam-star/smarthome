@@ -3589,12 +3589,12 @@ test("Macropad profile switching: forward/backward cycling, profile_is condition
   }
 });
 
-test("Firmware WebSocket setup order/SSL/token guard, Studio token sync/preservation, and SmartHome /ws/device online flow", async () => {
+test("Firmware WebSocket setup order/SSL/tokenless pairing, Studio sync/preservation, and SmartHome /ws/device online flow", async () => {
   const boards = loadBoards(path.resolve(process.cwd(), "boards"));
   const esp32 = boards["esp32-devkit-30"];
   assert.ok(esp32);
 
-  // 1) Firmware output: onEvent before begin/beginSSL, heartbeat, global wsAuthHeader, TLS for https, delayed red blink, WiFi reconnect
+  // 1) Firmware output: onEvent before begin/beginSSL, heartbeat, global wsAuthHeader, TLS for https, tokenless approval support, WiFi reconnect
   const ctrlHttps = normalizeMacropadController({
     id: "mp_ws_diag_1",
     name: "WS Diag Pad",
@@ -3603,7 +3603,7 @@ test("Firmware WebSocket setup order/SSL/token guard, Studio token sync/preserva
     wiring_mode: "direct",
     plugin_connected: true,
     smarthome_url: "https://smarthome.local:8443",
-    device_token: "12.sec.ret.with.dots",
+    device_token: "",
     controls: [{ id: "k1", label: "K1", kind: "button", row: 0, col: 0, pin: 13, bindings: [] }],
   });
 
@@ -3613,7 +3613,7 @@ test("Firmware WebSocket setup order/SSL/token guard, Studio token sync/preserva
     wifiPass: "HomePass",
     serverHost: "192.168.1.50",
     serverPort: 8443,
-    deviceToken: "12.sec.ret.with.dots",
+    deviceToken: "",
   });
   const ino = fwTls.sketchIno;
   const onEventPos = ino.indexOf("ws.onEvent(onWsEvent);");
@@ -3622,13 +3622,15 @@ test("Firmware WebSocket setup order/SSL/token guard, Studio token sync/preserva
   assert.equal(ino.includes("const bool SH_USE_TLS = true;"), true);
   assert.equal(ino.includes("ws.enableHeartbeat(15000, 3000, 2);"), true);
   assert.equal(ino.includes("String wsAuthHeader = \"\";"), true);
-  assert.equal(ino.includes("wsTokenValid"), true);
+  assert.equal(ino.includes("pending_approval"), true);
+  assert.equal(ino.includes("saveSmartHomeToken"), true);
+  assert.equal(ino.includes("wsTokenValid"), false, "Firmware must not block WebSocket when DEVICE_TOKEN is empty");
   assert.equal(ino.includes("maintainSmartHomeWs(now);"), true);
   assert.equal(ino.includes("WStype_ERROR"), true);
   assert.equal(ino.includes("wsEverConnected || wsDisconnectCount >= 2"), true);
   assert.equal(ino.includes("WiFi.reconnect();"), true);
 
-  // 2) SmartHome + Macropad Studio end-to-end token rotation, preservation, firmware warning, and /ws/device online status
+  // 2) SmartHome + Macropad Studio end-to-end pairing approval, token preservation, and /ws/device online status
   const srv = await startSmartHomeTestServer();
   const prevMem = process.env.MACROPAD_MEMORY_ONLY;
   process.env.MACROPAD_MEMORY_ONLY = "1";
@@ -3646,7 +3648,7 @@ test("Firmware WebSocket setup order/SSL/token guard, Studio token sync/preserva
     });
     const enableJson = (await enableRes.json()) as { macropad_plugin_key: string };
 
-    // Firmware build without token warns + sets missingDeviceToken: true while returning HTTP 200
+    // Firmware build without token notes website admin approval while returning HTTP 200
     const noTokFwRes = await fetch(`${mpUrl}/api/macropads/mp_ws_e2e/firmware`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -3671,7 +3673,7 @@ test("Firmware WebSocket setup order/SSL/token guard, Studio token sync/preserva
     assert.equal(noTokFwJson.missingDeviceToken, true);
     assert.equal(noTokFwJson.useTls, true);
     assert.equal(
-      noTokFwJson.validation.warnings.some((w) => w.includes("Geräte-Token")),
+      noTokFwJson.validation.warnings.some((w) => w.includes("Administrator")),
       true,
     );
 
@@ -3709,8 +3711,7 @@ test("Firmware WebSocket setup order/SSL/token guard, Studio token sync/preserva
     };
     assert.ok(sync1Json.device_token && sync1Json.device_token.includes("."));
 
-    // Even if client calls /api/smarthome/sync again with stale device_token: null & without rotate_token,
-    // Studio preserves stored token / auto-rotates so a valid token is always available!
+    // Preserves stored token across stale null payload
     const sync2Res = await fetch(`${mpUrl}/api/smarthome/sync`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -3736,20 +3737,59 @@ test("Firmware WebSocket setup order/SSL/token guard, Studio token sync/preserva
     const putJson = (await putRes.json()) as { device_token: string | null };
     assert.equal(putJson.device_token, sync2Json.local_controller.device_token);
 
-    // Reject invalid token on /ws/device with 403
-    await assert.rejects(
-      () =>
-        new Promise<void>((resolve, reject) => {
-          const badWs = new WebSocket(srv.baseUrl.replace("http://", "ws://") + "/ws/device", {
-            headers: { Authorization: "Bearer DEVICE_ID.SECRET_HIER_EINSETZEN" },
-          });
-          badWs.once("open", () => {
-            badWs.close();
-            resolve();
-          });
-          badWs.once("error", reject);
-        }),
-    );
+    // Placeholder / mismatched token on /ws/device enters pending_approval instead of 403
+    const pendingWs = new WebSocket(srv.baseUrl.replace("http://", "ws://") + "/ws/device", {
+      headers: { Authorization: "Bearer DEVICE_ID.SECRET_HIER_EINSETZEN" },
+    });
+    const pendingMsg = await new Promise<Record<string, unknown>>((resolve, reject) => {
+      pendingWs.once("open", () => {
+        pendingWs.send(
+          JSON.stringify({
+            t: "hello",
+            proto: 2,
+            chip: "esp32",
+            controller_id: "mp_ws_e2e",
+            fw: "macropad-3.1.0",
+            mac: "11:22:33:44:55:66",
+          }),
+        );
+      });
+      pendingWs.on("message", (buf) => {
+        const msg = JSON.parse(buf.toString()) as Record<string, unknown>;
+        if (msg.t === "pending_approval") resolve(msg);
+      });
+      pendingWs.once("error", reject);
+    });
+    assert.equal(pendingMsg.t, "pending_approval");
+    assert.ok(pendingMsg.request_id);
+
+    // Admin sees pairing request suggested for E2E Pad and approves linking it
+    const listPendingRes = await fetch(`${srv.baseUrl}/api/admin/pairing-requests`, { headers: hdrs });
+    assert.equal(listPendingRes.status, 200);
+    const listPendingJson = (await listPendingRes.json()) as {
+      requests: Array<{ id: string; matched_device_id: number | null }>;
+    };
+    const foundReq = listPendingJson.requests.find((r) => r.id === pendingMsg.request_id);
+    assert.ok(foundReq);
+    assert.equal(foundReq.matched_device_id, sync1Json.local_controller.smarthome_device_id);
+
+    const approvedPromise = new Promise<Record<string, unknown>>((resolve) => {
+      pendingWs.on("message", (buf) => {
+        const msg = JSON.parse(buf.toString()) as Record<string, unknown>;
+        if (msg.t === "approved") resolve(msg);
+      });
+    });
+    const approveRes = await fetch(`${srv.baseUrl}/api/admin/pairing-requests/${foundReq.id}/approve`, {
+      method: "POST",
+      headers: hdrs,
+      body: JSON.stringify({ action: "link", device_id: sync1Json.local_controller.smarthome_device_id }),
+    });
+    assert.equal(approveRes.status, 200);
+    const approvedMsg = await approvedPromise;
+    assert.equal(approvedMsg.t, "approved");
+    assert.equal(approvedMsg.device_id, sync1Json.local_controller.smarthome_device_id);
+    pendingWs.close();
+    await new Promise((r) => setTimeout(r, 80));
 
     // Connect valid token (even with extra whitespace in Bearer header) and verify device goes online
     const ws = new WebSocket(srv.baseUrl.replace("http://", "ws://") + "/ws/device", {
@@ -3759,7 +3799,7 @@ test("Firmware WebSocket setup order/SSL/token guard, Studio token sync/preserva
       ws.once("open", () => resolve());
       ws.once("error", reject);
     });
-    ws.send(JSON.stringify({ t: "hello", proto: 2, chip: "esp32", fw: "macropad-2.1.0", mac: "AA:BB:CC:DD:EE:FF" }));
+    ws.send(JSON.stringify({ t: "hello", proto: 2, chip: "esp32", fw: "macropad-2.1.0", mac: "11:22:33:44:55:66" }));
     await new Promise((r) => setTimeout(r, 150));
 
     const devsRes = await fetch(`${srv.baseUrl}/api/admin/devices`, { headers: hdrs });

@@ -526,6 +526,7 @@ function deviceFullView(d: Device) {
     fw_version: d.fw_version || "1.0.0",
     token_revoked: Boolean(d.token_revoked),
     has_token: Boolean(d.token_hash),
+    allow_tokenless: Boolean(d.allow_tokenless),
     last_seen: d.last_seen || null,
     grp,
     pins: d.pins,
@@ -537,6 +538,170 @@ function deviceFullView(d: Device) {
 
 // --- WebSocket UI Hub (/ws/ui) & Device Sockets (/ws/device) ---
 const deviceSockets = new Map<number, WebSocket>();
+
+interface PendingDevicePairing {
+  id: string;
+  ws: WebSocket;
+  remote_ip: string;
+  chip: string;
+  mac: string;
+  fw: string;
+  proto: number;
+  controller_id: string;
+  name: string;
+  auth_hint_device_id: number | null;
+  token_supplied: boolean;
+  token_reason: string;
+  matched_device_id: number | null;
+  matched_device_name: string | null;
+  suggested_board_id: string;
+  received_at: string;
+  last_attempt_at: string;
+  disconnect_timer: ReturnType<typeof setTimeout> | null;
+  activateOnApprove?: (dev: Device, issuedToken?: string) => void;
+}
+
+interface DeviceWsConnectionCtx {
+  deviceId: number | null;
+  remoteIp: string;
+  authHintId: number | null;
+  tokenSupplied: boolean;
+  tokenReason: string;
+}
+
+const MAX_PENDING_PAIRINGS = 30;
+const pendingDevicePairings = new Map<string, PendingDevicePairing>();
+
+function serializePendingPairing(p: PendingDevicePairing) {
+  return {
+    id: p.id,
+    remote_ip: p.remote_ip,
+    chip: p.chip,
+    mac: p.mac,
+    fw: p.fw,
+    proto: p.proto,
+    controller_id: p.controller_id,
+    name: p.name,
+    auth_hint_device_id: p.auth_hint_device_id,
+    token_supplied: p.token_supplied,
+    token_reason: p.token_reason,
+    matched_device_id: p.matched_device_id,
+    matched_device_name: p.matched_device_name,
+    suggested_board_id: p.suggested_board_id,
+    received_at: p.received_at,
+    last_attempt_at: p.last_attempt_at,
+    connected: Boolean(p.ws && p.ws.readyState === WebSocket.OPEN),
+  };
+}
+
+function broadcastAdminEvent(payload: unknown) {
+  for (const c of [...hub.clients]) {
+    const user = store.users.get(c.uid);
+    if (user && user.active && user.role === "admin") {
+      hub.send(c, payload);
+    }
+  }
+}
+
+function suggestBoardIdFromChip(chipRaw: string): string {
+  const c = chipRaw.toLowerCase().replace(/[^a-z0-9]/g, "");
+  const candidates =
+    c.includes("s3")
+      ? ["esp32s3-devkitc-1", "esp32s3-xiao"]
+      : c.includes("c6")
+        ? ["esp32c6-devkitc-1", "esp32c6-xiao"]
+        : c.includes("c3")
+          ? ["esp32c3-devkitm", "esp32c3-supermini"]
+          : c.includes("s2")
+            ? ["esp32s2-mini"]
+            : c.includes("8266")
+              ? ["esp8266-nodemcu", "esp8266-d1-mini"]
+              : c.includes("rp2040") || c.includes("pico")
+                ? ["rpi-pico-w", "rpi-pico-2-w"]
+                : ["esp32-devkit-30", "esp32-devkit-38"];
+  for (const id of candidates) {
+    if (boards[id]) return id;
+  }
+  return Object.keys(boards)[0] || "esp32-devkit-30";
+}
+
+function findTokenlessApprovedDevice(mac: string): Device | undefined {
+  const norm = (normalizeMac(mac) || "").toLowerCase();
+  if (!norm) return undefined;
+  for (const d of store.devices.values()) {
+    if (d.kind !== "microcontroller" || d.token_revoked || !d.allow_tokenless) continue;
+    const devMac = (normalizeMac(d.mac) || "").toLowerCase();
+    if (devMac && devMac === norm) {
+      return d;
+    }
+  }
+  return undefined;
+}
+
+function findSuggestedDeviceForPairing(params: {
+  mac: string;
+  controllerId: string;
+  authHintId: number | null;
+}): Device | undefined {
+  if (params.controllerId) {
+    const mp = store.macropads.get(params.controllerId);
+    if (mp?.smarthome_device_id) {
+      const linked = store.devices.get(mp.smarthome_device_id);
+      if (linked && linked.kind === "microcontroller") return linked;
+    }
+  }
+  if (params.authHintId !== null) {
+    const hinted = store.devices.get(params.authHintId);
+    if (hinted && hinted.kind === "microcontroller") return hinted;
+  }
+  const norm = (normalizeMac(params.mac) || "").toLowerCase();
+  if (norm) {
+    for (const d of store.devices.values()) {
+      if (d.kind !== "microcontroller") continue;
+      const dm = (normalizeMac(d.mac) || "").toLowerCase();
+      if (dm && dm === norm) return d;
+    }
+  }
+  return undefined;
+}
+
+function activateConnectedDeviceSession(
+  ws: WebSocket,
+  deviceId: number,
+  dev: Device,
+  meta: { chip?: string; fw?: string; proto?: number; mac?: string },
+) {
+  const prev = deviceSockets.get(deviceId);
+  if (prev && prev !== ws) {
+    try {
+      prev.close(4000);
+    } catch {
+      // ignore
+    }
+  }
+  deviceSockets.set(deviceId, ws);
+  if (meta.chip) dev.chip = meta.chip;
+  if (meta.fw) dev.fw_version = meta.fw;
+  if (meta.proto) dev.protocol_version = Number(meta.proto) || 1;
+  if (meta.mac && !dev.mac) dev.mac = normalizeMac(meta.mac) || meta.mac;
+  comms.recordDeviceHeartbeat(deviceId);
+  pushConfigToDevice(dev);
+  for (const b of store.bundles.values()) {
+    if (b.device_id === deviceId) {
+      if (CONTROL.has(b.type)) {
+        const pins = toPins(b.type, b.pins, b.options, b.state);
+        const syncCmdId = `sync_${Date.now()}_${b.id}`;
+        sendToDevice(deviceId, {
+          t: "set",
+          cmd_id: syncCmdId,
+          bundle: Object.entries(pins).map(([pin, v]) => ({ pin: Number(pin), v })),
+          fade_ms: b.options.fade_ms ?? 0,
+        });
+      }
+      hub.publish(b.id);
+    }
+  }
+}
 
 function sendToDevice(deviceId: number, payload: unknown): boolean {
   const ws = deviceSockets.get(deviceId);
@@ -610,7 +775,11 @@ class Hub {
       const lv = store.getLevelForBundle(user, b);
       if (lv >= 1) items.push(bundleView(b, lv));
     }
-    this.send(c, { type: "snapshot", bundles: items });
+    const payload: Record<string, unknown> = { type: "snapshot", bundles: items };
+    if (user.role === "admin") {
+      payload.pending_pairings = Array.from(pendingDevicePairings.values()).map(serializePendingPairing);
+    }
+    this.send(c, payload);
   }
 
   refresh(uid?: number) {
@@ -2503,6 +2672,7 @@ app.post("/api/admin/devices/:did/revoke", (req: Request, res: Response) => {
     return;
   }
   dev.token_revoked = true;
+  dev.allow_tokenless = false;
   dev.online = false;
   dev.status = "offline";
   dev.offline_since = dev.offline_since || new Date().toISOString();
@@ -2533,6 +2703,203 @@ app.delete("/api/admin/devices/:did", (req: Request, res: Response) => {
     return;
   }
   store.db.appendAudit({ user_id: admin.id, username: admin.name, action: "device.deleted", target_type: "device", target_id: String(did), ip: req.ip || null });
+  res.json({ ok: true });
+});
+
+// --- Admin Device Pairing Approval Requests (/api/admin/pairing-requests) ---
+app.get("/api/admin/pairing-requests", (req: Request, res: Response) => {
+  if (!requireAdmin(req, res)) return;
+  const requests = Array.from(pendingDevicePairings.values()).map(serializePendingPairing);
+  res.json({ requests });
+});
+
+app.post("/api/admin/pairing-requests/:reqId/approve", (req: Request, res: Response) => {
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
+  const reqId = String(req.params.reqId || "").trim();
+  const pairing = pendingDevicePairings.get(reqId);
+  if (!pairing) {
+    res.status(404).json({ detail: "Verbindungsanfrage wurde nicht gefunden oder ist bereits abgelaufen." });
+    return;
+  }
+
+  const action = String(req.body?.action || "").trim().toLowerCase();
+  const requestedDeviceId = req.body?.device_id !== undefined && req.body?.device_id !== null && req.body?.device_id !== ""
+    ? Number(req.body.device_id)
+    : pairing.matched_device_id;
+
+  let targetDev: Device | undefined;
+  let issuedToken: string | undefined;
+
+  if (action === "link" && requestedDeviceId && Number.isInteger(requestedDeviceId)) {
+    targetDev = store.devices.get(requestedDeviceId);
+    if (!targetDev || targetDev.kind !== "microcontroller") {
+      res.status(404).json({ detail: "Ausgewähltes Zielgerät nicht gefunden." });
+      return;
+    }
+    if (pairing.mac) {
+      targetDev.mac = normalizeMac(pairing.mac) || pairing.mac;
+    }
+    if (pairing.chip) targetDev.chip = pairing.chip;
+    if (pairing.fw) targetDev.fw_version = pairing.fw;
+    issuedToken = store.approveDeviceConnection(targetDev.id, {
+      adminName: admin.name,
+      mac: pairing.mac || undefined,
+      issueIfMissing: true,
+    });
+  } else {
+    const macVal = pairing.mac ? normalizeMac(pairing.mac) || pairing.mac : undefined;
+    const addrVal = macVal || (pairing.controller_id ? `macropad:${pairing.controller_id}` : `ws:${pairing.remote_ip}:${pairing.id}`);
+    const dup = store.findDuplicateDevice({
+      kind: "microcontroller",
+      connection_type: "websocket",
+      address: addrVal,
+      mac: macVal,
+    });
+    if (dup && dup.kind === "microcontroller") {
+      targetDev = dup;
+      if (macVal && !targetDev.mac) targetDev.mac = macVal;
+      if (pairing.chip) targetDev.chip = pairing.chip;
+      if (pairing.fw) targetDev.fw_version = pairing.fw;
+      issuedToken = store.approveDeviceConnection(targetDev.id, {
+        adminName: admin.name,
+        mac: macVal,
+        issueIfMissing: true,
+      });
+    } else {
+      const requestedBoardId = String(req.body?.board_id || pairing.suggested_board_id || "").trim();
+      const board = boards[requestedBoardId] || boards[pairing.suggested_board_id] || boards["esp32-devkit-30"] || Object.values(boards)[0];
+      if (!board) {
+        res.status(500).json({ detail: "Kein Board-Profil verfügbar." });
+        return;
+      }
+      const requestedGroupId = Number(req.body?.group_id);
+      const groupId = Number.isInteger(requestedGroupId) && store.groups.has(requestedGroupId) ? requestedGroupId : UNASSIGNED_GROUP_ID;
+      const customName = String(req.body?.name || pairing.name || `${pairing.chip || "ESP32"} ${macVal || pairing.id}`).trim().slice(0, 60);
+      const created = createMicrocontrollerRecord({
+        name: customName || `Gerät ${pairing.id}`,
+        board_id: board.id,
+        variant: board.variants?.[0]?.id || "a",
+        group_id: groupId,
+        secondary_group_id: null,
+        connection_type: "websocket",
+        address: addrVal,
+        mac: macVal,
+        capabilities: pairing.controller_id
+          ? ["macropad", "button", "encoder", "gpio", "ota"]
+          : ["gpio", "pwm", "adc", "digital_in", "digital_out", "ota"],
+        online: false,
+      });
+      targetDev = created.device;
+      targetDev.chip = pairing.chip || targetDev.chip;
+      targetDev.fw_version = pairing.fw || targetDev.fw_version;
+      issuedToken = created.token;
+      const extraToken = store.approveDeviceConnection(targetDev.id, {
+        adminName: admin.name,
+        mac: macVal,
+        issueIfMissing: true,
+      });
+      if (!issuedToken && extraToken) issuedToken = extraToken;
+    }
+  }
+
+  if (pairing.controller_id) {
+    const mp = store.macropads.get(pairing.controller_id);
+    if (mp) {
+      mp.smarthome_device_id = targetDev.id;
+      if (!targetDev.capabilities.includes("macropad")) {
+        targetDev.capabilities.push("macropad");
+      }
+      store.save();
+    }
+  }
+
+  if (pairing.disconnect_timer) {
+    clearTimeout(pairing.disconnect_timer);
+    pairing.disconnect_timer = null;
+  }
+  pendingDevicePairings.delete(pairing.id);
+
+  const socketAlive = Boolean(pairing.ws && pairing.ws.readyState === WebSocket.OPEN);
+  if (socketAlive && pairing.activateOnApprove) {
+    pairing.activateOnApprove(targetDev, issuedToken);
+  }
+
+  store.db.appendAudit({
+    user_id: admin.id,
+    username: admin.name,
+    action: "device.pairing_approved",
+    target_type: "device",
+    target_id: String(targetDev.id),
+    details: { request_id: pairing.id, mac: pairing.mac || null, chip: pairing.chip, controller_id: pairing.controller_id || null },
+    ip: req.ip || null,
+  });
+
+  broadcastAdminEvent({
+    type: "device_pairing_resolved",
+    request_id: pairing.id,
+    outcome: "approved",
+    device_id: targetDev.id,
+    device_name: targetDev.name,
+  });
+  hub.refresh();
+
+  res.json({
+    ok: true,
+    connected: socketAlive,
+    device: deviceFullView(targetDev),
+    token: issuedToken || null,
+  });
+});
+
+app.post("/api/admin/pairing-requests/:reqId/reject", (req: Request, res: Response) => {
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
+  const reqId = String(req.params.reqId || "").trim();
+  const pairing = pendingDevicePairings.get(reqId);
+  if (!pairing) {
+    res.status(404).json({ detail: "Verbindungsanfrage wurde nicht gefunden oder ist bereits abgelaufen." });
+    return;
+  }
+
+  if (pairing.disconnect_timer) {
+    clearTimeout(pairing.disconnect_timer);
+    pairing.disconnect_timer = null;
+  }
+  pendingDevicePairings.delete(pairing.id);
+
+  if (pairing.ws && pairing.ws.readyState === WebSocket.OPEN) {
+    try {
+      pairing.ws.send(
+        JSON.stringify({
+          t: "rejected",
+          proto: 2,
+          request_id: pairing.id,
+          message: "Verbindung wurde vom Administrator abgelehnt.",
+        }),
+      );
+      pairing.ws.close(4403);
+    } catch {
+      // ignore
+    }
+  }
+
+  store.db.appendAudit({
+    user_id: admin.id,
+    username: admin.name,
+    action: "device.pairing_rejected",
+    target_type: "pairing_request",
+    target_id: pairing.id,
+    details: { mac: pairing.mac || null, chip: pairing.chip, remote_ip: pairing.remote_ip },
+    ip: req.ip || null,
+  });
+
+  broadcastAdminEvent({
+    type: "device_pairing_resolved",
+    request_id: pairing.id,
+    outcome: "rejected",
+  });
+
   res.json({ ok: true });
 });
 
@@ -6170,102 +6537,308 @@ wssUi.on("connection", (ws: WebSocket, uid: number) => {
   });
 });
 
-wssDev.on("connection", (ws: WebSocket, deviceId: number) => {
+wssDev.on("connection", (ws: WebSocket, ctxInput: DeviceWsConnectionCtx | number) => {
   ws.on("error", () => {
     // ignore broken device socket errors
   });
-  const prev = deviceSockets.get(deviceId);
-  if (prev && prev !== ws) {
-    try {
-      prev.close(4000);
-    } catch {
-      // ignore
-    }
-  }
-  deviceSockets.set(deviceId, ws);
 
-  const dev = store.devices.get(deviceId);
+  const ctx: DeviceWsConnectionCtx =
+    typeof ctxInput === "number"
+      ? { deviceId: ctxInput, remoteIp: "", authHintId: null, tokenSupplied: true, tokenReason: "ok" }
+      : ctxInput;
+
+  let sessionDeviceId: number | null = ctx.deviceId;
+  let dev: Device | undefined = sessionDeviceId !== null ? store.devices.get(sessionDeviceId) : undefined;
   let welcomed = false;
+  let pendingId: string | null = null;
 
+  if (sessionDeviceId !== null) {
+    const prev = deviceSockets.get(sessionDeviceId);
+    if (prev && prev !== ws) {
+      try {
+        prev.close(4000);
+      } catch {
+        // ignore
+      }
+    }
+    deviceSockets.set(sessionDeviceId, ws);
+  }
+
+  let helloReceivedForPending = false;
   const helloTimeout = setTimeout(() => {
-    if (!welcomed) ws.close(4002);
+    if (!welcomed && !helloReceivedForPending) ws.close(4002);
   }, 10000);
+  helloTimeout.unref?.();
+
+  const activatePendingSession = (approvedDev: Device, issuedToken?: string, helloMeta?: { chip?: string; fw?: string; proto?: number; mac?: string; controller_id?: string }) => {
+    sessionDeviceId = approvedDev.id;
+    dev = approvedDev;
+    welcomed = true;
+    helloReceivedForPending = false;
+    pendingId = null;
+    clearTimeout(helloTimeout);
+    if (ws.readyState === WebSocket.OPEN) {
+      try {
+        ws.send(
+          JSON.stringify({
+            t: "approved",
+            proto: 2,
+            device_id: approvedDev.id,
+            name: approvedDev.name,
+            controller_id: helloMeta?.controller_id || undefined,
+            token: issuedToken || undefined,
+          }),
+        );
+      } catch {
+        // ignore
+      }
+    }
+    activateConnectedDeviceSession(ws, approvedDev.id, approvedDev, {
+      chip: helloMeta?.chip,
+      fw: helloMeta?.fw,
+      proto: helloMeta?.proto,
+      mac: helloMeta?.mac,
+    });
+  };
 
   ws.on("pong", () => {
-    if (welcomed) comms.recordDeviceHeartbeat(deviceId);
+    if (welcomed && sessionDeviceId !== null) comms.recordDeviceHeartbeat(sessionDeviceId);
   });
 
   ws.on("message", (data) => {
     try {
       const msg = JSON.parse(data.toString());
       if (!welcomed) {
-        if (msg?.t !== "hello" || (msg?.proto !== 1 && msg?.proto !== 2) || !dev) {
-          console.warn(
-            `[WS-Device] Hello abgelehnt (device=${deviceId}, t=${String(msg?.t || "")}, proto=${String(msg?.proto ?? "")}, hasDev=${Boolean(dev)}).`,
-          );
-          ws.close(4002);
-          return;
-        }
-        const expectedMac = (normalizeMac(dev.mac) || dev.mac || "").toLowerCase();
-        const actualMac = (normalizeMac(String(msg.mac || "")) || String(msg.mac || "")).toLowerCase();
-        if (expectedMac && actualMac && actualMac !== expectedMac) {
-          console.warn(
-            `[WS-Device] MAC-Abweichung bei Hello (device=${deviceId}, erwartet=${expectedMac}, erhalten=${actualMac}).`,
-          );
-          ws.close(4002);
-          return;
-        }
-        welcomed = true;
-        clearTimeout(helloTimeout);
-        dev.chip = msg.chip || dev.chip;
-        dev.fw_version = msg.fw || dev.fw_version;
-        dev.protocol_version = Number(msg.proto) || 1;
-        comms.recordDeviceHeartbeat(deviceId);
-        pushConfigToDevice(dev);
-        for (const b of store.bundles.values()) {
-          if (b.device_id === deviceId) {
-            if (CONTROL.has(b.type)) {
-              const pins = toPins(b.type, b.pins, b.options, b.state);
-              const syncCmdId = `sync_${Date.now()}_${b.id}`;
-              sendToDevice(deviceId, {
-                t: "set",
-                cmd_id: syncCmdId,
-                bundle: Object.entries(pins).map(([pin, v]) => ({ pin: Number(pin), v })),
-                fade_ms: b.options.fade_ms ?? 0,
-              });
+        if (helloReceivedForPending) {
+          if (msg?.t === "ping") {
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(JSON.stringify({ t: "pong", ts: msg.ts }));
             }
-            hub.publish(b.id);
+          }
+          // Device already sent hello and is waiting for admin approval: ignore other frames safely until approved
+          if (msg?.t !== "hello") {
+            return;
           }
         }
+        if (msg?.t !== "hello" || (msg?.proto !== 1 && msg?.proto !== 2)) {
+          console.warn(
+            `[WS-Device] Hello abgelehnt (device=${sessionDeviceId ?? "pending"}, t=${String(msg?.t || "")}, proto=${String(msg?.proto ?? "")}).`,
+          );
+          ws.close(4002);
+          return;
+        }
+
+        // Case 1: Pre-authenticated device via valid Bearer token
+        if (sessionDeviceId !== null) {
+          if (!dev) {
+            ws.close(4002);
+            return;
+          }
+          const expectedMac = (normalizeMac(dev.mac) || dev.mac || "").toLowerCase();
+          const actualMac = (normalizeMac(String(msg.mac || "")) || String(msg.mac || "")).toLowerCase();
+          if (expectedMac && actualMac && actualMac !== expectedMac) {
+            console.warn(
+              `[WS-Device] MAC-Abweichung bei Hello (device=${sessionDeviceId}, erwartet=${expectedMac}, erhalten=${actualMac}).`,
+            );
+            ws.close(4002);
+            return;
+          }
+          welcomed = true;
+          clearTimeout(helloTimeout);
+          activateConnectedDeviceSession(ws, sessionDeviceId, dev, {
+            chip: msg.chip ? String(msg.chip).slice(0, 40) : undefined,
+            fw: msg.fw ? String(msg.fw).slice(0, 40) : undefined,
+            proto: Number(msg.proto) || 1,
+            mac: actualMac || undefined,
+          });
+          return;
+        }
+
+        // Case 2: Token missing, placeholder, or mismatched -> check prior admin approval or queue pairing prompt
+        const actualMac = normalizeMac(String(msg.mac || "")) || String(msg.mac || "").trim().slice(0, 32);
+        const chip = String(msg.chip || "ESP32").trim().slice(0, 40) || "ESP32";
+        const fw = String(msg.fw || "1.0.0").trim().slice(0, 40) || "1.0.0";
+        const controllerId = String(msg.controller_id || "").trim().slice(0, 80);
+        const customName = String(msg.name || "").trim().slice(0, 60);
+        const protoNum = Number(msg.proto) || 2;
+
+        const approvedExisting = findTokenlessApprovedDevice(actualMac);
+        if (approvedExisting) {
+          activatePendingSession(approvedExisting, undefined, { chip, fw, proto: protoNum, mac: actualMac, controller_id: controllerId });
+          return;
+        }
+
+        const suggestedDev = findSuggestedDeviceForPairing({
+          mac: actualMac,
+          controllerId,
+          authHintId: ctx.authHintId,
+        });
+        const mpCtrl = controllerId ? store.macropads.get(controllerId) : undefined;
+        const displayName =
+          customName ||
+          (mpCtrl?.name ? mpCtrl.name : "") ||
+          (suggestedDev?.name ? suggestedDev.name : "") ||
+          `${chip}${actualMac ? ` (${actualMac})` : ""}`;
+
+        const dedupKey = actualMac
+          ? `mac:${actualMac.toLowerCase()}`
+          : controllerId
+            ? `ctrl:${controllerId}:${ctx.remoteIp}`
+            : `ip:${ctx.remoteIp}:${chip}`;
+
+        let existingReq: PendingDevicePairing | undefined;
+        for (const p of pendingDevicePairings.values()) {
+          const pKey = p.mac
+            ? `mac:${p.mac.toLowerCase()}`
+            : p.controller_id
+              ? `ctrl:${p.controller_id}:${p.remote_ip}`
+              : `ip:${p.remote_ip}:${p.chip}`;
+          if (pKey === dedupKey) {
+            existingReq = p;
+            break;
+          }
+        }
+
+        if (!existingReq && pendingDevicePairings.size >= MAX_PENDING_PAIRINGS) {
+          // Evict oldest disconnected request if possible
+          let evicted = false;
+          for (const [k, p] of pendingDevicePairings.entries()) {
+            if (!p.ws || p.ws.readyState !== WebSocket.OPEN) {
+              if (p.disconnect_timer) clearTimeout(p.disconnect_timer);
+              pendingDevicePairings.delete(k);
+              evicted = true;
+              break;
+            }
+          }
+          if (!evicted) {
+            ws.close(4029);
+            return;
+          }
+        }
+
+        const nowIso = new Date().toISOString();
+        let pairing: PendingDevicePairing;
+        if (existingReq) {
+          if (existingReq.disconnect_timer) {
+            clearTimeout(existingReq.disconnect_timer);
+            pairing_clearOld: {
+              existingReq.disconnect_timer = null;
+              break pairing_clearOld;
+            }
+          }
+          if (existingReq.ws && existingReq.ws !== ws && existingReq.ws.readyState === WebSocket.OPEN) {
+            try {
+              existingReq.ws.close(4000);
+            } catch {
+              // ignore
+            }
+          }
+          existingReq.ws = ws;
+          existingReq.remote_ip = ctx.remoteIp;
+          existingReq.chip = chip;
+          existingReq.mac = actualMac;
+          existingReq.fw = fw;
+          existingReq.proto = protoNum;
+          existingReq.controller_id = controllerId;
+          existingReq.name = displayName;
+          existingReq.auth_hint_device_id = ctx.authHintId;
+          existingReq.token_supplied = ctx.tokenSupplied;
+          existingReq.token_reason = ctx.tokenReason;
+          existingReq.matched_device_id = suggestedDev ? suggestedDev.id : existingReq.matched_device_id;
+          existingReq.matched_device_name = suggestedDev ? suggestedDev.name : existingReq.matched_device_name;
+          existingReq.suggested_board_id = suggestBoardIdFromChip(chip);
+          existingReq.last_attempt_at = nowIso;
+          pairing = existingReq;
+        } else {
+          const reqId = `pair_${crypto.randomBytes(6).toString("hex")}`;
+          pairing = {
+            id: reqId,
+            ws,
+            remote_ip: ctx.remoteIp,
+            chip,
+            mac: actualMac,
+            fw,
+            proto: protoNum,
+            controller_id: controllerId,
+            name: displayName,
+            auth_hint_device_id: ctx.authHintId,
+            token_supplied: ctx.tokenSupplied,
+            token_reason: ctx.tokenReason,
+            matched_device_id: suggestedDev ? suggestedDev.id : null,
+            matched_device_name: suggestedDev ? suggestedDev.name : null,
+            suggested_board_id: suggestBoardIdFromChip(chip),
+            received_at: nowIso,
+            last_attempt_at: nowIso,
+            disconnect_timer: null,
+          };
+          pendingDevicePairings.set(reqId, pairing);
+        }
+
+        pairing.activateOnApprove = (approvedDev, issuedToken) => {
+          activatePendingSession(approvedDev, issuedToken, {
+            chip,
+            fw,
+            proto: protoNum,
+            mac: actualMac,
+            controller_id: controllerId,
+          });
+        };
+
+        helloReceivedForPending = true;
+        pendingId = pairing.id;
+        clearTimeout(helloTimeout);
+
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(
+            JSON.stringify({
+              t: "pending_approval",
+              proto: 2,
+              request_id: pairing.id,
+              message: "Warte auf Bestätigung durch einen Administrator auf der SmartHome-Website.",
+            }),
+          );
+        }
+
+        broadcastAdminEvent({
+          type: "device_pairing_request",
+          request: serializePendingPairing(pairing),
+        });
         return;
       }
 
+      if (sessionDeviceId === null) {
+        return;
+      }
+
+      const activeDeviceId = sessionDeviceId;
+      const activeDev = dev || store.devices.get(activeDeviceId);
+
       if (msg?.t === "ping") {
-        comms.recordDeviceHeartbeat(deviceId);
+        comms.recordDeviceHeartbeat(activeDeviceId);
         ws.send(JSON.stringify({ t: "pong", ts: msg.ts }));
       } else if (msg?.t === "pong") {
-        comms.recordDeviceHeartbeat(deviceId);
+        comms.recordDeviceHeartbeat(activeDeviceId);
       } else if (msg?.t === "ack") {
-        comms.handleDeviceAck(deviceId, msg);
-      } else if (msg?.t === "event" && dev) {
-        comms.recordDeviceHeartbeat(deviceId);
-        dev.no_status_feedback = false;
-        dev.warning_fingerprint = null;
+        comms.handleDeviceAck(activeDeviceId, msg);
+      } else if (msg?.t === "event" && activeDev) {
+        comms.recordDeviceHeartbeat(activeDeviceId);
+        activeDev.no_status_feedback = false;
+        activeDev.warning_fingerprint = null;
         for (const b of store.bundles.values()) {
-          if (b.device_id === deviceId && b.pins[0] === msg.pin && (b.type === "sensor" || b.type === "button")) {
+          if (b.device_id === activeDeviceId && b.pins[0] === msg.pin && (b.type === "sensor" || b.type === "button")) {
             b.state = b.type === "sensor" ? { value: msg.v } : { pressed: Boolean(msg.v) };
             b.assumed = false;
             store.save();
             hub.publish(b.id);
           }
         }
-        comms.ingestDeviceTelemetry(dev, msg);
-      } else if (msg?.t === "telemetry" && dev) {
-        comms.recordDeviceHeartbeat(deviceId);
-        if (msg.fw) dev.fw_version = String(msg.fw);
-        comms.ingestDeviceTelemetry(dev, msg, msg.bundle_id !== undefined ? Number(msg.bundle_id) : undefined);
-      } else if (msg?.t === "macropad_event" && dev) {
-        comms.recordDeviceHeartbeat(deviceId);
+        comms.ingestDeviceTelemetry(activeDev, msg);
+      } else if (msg?.t === "telemetry" && activeDev) {
+        comms.recordDeviceHeartbeat(activeDeviceId);
+        if (msg.fw) activeDev.fw_version = String(msg.fw);
+        comms.ingestDeviceTelemetry(activeDev, msg, msg.bundle_id !== undefined ? Number(msg.bundle_id) : undefined);
+      } else if (msg?.t === "macropad_event" && activeDev) {
+        comms.recordDeviceHeartbeat(activeDeviceId);
         const cmdId = msg.cmd_id ? String(msg.cmd_id) : undefined;
         if (!store.isMacropadPluginEnabled()) {
           ws.send(
@@ -6282,7 +6855,7 @@ wssDev.on("connection", (ws: WebSocket, deviceId: number) => {
         }
         executeMacropadEvent({
           controllerId: msg.controller_id ? String(msg.controller_id) : undefined,
-          deviceId,
+          deviceId: activeDeviceId,
           controlId: String(msg.control_id || ""),
           trigger: String(msg.trigger || "click"),
           steps: msg.steps !== undefined ? Number(msg.steps) : 1,
@@ -6316,7 +6889,7 @@ wssDev.on("connection", (ws: WebSocket, deviceId: number) => {
             }
           })
           .catch((err) => {
-            console.error(`[Macropad-WS] Fehler bei Event für Gerät #${deviceId}:`, err);
+            console.error(`[Macropad-WS] Fehler bei Event für Gerät #${activeDeviceId}:`, err);
           });
       }
     } catch {
@@ -6326,27 +6899,51 @@ wssDev.on("connection", (ws: WebSocket, deviceId: number) => {
 
   ws.on("close", () => {
     clearTimeout(helloTimeout);
-    if (deviceSockets.get(deviceId) === ws) {
-      deviceSockets.delete(deviceId);
-    }
-    comms.handleDeviceDisconnect(deviceId, "WebSocket-Verbindung getrennt.");
-    if (dev) {
-      dev.online = false;
-      dev.status = "offline";
-      dev.connectivity_status = "offline";
-      dev.offline_since = dev.offline_since || new Date().toISOString();
-      dev.last_error_details = {
-        cause: "WebSocket-Verbindung getrennt.",
-        code: "WS_CLOSED",
-        timestamp: new Date().toISOString(),
-        protocol: dev.connection_type,
-        device_id: dev.id,
-        address: dev.address,
-      };
-      store.save();
-      bus.publish("device.offline", { id: deviceId });
-      for (const b of store.bundles.values()) {
-        if (b.device_id === deviceId) hub.publish(b.id);
+    if (sessionDeviceId !== null) {
+      const closedDeviceId = sessionDeviceId;
+      if (deviceSockets.get(closedDeviceId) === ws) {
+        deviceSockets.delete(closedDeviceId);
+      }
+      comms.handleDeviceDisconnect(closedDeviceId, "WebSocket-Verbindung getrennt.");
+      const closedDev = dev || store.devices.get(closedDeviceId);
+      if (closedDev) {
+        closedDev.online = false;
+        closedDev.status = "offline";
+        closedDev.connectivity_status = "offline";
+        closedDev.offline_since = closedDev.offline_since || new Date().toISOString();
+        closedDev.last_error_details = {
+          cause: "WebSocket-Verbindung getrennt.",
+          code: "WS_CLOSED",
+          timestamp: new Date().toISOString(),
+          protocol: closedDev.connection_type,
+          device_id: closedDev.id,
+          address: closedDev.address,
+        };
+        store.save();
+        bus.publish("device.offline", { id: closedDeviceId });
+        for (const b of store.bundles.values()) {
+          if (b.device_id === closedDeviceId) hub.publish(b.id);
+        }
+      }
+    } else if (pendingId) {
+      const pairing = pendingDevicePairings.get(pendingId);
+      if (pairing && pairing.ws === ws) {
+        broadcastAdminEvent({
+          type: "device_pairing_request",
+          request: serializePendingPairing(pairing),
+        });
+        pairing.disconnect_timer = setTimeout(() => {
+          const cur = pendingDevicePairings.get(pairing.id);
+          if (cur && cur.ws === ws && cur.ws.readyState !== WebSocket.OPEN) {
+            pendingDevicePairings.delete(pairing.id);
+            broadcastAdminEvent({
+              type: "device_pairing_resolved",
+              request_id: pairing.id,
+              outcome: "expired",
+            });
+          }
+        }, 20000);
+        pairing.disconnect_timer.unref?.();
       }
     }
   });
@@ -6404,27 +7001,47 @@ export function handleWsUpgrade(req: http.IncomingMessage, socket: import("node:
       const token = authMatch ? authMatch[1] : "";
       const dotIdx = token.indexOf(".");
       const devIdStr = dotIdx > 0 ? token.slice(0, dotIdx) : "";
+      const parsedId = devIdStr && /^\d+$/.test(devIdStr) ? Number(devIdStr) : null;
       const secret = dotIdx > 0 ? token.slice(dotIdx + 1) : "";
-      const dev = devIdStr ? store.devices.get(Number(devIdStr)) : undefined;
+      const dev = parsedId !== null ? store.devices.get(parsedId) : undefined;
       const hashOk = Boolean(dev && secret && dev.token_hash && safeTimingEqual(dev.token_hash, sha256(secret)));
-      if (!authMatch || !dev || !secret || dev.token_revoked || !hashOk) {
-        const reason = !rawAuth
-          ? "missing_auth_header"
-          : !authMatch
-            ? "invalid_auth_scheme"
-            : !devIdStr || !secret
-              ? "malformed_token"
-              : !dev
-                ? "unknown_device"
-                : dev.token_revoked
-                  ? "token_revoked"
-                  : "token_hash_mismatch";
-        console.warn(`[WS-Upgrade] /ws/device abgelehnt (${reason}, device=${devIdStr || "?"}).`);
-        closeWsUpgradeSocket(socket, "HTTP/1.1 403 Forbidden");
+      const remoteIp = String(req.socket?.remoteAddress || "").replace(/^::ffff:/, "");
+
+      if (authMatch && dev && secret && !dev.token_revoked && hashOk) {
+        const connCtx: DeviceWsConnectionCtx = {
+          deviceId: dev.id,
+          remoteIp,
+          authHintId: dev.id,
+          tokenSupplied: true,
+          tokenReason: "ok",
+        };
+        wssDev.handleUpgrade(req, socket, head, (ws) => {
+          wssDev.emit("connection", ws, connCtx);
+        });
         return;
       }
+
+      const reason = !rawAuth
+        ? "missing_auth_header"
+        : !authMatch
+          ? "invalid_auth_scheme"
+          : !devIdStr || !secret
+            ? "malformed_token"
+            : !dev
+              ? "unknown_device"
+              : dev.token_revoked
+                ? "token_revoked"
+                : "token_hash_mismatch";
+
+      const connCtx: DeviceWsConnectionCtx = {
+        deviceId: null,
+        remoteIp,
+        authHintId: parsedId,
+        tokenSupplied: Boolean(rawAuth && rawAuth !== "Bearer DEVICE_ID.SECRET_HIER_EINSETZEN"),
+        tokenReason: reason,
+      };
       wssDev.handleUpgrade(req, socket, head, (ws) => {
-        wssDev.emit("connection", ws, dev.id);
+        wssDev.emit("connection", ws, connCtx);
       });
       return;
     }
@@ -6441,6 +7058,15 @@ server.on("upgrade", handleWsUpgrade);
 let httpsServerInstance: https.Server | null = null;
 
 function shutdownServices() {
+  for (const p of pendingDevicePairings.values()) {
+    if (p.disconnect_timer) clearTimeout(p.disconnect_timer);
+    try {
+      p.ws?.close(1001);
+    } catch {
+      // ignore
+    }
+  }
+  pendingDevicePairings.clear();
   comms.stopHealthMonitor();
   automations.stop();
   comms.mqtt.disconnect();
