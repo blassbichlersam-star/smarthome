@@ -2873,6 +2873,32 @@ try {
       const statusRes = await fetch(`${baseUrl}/api/plugins/macropad/status`, { headers });
       const statusData = (await statusRes.json().catch(() => ({}))) as Record<string, unknown>;
       if (!statusRes.ok) {
+        if (statusRes.status === 401 && req.body?.allowPairingRequest !== false) {
+          const pairRes = await fetch(`${baseUrl}/api/plugins/macropad/pairing-request`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              name: String(req.body?.name || "Macropad Studio").slice(0, 60),
+              controller_id: String(req.body?.controller_id || "").slice(0, 80),
+              board_id: String(req.body?.board_id || "").slice(0, 60),
+              token_supplied: Boolean(pluginKey),
+            }),
+          });
+          const pairData = (await pairRes.json().catch(() => ({}))) as Record<string, unknown>;
+          if (pairRes.ok && pairData.request_id && pairData.pairing_secret) {
+            res.status(202).json({
+              ok: false,
+              pending_approval: true,
+              request_id: pairData.request_id,
+              pairing_secret: pairData.pairing_secret,
+              url: baseUrl,
+              detail:
+                String(pairData.message || "") ||
+                "Anfrage an die SmartHome-Website gesendet. Bitte dort als Administrator auf „Annehmen“ klicken.",
+            });
+            return;
+          }
+        }
         res.status(statusRes.status).json({
           code: statusData.code || "PLUGIN_ERROR",
           detail: statusData.detail || `Verbindung abgelehnt (${statusRes.status}).`,
@@ -2888,6 +2914,25 @@ try {
         status: statusData,
         targets: targetsData,
       });
+    } catch (err) {
+      res.status(502).json({ detail: err instanceof Error ? err.message : "SmartHome-Server nicht erreichbar." });
+    }
+  });
+
+  app.post("/api/smarthome/pairing-status", async (req: Request, res: Response) => {
+    try {
+      const baseUrl = normalizeBaseUrl(req.body?.url);
+      const reqId = String(req.body?.request_id || "").trim();
+      const pairingSecret = String(req.body?.pairing_secret || "").trim();
+      if (!reqId || !pairingSecret) {
+        res.status(400).json({ detail: "request_id und pairing_secret erforderlich." });
+        return;
+      }
+      const stRes = await fetch(`${baseUrl}/api/plugins/macropad/pairing-status/${encodeURIComponent(reqId)}`, {
+        headers: { "X-Pairing-Secret": pairingSecret },
+      });
+      const stData = (await stRes.json().catch(() => ({}))) as Record<string, unknown>;
+      res.status(stRes.status).json(stData);
     } catch (err) {
       res.status(502).json({ detail: err instanceof Error ? err.message : "SmartHome-Server nicht erreichbar." });
     }

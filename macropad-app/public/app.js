@@ -5171,11 +5171,52 @@ function hasValidDeviceToken(token) {
   return dot > 0 && dot < t.length - 1;
 }
 
-async function syncControllerWithSmartHome(ctrl, { rotateToken = false, persist = true } = {}) {
+async function waitForSmartHomeStudioApproval({ url, requestId, pairingSecret, timeoutMs = 120000 }) {
+  const started = Date.now();
+  while (Date.now() - started < timeoutMs) {
+    await new Promise((r) => setTimeout(r, 1500));
+    const st = await api("/api/smarthome/pairing-status", "POST", {
+      url,
+      request_id: requestId,
+      pairing_secret: pairingSecret,
+    });
+    if (st?.status === "approved" && st.plugin_key) {
+      return st.plugin_key;
+    }
+    if (st?.status === "rejected") {
+      throw new Error(st.message || "Verbindung wurde vom Administrator auf der SmartHome-Website abgelehnt.");
+    }
+  }
+  throw new Error("Zeitüberschreitung beim Warten auf die Administrator-Freigabe auf der SmartHome-Website.");
+}
+
+async function syncControllerWithSmartHome(ctrl, { rotateToken = false, persist = true, onStatus } = {}) {
   if (!ctrl) throw new Error("Kein Controller ausgewählt.");
   const url = ctrl.smarthome_url || "http://127.0.0.1:3000";
-  const pluginKey = ctrl.smarthome_plugin_key || "";
-  const conn = await api("/api/smarthome/connect", "POST", { url, pluginKey });
+  let pluginKey = ctrl.smarthome_plugin_key || "";
+  let conn = await api("/api/smarthome/connect", "POST", {
+    url,
+    pluginKey,
+    name: ctrl.name || "Macropad Studio",
+    controller_id: ctrl.id || "",
+    board_id: ctrl.board_id || "",
+  });
+  if (conn?.pending_approval && conn.request_id && conn.pairing_secret) {
+    const msg = conn.detail || "Warte auf Bestätigung durch Administrator auf der SmartHome-Website…";
+    toast(msg);
+    if (typeof onStatus === "function") onStatus(msg);
+    pluginKey = await waitForSmartHomeStudioApproval({
+      url: conn.url || url,
+      requestId: conn.request_id,
+      pairingSecret: conn.pairing_secret,
+    });
+    ctrl.smarthome_plugin_key = pluginKey;
+    conn = await api("/api/smarthome/connect", "POST", {
+      url: conn.url || url,
+      pluginKey,
+      allowPairingRequest: false,
+    });
+  }
   smarthomeTargets = conn.targets || { bundles: [], groups: [] };
   const res = await api("/api/smarthome/sync", "POST", {
     url,
@@ -7408,14 +7449,20 @@ function renderWizardModal(root) {
               class: "sm primary",
               onclick: async () => {
                 w.shTestError = "";
-                w.shTestStatus = "";
+                w.shTestStatus = "Verbinde mit SmartHome-Server…";
+                renderModal();
                 try {
                   await syncControllerWithSmartHome(d, {
                     rotateToken: !hasValidDeviceToken(d.device_token),
                     persist: false,
+                    onStatus: (msg) => {
+                      w.shTestStatus = msg;
+                      renderModal();
+                    },
                   });
                   w.shTestStatus = `Verbunden & synchronisiert (${smarthomeTargets.bundles?.length || 0} Geräte, ${smarthomeTargets.groups?.length || 0} Gruppen${hasValidDeviceToken(d.device_token) ? ", Geräte-Token aktiv" : ""}).`;
                 } catch (err) {
+                  w.shTestStatus = "";
                   w.shTestError = err.message;
                 }
                 renderModal();

@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { ChildProcess, spawn } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import WebSocket from "ws";
+import { createMacropadApp } from "../macropad-app/server.js";
 import { generateMicrocontrollerFirmware } from "../server/firmware.js";
 import { Device } from "../server/store.js";
 
@@ -299,4 +301,118 @@ test("Generic microcontroller firmware supports empty token and pairing approval
   assert.equal(bundle.code.includes('strcmp(msgType, "pending_approval") == 0'), true);
   assert.equal(bundle.code.includes('strcmp(msgType, "approved") == 0'), true);
   assert.equal(bundle.code.includes('strcmp(msgType, "rejected") == 0'), true);
+});
+
+test("Macropad Studio without plugin key triggers admin banner request, grants plugin_key on approve, and /ws/device accepts hello without proto", async () => {
+  const srv = await startServer();
+  const mpApp = createMacropadApp();
+  const mpServer = await new Promise<http.Server>((resolve) => {
+    const s = mpApp.listen(0, "127.0.0.1", () => resolve(s));
+  });
+  const mpAddr = mpServer.address() as { port: number };
+  const mpUrl = `http://127.0.0.1:${mpAddr.port}`;
+  try {
+    const admin = await loginAs(srv.baseUrl, "admin", "PairingAdminPassword!2026");
+
+    // Enable Macropad Plugin on SmartHome
+    const setRes = await fetch(`${srv.baseUrl}/api/admin/settings`, {
+      method: "PUT",
+      headers: admin.headers,
+      body: JSON.stringify({ macropad_plugin_enabled: true }),
+    });
+    assert.equal(setRes.status, 200);
+
+    // 1) Macropad Studio attempts connect WITHOUT plugin key -> receives pending_approval (202)
+    const connRes = await fetch(`${mpUrl}/api/smarthome/connect`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        url: srv.baseUrl,
+        pluginKey: "",
+        name: "Mein Studio Macropad",
+        controller_id: "mp_no_key",
+        board_id: "esp32s3-devkitc-1",
+      }),
+    });
+    assert.equal(connRes.status, 202);
+    const connJson = (await connRes.json()) as {
+      pending_approval: boolean;
+      request_id: string;
+      pairing_secret: string;
+    };
+    assert.equal(connJson.pending_approval, true);
+    assert.ok(connJson.request_id.startsWith("pair_"));
+    assert.ok(connJson.pairing_secret);
+
+    // Admin sees request in /api/admin/pairing-requests
+    const listRes = await fetch(`${srv.baseUrl}/api/admin/pairing-requests`, { headers: admin.headers });
+    assert.equal(listRes.status, 200);
+    const listJson = (await listRes.json()) as { requests: Array<{ id: string; kind: string; name: string }> };
+    const studioReq = listJson.requests.find((r) => r.id === connJson.request_id);
+    assert.ok(studioReq);
+    assert.equal(studioReq.kind, "macropad_studio");
+
+    // Wrong pairing secret cannot read status
+    const badPoll = await fetch(`${mpUrl}/api/smarthome/pairing-status`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        url: srv.baseUrl,
+        request_id: connJson.request_id,
+        pairing_secret: "wrong-secret",
+      }),
+    });
+    assert.equal(badPoll.status, 404);
+
+    // Admin clicks "Annehmen"
+    const appRes = await fetch(`${srv.baseUrl}/api/admin/pairing-requests/${connJson.request_id}/approve`, {
+      method: "POST",
+      headers: admin.headers,
+      body: JSON.stringify({}),
+    });
+    assert.equal(appRes.status, 200);
+
+    // Studio polls pairing-status -> receives plugin_key and connects
+    const pollRes = await fetch(`${mpUrl}/api/smarthome/pairing-status`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        url: srv.baseUrl,
+        request_id: connJson.request_id,
+        pairing_secret: connJson.pairing_secret,
+      }),
+    });
+    assert.equal(pollRes.status, 200);
+    const pollJson = (await pollRes.json()) as { status: string; plugin_key?: string };
+    assert.equal(pollJson.status, "approved");
+    assert.ok(pollJson.plugin_key);
+
+    const connAfter = await fetch(`${mpUrl}/api/smarthome/connect`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url: srv.baseUrl, pluginKey: pollJson.plugin_key }),
+    });
+    assert.equal(connAfter.status, 200);
+
+    // 2) /ws/device also accepts minimal hello without proto and retains request after short disconnect
+    const devWs = new WebSocket(srv.baseUrl.replace("http://", "ws://") + "/ws/device");
+    const devMsgs: Array<Record<string, unknown>> = [];
+    devWs.on("message", (d) => devMsgs.push(JSON.parse(d.toString())));
+    await new Promise<void>((r) => devWs.once("open", () => r()));
+    devWs.send(JSON.stringify({ t: "hello", mac: "11:22:33:44:55:66", chip: "ESP32-C3" }));
+    await new Promise((r) => setTimeout(r, 120));
+    assert.ok(devMsgs.some((m) => m.t === "pending_approval"));
+    devWs.close();
+    await new Promise((r) => setTimeout(r, 150));
+
+    const listAfterClose = (await (
+      await fetch(`${srv.baseUrl}/api/admin/pairing-requests`, { headers: admin.headers })
+    ).json()) as { requests: Array<{ mac: string; connected: boolean }> };
+    const keptReq = listAfterClose.requests.find((r) => r.mac === "11:22:33:44:55:66");
+    assert.ok(keptReq, "Disconnected pairing request should stay visible for admin approval");
+    assert.equal(keptReq.connected, false);
+  } finally {
+    await new Promise<void>((resolve) => mpServer.close(() => resolve()));
+    await srv.stop();
+  }
 });

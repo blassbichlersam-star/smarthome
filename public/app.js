@@ -484,8 +484,9 @@ async function loadAuthConfig() {
 async function showLogin() {
   $("#app").hidden = true;
   optionsOpen = false;
+  stopPairingPoll();
   pendingPairings = [];
-  renderPairingBanner();
+  renderPairingBanner(true);
   ws?.close();
   sse?.close();
   sse = null;
@@ -583,10 +584,12 @@ async function boot() {
   syncThemeButtons();
   connect();
   if (me.role === "admin") {
+    startPairingPoll();
     loadPendingPairings();
   } else {
+    stopPairingPoll();
     pendingPairings = [];
-    renderPairingBanner();
+    renderPairingBanner(true);
   }
   go(initialRouteForUser());
 }
@@ -596,6 +599,7 @@ function connect() {
   ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws/ui`);
   ws.onopen = () => {
     retry = 1000;
+    if (me?.role === "admin") loadPendingPairings();
   };
   ws.onmessage = (e) => onMsg(JSON.parse(e.data));
   ws.onclose = (e) => {
@@ -636,6 +640,57 @@ function setControlStatus(bundleId, text, mode = "") {
 let pendingPairings = [];
 let pairingMetaCache = { devices: [], groups: [], loadedAt: 0 };
 const pairingBusyIds = new Set();
+let pairingPollTimer = null;
+let lastPairingRenderSig = "";
+
+function stopPairingPoll() {
+  if (pairingPollTimer) {
+    clearInterval(pairingPollTimer);
+    pairingPollTimer = null;
+  }
+}
+
+function startPairingPoll() {
+  stopPairingPoll();
+  if (!me || me.role !== "admin") return;
+  pairingPollTimer = setInterval(() => {
+    if (me?.role === "admin" && !document.hidden) {
+      loadPendingPairings();
+    }
+  }, 3500);
+}
+
+window.addEventListener("focus", () => {
+  if (me?.role === "admin" && !$("#app").hidden) loadPendingPairings();
+});
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && me?.role === "admin" && !$("#app").hidden) loadPendingPairings();
+});
+
+$("#pairingTopbarBtn")?.addEventListener("click", () => {
+  const host = $("#pairingBannerHost");
+  if (host && !host.hidden) {
+    window.scrollTo({ top: 0, behavior: "smooth" });
+    host.querySelector("button.primary")?.focus?.({ preventScroll: true });
+  } else if (me?.role === "admin") {
+    loadPendingPairings();
+  }
+});
+
+function pairingSignature(list) {
+  return JSON.stringify(
+    (list || []).map((r) => [
+      r.id,
+      r.kind || "device",
+      r.connected !== false,
+      r.matched_device_id || null,
+      r.chip || "",
+      r.mac || "",
+      r.name || "",
+      pairingBusyIds.has(r.id),
+    ]),
+  );
+}
 
 async function ensurePairingAdminMeta(force = false) {
   if (!me || me.role !== "admin") return pairingMetaCache;
@@ -659,31 +714,28 @@ async function ensurePairingAdminMeta(force = false) {
 async function loadPendingPairings() {
   if (!me || me.role !== "admin") return;
   try {
+    const prevSig = pairingSignature(pendingPairings);
     const [res] = await Promise.all([api("/api/admin/pairing-requests"), ensurePairingAdminMeta(false)]);
     pendingPairings = Array.isArray(res?.requests) ? res.requests : [];
-    renderPairingBanner();
+    const nextSig = pairingSignature(pendingPairings);
+    renderPairingBanner(prevSig !== nextSig);
+    if (prevSig !== nextSig) {
+      if (view.type === "devices") loadDevicesView();
+      else if (view.type === "macropad") loadMacropadPluginView();
+    }
   } catch {
     // ignore transient error
   }
 }
 
-function renderPairingBanner() {
-  const host = $("#pairingBannerHost");
-  if (!host) return;
-  if (!me || me.role !== "admin" || !pendingPairings.length) {
-    host.hidden = true;
-    host.replaceChildren();
-    return;
-  }
-  host.hidden = false;
-  setChildren(
-    host,
-    pendingPairings.map((req) => {
-      const mcuDevices = pairingMetaCache.devices || [];
-      const groups = pairingMetaCache.groups.length ? pairingMetaCache.groups : me.groups || [];
-      const defaultMode = req.matched_device_id ? `link:${req.matched_device_id}` : "create";
+function buildPairingCard(req) {
+  const isStudio = req.kind === "macropad_studio";
+  const mcuDevices = pairingMetaCache.devices || [];
+  const groups = pairingMetaCache.groups.length ? pairingMetaCache.groups : me.groups || [];
+  const defaultMode = req.matched_device_id ? `link:${req.matched_device_id}` : "create";
 
-      const targetSel = h(
+  const targetSel = !isStudio
+    ? h(
         "select",
         { "aria-label": "Zielgerät oder Neuanlage wählen", class: "pairing-select" },
         h("option", { value: "create", selected: defaultMode === "create" }, "Als neues Gerät anlegen"),
@@ -694,118 +746,168 @@ function renderPairingBanner() {
             `Verknüpfen mit: ${d.name} (#${d.id}${d.mac ? " · " + d.mac : ""})`,
           ),
         ),
-      );
-      const nameIn = h("input", {
+      )
+    : null;
+  const nameIn = !isStudio
+    ? h("input", {
         type: "text",
         class: "pairing-name-input",
         value: req.name || req.chip || "ESP32",
         maxlength: 60,
         placeholder: "Gerätename",
         "aria-label": "Gerätename",
-      });
-      const groupSel = h(
+      })
+    : null;
+  const groupSel = !isStudio
+    ? h(
         "select",
         { "aria-label": "Gruppe", class: "pairing-group-select" },
         groups.map((g) => h("option", { value: String(g.id), selected: g.id === 1 }, g.name)),
-      );
-      const newFieldsWrap = h("div", { class: "pairing-create-fields" }, nameIn, groupSel);
-      const syncFieldsVis = () => {
-        newFieldsWrap.hidden = targetSel.value !== "create";
-      };
-      targetSel.addEventListener("change", syncFieldsVis);
-      syncFieldsVis();
+      )
+    : null;
+  const newFieldsWrap = !isStudio ? h("div", { class: "pairing-create-fields" }, nameIn, groupSel) : null;
+  if (targetSel && newFieldsWrap) {
+    const syncFieldsVis = () => {
+      newFieldsWrap.hidden = targetSel.value !== "create";
+    };
+    targetSel.addEventListener("change", syncFieldsVis);
+    syncFieldsVis();
+  }
 
-      const busy = pairingBusyIds.has(req.id);
-      const tokenHint = req.token_supplied
-        ? "Token stimmt nicht überein (ignoriert)"
-        : "Ohne Geräte-Token";
-      const metaParts = [
-        req.chip || "MCU",
-        req.mac ? `MAC ${req.mac}` : "ohne MAC",
-        req.controller_id ? `Controller ${req.controller_id}` : null,
-        req.fw ? `FW ${req.fw}` : null,
-        req.remote_ip ? `IP ${req.remote_ip}` : null,
-        tokenHint,
-      ].filter(Boolean);
+  const busy = pairingBusyIds.has(req.id);
+  const tokenHint = isStudio
+    ? req.token_supplied
+      ? "Plugin-Schlüssel stimmt nicht überein (ignoriert)"
+      : "Ohne Plugin-Schlüssel"
+    : req.token_supplied
+      ? "Token stimmt nicht überein (ignoriert)"
+      : "Ohne Geräte-Token";
+  const metaParts = [
+    req.chip || (isStudio ? "Macropad Studio" : "MCU"),
+    req.mac ? `MAC ${req.mac}` : isStudio ? null : "ohne MAC",
+    req.controller_id ? `Controller ${req.controller_id}` : null,
+    req.fw ? `FW ${req.fw}` : null,
+    req.remote_ip ? `IP ${req.remote_ip}` : null,
+    tokenHint,
+  ].filter(Boolean);
 
-      return h(
+  return h(
+    "div",
+    { class: "pairing-card", "data-pairing-id": req.id },
+    h(
+      "div",
+      { class: "pairing-main" },
+      h(
         "div",
-        { class: "pairing-card", "data-pairing-id": req.id },
-        h(
-          "div",
-          { class: "pairing-main" },
-          h(
-            "div",
-            { class: "pairing-head" },
-            h("span", { class: "pairing-badge" }, "Neue Verbindungsanfrage"),
-            h("strong", {}, req.name || req.chip || "Unbekanntes Gerät"),
-            req.connected === false ? h("span", { class: "small muted" }, "(verbindet neu…)") : null,
-          ),
-          h("div", { class: "pairing-meta mono small" }, metaParts.join(" · ")),
-          h("div", { class: "pairing-controls" }, targetSel, newFieldsWrap),
-        ),
-        h(
-          "div",
-          { class: "pairing-actions" },
-          h(
-            "button",
-            {
-              type: "button",
-              class: "primary sm",
-              disabled: busy,
-              onclick: act(async () => {
-                pairingBusyIds.add(req.id);
-                renderPairingBanner();
-                try {
-                  const val = targetSel.value;
-                  const payload = val.startsWith("link:")
-                    ? { action: "link", device_id: Number(val.slice(5)) }
-                    : {
-                        action: "create",
-                        name: nameIn.value.trim() || req.name || req.chip || "ESP32",
-                        group_id: Number(groupSel.value) || 1,
-                      };
-                  const r = await api(`/api/admin/pairing-requests/${encodeURIComponent(req.id)}/approve`, "POST", payload);
-                  pendingPairings = pendingPairings.filter((x) => x.id !== req.id);
-                  renderPairingBanner();
-                  toast(`Gerät „${r?.device?.name || payload.name || "Controller"}“ angenommen und verbunden.`);
-                  await ensurePairingAdminMeta(true);
-                  if (view.type === "devices") loadDevicesView();
-                  else if (view.type === "macropad") loadMacropadPluginView();
-                } finally {
-                  pairingBusyIds.delete(req.id);
-                  renderPairingBanner();
-                }
-              }),
-            },
-            "Annehmen",
-          ),
-          h(
-            "button",
-            {
-              type: "button",
-              class: "danger sm",
-              disabled: busy,
-              onclick: act(async () => {
-                pairingBusyIds.add(req.id);
-                renderPairingBanner();
-                try {
-                  await api(`/api/admin/pairing-requests/${encodeURIComponent(req.id)}/reject`, "POST", {});
-                  pendingPairings = pendingPairings.filter((x) => x.id !== req.id);
-                  renderPairingBanner();
-                  toast("Verbindungsanfrage abgelehnt.");
-                } finally {
-                  pairingBusyIds.delete(req.id);
-                  renderPairingBanner();
-                }
-              }),
-            },
-            "Ablehnen",
-          ),
-        ),
-      );
-    }),
+        { class: "pairing-head" },
+        h("span", { class: "pairing-badge" }, isStudio ? "Macropad Studio-Anfrage" : "Neue Verbindungsanfrage"),
+        h("strong", {}, req.name || req.chip || "Unbekanntes Gerät"),
+        req.connected === false ? h("span", { class: "small muted" }, "(verbindet neu…)") : null,
+      ),
+      h("div", { class: "pairing-meta mono small" }, metaParts.join(" · ")),
+      isStudio
+        ? h("div", { class: "small muted" }, "Erlaubt Macropad Studio einmalig den Zugriff auf diesen SmartHome-Server (kein Schlüssel nötig).")
+        : h("div", { class: "pairing-controls" }, targetSel, newFieldsWrap),
+    ),
+    h(
+      "div",
+      { class: "pairing-actions" },
+      h(
+        "button",
+        {
+          type: "button",
+          class: "primary sm",
+          disabled: busy,
+          onclick: act(async () => {
+            pairingBusyIds.add(req.id);
+            renderPairingBanner(true);
+            try {
+              let payload = {};
+              if (!isStudio && targetSel) {
+                const val = targetSel.value;
+                payload = val.startsWith("link:")
+                  ? { action: "link", device_id: Number(val.slice(5)) }
+                  : {
+                      action: "create",
+                      name: nameIn.value.trim() || req.name || req.chip || "ESP32",
+                      group_id: Number(groupSel.value) || 1,
+                    };
+              }
+              const r = await api(`/api/admin/pairing-requests/${encodeURIComponent(req.id)}/approve`, "POST", payload);
+              pendingPairings = pendingPairings.filter((x) => x.id !== req.id);
+              renderPairingBanner(true);
+              toast(
+                isStudio
+                  ? `Macropad Studio „${r?.device?.name || req.name}“ angenommen.`
+                  : `Gerät „${r?.device?.name || payload.name || "Controller"}“ angenommen und verbunden.`,
+              );
+              await ensurePairingAdminMeta(true);
+              if (view.type === "devices") loadDevicesView();
+              else if (view.type === "macropad") loadMacropadPluginView();
+            } finally {
+              pairingBusyIds.delete(req.id);
+              renderPairingBanner(true);
+            }
+          }),
+        },
+        "Annehmen",
+      ),
+      h(
+        "button",
+        {
+          type: "button",
+          class: "danger sm",
+          disabled: busy,
+          onclick: act(async () => {
+            pairingBusyIds.add(req.id);
+            renderPairingBanner(true);
+            try {
+              await api(`/api/admin/pairing-requests/${encodeURIComponent(req.id)}/reject`, "POST", {});
+              pendingPairings = pendingPairings.filter((x) => x.id !== req.id);
+              renderPairingBanner(true);
+              toast("Verbindungsanfrage abgelehnt.");
+              if (view.type === "devices") loadDevicesView();
+              else if (view.type === "macropad") loadMacropadPluginView();
+            } finally {
+              pairingBusyIds.delete(req.id);
+              renderPairingBanner(true);
+            }
+          }),
+        },
+        "Ablehnen",
+      ),
+    ),
   );
+}
+
+function renderPairingBanner(force = false) {
+  const host = $("#pairingBannerHost");
+  const topBtn = $("#pairingTopbarBtn");
+  const isAdminWithPending = Boolean(me && me.role === "admin" && pendingPairings.length);
+  if (topBtn) {
+    if (isAdminWithPending) {
+      topBtn.hidden = false;
+      topBtn.textContent = `Anfragen (${pendingPairings.length})`;
+      topBtn.setAttribute("aria-label", `${pendingPairings.length} offene Verbindungsanfrage${pendingPairings.length === 1 ? "" : "n"} anzeigen`);
+    } else {
+      topBtn.hidden = true;
+      topBtn.textContent = "";
+    }
+  }
+  if (!host) return;
+  if (!isAdminWithPending) {
+    lastPairingRenderSig = "";
+    host.hidden = true;
+    host.replaceChildren();
+    return;
+  }
+  const sig = pairingSignature(pendingPairings);
+  if (!force && sig === lastPairingRenderSig && !host.hidden) {
+    return;
+  }
+  lastPairingRenderSig = sig;
+  host.hidden = false;
+  setChildren(host, pendingPairings.map((req) => buildPairingCard(req)));
 }
 
 async function onMsg(m) {
@@ -817,7 +919,7 @@ async function onMsg(m) {
     renderOptionsDock();
     if (me.role === "admin" && Array.isArray(m.pending_pairings)) {
       pendingPairings = m.pending_pairings;
-      ensurePairingAdminMeta(false).then(() => renderPairingBanner());
+      ensurePairingAdminMeta(false).then(() => renderPairingBanner(true));
     }
     if (view.type === "group" && !me.groups.some((g) => g.id === view.gid)) {
       go(me.groups[0] ? { type: "group", gid: me.groups[0].id } : { type: "none" });
@@ -831,16 +933,22 @@ async function onMsg(m) {
     const idx = pendingPairings.findIndex((x) => x.id === m.request.id);
     if (idx >= 0) pendingPairings[idx] = m.request;
     else pendingPairings.unshift(m.request);
-    renderPairingBanner();
+    renderPairingBanner(true);
     announce(`Verbindungsanfrage von ${m.request.name || m.request.chip || "Gerät"}.`);
+    if (view.type === "devices") loadDevicesView();
+    else if (view.type === "macropad") loadMacropadPluginView();
   } else if (m.type === "device_pairing_resolved") {
     if (!me || me.role !== "admin") return;
     pendingPairings = pendingPairings.filter((x) => x.id !== m.request_id);
-    renderPairingBanner();
+    renderPairingBanner(true);
     if (m.outcome === "approved") {
       await ensurePairingAdminMeta(true);
       if (view.type === "devices") loadDevicesView();
       else if (view.type === "macropad") loadMacropadPluginView();
+    } else if (view.type === "devices") {
+      loadDevicesView();
+    } else if (view.type === "macropad") {
+      loadMacropadPluginView();
     }
   } else if (m.type === "command_status") {
     const st = ctlState.get(m.bundle_id);
@@ -933,6 +1041,7 @@ function go(v) {
   renderNav();
   renderTopbarContext();
   renderOptionsDock();
+  if (me?.role === "admin") loadPendingPairings();
   if (v.type === "group") loadGroup();
   else if (v.type === "favorites") extra?.loadFavoritesView();
   else if (v.type === "scenes") extra?.loadScenesView();
@@ -2970,6 +3079,18 @@ const loadDevicesView = act(async () => {
             : null,
         ),
       ),
+      pendingPairings.length
+        ? h(
+            "section",
+            { class: "devices-split-section", "aria-label": "Offene Verbindungsanfragen" },
+            h(
+              "div",
+              { class: "devices-section-head" },
+              h("h3", {}, svgIcon("warn", 16), `Offene Verbindungsanfragen (${pendingPairings.length})`),
+            ),
+            h("div", { style: "display:grid;gap:8px" }, pendingPairings.map((req) => buildPairingCard(req))),
+          )
+        : null,
       devices.length
         ? [
             h(
@@ -5246,6 +5367,14 @@ const loadMacropadPluginView = act(async () => {
         ),
       ),
     ),
+    pendingPairings.length
+      ? h(
+          "section",
+          { class: "panel", "aria-label": "Offene Verbindungsanfragen" },
+          h("h2", {}, `Offene Verbindungsanfragen (${pendingPairings.length})`),
+          h("div", { style: "display:grid;gap:8px" }, pendingPairings.map((req) => buildPairingCard(req))),
+        )
+      : null,
     activeCtrl
       ? h(
           "div",
