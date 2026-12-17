@@ -520,6 +520,7 @@ export interface MacropadControl {
   active_low?: boolean;
   debounce_ms?: number;
   double_click_ms?: number;
+  triple_click_ms?: number;
   long_press_ms?: number;
   hold_repeat_ms?: number;
   encoder_settings?: EncoderSettings;
@@ -822,8 +823,8 @@ export function stepHueHex(currentHex: string | undefined, deltaDeg: number): st
 export function defaultTimingConfig(): ControllerTimingConfig {
   return {
     debounce_ms: 25,
-    double_click_ms: 300,
-    triple_click_ms: 340,
+    double_click_ms: 400,
+    triple_click_ms: 460,
     long_press_ms: 650,
     hold_repeat_ms: 180,
     chord_window_ms: 90,
@@ -1519,6 +1520,7 @@ export function normalizeMacropadController(input: Partial<MacropadController>, 
         active_low: c.active_low !== false,
         debounce_ms: Math.max(5, Math.min(200, Math.round(Number(c.debounce_ms) || timing.debounce_ms))),
         double_click_ms: c.double_click_ms !== undefined && Number.isFinite(Number(c.double_click_ms)) ? Math.max(120, Math.min(1000, Math.round(Number(c.double_click_ms)))) : undefined,
+        triple_click_ms: c.triple_click_ms !== undefined && Number.isFinite(Number(c.triple_click_ms)) ? Math.max(150, Math.min(1200, Math.round(Number(c.triple_click_ms)))) : undefined,
         long_press_ms: c.long_press_ms !== undefined && Number.isFinite(Number(c.long_press_ms)) ? Math.max(150, Math.min(5000, Math.round(Number(c.long_press_ms)))) : undefined,
         hold_repeat_ms: c.hold_repeat_ms !== undefined && Number.isFinite(Number(c.hold_repeat_ms)) ? Math.max(50, Math.min(5000, Math.round(Number(c.hold_repeat_ms)))) : undefined,
         encoder_settings: c.kind === "encoder" ? {

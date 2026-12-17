@@ -4188,6 +4188,22 @@ function renderInspector() {
         : `GPIO ${ctrl.pin ?? "?"}`;
 
   const visibleRules = getEffectiveRulesForControl(ctrl, pIdx, inspectorShowAllProfiles);
+  const activeProfileRules = visibleRules.filter((r) => !r.disabled && r.action !== "none");
+  const hasDblOrTrpRule = activeProfileRules.some((r) =>
+    ["double_click", "triple_click", "enc_double", "enc_triple"].includes(r.trigger),
+  );
+  const hasRawPressRule = activeProfileRules.some((r) =>
+    ["press", "release", "enc_release"].includes(r.trigger),
+  );
+  const hasBothClickAndShort =
+    activeProfileRules.some((r) => r.trigger === "click") &&
+    activeProfileRules.some((r) => r.trigger === "short_press");
+  const triggerConflictWarning =
+    hasDblOrTrpRule && hasRawPressRule
+      ? "Hinweis: „Sofort beim Drücken“ / „Beim Loslassen“ löst bei jedem Tippen sofort aus – also auch beim Doppelklick. Verwende stattdessen „Einzelklick“, damit beim Doppelklick nur eine Aktion ausgeführt wird."
+      : hasBothClickAndShort
+        ? "Hinweis: „Einzelklick“ und „Kurzer Tastendruck“ lösen beide beim einfachen Tippen aus (2 Aktionen gleichzeitig)."
+        : "";
   const matchingTemplates = BUILTIN_TEMPLATES.filter((t) => t.kind === ctrl.kind);
   const savedMacros = project.saved_macros || [];
   const otherControls = (project.controls || []).filter((c) => c.id !== ctrl.id);
@@ -4319,6 +4335,9 @@ function renderInspector() {
           : null,
       ),
     ),
+    triggerConflictWarning
+      ? h("div", { class: "status-banner warn" }, triggerConflictWarning)
+      : null,
     visibleRules.length === 0
       ? h(
           "div",
@@ -4466,6 +4485,38 @@ function renderInspector() {
             value: String(ctrl.long_press_ms ?? project.timing?.long_press_ms ?? 650),
             onchange: (e) => {
               ctrl.long_press_ms = Math.max(150, Math.min(5000, Number(e.target.value) || 650));
+              markDirty();
+            },
+          }),
+        ),
+        h(
+          "label",
+          { class: "field" },
+          "Doppelklick-Zeitfenster (ms)",
+          h("input", {
+            type: "number",
+            min: "120",
+            max: "1000",
+            step: "20",
+            value: String(ctrl.double_click_ms ?? project.timing?.double_click_ms ?? 400),
+            onchange: (e) => {
+              ctrl.double_click_ms = Math.max(120, Math.min(1000, Number(e.target.value) || 400));
+              markDirty();
+            },
+          }),
+        ),
+        h(
+          "label",
+          { class: "field" },
+          "Dreifachklick-Zeitfenster (ms)",
+          h("input", {
+            type: "number",
+            min: "150",
+            max: "1200",
+            step: "20",
+            value: String(ctrl.triple_click_ms ?? project.timing?.triple_click_ms ?? 460),
+            onchange: (e) => {
+              ctrl.triple_click_ms = Math.max(150, Math.min(1200, Number(e.target.value) || 460));
               markDirty();
             },
           }),

@@ -198,15 +198,48 @@ export class InputTriggerProcessor {
     this.recentChordKeys.delete(controllerId);
   }
 
+  hasPendingEvents(): boolean {
+    for (const st of this.states.values()) {
+      if (st.pressed || st.clickCount > 0) return true;
+    }
+    return false;
+  }
+
   private resolveThresholds(ctrl: MacropadController, control: MacropadControl) {
     const t = ctrl.timing || defaultTimingConfig();
     return {
       debounceMs: control.debounce_ms ?? t.debounce_ms,
       doubleClickMs: control.double_click_ms ?? t.double_click_ms,
-      tripleClickMs: t.triple_click_ms,
+      tripleClickMs: control.triple_click_ms ?? t.triple_click_ms,
       longPressMs: control.long_press_ms ?? t.long_press_ms,
       holdRepeatMs: control.hold_repeat_ms ?? t.hold_repeat_ms,
       chordWindowMs: t.chord_window_ms,
+    };
+  }
+
+  private getControlMultiClickFlags(ctrl: MacropadController, control: MacropadControl) {
+    const activeProf = ctrl.active_profile ?? 0;
+    const trigs = new Set<string>();
+    for (const b of control.bindings || []) {
+      if (b.disabled || b.action === "none") continue;
+      const profOk =
+        b.profile_index === null ||
+        b.profile_index === undefined ||
+        Number(b.profile_index) === activeProf;
+      if (profOk) trigs.add(b.trigger);
+    }
+    const layerTriggers = control.layers?.[String(activeProf)]?.triggers;
+    if (layerTriggers && typeof layerTriggers === "object") {
+      for (const [trigName, m] of Object.entries(layerTriggers)) {
+        if (m && m.kind !== "none") trigs.add(trigName);
+      }
+    }
+    const hasDoubleClick = trigs.has("double_click") || trigs.has("enc_double");
+    const hasTripleClick = trigs.has("triple_click") || trigs.has("enc_triple");
+    return {
+      hasDoubleClick,
+      hasTripleClick,
+      hasMultiClick: hasDoubleClick || hasTripleClick,
     };
   }
 
@@ -222,11 +255,12 @@ export class InputTriggerProcessor {
     const st = this.getState(ctrl.id, controlId);
     const isEncoderBtn = control.kind === "encoder";
 
-    if (nowMs - st.lastRawMs < th.debounceMs && st.pressed === pressed) {
+    if (st.pressed === pressed) return [];
+    // Debounce mechanical bounce: ignore rapid re-press immediately after a release
+    if (pressed && st.releaseMs > 0 && nowMs - st.releaseMs < th.debounceMs) {
       return [];
     }
     st.lastRawMs = nowMs;
-    if (st.pressed === pressed) return [];
 
     const out: Array<{ trigger: MacropadTrigger; control_id: string; steps: number; combo_keys?: string[] }> = [];
 
@@ -290,33 +324,39 @@ export class InputTriggerProcessor {
       return out;
     }
 
-    // Short press & accumulate click window
-    if (!isEncoderBtn) {
-      out.push({ trigger: "short_press", control_id: controlId, steps: 1 });
-    }
-    st.clickCount += 1;
-    const winMs = st.clickCount >= 2 ? Math.max(th.doubleClickMs, th.tripleClickMs) : th.doubleClickMs;
-    st.clickDeadlineMs = nowMs + winMs;
+    const { hasMultiClick, hasTripleClick } = this.getControlMultiClickFlags(ctrl, control);
 
-    // Fast dispatch if no double/triple bindings exist? Keeping deterministic window check via tick() guarantees accurate double/triple disambiguation!
-    // Check if control even uses double/triple click bindings -> if not, emit click immediately so single clicks stay instant unless multi-click is configured.
-    const hasMultiClick = (control.bindings || []).some(
-      (b) =>
-        !b.disabled &&
-        (b.trigger === "double_click" ||
-          b.trigger === "triple_click" ||
-          b.trigger === "enc_double" ||
-          b.trigger === "enc_triple"),
-    );
-    if (!hasMultiClick && st.clickCount === 1) {
+    if (!hasMultiClick) {
+      // Zero-wait single click & short_press when no double/triple click is configured on this control
       st.clickCount = 0;
       st.clickDeadlineMs = 0;
+      if (!isEncoderBtn) {
+        out.push({ trigger: "short_press", control_id: controlId, steps: 1 });
+      }
       out.push({
         trigger: isEncoderBtn ? "enc_press" : "click",
         control_id: controlId,
         steps: 1,
       });
+      return out;
     }
+
+    // Multi-click disambiguation: defer short_press & click until multi-click window finishes,
+    // and resolve double_click immediately on 2nd release if no triple_click is configured.
+    st.clickCount += 1;
+    if (!hasTripleClick && st.clickCount === 2) {
+      st.clickCount = 0;
+      st.clickDeadlineMs = 0;
+      out.push({
+        trigger: isEncoderBtn ? "enc_double" : "double_click",
+        control_id: controlId,
+        steps: 1,
+      });
+      return out;
+    }
+
+    const winMs = st.clickCount >= 2 ? Math.max(th.doubleClickMs, th.tripleClickMs) : th.doubleClickMs;
+    st.clickDeadlineMs = nowMs + winMs;
 
     return out;
   }
@@ -335,6 +375,8 @@ export class InputTriggerProcessor {
       if (st.pressed) {
         if (!st.longFired && nowMs - st.pressMs >= th.longPressMs) {
           st.longFired = true;
+          st.clickCount = 0;
+          st.clickDeadlineMs = 0;
           st.lastRepeatMs = nowMs;
           out.push({
             trigger: isEncoderBtn ? "enc_long" : "long_press",
@@ -366,6 +408,13 @@ export class InputTriggerProcessor {
             steps: 1,
           });
         } else {
+          if (!isEncoderBtn) {
+            out.push({
+              trigger: "short_press",
+              control_id: control.id,
+              steps: 1,
+            });
+          }
           out.push({
             trigger: isEncoderBtn ? "enc_press" : "click",
             control_id: control.id,
@@ -2079,7 +2128,24 @@ export class MacroRuntimeCoordinator {
   async simulatePhysicalInput(params: {
     controllerId: string;
     controlId: string;
-    kind: "press" | "release" | "click" | "double_click" | "triple_click" | "short_press" | "long_press" | "hold_repeat" | "cw" | "ccw" | "enc_press" | "chord";
+    kind:
+      | "press"
+      | "release"
+      | "click"
+      | "double_click"
+      | "triple_click"
+      | "short_press"
+      | "long_press"
+      | "hold_repeat"
+      | "cw"
+      | "ccw"
+      | "enc_press"
+      | "enc_double"
+      | "enc_triple"
+      | "enc_long"
+      | "enc_hold_repeat"
+      | "enc_release"
+      | "chord";
     nowMs?: number;
     dryRun?: boolean;
   }) {
@@ -2132,18 +2198,28 @@ export class MacroRuntimeCoordinator {
     };
   }
 
-  async tickAll(nowMs: number, dryRun = false) {
-    for (const ctrl of this.controllers.values()) {
-      const trigEvents = this.input.tick(ctrl, nowMs);
-      for (const ev of trigEvents) {
+  async tickController(controllerId: string, nowMs: number, dryRun = false) {
+    const ctrl = this.controllers.get(controllerId);
+    if (!ctrl) return { detected: [] as Array<{ trigger: MacropadTrigger; control_id: string; steps: number }>, results: [] };
+    const trigEvents = this.input.tick(ctrl, nowMs);
+    const results = [];
+    for (const ev of trigEvents) {
+      results.push(
         await this.dispatchControlTrigger({
           controllerId: ctrl.id,
           controlId: ev.control_id,
           trigger: ev.trigger,
           steps: ev.steps,
           dryRun,
-        });
-      }
+        }),
+      );
+    }
+    return { detected: trigEvents, results };
+  }
+
+  async tickAll(nowMs: number, dryRun = false) {
+    for (const ctrl of this.controllers.values()) {
+      await this.tickController(ctrl.id, nowMs, dryRun);
     }
 
     for (const timer of this.timers.values()) {

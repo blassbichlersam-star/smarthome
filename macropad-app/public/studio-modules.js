@@ -13,6 +13,9 @@
   let ledPreviewTimer = null;
   let runtimePollTimer = null;
   let bleRssiPollTimer = null;
+  let simTickTimer = null;
+  let simInputQueue = Promise.resolve();
+  let activeHoldControlId = null;
   let versionsList = [];
   let logicalJsonBuffer = "";
   let importLogicalStatus = "";
@@ -82,7 +85,7 @@
     if (!ctrl.timing) {
       ctrl.timing = {
         debounce_ms: 15,
-        double_click_ms: 320,
+        double_click_ms: 400,
         triple_click_ms: 460,
         long_press_ms: 550,
         hold_repeat_ms: 160,
@@ -104,6 +107,11 @@
       clearInterval(bleRssiPollTimer);
       bleRssiPollTimer = null;
     }
+    if (simTickTimer) {
+      clearTimeout(simTickTimer);
+      simTickTimer = null;
+    }
+    activeHoldControlId = null;
   }
 
   async function syncControllerSwitcher() {
@@ -2928,23 +2936,75 @@
     }
   }
 
-  async function triggerSimInput(controlId, kind, nowMsOverride) {
-    if (!project) return;
-    try {
-      const res = await api(`/api/macropads/${encodeURIComponent(project.id)}/simulate/input`, "POST", {
-        controller: project,
-        control_id: controlId,
-        kind,
-        dry_run: simDryRun,
-        now_ms: nowMsOverride,
-      });
-      lastSimResult = res;
-      liveLedFrame = res.led_frame || liveLedFrame;
-      await refreshRuntimeSnapshot();
-      renderActiveStudioView();
-    } catch (err) {
-      toast(err.message);
+  function scheduleSimTick(delayMs) {
+    if (simTickTimer) {
+      clearTimeout(simTickTimer);
+      simTickTimer = null;
     }
+    simTickTimer = setTimeout(() => {
+      simTickTimer = null;
+      simInputQueue = simInputQueue.then(async () => {
+        if (!project) return;
+        try {
+          const res = await api(`/api/macropads/${encodeURIComponent(project.id)}/simulate/tick`, "POST", {
+            controller: project,
+            dry_run: simDryRun,
+          });
+          if (res.detected?.length || res.results?.length) {
+            lastSimResult = res;
+            liveLedFrame = res.led_frame || liveLedFrame;
+            await refreshRuntimeSnapshot();
+            renderActiveStudioView();
+          }
+        } catch {
+          // ignore poll errors
+        }
+      });
+    }, Math.max(20, delayMs));
+  }
+
+  function triggerSimInput(controlId, kind, nowMsOverride) {
+    if (!project) return Promise.resolve();
+    if (simTickTimer) {
+      clearTimeout(simTickTimer);
+      simTickTimer = null;
+    }
+    simInputQueue = simInputQueue.then(async () => {
+      if (!project) return;
+      try {
+        const res = await api(`/api/macropads/${encodeURIComponent(project.id)}/simulate/input`, "POST", {
+          controller: project,
+          control_id: controlId,
+          kind,
+          dry_run: simDryRun,
+          now_ms: nowMsOverride,
+        });
+        lastSimResult = res;
+        liveLedFrame = res.led_frame || liveLedFrame;
+        await refreshRuntimeSnapshot();
+        renderActiveStudioView();
+
+        const ctrl = (project.controls || []).find((c) => c.id === controlId);
+        const dblMs = Number(ctrl?.double_click_ms ?? project.timing?.double_click_ms ?? 400);
+        const trpMs = Number(ctrl?.triple_click_ms ?? project.timing?.triple_click_ms ?? 460);
+        const longMs = Number(ctrl?.long_press_ms ?? project.timing?.long_press_ms ?? 650);
+        const detectedTrigs = (res.detected || []).map((d) => d.trigger);
+
+        if (kind === "press") {
+          scheduleSimTick(longMs + 40);
+        } else if (kind === "release") {
+          const resolvedAlready = detectedTrigs.some((t) =>
+            ["click", "double_click", "triple_click", "long_press", "enc_press", "enc_double", "enc_triple", "enc_long"].includes(t),
+          );
+          if (!resolvedAlready) {
+            scheduleSimTick(Math.max(dblMs, trpMs) + 45);
+          }
+        }
+      } catch (err) {
+        toast(err.message);
+      }
+    });
+    return simInputQueue;
   }
 
   function renderSimulatorView(pane) {
@@ -3048,43 +3108,98 @@
                 { class: "card-box" },
                 h("strong", {}, ctrl.label),
                 h("div", { class: "meta-line" }, `${ctrl.kind === "encoder" ? "Drehgeber" : "Taste"} · ${(ctrl.bindings || []).length} Regeln`),
-                ctrl.kind === "encoder"
-                  ? h(
-                      "div",
-                      { class: "row-inline" },
-                      h("button", { type: "button", class: "sm", onclick: () => triggerSimInput(ctrl.id, "ccw", fastNow) }, "↺ CCW"),
-                      h("button", { type: "button", class: "sm", onclick: () => triggerSimInput(ctrl.id, "cw", fastNow) }, "↻ CW"),
-                      h("button", { type: "button", class: "sm primary", onclick: () => triggerSimInput(ctrl.id, "cw", fastNow + 20) }, "↻ Schnell (Accel)"),
-                      ctrl.encoder_settings?.has_switch !== false
-                        ? h("button", { type: "button", class: "sm", onclick: () => triggerSimInput(ctrl.id, "enc_press") }, "Drücken")
-                        : null,
-                    )
-                  : h(
-                      "div",
-                      { class: "row-inline" },
-                      h("button", { type: "button", class: "sm primary", onclick: () => triggerSimInput(ctrl.id, "click") }, "Klick"),
-                      h("button", { type: "button", class: "sm", onclick: () => triggerSimInput(ctrl.id, "double_click") }, "2× Klick"),
-                      h("button", { type: "button", class: "sm", onclick: () => triggerSimInput(ctrl.id, "triple_click") }, "3× Klick"),
-                      h("button", { type: "button", class: "sm", onclick: () => triggerSimInput(ctrl.id, "long_press") }, "Lang"),
-                      h(
-                        "button",
-                        {
-                          type: "button",
-                          class: "sm",
-                          onmousedown: () => triggerSimInput(ctrl.id, "press"),
-                          onmouseup: () => triggerSimInput(ctrl.id, "release"),
-                        },
-                        "Halten / Loslassen",
+                  ctrl.kind === "encoder"
+                    ? h(
+                        "div",
+                        { class: "row-inline" },
+                        h("button", { type: "button", class: "sm", onclick: () => triggerSimInput(ctrl.id, "ccw", fastNow) }, "↺ CCW"),
+                        h("button", { type: "button", class: "sm", onclick: () => triggerSimInput(ctrl.id, "cw", fastNow) }, "↻ CW"),
+                        h("button", { type: "button", class: "sm primary", onclick: () => triggerSimInput(ctrl.id, "cw", fastNow + 20) }, "↻ Schnell (Accel)"),
+                        ctrl.encoder_settings?.has_switch !== false
+                          ? [
+                              h("button", { type: "button", class: "sm", onclick: () => triggerSimInput(ctrl.id, "enc_press") }, "Drücken"),
+                              h("button", { type: "button", class: "sm", onclick: () => triggerSimInput(ctrl.id, "enc_double") }, "2× Druck"),
+                              h("button", { type: "button", class: "sm", onclick: () => triggerSimInput(ctrl.id, "enc_triple") }, "3× Druck"),
+                              h("button", { type: "button", class: "sm", onclick: () => triggerSimInput(ctrl.id, "enc_long") }, "Lang"),
+                              h(
+                                "button",
+                                {
+                                  type: "button",
+                                  class: "sm",
+                                  title: "Realistischer Tastendruck mit echter Doppelklick- & Halte-Erkennung",
+                                  onpointerdown: (e) => {
+                                    e.preventDefault();
+                                    activeHoldControlId = ctrl.id;
+                                    triggerSimInput(ctrl.id, "press");
+                                  },
+                                  onpointerup: () => {
+                                    if (activeHoldControlId === ctrl.id) {
+                                      activeHoldControlId = null;
+                                      triggerSimInput(ctrl.id, "release");
+                                    }
+                                  },
+                                  onpointercancel: () => {
+                                    if (activeHoldControlId === ctrl.id) {
+                                      activeHoldControlId = null;
+                                      triggerSimInput(ctrl.id, "release");
+                                    }
+                                  },
+                                },
+                                "Halten / Loslassen",
+                              ),
+                            ]
+                          : null,
+                      )
+                    : h(
+                        "div",
+                        { class: "row-inline" },
+                        h("button", { type: "button", class: "sm primary", onclick: () => triggerSimInput(ctrl.id, "click") }, "Klick"),
+                        h("button", { type: "button", class: "sm", onclick: () => triggerSimInput(ctrl.id, "double_click") }, "2× Klick"),
+                        h("button", { type: "button", class: "sm", onclick: () => triggerSimInput(ctrl.id, "triple_click") }, "3× Klick"),
+                        h("button", { type: "button", class: "sm", onclick: () => triggerSimInput(ctrl.id, "long_press") }, "Lang"),
+                        h(
+                          "button",
+                          {
+                            type: "button",
+                            class: "sm",
+                            title: "Realistischer Tastendruck (einmal/zweimal tippen testet die echte Doppelklick-Erkennung)",
+                            onpointerdown: (e) => {
+                              e.preventDefault();
+                              activeHoldControlId = ctrl.id;
+                              triggerSimInput(ctrl.id, "press");
+                            },
+                            onpointerup: () => {
+                              if (activeHoldControlId === ctrl.id) {
+                                activeHoldControlId = null;
+                                triggerSimInput(ctrl.id, "release");
+                              }
+                            },
+                            onpointercancel: () => {
+                              if (activeHoldControlId === ctrl.id) {
+                                activeHoldControlId = null;
+                                triggerSimInput(ctrl.id, "release");
+                              }
+                            },
+                          },
+                          "Halten / Loslassen",
+                        ),
                       ),
-                    ),
               ),
             ),
           ),
-          lastSimResult?.results?.length
+          lastSimResult?.detected?.length || lastSimResult?.results?.length
             ? h(
                 "div",
                 { class: "status-banner ok" },
-                lastSimResult.results.map((r) => r.message).join(" | "),
+                `${
+                  (lastSimResult.detected || []).length
+                    ? `[${lastSimResult.detected.map((d) => d.trigger).join(", ")}] `
+                    : ""
+                }${
+                  (lastSimResult.results || []).length
+                    ? lastSimResult.results.map((r) => r.message).join(" | ")
+                    : "Eingabe erkannt – warte auf Bestätigung..."
+                }`,
               )
             : null,
         ),

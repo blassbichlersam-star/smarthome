@@ -652,10 +652,18 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
   });
 
   let bleReconnectBgTimer: NodeJS.Timeout | null = null;
+  let runtimeTickBgTimer: NodeJS.Timeout | null = null;
+  const lastSimDryRunByController = new Map<string, boolean>();
+  const usesExplicitClockByController = new Map<string, boolean>();
+  const recentTickResolvedByController = new Map<string, { detected: unknown[]; results: unknown[] }>();
   const stopBgTimers = () => {
     if (bleReconnectBgTimer) {
       clearInterval(bleReconnectBgTimer);
       bleReconnectBgTimer = null;
+    }
+    if (runtimeTickBgTimer) {
+      clearInterval(runtimeTickBgTimer);
+      runtimeTickBgTimer = null;
     }
   };
 
@@ -2258,6 +2266,32 @@ try {
         });
     }, 30_000);
     bleReconnectBgTimer.unref?.();
+
+    let tickInFlight = false;
+    runtimeTickBgTimer = setInterval(() => {
+      if (tickInFlight || !runtime.input.hasPendingEvents()) return;
+      tickInFlight = true;
+      const now = Date.now();
+      void (async () => {
+        for (const c of runtime.listControllers()) {
+          if (usesExplicitClockByController.get(c.id)) continue;
+          const dryRun = lastSimDryRunByController.get(c.id) ?? true;
+          const res = await runtime.tickController(c.id, now, dryRun);
+          if (res.detected.length > 0) {
+            const prev = recentTickResolvedByController.get(c.id) || { detected: [], results: [] };
+            recentTickResolvedByController.set(c.id, {
+              detected: [...prev.detected, ...res.detected],
+              results: [...prev.results, ...res.results],
+            });
+          }
+        }
+      })()
+        .catch(() => undefined)
+        .finally(() => {
+          tickInFlight = false;
+        });
+    }, 30);
+    runtimeTickBgTimer.unref?.();
   }
 
   app.post("/api/ble/reconnect/check", async (req: Request, res: Response) => {
@@ -2874,7 +2908,11 @@ try {
       const controlId = String(req.body?.control_id || ctrl.controls[0]?.id || "");
       const kind = String(req.body?.kind || "click") as Parameters<typeof runtime.simulatePhysicalInput>[0]["kind"];
       const dryRun = req.body?.dry_run !== false;
-      const nowMs = req.body?.now_ms !== undefined ? Number(req.body.now_ms) : Date.now();
+      const hasExplicitNow = req.body?.now_ms !== undefined;
+      usesExplicitClockByController.set(id, hasExplicitNow);
+      lastSimDryRunByController.set(id, dryRun);
+      recentTickResolvedByController.delete(id);
+      const nowMs = hasExplicitNow ? Number(req.body.now_ms) : Date.now();
       const sim = await runtime.simulatePhysicalInput({
         controllerId: id,
         controlId,
@@ -2895,9 +2933,43 @@ try {
     }
   });
 
+  app.post("/api/macropads/:id/simulate/tick", async (req: Request, res: Response) => {
+    const id = String(req.params.id);
+    if (req.body?.controller) {
+      const updated = normalizeMacropadController({ ...projects.get(id), ...req.body.controller, id }, id);
+      projects.set(id, updated);
+      runtime.registerController(updated);
+    }
+    const ctrl = runtime.getController(id);
+    if (!ctrl) {
+      res.status(404).json({ detail: "Macropad-Projekt nicht gefunden." });
+      return;
+    }
+    const hasExplicitNow = req.body?.now_ms !== undefined;
+    const nowMs = hasExplicitNow ? Number(req.body.now_ms) : Date.now();
+    const dryRun = req.body?.dry_run !== undefined ? req.body.dry_run !== false : (lastSimDryRunByController.get(id) ?? true);
+    const pendingBg = !hasExplicitNow ? recentTickResolvedByController.get(id) : undefined;
+    recentTickResolvedByController.delete(id);
+    const ticked = await runtime.tickController(id, nowMs, dryRun);
+    const detected = [...(pendingBg?.detected || []), ...ticked.detected];
+    const results = [...(pendingBg?.results || []), ...ticked.results];
+    const h = runtime.getHealth(id);
+    res.json({
+      ok: true,
+      detected,
+      results,
+      dry_run: dryRun,
+      dry_run_targets: runtime.snapshotDryRunState(ctrl),
+      led_frame: runtime.leds.computeFrame(new Map(projects), ctrl, h.state, h.reason, nowMs),
+    });
+  });
+
   app.post("/api/macropads/:id/simulate/reset", (req: Request, res: Response) => {
     runtime.resetDryRunOverlay();
     const id = String(req.params.id);
+    lastSimDryRunByController.delete(id);
+    usesExplicitClockByController.delete(id);
+    recentTickResolvedByController.delete(id);
     runtime.input.resetController(id);
     res.json({ ok: true });
   });

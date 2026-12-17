@@ -3164,6 +3164,179 @@ test("ESP32-S3 GPIO 7 availability, configurable matrix scan direction, and moda
   assert.equal(appJs.includes("buildBoardPinAvailabilityNote"), true);
 });
 
+test("Double-click exclusivity across InputTriggerProcessor, firmware builder, and simulator tick API", async () => {
+  const proc = new InputTriggerProcessor();
+  const ctrl = normalizeMacropadController(
+    {
+      id: "mp_dbl_excl",
+      name: "Double Click Exclusivity Pad",
+      board_id: "esp32-devkit-30",
+      cols: 2,
+      rows: 1,
+      active_profile: 0,
+      profiles: [{ id: "p0", index: 0, name: "P0", mode: "macro", color: "#0284c7", led_slot: 0 }],
+      timing: {
+        debounce_ms: 20,
+        double_click_ms: 360,
+        triple_click_ms: 440,
+        long_press_ms: 650,
+        hold_repeat_ms: 180,
+        chord_window_ms: 90,
+      },
+      controls: [
+        {
+          id: "b_dbl",
+          label: "DblKey",
+          kind: "button",
+          row: 0,
+          col: 0,
+          pin: 13,
+          layers: {
+            "0": { macro: { kind: "hotkey", keys: ["Ctrl", "Alt", "1"] } },
+          },
+          bindings: [
+            { id: "r_click", trigger: "click", action: "toggle_flag", flag_index: 0 },
+            { id: "r_short", trigger: "short_press", action: "toggle_flag", flag_index: 2 },
+            { id: "r_dbl", trigger: "double_click", action: "toggle_flag", flag_index: 1 },
+          ],
+        },
+        {
+          id: "enc_sw",
+          label: "EncDbl",
+          kind: "encoder",
+          row: 0,
+          col: 1,
+          pin_a: 25,
+          pin_b: 26,
+          pin_sw: 27,
+          layers: {},
+          bindings: [
+            { id: "e_click", trigger: "enc_press", action: "toggle_flag", flag_index: 3 },
+            { id: "e_dbl", trigger: "enc_double", action: "toggle_flag", flag_index: 4 },
+          ],
+        },
+      ],
+    },
+    "mp_dbl_excl",
+  );
 
+  // 1) Double click on b_dbl (NO triple_click bound):
+  // First tap must NOT emit click or short_press immediately
+  const p1 = proc.feedKeyState(ctrl, "b_dbl", true, 1000);
+  assert.deepEqual(p1.map((x) => x.trigger), ["press"]);
+  const r1 = proc.feedKeyState(ctrl, "b_dbl", false, 1050);
+  assert.deepEqual(r1.map((x) => x.trigger), ["release"]);
+  // Mechanical bounce 8ms after release (< debounce_ms 20ms) is ignored
+  const bounce = proc.feedKeyState(ctrl, "b_dbl", true, 1058);
+  assert.deepEqual(bounce, []);
+  // Second tap within 360ms resolves double_click IMMEDIATELY on 2nd release, never firing click/short_press
+  const p2 = proc.feedKeyState(ctrl, "b_dbl", true, 1180);
+  assert.deepEqual(p2.map((x) => x.trigger), ["press"]);
+  const r2 = proc.feedKeyState(ctrl, "b_dbl", false, 1230);
+  assert.deepEqual(r2.map((x) => x.trigger), ["release", "double_click"]);
+  // Subsequent tick must NOT emit single click or extra double click
+  assert.deepEqual(proc.tick(ctrl, 2000), []);
 
+  // 2) Single click on b_dbl waits double_click_ms, then emits short_press + click ONCE
+  proc.feedKeyState(ctrl, "b_dbl", true, 3000);
+  const sRel = proc.feedKeyState(ctrl, "b_dbl", false, 3060);
+  assert.deepEqual(sRel.map((x) => x.trigger), ["release"]);
+  assert.deepEqual(proc.tick(ctrl, 3300), []);
+  const sResolved = proc.tick(ctrl, 3450);
+  assert.deepEqual(sResolved.map((x) => x.trigger), ["short_press", "click"]);
 
+  // 3) Encoder switch double click resolves enc_double immediately without enc_press
+  proc.feedKeyState(ctrl, "enc_sw", true, 4000);
+  assert.deepEqual(proc.feedKeyState(ctrl, "enc_sw", false, 4040).map((x) => x.trigger), ["enc_release"]);
+  proc.feedKeyState(ctrl, "enc_sw", true, 4150);
+  assert.deepEqual(proc.feedKeyState(ctrl, "enc_sw", false, 4190).map((x) => x.trigger), ["enc_release", "enc_double"]);
+  assert.deepEqual(proc.tick(ctrl, 4700), []);
+
+  // 4) Firmware builder assertions: per-control multi-click timing, deferred short_press, no duplicate executeLocalMacro
+  const esp32 = loadBoards(path.resolve(process.cwd(), "boards"))["esp32-devkit-30"];
+  const fw = buildMacropadFirmwareFiles(ctrl, { board: esp32 });
+  assert.equal(fw.sketchIno.includes("hasTripleClick"), true);
+  assert.equal(fw.sketchIno.includes("b.doubleClickMs"), true);
+  assert.equal(fw.sketchIno.includes("enc.debounceMs"), true);
+  assert.equal(fw.sketchIno.includes("if (!b.hasTripleClick && b.clickCount == 2)"), true);
+  assert.equal(fw.sketchIno.includes("if (!enc.hasTripleClick && enc.swClicks == 2)"), true);
+  assert.equal(fw.sketchIno.includes("} else if (profiles[activeProfile].mode == PMODE_MACRO)"), false);
+
+  // 5) Macropad App /simulate/input + /simulate/tick end-to-end double-click exclusivity
+  const mpApp = createMacropadApp({ desktop: false });
+  const mpServer = mpApp.listen(0, "127.0.0.1");
+  await new Promise<void>((resolve) => mpServer.once("listening", () => resolve()));
+  const port = (mpServer.address() as { port: number }).port;
+  const baseUrl = `http://127.0.0.1:${port}`;
+  try {
+    const createRes = await fetch(`${baseUrl}/api/macropads`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(ctrl),
+    });
+    assert.equal(createRes.status, 201);
+
+    // Double click via press/release sequence -> flag[1] becomes true, flag[0] & flag[2] stay false
+    await fetch(`${baseUrl}/api/macropads/${ctrl.id}/simulate/input`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ control_id: "b_dbl", kind: "press", now_ms: 10_000, dry_run: true }),
+    });
+    const rel1 = (await (
+      await fetch(`${baseUrl}/api/macropads/${ctrl.id}/simulate/input`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ control_id: "b_dbl", kind: "release", now_ms: 10_050, dry_run: true }),
+      })
+    ).json()) as { detected: Array<{ trigger: string }> };
+    assert.deepEqual(rel1.detected.map((d) => d.trigger), ["release"]);
+
+    await fetch(`${baseUrl}/api/macropads/${ctrl.id}/simulate/input`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ control_id: "b_dbl", kind: "press", now_ms: 10_180, dry_run: true }),
+    });
+    const rel2 = (await (
+      await fetch(`${baseUrl}/api/macropads/${ctrl.id}/simulate/input`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ control_id: "b_dbl", kind: "release", now_ms: 10_230, dry_run: true }),
+      })
+    ).json()) as { detected: Array<{ trigger: string }>; results: Array<{ runs: Array<{ binding_id: string }> }> };
+    assert.deepEqual(rel2.detected.map((d) => d.trigger), ["release", "double_click"]);
+    const executedBindingsAfterDbl = rel2.results.flatMap((r) => r.runs.map((run) => run.binding_id));
+    assert.deepEqual(executedBindingsAfterDbl, ["r_dbl"]);
+
+    // Tick after double-click should emit nothing
+    const tickAfterDbl = (await (
+      await fetch(`${baseUrl}/api/macropads/${ctrl.id}/simulate/tick`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ now_ms: 11_000, dry_run: true }),
+      })
+    ).json()) as { detected: Array<{ trigger: string }> };
+    assert.deepEqual(tickAfterDbl.detected, []);
+
+    // Single tap followed by /simulate/tick after 360ms resolves short_press + click
+    await fetch(`${baseUrl}/api/macropads/${ctrl.id}/simulate/input`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ control_id: "b_dbl", kind: "press", now_ms: 12_000, dry_run: true }),
+    });
+    await fetch(`${baseUrl}/api/macropads/${ctrl.id}/simulate/input`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ control_id: "b_dbl", kind: "release", now_ms: 12_050, dry_run: true }),
+    });
+    const tickSingle = (await (
+      await fetch(`${baseUrl}/api/macropads/${ctrl.id}/simulate/tick`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ now_ms: 12_500, dry_run: true }),
+      })
+    ).json()) as { detected: Array<{ trigger: string }> };
+    assert.deepEqual(tickSingle.detected.map((d) => d.trigger), ["short_press", "click"]);
+  } finally {
+    await new Promise<void>((resolve) => mpServer.close(() => resolve()));
+  }
+});
