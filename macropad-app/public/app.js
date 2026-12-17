@@ -708,14 +708,24 @@ function promoteLegacyLayerMacros(ctrl) {
 function getEffectiveRulesForControl(ctrl, profIdx = activeProfileIndex(), includeAllProfiles = false) {
   const list = [...(ctrl.bindings || [])].sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
   if (includeAllProfiles) return list;
-  return list.filter(
-    (b) =>
-      b.profile_index === null ||
-      b.profile_index === undefined ||
-      Number(b.profile_index) === profIdx ||
-      b.action === "next_profile" ||
-      b.action === "set_profile",
-  );
+  return list.filter((b) => {
+    if (b.profile_index === null || b.profile_index === undefined || Number(b.profile_index) === profIdx) {
+      return true;
+    }
+    if (b.action === "next_profile") {
+      const hasSibling = list.some(
+        (o) =>
+          o.id !== b.id &&
+          !o.disabled &&
+          o.trigger === b.trigger &&
+          o.profile_index !== null &&
+          o.profile_index !== undefined &&
+          Number(o.profile_index) !== Number(b.profile_index),
+      );
+      return !hasSibling;
+    }
+    return false;
+  });
 }
 
 function triggerLabel(trig) {
@@ -819,9 +829,12 @@ function formatRuleActionSummary(b) {
     case "scene":
       return `Szene (${b.steps?.length || 0} Geräte)`;
     case "next_profile":
-      return "Geräte-Profil wechseln";
-    case "set_profile":
-      return `Geräte-Profil #${(b.target_profile_index ?? 0) + 1}`;
+      return Number(b.step) < 0 ? "Vorheriges Geräte-Profil (−1)" : "Nächstes Geräte-Profil (+1)";
+    case "set_profile": {
+      const tgtIdx = Math.max(0, Math.trunc(Number(b.target_profile_index) || 0));
+      const pName = project?.profiles?.[tgtIdx]?.name;
+      return `Geräte-Profil → ${pName || `#${tgtIdx + 1}`}`;
+    }
     case "hotkey":
       return `Hotkey ${(b.keys || []).join("+") || "–"}`;
     case "text":
@@ -1216,46 +1229,71 @@ function renderTopbar() {
 
   const pIdx = activeProfileIndex();
   const profiles = project.profiles || [];
+  const switchEditorProfile = (nextIdx) => {
+    const clamped = Math.max(0, Math.min(Math.max(0, profiles.length - 1), nextIdx));
+    project.active_profile = clamped;
+    project.active_layer = clamped;
+    if (Array.isArray(project.layers_config)) {
+      project.layers_config.forEach((l) => {
+        if (l && (l.mode === "permanent" || /^layer_\d+$/.test(String(l.id || "")))) {
+          l.active = l.index === clamped;
+        }
+      });
+    }
+    editingRuleId = null;
+    markDirty();
+    renderAll();
+    window.StudioModules?.onProfileSwitched?.(clamped);
+    if (project.id) {
+      api(`/api/macropads/${encodeURIComponent(project.id)}/active-profile`, "POST", {
+        profile_index: clamped,
+      }).catch(() => {});
+    }
+  };
+
   setChildren(
     $("#profileSwitchBar"),
-    profiles.map((prof, idx) =>
+    [
+      ...profiles.map((prof, idx) =>
+        h(
+          "button",
+          {
+            type: "button",
+            role: "tab",
+            class: "prof-pill",
+            tabindex: idx === pIdx ? "0" : "-1",
+            "aria-selected": idx === pIdx ? "true" : "false",
+            title: `Zu „${prof.name}“ wechseln`,
+            onclick: () => switchEditorProfile(idx),
+            onkeydown: (e) => {
+              if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key) || profiles.length < 2) return;
+              e.preventDefault();
+              let next = idx;
+              if (e.key === "ArrowRight") next = (idx + 1) % profiles.length;
+              else if (e.key === "ArrowLeft") next = (idx - 1 + profiles.length) % profiles.length;
+              else if (e.key === "Home") next = 0;
+              else if (e.key === "End") next = profiles.length - 1;
+              switchEditorProfile(next);
+              const btns = $("#profileSwitchBar")?.querySelectorAll('[role="tab"]');
+              if (btns && btns[next]) btns[next].focus();
+            },
+          },
+          h("span", { class: "swatch-dot", style: `background:${prof.color || "#0284c7"}` }),
+          prof.name,
+        ),
+      ),
       h(
         "button",
         {
           type: "button",
-          role: "tab",
-          class: "prof-pill",
-          tabindex: idx === pIdx ? "0" : "-1",
-          "aria-selected": idx === pIdx ? "true" : "false",
-          title: `Im Editor zu „${prof.name}“ wechseln (ändert nur die Bearbeitungsansicht)`,
-          onclick: () => {
-            project.active_profile = idx;
-            project.active_layer = idx;
-            editingRuleId = null;
-            markDirty();
-            renderAll();
-          },
-          onkeydown: (e) => {
-            if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key) || profiles.length < 2) return;
-            e.preventDefault();
-            let next = idx;
-            if (e.key === "ArrowRight") next = (idx + 1) % profiles.length;
-            else if (e.key === "ArrowLeft") next = (idx - 1 + profiles.length) % profiles.length;
-            else if (e.key === "Home") next = 0;
-            else if (e.key === "End") next = profiles.length - 1;
-            project.active_profile = next;
-            project.active_layer = next;
-            editingRuleId = null;
-            markDirty();
-            renderAll();
-            const btns = $("#profileSwitchBar")?.querySelectorAll('[role="tab"]');
-            if (btns && btns[next]) btns[next].focus();
-          },
+          class: "sm ghost",
+          title: "Profile hinzufügen, umbenennen, Farben & LED-Slots festlegen",
+          "aria-label": "Profile verwalten",
+          onclick: () => window.StudioModules?.switchView?.("layers"),
         },
-        h("span", { class: "swatch-dot", style: `background:${prof.color || "#0284c7"}` }),
-        prof.name,
+        "⚙ Profile",
       ),
-    ),
+    ],
   );
 }
 
@@ -1870,13 +1908,25 @@ function renderStatusLedBezel() {
       (p) => !Number.isInteger(p) || getPinIssuesForPin(p).some((x) => x.level === "error"),
     );
 
+  const profiles = project.profiles || [];
+  const activeSlot = Math.max(0, Math.min(2, Math.trunc(Number(prof?.led_slot ?? pIdx) || 0)));
+  const slotProf0 = profiles.find((p) => Number(p.led_slot ?? p.index) === 0) || profiles[0];
+  const slotProf1 = profiles.find((p) => Number(p.led_slot ?? p.index) === 1) || profiles[1];
   const leds = [
-    { label: "Profil 1", active: !sledDisabled && pIdx === 0, color: project.profiles?.[0]?.color || "#0284c7" },
-    { label: "Profil 2", active: !sledDisabled && pIdx === 1, color: project.profiles?.[1]?.color || "#10b981" },
     {
-      label: hasSledError ? "Status · Pin fehlt" : "Status",
+      label: activeSlot === 0 ? prof?.name || "LED 1" : slotProf0?.name || "LED 1",
+      active: !sledDisabled && activeSlot === 0,
+      color: (activeSlot === 0 ? prof?.color : slotProf0?.color) || "#0284c7",
+    },
+    {
+      label: activeSlot === 1 ? prof?.name || "LED 2" : slotProf1?.name || "LED 2",
+      active: !sledDisabled && activeSlot === 1,
+      color: (activeSlot === 1 ? prof?.color : slotProf1?.color) || "#10b981",
+    },
+    {
+      label: hasSledError ? "Status · Pin fehlt" : activeSlot === 2 ? prof?.name || "Status" : "Status",
       active: !sledDisabled,
-      color: hasSledError ? "#ef4444" : "#22c55e",
+      color: hasSledError ? "#ef4444" : activeSlot === 2 ? prof?.color || "#22c55e" : "#22c55e",
     },
   ];
 
@@ -2959,6 +3009,29 @@ function renderDynamicStepFields(stepObj, onMutate, isSubStep = false) {
     );
   }
 
+  if (act === "next_profile") {
+    fields.push(
+      h(
+        "label",
+        { class: "field" },
+        "Wechsel-Richtung auf dem ESP32",
+        h(
+          "select",
+          {
+            onchange: (e) => {
+              stepObj.step = Number(e.target.value) < 0 ? -1 : 1;
+              onMutate();
+            },
+          },
+          [
+            h("option", { value: "1", selected: Number(stepObj.step ?? 1) >= 0 }, "Nächstes Profil (+1, zyklisch)"),
+            h("option", { value: "-1", selected: Number(stepObj.step ?? 1) < 0 }, "Vorheriges Profil (−1, zyklisch)"),
+          ],
+        ),
+      ),
+    );
+  }
+
   if (act === "set_profile") {
     fields.push(
       h(
@@ -2974,7 +3047,7 @@ function renderDynamicStepFields(stepObj, onMutate, isSubStep = false) {
             },
           },
           (project.profiles || []).map((pr, idx) =>
-            h("option", { value: String(idx), selected: Number(stepObj.target_profile_index ?? 0) === idx }, pr.name),
+            h("option", { value: String(idx), selected: Number(stepObj.target_profile_index ?? 0) === idx }, `${idx + 1}. ${pr.name}`),
           ),
         ),
       ),
@@ -3804,6 +3877,16 @@ function renderRuleEditorCard(ctrl, rule, idxInVisible, totalVisible) {
                 if (tk === "direct_led" && !rule.direct_target_id) {
                   rule.direct_target_id = defaultDirectTargetId() || null;
                 }
+                if (act === "next_profile") {
+                  rule.profile_index = null;
+                  if (rule.step === undefined) rule.step = 1;
+                }
+                if (act === "set_profile") {
+                  if (rule.target_profile_index === null || rule.target_profile_index === undefined) {
+                    rule.target_profile_index = 0;
+                  }
+                  rule.profile_index = null;
+                }
                 if (act === "flow" && (!rule.flow_blocks || !rule.flow_blocks.length)) {
                   rule.flow_blocks = [
                     { id: uid("blk"), kind: "action", label: "Schritt 1", step: { action: "toggle", target_kind: "direct_led", direct_target_id: defaultDirectTargetId() || null } },
@@ -3998,6 +4081,21 @@ function renderRuleEditorCard(ctrl, rule, idxInVisible, totalVisible) {
                           },
                         })
                       : null,
+                    cl.kind === "profile_is"
+                      ? h(
+                          "select",
+                          {
+                            style: "width:130px;",
+                            onchange: (e) => {
+                              cl.profile_index = Number(e.target.value) || 0;
+                              onMutate(true);
+                            },
+                          },
+                          (project.profiles || []).map((pr, prIdx) =>
+                            h("option", { value: String(prIdx), selected: Number(cl.profile_index ?? 0) === prIdx }, `${prIdx + 1}. ${pr.name}`),
+                          ),
+                        )
+                      : null,
                     h(
                       "button",
                       {
@@ -4032,6 +4130,9 @@ function renderRuleEditorCard(ctrl, rule, idxInVisible, totalVisible) {
                         if ((e.target.value === "target_on" || e.target.value === "target_off") && !rule.condition.target_id) {
                           rule.condition.target_id = defaultDirectTargetId() || null;
                         }
+                        if (e.target.value === "profile_is" && rule.condition.profile_index === undefined) {
+                          rule.condition.profile_index = 0;
+                        }
                         onMutate(true);
                       },
                     },
@@ -4039,6 +4140,7 @@ function renderRuleEditorCard(ctrl, rule, idxInVisible, totalVisible) {
                       ["always", "Immer ausführen"],
                       ["target_on", "Nur wenn Ziel-LED Ein ist"],
                       ["target_off", "Nur wenn Ziel-LED Aus ist"],
+                      ["profile_is", "Nur wenn bestimmtes Profil aktiv ist"],
                       ["encoder_mode_is", "Nur bei bestimmtem Drehgeber-Modus"],
                       ["layer_active", "Nur wenn Ebene aktiv ist"],
                       ["flag_on", "Nur wenn Merker Ein ist"],
@@ -4069,6 +4171,24 @@ function renderRuleEditorCard(ctrl, rule, idxInVisible, totalVisible) {
                         ],
                       ),
                     )
+                  : rule.condition?.kind === "profile_is"
+                    ? h(
+                        "label",
+                        { class: "field" },
+                        "Aktives Profil",
+                        h(
+                          "select",
+                          {
+                            onchange: (e) => {
+                              rule.condition.profile_index = Number(e.target.value) || 0;
+                              onMutate(true);
+                            },
+                          },
+                          (project.profiles || []).map((pr, prIdx) =>
+                            h("option", { value: String(prIdx), selected: Number(rule.condition?.profile_index ?? 0) === prIdx }, `${prIdx + 1}. ${pr.name}`),
+                          ),
+                        ),
+                      )
                   : rule.condition?.kind === "encoder_mode_is"
                     ? h(
                         "label",

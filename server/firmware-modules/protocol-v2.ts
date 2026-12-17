@@ -37,9 +37,17 @@ export function generateProtocolV2WsCpp(opts: {
       } else if (strcmp(t, "macropad_ack") == 0) {
         bool ok = doc["ok"] | false;
         if (doc["active_profile"].is<int>()) {
-          activeProfile = (uint8_t)(doc["active_profile"].as<int>() % PROFILE_COUNT);
+          uint8_t srvProf = (uint8_t)(doc["active_profile"].as<int>() % PROFILE_COUNT);
+          if (srvProf != activeProfile) {
+            activeProfile = srvProf;
+            activeLayerMask = (uint16_t)(1u << (activeProfile % 16));
+            Serial.printf("{\\"t\\":\\"profile_changed\\",\\"profile\\":%u,\\"name\\":\\"%s\\"}\\n",
+                          activeProfile, profiles[activeProfile].name);
+          }
         }
         setLedHealth(ok ? LED_TX_OK : LED_ERROR, doc["message"] | "Befehlsfehler");
+      } else if (strcmp(t, "set_profile") == 0 && doc["profile_index"].is<int>()) {
+        switchProfile(doc["profile_index"].as<int>());
       }
     }
   }
@@ -58,8 +66,15 @@ void pollMacropadSerial() {
     if (c == '\\n') {
       mpSerialLine.trim();
       if (mpSerialLine == "SMARTHOME_INFO") {
-        Serial.printf("SMARTHOME_INFO {\\"proto\\":${SMARTHOME_PROTOCOL_VERSION},\\"kind\\":\\"macropad\\",\\"chip\\":\\"${opts.chip}\\",\\"controller_id\\":\\"%s\\",\\"fw\\":\\"macropad-3.1.0\\",\\"wifi\\":%s}\\n",
-                      CONTROLLER_ID, ${opts.hasWifi ? '(WiFi.status() == WL_CONNECTED ? "true" : "false")' : '"false"'});
+        Serial.printf("SMARTHOME_INFO {\\"proto\\":${SMARTHOME_PROTOCOL_VERSION},\\"kind\\":\\"macropad\\",\\"chip\\":\\"${opts.chip}\\",\\"controller_id\\":\\"%s\\",\\"fw\\":\\"macropad-3.1.0\\",\\"wifi\\":%s,\\"profile\\":%u}\\n",
+                      CONTROLLER_ID, ${opts.hasWifi ? '(WiFi.status() == WL_CONNECTED ? "true" : "false")' : '"false"'}, activeProfile);
+      } else if (mpSerialLine == "NEXT_PROFILE") {
+        switchProfile(-1);
+      } else if (mpSerialLine == "PREV_PROFILE") {
+        switchProfile(-2);
+      } else if (mpSerialLine.startsWith("SET_PROFILE ")) {
+        int idx = mpSerialLine.substring(12).toInt();
+        switchProfile(idx);
       }
       mpSerialLine = "";
     } else if (c != '\\r') {

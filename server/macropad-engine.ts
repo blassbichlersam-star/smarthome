@@ -1172,15 +1172,29 @@ export class MacroRuntimeCoordinator {
     trigger: string,
     dryRun: boolean,
     simVars?: Map<string, MacropadVariable>,
+    control?: MacropadControl,
   ): boolean {
     if (binding.disabled || binding.trigger !== trigger || binding.action === "none") return false;
     const curProfIdx = ctrl.active_profile ?? 0;
-    if (binding.action !== "next_profile" && binding.action !== "set_profile") {
-      const profOk =
-        binding.profile_index === null ||
-        binding.profile_index === undefined ||
-        binding.profile_index === curProfIdx;
-      if (!profOk) return false;
+    const hasCustomProf = binding.profile_index !== null && binding.profile_index !== undefined;
+    if (hasCustomProf) {
+      const siblingConflict =
+        binding.action === "next_profile" &&
+        control &&
+        (control.bindings || []).some(
+          (other) =>
+            other.id !== binding.id &&
+            !other.disabled &&
+            other.trigger === trigger &&
+            other.profile_index !== null &&
+            other.profile_index !== undefined &&
+            other.profile_index !== binding.profile_index,
+        );
+      // Keep standalone single-button next_profile rules working globally unless sibling profile-scoped rules exist;
+      // always honor profile_index for set_profile and regular rules.
+      if (binding.action !== "next_profile" || siblingConflict) {
+        if (binding.profile_index !== curProfIdx) return false;
+      }
     }
     if (binding.layer_index !== null && binding.layer_index !== undefined) {
       const activeIds = this.activeLayers.get(ctrl.id) || new Set<string>();
@@ -1464,7 +1478,19 @@ export class MacroRuntimeCoordinator {
     }
 
     if (eff === "next_profile" || eff === "set_profile") {
-      const nextIdx = switchMacropadProfile(effCtrl, eff === "set_profile" ? st.target_profile_index : undefined);
+      const prevIdx = effCtrl.active_profile ?? 0;
+      const dir = Number(st.step) < 0 ? -1 : 1;
+      const nextIdx = switchMacropadProfile(
+        effCtrl,
+        eff === "set_profile" ? st.target_profile_index : undefined,
+        eff === "next_profile" ? dir : undefined,
+      );
+      const activeSet = this.activeLayers.get(effCtrl.id) || new Set<string>();
+      activeSet.delete(`layer_${prevIdx}`);
+      if ((effCtrl.layers_config || []).some((l) => l.id === `layer_${nextIdx}`)) {
+        activeSet.add(`layer_${nextIdx}`);
+      }
+      this.activeLayers.set(effCtrl.id, activeSet);
       if (!dryRun) {
         effCtrl.updated_at = new Date().toISOString();
         this.persistenceCallback?.(effCtrl);
@@ -1817,6 +1843,7 @@ export class MacroRuntimeCoordinator {
     };
     const handle = { status, stopRequested: false, pauseRequested: false, resumeResolvers: [] as Array<() => void> };
     this.runningMacros.set(runId, handle);
+    const collectedEvents: Array<{ event: AutomationEventType; meta?: Record<string, unknown> }> = [];
     const simVars = new Map<string, MacropadVariable>();
     for (const v of ctrl.variables || []) simVars.set(v.name, structuredClone(v));
     for (const [k, v] of this.globalVariables.entries()) {
@@ -1838,6 +1865,7 @@ export class MacroRuntimeCoordinator {
           status.trace,
           handle,
         );
+        collectedEvents.push(...res.events);
         status.steps_executed = status.trace.length;
         if (!handle.stopRequested) {
           status.status = res.ok ? "completed" : "failed";
@@ -1855,6 +1883,7 @@ export class MacroRuntimeCoordinator {
             const t0 = Date.now();
             const res = await this.executeStepLike(ctrl, st, params.steps ?? 1, dryRun, simVars);
             if (!res.ok) allOk = false;
+            if (res.eventsToFire?.length) collectedEvents.push(...res.eventsToFire);
             status.trace.push({
               block_id: st.id || `seq_${r}_${status.trace.length}`,
               kind: st.action,
@@ -1879,6 +1908,7 @@ export class MacroRuntimeCoordinator {
           if (!dryRun) this.multiToggleCursors.set(key, (cur + 1) % list.length);
           const t0 = Date.now();
           const res = await this.executeStepLike(ctrl, picked, params.steps ?? 1, dryRun, simVars);
+          if (res.eventsToFire?.length) collectedEvents.push(...res.eventsToFire);
           status.trace.push({
             block_id: picked.id || "mt_0",
             kind: picked.action,
@@ -1896,6 +1926,7 @@ export class MacroRuntimeCoordinator {
       } else {
         const t0 = Date.now();
         const res = await this.executeStepLike(ctrl, params.binding, params.steps ?? 1, dryRun, simVars);
+        if (res.eventsToFire?.length) collectedEvents.push(...res.eventsToFire);
         status.trace.push({
           block_id: params.binding.id,
           kind: params.binding.action,
@@ -1913,6 +1944,12 @@ export class MacroRuntimeCoordinator {
       status.error = err instanceof Error ? err.message : "Makro-Fehler";
     } finally {
       status.finished_at = new Date().toISOString();
+    }
+
+    if (collectedEvents.length > 0 && !String(params.binding.id || "").startsWith("auto_")) {
+      for (const ev of collectedEvents) {
+        await this.fireAutomationEvent(ctrl.id, ev.event, { controlId: params.controlId, ...ev.meta }, dryRun, 1);
+      }
     }
 
     if (!dryRun && status.status === "failed") {
@@ -2022,7 +2059,7 @@ export class MacroRuntimeCoordinator {
     for (const v of ctrl.variables || []) simVars.set(v.name, structuredClone(v));
 
     const matching = [...(control.bindings || [])]
-      .filter((b) => this.isControlBindingActive(ctrl, b, params.trigger, dryRun, simVars))
+      .filter((b) => this.isControlBindingActive(ctrl, b, params.trigger, dryRun, simVars, control))
       .sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
 
     const runs: MacroRunStatus[] = [];

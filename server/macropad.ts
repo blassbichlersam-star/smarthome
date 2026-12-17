@@ -632,19 +632,33 @@ export function defaultStatusLedConfig(legacySinglePin?: number | null): Macropa
 }
 
 export function switchMacropadProfile(
-  ctrl: Pick<MacropadController, "profiles" | "active_profile" | "active_layer">,
+  ctrl: Pick<MacropadController, "profiles" | "active_profile" | "active_layer"> &
+    Partial<Pick<MacropadController, "layers_config">>,
   targetIndex?: number | null,
+  stepDelta?: number | null,
 ): number {
   const count = Math.max(1, ctrl.profiles?.length || 1);
+  const current = Math.max(0, Math.min(count - 1, Math.trunc(Number(ctrl.active_profile) || 0)));
   let next: number;
   if (targetIndex !== null && targetIndex !== undefined && Number.isFinite(Number(targetIndex))) {
     const raw = Math.trunc(Number(targetIndex));
     next = ((raw % count) + count) % count;
   } else {
-    next = (Math.max(0, Math.trunc(Number(ctrl.active_profile) || 0)) + 1) % count;
+    const delta =
+      stepDelta !== null && stepDelta !== undefined && Number.isFinite(Number(stepDelta)) && Math.trunc(Number(stepDelta)) !== 0
+        ? Math.trunc(Number(stepDelta))
+        : 1;
+    next = (((current + delta) % count) + count) % count;
   }
   ctrl.active_profile = next;
   ctrl.active_layer = next;
+  if (Array.isArray(ctrl.layers_config)) {
+    for (const l of ctrl.layers_config) {
+      if (l && (l.mode === "permanent" || /^layer_\d+$/.test(String(l.id || "")))) {
+        l.active = l.index === next;
+      }
+    }
+  }
   return next;
 }
 
@@ -1426,14 +1440,15 @@ export function normalizeMacropadController(input: Partial<MacropadController>, 
   const rows = Math.max(1, Math.min(6, Math.round(Number(input.rows) || 2)));
   const now = new Date().toISOString();
 
+  const palette = ["#0284c7", "#10b981", "#7c3aed", "#f59e0b", "#ec4899", "#06b6d4"];
   const profiles: MacropadProfile[] =
     Array.isArray(input.profiles) && input.profiles.length > 0
-      ? input.profiles.slice(0, 4).map((p, idx) => ({
+      ? input.profiles.slice(0, 6).map((p, idx) => ({
           id: String(p.id || `prof_${idx + 1}`),
           index: idx,
           name: String(p.name || `Profil ${idx + 1}`).trim().slice(0, 48) || `Profil ${idx + 1}`,
           mode: p.mode === "macro" || p.mode === "mixed" ? p.mode : "led",
-          color: String(p.color || (idx === 0 ? "#0284c7" : idx === 1 ? "#10b981" : "#7c3aed")),
+          color: String(p.color || palette[idx % palette.length]),
           led_slot: Math.max(0, Math.min(2, Math.trunc(Number(p.led_slot ?? idx) || 0))),
         }))
       : defaultProfiles();

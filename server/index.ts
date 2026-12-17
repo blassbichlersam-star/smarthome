@@ -3984,7 +3984,12 @@ async function applyBindingAction(
     }
 
     if (eff === "next_profile" || eff === "set_profile") {
-      const nextIdx = switchMacropadProfile(effCtrl, eff === "set_profile" ? st.target_profile_index : undefined);
+      const dir = Number(st.step) < 0 ? -1 : 1;
+      const nextIdx = switchMacropadProfile(
+        effCtrl,
+        eff === "set_profile" ? st.target_profile_index : undefined,
+        eff === "next_profile" ? dir : undefined,
+      );
       effCtrl.updated_at = new Date().toISOString();
       store.save();
       const profName = effCtrl.profiles?.[nextIdx]?.name || `Profil ${nextIdx + 1}`;
@@ -4418,9 +4423,22 @@ async function executeMacropadEvent(params: {
   const matching = [...(control.bindings || [])]
     .filter((b) => {
       if (b.disabled || b.trigger !== params.trigger || b.action === "none") return false;
-      if (b.action !== "next_profile" && b.action !== "set_profile") {
-        const profOk = b.profile_index === null || b.profile_index === undefined || b.profile_index === curProfIdx;
-        if (!profOk) return false;
+      const hasCustomProf = b.profile_index !== null && b.profile_index !== undefined;
+      if (hasCustomProf) {
+        const siblingConflict =
+          b.action === "next_profile" &&
+          (control.bindings || []).some(
+            (other) =>
+              other.id !== b.id &&
+              !other.disabled &&
+              other.trigger === params.trigger &&
+              other.profile_index !== null &&
+              other.profile_index !== undefined &&
+              other.profile_index !== b.profile_index,
+          );
+        if (b.action !== "next_profile" || siblingConflict) {
+          if (b.profile_index !== curProfIdx) return false;
+        }
       }
       return evaluateBindingCondition(ctrl!, b.condition, b);
     })

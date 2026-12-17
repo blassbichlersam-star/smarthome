@@ -300,6 +300,7 @@ export function buildModularMacropadFirmware(
     if (cond.kind === "flag_on") return { code: "COND_FLAG_ON", targetIdx: -1, param: Math.max(0, Math.min(7, Number(cond.flag_index) || 0)) };
     if (cond.kind === "flag_off") return { code: "COND_FLAG_OFF", targetIdx: -1, param: Math.max(0, Math.min(7, Number(cond.flag_index) || 0)) };
     if (cond.kind === "smarthome_connected") return { code: "COND_SH_CONN", targetIdx: -1, param: 0 };
+    if (cond.kind === "profile_is") return { code: "COND_PROFILE_IS", targetIdx: -1, param: Math.max(0, Math.min(15, Number(cond.profile_index) || 0)) };
     return { code: "COND_ALWAYS", targetIdx: -1, param: 0 };
   };
 
@@ -372,13 +373,17 @@ export function buildModularMacropadFirmware(
     const stepVal =
       stepLike.action === "set_profile"
         ? profTgt
-        : stepLike.action === "toggle_flag"
-          ? flagIdx
-          : stepLike.action === "cycle_target"
-            ? Number(stepLike.step) < 0
-              ? -1
-              : 1
-            : Math.trunc(Number(stepLike.step) || 15);
+        : stepLike.action === "next_profile"
+          ? Number(stepLike.step) < 0
+            ? -2
+            : -1
+          : stepLike.action === "toggle_flag"
+            ? flagIdx
+            : stepLike.action === "cycle_target"
+              ? Number(stepLike.step) < 0
+                ? -1
+                : 1
+              : Math.trunc(Number(stepLike.step) || 15);
     const delayMs = Math.max(0, Math.min(60000, Math.round(Number(stepLike.delay_ms) || 0)));
 
     unifiedSteps.push(
@@ -392,18 +397,30 @@ export function buildModularMacropadFirmware(
       .sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
 
     for (const bind of sortedBindings) {
-      const pFilter = bind.profile_index !== null && bind.profile_index !== undefined ? bind.profile_index : -1;
+      let pFilter = bind.profile_index !== null && bind.profile_index !== undefined ? bind.profile_index : -1;
+      if (bind.action === "next_profile" && pFilter >= 0) {
+        const siblingConflict = sortedBindings.some(
+          (other) =>
+            other.id !== bind.id &&
+            other.trigger === bind.trigger &&
+            other.profile_index !== null &&
+            other.profile_index !== undefined &&
+            other.profile_index !== bind.profile_index,
+        );
+        if (!siblingConflict) {
+          pFilter = -1;
+        }
+      }
       const condInfo = mapCondCode(bind.condition);
       const isSimpleAlways = condInfo.code === "COND_ALWAYS" && (!bind.delay_ms || bind.delay_ms === 0);
 
-      if (isSimpleAlways && (bind.action === "next_profile" || bind.action === "set_profile")) {
-        const tgt = bind.action === "set_profile" ? Math.max(0, Math.trunc(Number(bind.target_profile_index) || 0)) : -1;
-        profileSwitchRules.push(`{ "${cEscape(ctrl.id)}", "${cEscape(bind.trigger)}", ${tgt} }`);
-      } else if (
+      if (
         bind.action !== "sequence" &&
         bind.action !== "multi_toggle" &&
         bind.action !== "cycle_target" &&
         bind.action !== "select_target" &&
+        bind.action !== "next_profile" &&
+        bind.action !== "set_profile" &&
         bind.target_kind === "direct_led" &&
         (bind.direct_target_id || directTargets.length > 0 || bind.action === "cycle_mode")
       ) {
@@ -825,8 +842,18 @@ void setLedHealth(uint8_t st, const char* msg = "") {
 }
 
 void switchProfile(int targetIdx) {
-  if (targetIdx < 0) activeProfile = (activeProfile + 1) % PROFILE_COUNT;
-  else activeProfile = (uint8_t)(targetIdx % PROFILE_COUNT);
+  if (PROFILE_COUNT == 0) return;
+  if (targetIdx == -1) {
+    activeProfile = (uint8_t)((activeProfile + 1) % PROFILE_COUNT);
+  } else if (targetIdx <= -2) {
+    activeProfile = (uint8_t)((activeProfile + PROFILE_COUNT - 1) % PROFILE_COUNT);
+  } else {
+    activeProfile = (uint8_t)(targetIdx % PROFILE_COUNT);
+  }
+  activeLayerMask = (uint16_t)(1u << (activeProfile % 16));
+  for (size_t i = 0; i < MAX_SCHED_TASKS; i++) {
+    schedTasks[i].active = false;
+  }
   Serial.printf("{\\"t\\":\\"profile_changed\\",\\"profile\\":%u,\\"name\\":\\"%s\\"}\\n",
                 activeProfile, profiles[activeProfile].name);
   if (currentHealth == LED_ERROR) currentHealth = LED_OK;
@@ -867,7 +894,8 @@ enum ConditionCode {
   COND_ENC_MODE,
   COND_FLAG_ON,
   COND_FLAG_OFF,
-  COND_SH_CONN
+  COND_SH_CONN,
+  COND_PROFILE_IS
 };
 
 struct DirectLedTargetCfg {
@@ -1146,7 +1174,7 @@ void scheduleStepExecution(uint16_t stepIdx, int16_t steps, uint32_t delayMs, co
   }
 }
 
-bool evalRuleCondition(size_t ruleIdx) {
+bool evalRuleCondition(size_t ruleIdx, uint8_t profSnapshot) {
   if (ruleIdx >= UNIFIED_RULE_COUNT) return false;
   UnifiedRule& r = unifiedRules[ruleIdx];
   if (r.cond == COND_ALWAYS) return true;
@@ -1177,6 +1205,9 @@ bool evalRuleCondition(size_t ruleIdx) {
 #else
     return false;
 #endif
+  }
+  if (r.cond == COND_PROFILE_IS) {
+    return profSnapshot == r.condParam;
   }
   return true;
 }
@@ -1366,8 +1397,9 @@ ${useUsbConsumer ? `    else if (strcmp(localMacroRules[i].kind, "media") == 0) 
 }
 
 void emitMacropadTrigger(const char* controlId, const char* trigger, int steps = 1) {
+  uint8_t profileBeforeTrigger = activeProfile;
   Serial.printf("{\\"t\\":\\"macropad_event\\",\\"proto\\":${SMARTHOME_PROTOCOL_VERSION},\\"controller_id\\":\\"%s\\",\\"profile\\":%u,\\"control_id\\":\\"%s\\",\\"trigger\\":\\"%s\\",\\"steps\\":%d}\\n",
-                CONTROLLER_ID, activeProfile, controlId, trigger, steps);
+                CONTROLLER_ID, profileBeforeTrigger, controlId, trigger, steps);
 
   if (strcmp(trigger, "release") == 0 || strcmp(trigger, "enc_release") == 0) {
     cancelScheduledTasksForControl(controlId);
@@ -1378,8 +1410,8 @@ void emitMacropadTrigger(const char* controlId, const char* trigger, int steps =
   for (size_t i = 0; i < UNIFIED_RULE_COUNT; i++) {
     UnifiedRule& r = unifiedRules[i];
     if (strcmp(r.controlId, controlId) != 0 || strcmp(r.trigger, trigger) != 0) continue;
-    if (r.profileFilter >= 0 && r.profileFilter != (int8_t)activeProfile) continue;
-    if (!evalRuleCondition(i)) continue;
+    if (r.profileFilter >= 0 && r.profileFilter != (int8_t)profileBeforeTrigger) continue;
+    if (!evalRuleCondition(i, profileBeforeTrigger)) continue;
     anyUnifiedMatched = true;
     if (r.ruleKind == URULE_MULTI_TOGGLE && r.stepCount > 0) {
       size_t pick = (size_t)(r.stepStart + (r.multiCursor % r.stepCount));
@@ -1404,19 +1436,21 @@ void emitMacropadTrigger(const char* controlId, const char* trigger, int steps =
   }
 
   if (!anyUnifiedMatched) {
+    bool profileSwitched = false;
     for (size_t i = 0; i < PROFILE_SWITCH_COUNT; i++) {
       if (strcmp(profileSwitchRules[i].controlId, controlId) == 0 && strcmp(profileSwitchRules[i].trigger, trigger) == 0) {
         switchProfile(profileSwitchRules[i].targetProfile);
-        return;
+        profileSwitched = true;
+        break;
       }
     }
-    if (profiles[activeProfile].mode == PMODE_MACRO) {
+    if (!profileSwitched && profiles[profileBeforeTrigger].mode == PMODE_MACRO) {
       executeLocalMacro(controlId, trigger);
-    } else {
+    } else if (!profileSwitched) {
       for (size_t i = 0; i < DIRECT_ACTION_COUNT; i++) {
         DirectActionRule& rule = directActionRules[i];
         if (strcmp(rule.controlId, controlId) != 0 || strcmp(rule.trigger, trigger) != 0) continue;
-        if (rule.profileFilter >= 0 && rule.profileFilter != (int8_t)activeProfile) continue;
+        if (rule.profileFilter >= 0 && rule.profileFilter != (int8_t)profileBeforeTrigger) continue;
         if (rule.action == DACT_CYCLE_MODE) {
           directEncoderMode = (directEncoderMode == 0) ? 1 : 0;
           setLedHealth(LED_TX_OK);
@@ -1455,7 +1489,7 @@ void emitMacropadTrigger(const char* controlId, const char* trigger, int steps =
     doc["control_id"] = controlId;
     doc["trigger"] = trigger;
     doc["steps"] = steps;
-    doc["profile_index"] = activeProfile;
+    doc["profile_index"] = profileBeforeTrigger;
     String out;
     serializeJson(doc, out);
     ws.sendTXT(out);

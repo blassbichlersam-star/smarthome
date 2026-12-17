@@ -21,6 +21,7 @@ import {
   MacropadLedHealthState,
   normalizeMacropadController as baseNormalizeMacropadController,
   restoreProfileVersionSnapshot,
+  switchMacropadProfile,
   validateMacropadConfig,
 } from "../server/macropad.js";
 import { MacroRuntimeCoordinator } from "../server/macropad-engine.js";
@@ -656,6 +657,7 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
   const lastSimDryRunByController = new Map<string, boolean>();
   const usesExplicitClockByController = new Map<string, boolean>();
   const recentTickResolvedByController = new Map<string, { detected: unknown[]; results: unknown[] }>();
+  const savedBaselineProfileByController = new Map<string, number>();
   const stopBgTimers = () => {
     if (bleReconnectBgTimer) {
       clearInterval(bleReconnectBgTimer);
@@ -904,10 +906,46 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
       updated_at: new Date().toISOString(),
     });
     projects.set(id, updated);
+    savedBaselineProfileByController.set(id, updated.active_profile);
     runtime.registerController(updated);
     saveProjects();
     syncPairedBleRegistry();
     res.json(updated);
+  });
+
+  app.post("/api/macropads/:id/active-profile", (req: Request, res: Response) => {
+    const id = String(req.params.id);
+    const ctrl = runtime.getController(id) || projects.get(id);
+    if (!ctrl) {
+      res.status(404).json({ detail: "Macropad-Projekt nicht gefunden." });
+      return;
+    }
+    const targetIdx =
+      req.body?.profile_index !== null && req.body?.profile_index !== undefined && Number.isFinite(Number(req.body.profile_index))
+        ? Number(req.body.profile_index)
+        : undefined;
+    const stepDelta =
+      req.body?.step !== null && req.body?.step !== undefined && Number.isFinite(Number(req.body.step))
+        ? Number(req.body.step)
+        : undefined;
+    const nextIdx = switchMacropadProfile(ctrl, targetIdx, stepDelta);
+    ctrl.updated_at = new Date().toISOString();
+    savedBaselineProfileByController.set(id, nextIdx);
+    const proj = projects.get(id);
+    if (proj && proj !== ctrl) {
+      switchMacropadProfile(proj, nextIdx);
+      proj.updated_at = ctrl.updated_at;
+    }
+    runtime.registerController(ctrl);
+    saveProjects();
+    const h = runtime.getHealth(id);
+    res.json({
+      ok: true,
+      active_profile: ctrl.active_profile,
+      active_layer: ctrl.active_layer,
+      profile: ctrl.profiles?.[nextIdx] || null,
+      led_frame: runtime.leds.computeFrame(new Map(projects), ctrl, h.state, h.reason, Date.now()),
+    });
   });
 
   app.delete("/api/macropads/:id", (req: Request, res: Response) => {
@@ -2895,7 +2933,29 @@ try {
   app.post("/api/macropads/:id/simulate/input", async (req: Request, res: Response) => {
     const id = String(req.params.id);
     if (req.body?.controller) {
-      const updated = normalizeMacropadController({ ...projects.get(id), ...req.body.controller, id }, id);
+      const prevCtrl = runtime.getController(id);
+      if (!savedBaselineProfileByController.has(id)) {
+        savedBaselineProfileByController.set(
+          id,
+          projects.get(id)?.active_profile ?? Number(req.body.controller?.active_profile ?? 0),
+        );
+      }
+      const preserveRuntime = Boolean(req.body?.preserve_runtime_state && prevCtrl);
+      const mergedInput = preserveRuntime && prevCtrl
+        ? {
+            ...projects.get(id),
+            ...req.body.controller,
+            id,
+            active_profile: prevCtrl.active_profile,
+            active_layer: prevCtrl.active_layer,
+            active_encoder_mode: prevCtrl.active_encoder_mode,
+            runtime_flags: prevCtrl.runtime_flags,
+            active_direct_target_id: prevCtrl.active_direct_target_id,
+            active_smarthome_bundle_id: prevCtrl.active_smarthome_bundle_id,
+            layers_config: prevCtrl.layers_config,
+          }
+        : { ...projects.get(id), ...req.body.controller, id };
+      const updated = normalizeMacropadController(mergedInput, id);
       projects.set(id, updated);
       runtime.registerController(updated);
     }
@@ -2903,6 +2963,9 @@ try {
     if (!ctrl) {
       res.status(404).json({ detail: "Macropad-Projekt nicht gefunden." });
       return;
+    }
+    if (!savedBaselineProfileByController.has(id)) {
+      savedBaselineProfileByController.set(id, ctrl.active_profile ?? 0);
     }
     try {
       const controlId = String(req.body?.control_id || ctrl.controls[0]?.id || "");
@@ -2924,6 +2987,9 @@ try {
       res.json({
         ok: true,
         ...sim,
+        active_profile: ctrl.active_profile,
+        active_layer: ctrl.active_layer,
+        active_encoder_mode: ctrl.active_encoder_mode,
         dry_run: dryRun,
         dry_run_targets: runtime.snapshotDryRunState(ctrl),
         led_frame: runtime.leds.computeFrame(new Map(projects), ctrl, h.state, h.reason, nowMs),
@@ -2936,7 +3002,23 @@ try {
   app.post("/api/macropads/:id/simulate/tick", async (req: Request, res: Response) => {
     const id = String(req.params.id);
     if (req.body?.controller) {
-      const updated = normalizeMacropadController({ ...projects.get(id), ...req.body.controller, id }, id);
+      const prevCtrl = runtime.getController(id);
+      const preserveRuntime = Boolean(req.body?.preserve_runtime_state && prevCtrl);
+      const mergedInput = preserveRuntime && prevCtrl
+        ? {
+            ...projects.get(id),
+            ...req.body.controller,
+            id,
+            active_profile: prevCtrl.active_profile,
+            active_layer: prevCtrl.active_layer,
+            active_encoder_mode: prevCtrl.active_encoder_mode,
+            runtime_flags: prevCtrl.runtime_flags,
+            active_direct_target_id: prevCtrl.active_direct_target_id,
+            active_smarthome_bundle_id: prevCtrl.active_smarthome_bundle_id,
+            layers_config: prevCtrl.layers_config,
+          }
+        : { ...projects.get(id), ...req.body.controller, id };
+      const updated = normalizeMacropadController(mergedInput, id);
       projects.set(id, updated);
       runtime.registerController(updated);
     }
@@ -2958,6 +3040,9 @@ try {
       ok: true,
       detected,
       results,
+      active_profile: ctrl.active_profile,
+      active_layer: ctrl.active_layer,
+      active_encoder_mode: ctrl.active_encoder_mode,
       dry_run: dryRun,
       dry_run_targets: runtime.snapshotDryRunState(ctrl),
       led_frame: runtime.leds.computeFrame(new Map(projects), ctrl, h.state, h.reason, nowMs),
@@ -2971,7 +3056,22 @@ try {
     usesExplicitClockByController.delete(id);
     recentTickResolvedByController.delete(id);
     runtime.input.resetController(id);
-    res.json({ ok: true });
+    const ctrl = runtime.getController(id) || projects.get(id);
+    if (ctrl) {
+      const baseProf = savedBaselineProfileByController.get(id);
+      if (baseProf !== undefined) {
+        switchMacropadProfile(ctrl, baseProf);
+        const proj = projects.get(id);
+        if (proj && proj !== ctrl) switchMacropadProfile(proj, baseProf);
+      }
+      runtime.registerController(ctrl);
+    }
+    const h = runtime.getHealth(id);
+    res.json({
+      ok: true,
+      active_profile: ctrl?.active_profile ?? 0,
+      led_frame: ctrl ? runtime.leds.computeFrame(new Map(projects), ctrl, h.state, h.reason, Date.now()) : null,
+    });
   });
 
   app.post("/api/macropads/:id/macros/:bindingId/test", async (req: Request, res: Response) => {

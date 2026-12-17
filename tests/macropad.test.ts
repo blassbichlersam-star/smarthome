@@ -3340,3 +3340,241 @@ test("Double-click exclusivity across InputTriggerProcessor, firmware builder, a
     await new Promise<void>((resolve) => mpServer.close(() => resolve()));
   }
 });
+
+test("Macropad profile switching: forward/backward cycling, profile_is conditions, firmware snapshot, and Studio runtime preservation", async () => {
+  const id = `mp_prof_${Date.now()}`;
+  const ctrl = normalizeMacropadController(
+    {
+      id,
+      name: "Profile Switch Test Pad",
+      board_id: "esp32-devkit-30",
+      active_profile: 0,
+      profiles: [
+        { id: "prof_0", name: "Licht", mode: "led", color: "#38bdf8", led_slot: 0 },
+        { id: "prof_1", name: "Szenen", mode: "mixed", color: "#22c55e", led_slot: 1 },
+        { id: "prof_2", name: "Makros", mode: "macro", color: "#f59e0b", led_slot: 2 },
+        { id: "prof_3", name: "Audio", mode: "macro", color: "#a855f7", led_slot: 3 },
+      ],
+      layers_config: [
+        { id: "layer_0", index: 0, name: "Licht", mode: "permanent", color: "#38bdf8", priority: 0, active: true },
+        { id: "layer_1", index: 1, name: "Szenen", mode: "permanent", color: "#22c55e", priority: 0, active: false },
+        { id: "layer_2", index: 2, name: "Makros", mode: "permanent", color: "#f59e0b", priority: 0, active: false },
+        { id: "layer_3", index: 3, name: "Audio", mode: "permanent", color: "#a855f7", priority: 0, active: false },
+      ],
+      controls: [
+        {
+          id: "k_next",
+          label: "NextProf",
+          kind: "button",
+          row: 0,
+          col: 0,
+          pin: 13,
+          layers: {},
+          bindings: [
+            { id: "b_next", trigger: "click", action: "next_profile", step: 1, profile_index: 0 },
+          ],
+        },
+        {
+          id: "k_prev",
+          label: "PrevProf",
+          kind: "button",
+          row: 0,
+          col: 1,
+          pin: 14,
+          layers: {},
+          bindings: [
+            { id: "b_prev", trigger: "click", action: "next_profile", step: -1 },
+          ],
+        },
+        {
+          id: "k_chain",
+          label: "ChainProf",
+          kind: "button",
+          row: 0,
+          col: 2,
+          pin: 15,
+          layers: {},
+          bindings: [
+            { id: "b_c0", trigger: "click", action: "set_profile", target_profile_index: 2, profile_index: 0 },
+            { id: "b_c2", trigger: "click", action: "set_profile", target_profile_index: 0, profile_index: 2 },
+          ],
+        },
+        {
+          id: "k_cond",
+          label: "CondProf",
+          kind: "button",
+          row: 1,
+          col: 0,
+          pin: 16,
+          layers: {},
+          bindings: [
+            {
+              id: "b_cond",
+              trigger: "click",
+              action: "toggle_flag",
+              flag_index: 2,
+              condition: { kind: "profile_is", profile_index: 2 },
+            },
+          ],
+        },
+      ],
+      automations: [
+        {
+          id: "auto_prof_change",
+          name: "On Profile Change",
+          enabled: true,
+          event: "profile_change",
+          actions: [
+            {
+              id: "fb_var",
+              kind: "variable",
+              variable_op: { name: "prof_changes", op: "add", value: 1 },
+            },
+          ],
+        },
+      ],
+    },
+    id,
+  );
+
+  // 1) switchMacropadProfile forward/backward wrap-around + layers_config active sync
+  assert.equal(switchMacropadProfile(ctrl, undefined, 1), 1);
+  assert.equal(ctrl.layers_config?.[0]?.active, false);
+  assert.equal(ctrl.layers_config?.[1]?.active, true);
+  assert.equal(switchMacropadProfile(ctrl, undefined, -1), 0);
+  assert.equal(switchMacropadProfile(ctrl, undefined, -1), 3);
+  assert.equal(ctrl.layers_config?.[3]?.active, true);
+  assert.equal(switchMacropadProfile(ctrl, 0), 0);
+
+  // 2) MacroRuntimeCoordinator: standalone next_profile stays global, set_profile honors profile_index, profile_change automation & profile_is condition work
+  const runtime = new MacroRuntimeCoordinator();
+  runtime.registerController(ctrl);
+
+  // Trigger standalone next_profile on k_next from profile 0 -> 1, and again from profile 1 -> 2 (ignores stale profile_index: 0 because standalone)
+  await runtime.dispatchControlTrigger({ controllerId: id, controlId: "k_next", trigger: "click", dryRun: false });
+  assert.equal(runtime.getController(id)?.active_profile, 1);
+  await runtime.dispatchControlTrigger({ controllerId: id, controlId: "k_next", trigger: "click", dryRun: false });
+  assert.equal(runtime.getController(id)?.active_profile, 2);
+
+  // profile_is == 2 condition on k_cond runs on profile 2 (toggles flag 2 -> true)
+  const condPass = await runtime.dispatchControlTrigger({ controllerId: id, controlId: "k_cond", trigger: "click", dryRun: false });
+  assert.equal(condPass.runs.length, 1);
+  assert.equal(runtime.getController(id)?.runtime_flags?.[2], true);
+
+  // Trigger backward step -1 on k_prev: 2 -> 1
+  await runtime.dispatchControlTrigger({ controllerId: id, controlId: "k_prev", trigger: "click", dryRun: false });
+  assert.equal(runtime.getController(id)?.active_profile, 1);
+
+  // profile_is == 2 condition does NOT trigger on profile 1
+  const condSkip = await runtime.dispatchControlTrigger({ controllerId: id, controlId: "k_cond", trigger: "click", dryRun: false });
+  assert.equal(condSkip.runs.length, 0);
+  assert.equal(runtime.getController(id)?.runtime_flags?.[2], true);
+
+  // Trigger sibling profile-scoped set_profile on k_chain: first switch to 0, then click -> 2 (must NOT chain to 0 in same click!), next click -> 0
+  switchMacropadProfile(runtime.getController(id)!, 0);
+  await runtime.dispatchControlTrigger({ controllerId: id, controlId: "k_chain", trigger: "click", dryRun: false });
+  assert.equal(runtime.getController(id)?.active_profile, 2);
+  await runtime.dispatchControlTrigger({ controllerId: id, controlId: "k_chain", trigger: "click", dryRun: false });
+  assert.equal(runtime.getController(id)?.active_profile, 0);
+
+  // Verify profile_change automation ran for the profile transitions (>= 5 transitions)
+  const profChangesVar = runtime.getController(id)?.variables?.find((v) => v.name === "prof_changes");
+  assert.equal(Number(profChangesVar?.value ?? 0) >= 5, true);
+
+  // 3) Firmware builder assertions: next_profile forward=-1 / back=-2 (never 15), COND_PROFILE_IS, profileBeforeTrigger, serial & WS set_profile
+  const esp32 = loadBoards(path.resolve(process.cwd(), "boards"))["esp32-devkit-30"];
+  const fw = buildMacropadFirmwareFiles(
+    { ...ctrl, plugin_connected: true },
+    { board: esp32, wifiSsid: "HomeNet", serverHost: "192.168.1.20", serverPort: 3000, deviceToken: "5.secret123" },
+  );
+  assert.equal(fw.sketchIno.includes("COND_PROFILE_IS"), true);
+  assert.equal(fw.sketchIno.includes("uint8_t profileBeforeTrigger = activeProfile;"), true);
+  assert.equal(fw.sketchIno.includes('doc["profile_index"] = profileBeforeTrigger;'), true);
+  assert.equal(fw.sketchIno.includes("switchProfile(st.step)"), true);
+  assert.equal(fw.sketchIno.includes("switchProfile(-2)"), true);
+  assert.equal(fw.sketchIno.includes('strcmp(t, "set_profile") == 0'), true);
+  assert.equal(fw.sketchIno.includes('mpSerialLine == "PREV_PROFILE"'), true);
+  assert.equal(fw.sketchIno.includes("step: 15"), false);
+
+  // Check DACT_PROFILE rules in generated sketch: step must be -1 / -2, never 15
+  const dactProfileLines = fw.sketchIno.split("\n").filter((line) => line.includes("DACT_PROFILE"));
+  assert.equal(dactProfileLines.some((line) => line.includes(", -1,") || line.includes(", -1 }")), true);
+  assert.equal(dactProfileLines.some((line) => line.includes(", -2,") || line.includes(", -2 }")), true);
+  assert.equal(dactProfileLines.some((line) => line.includes(", 15,")), false);
+
+  // 4) Macropad Studio server: preserve_runtime_state retains switched profile across repeated inputs/ticks, /active-profile switches & /simulate/reset restores baseline
+  const mpApp = createMacropadApp({ desktop: false });
+  const mpServer = mpApp.listen(0, "127.0.0.1");
+  await new Promise<void>((resolve) => mpServer.once("listening", () => resolve()));
+  const port = (mpServer.address() as { port: number }).port;
+  const baseUrl = `http://127.0.0.1:${port}`;
+  try {
+    const createRes = await fetch(`${baseUrl}/api/macropads`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(ctrl),
+    });
+    assert.equal(createRes.status, 201);
+
+    // Click k_next with stale controller active_profile:0 + preserve_runtime_state:true -> advances 0 -> 1
+    const step1 = (await (
+      await fetch(`${baseUrl}/api/macropads/${id}/simulate/input`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ control_id: "k_next", kind: "click", controller: ctrl, preserve_runtime_state: true, dry_run: true }),
+      })
+    ).json()) as { active_profile: number };
+    assert.equal(step1.active_profile, 1);
+
+    // Second click passing stale ctrl (still active_profile: 0) + preserve_runtime_state:true -> advances 1 -> 2!
+    const step2 = (await (
+      await fetch(`${baseUrl}/api/macropads/${id}/simulate/input`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ control_id: "k_next", kind: "click", controller: ctrl, preserve_runtime_state: true, dry_run: true }),
+      })
+    ).json()) as { active_profile: number };
+    assert.equal(step2.active_profile, 2);
+
+    // Tick passing stale ctrl + preserve_runtime_state:true -> keeps profile 2
+    const tickKeep = (await (
+      await fetch(`${baseUrl}/api/macropads/${id}/simulate/tick`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ controller: ctrl, preserve_runtime_state: true, dry_run: true }),
+      })
+    ).json()) as { active_profile: number };
+    assert.equal(tickKeep.active_profile, 2);
+
+    // Direct /active-profile endpoint step -1 moves 2 -> 1
+    const directStep = (await (
+      await fetch(`${baseUrl}/api/macropads/${id}/active-profile`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ step: -1 }),
+      })
+    ).json()) as { ok: boolean; active_profile: number };
+    assert.equal(directStep.ok, true);
+    assert.equal(directStep.active_profile, 1);
+
+    // Explicitly set back to 0 via /active-profile, advance via simulate, then reset back to 0
+    await fetch(`${baseUrl}/api/macropads/${id}/active-profile`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ profile_index: 0 }),
+    });
+    await fetch(`${baseUrl}/api/macropads/${id}/simulate/input`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ control_id: "k_next", kind: "click", preserve_runtime_state: true, dry_run: true }),
+    });
+    const resetRes = (await (
+      await fetch(`${baseUrl}/api/macropads/${id}/simulate/reset`, { method: "POST" })
+    ).json()) as { ok: boolean; active_profile: number };
+    assert.equal(resetRes.ok, true);
+    assert.equal(resetRes.active_profile, 0);
+  } finally {
+    await new Promise<void>((resolve) => mpServer.close(() => resolve()));
+  }
+});
+
