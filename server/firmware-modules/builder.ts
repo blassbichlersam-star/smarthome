@@ -758,6 +758,17 @@ ${
     : `EncoderCfg encoders[1] = {};\nconst size_t ENCODER_COUNT = 0;`
 }
 
+// --- Scheduler (muss vor switchProfile() stehen) ---
+#define MAX_SCHED_TASKS 24
+struct ScheduledActionTask {
+  bool active;
+  uint32_t runAtMs;
+  uint16_t stepIdx;
+  int16_t steps;
+  const char* controlId;
+};
+ScheduledActionTask schedTasks[MAX_SCHED_TASKS] = {};
+
 // --- 3 Status-LED Engine ---
 void refreshStatusLeds(uint32_t now) {
   if (currentHealth == LED_TX_OK && now > txFlashUntilMs) {
@@ -1010,16 +1021,6 @@ ${
     ? `LocalMacroRule localMacroRules[] = {\n  ${localMacroRules.join(",\n  ")}\n};\nconst size_t LOCAL_MACRO_COUNT = sizeof(localMacroRules) / sizeof(localMacroRules[0]);`
     : `LocalMacroRule localMacroRules[1] = {};\nconst size_t LOCAL_MACRO_COUNT = 0;`
 }
-
-#define MAX_SCHED_TASKS 24
-struct ScheduledActionTask {
-  bool active;
-  uint32_t runAtMs;
-  uint16_t stepIdx;
-  int16_t steps;
-  const char* controlId;
-};
-ScheduledActionTask schedTasks[MAX_SCHED_TASKS] = {};
 
 void hueToRgb(uint16_t hue, uint8_t& r, uint8_t& g, uint8_t& b) {
   uint16_t h = hue % 360;

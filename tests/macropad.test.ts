@@ -3496,6 +3496,17 @@ test("Macropad profile switching: forward/backward cycling, profile_is condition
   assert.equal(fw.sketchIno.includes('mpSerialLine == "PREV_PROFILE"'), true);
   assert.equal(fw.sketchIno.includes("step: 15"), false);
 
+  // Verify C++ declaration order: MAX_SCHED_TASKS & schedTasks must appear once and BEFORE switchProfile()
+  const maxSchedDef = "#define MAX_SCHED_TASKS 24";
+  const schedArrDef = "ScheduledActionTask schedTasks[MAX_SCHED_TASKS]";
+  const switchFnPos = fw.sketchIno.indexOf("void switchProfile(");
+  const maxSchedPos = fw.sketchIno.indexOf(maxSchedDef);
+  const schedArrPos = fw.sketchIno.indexOf(schedArrDef);
+  assert.equal(maxSchedPos > 0 && maxSchedPos < switchFnPos, true);
+  assert.equal(schedArrPos > maxSchedPos && schedArrPos < switchFnPos, true);
+  assert.equal(fw.sketchIno.split(maxSchedDef).length - 1, 1);
+  assert.equal(fw.sketchIno.split(schedArrDef).length - 1, 1);
+
   // Check DACT_PROFILE rules in generated sketch: step must be -1 / -2, never 15
   const dactProfileLines = fw.sketchIno.split("\n").filter((line) => line.includes("DACT_PROFILE"));
   assert.equal(dactProfileLines.some((line) => line.includes(", -1,") || line.includes(", -1 }")), true);
