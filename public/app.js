@@ -2138,6 +2138,7 @@ function controls(b) {
     switchBtn,
     tType === "fan" ? range("speed", "Drehzahl") : tType !== "switch" ? range("brightness", "Helligkeit") : null,
     tType === "rgbw" ? range("white", "Weißanteil") : null,
+    s.volume !== undefined ? range("volume", "Lautstärke") : null,
     statusEl,
   );
 }

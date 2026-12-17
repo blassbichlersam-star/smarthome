@@ -21,6 +21,8 @@ import {
   MacropadSequenceStep,
   MacropadTrigger,
   MacropadVariable,
+  normalizeEncoderConfig,
+  resolveEncoderConfigDefaults,
   StatusLedPreviewItem,
   stepBrightness,
   stepHueHex,
@@ -77,6 +79,9 @@ export interface VirtualTargetState {
   volume: number;
   effect_speed: number;
   value: number;
+  target_temp?: number;
+  speed?: number;
+  position?: number;
   capabilities?: {
     on?: boolean;
     brightness?: boolean;
@@ -1017,6 +1022,9 @@ export class MacroRuntimeCoordinator {
       volume: 50,
       effect_speed: 50,
       value: 80,
+      target_temp: 21,
+      speed: 50,
+      position: 0,
     };
     this.getVirtualTargetStore(dryRun).set(targetKey, fresh);
     return fresh;
@@ -1174,8 +1182,31 @@ export class MacroRuntimeCoordinator {
     simVars?: Map<string, MacropadVariable>,
     control?: MacropadControl,
   ): boolean {
-    if (binding.disabled || binding.trigger !== trigger || binding.action === "none") return false;
+    if (binding.disabled || binding.action === "none") return false;
     const curProfIdx = ctrl.active_profile ?? 0;
+    let triggerMatches = binding.trigger === trigger;
+    if (!triggerMatches && binding.action === "encoder_function") {
+      const encCfg = normalizeEncoderConfig(binding.encoder_config);
+      if (trigger === "cw" || trigger === "ccw") {
+        triggerMatches = true;
+      } else if (trigger === "enc_press" && encCfg.press_action && encCfg.press_action !== "none") {
+        const hasExplicitPress = Boolean(
+          control &&
+            (control.bindings || []).some(
+              (other) =>
+                other.id !== binding.id &&
+                !other.disabled &&
+                other.action !== "none" &&
+                other.trigger === "enc_press" &&
+                (other.profile_index === null ||
+                  other.profile_index === undefined ||
+                  other.profile_index === curProfIdx),
+            ),
+        );
+        triggerMatches = !hasExplicitPress;
+      }
+    }
+    if (!triggerMatches) return false;
     const hasCustomProf = binding.profile_index !== null && binding.profile_index !== undefined;
     if (hasCustomProf) {
       const siblingConflict =
@@ -1218,6 +1249,7 @@ export class MacroRuntimeCoordinator {
     steps: number,
     dryRun: boolean,
     simVars?: Map<string, MacropadVariable>,
+    trigger?: string,
   ): Promise<{ ok: boolean; message: string; eventsToFire?: Array<{ event: AutomationEventType; meta?: Record<string, unknown> }> }> {
     const effCtrl =
       st.target_controller_id && this.controllers.has(st.target_controller_id)
@@ -1225,6 +1257,305 @@ export class MacroRuntimeCoordinator {
         : ctrl;
     const stepCount = Number.isFinite(steps) && steps !== 0 ? Math.trunc(steps) : 1;
     let eff = st.action;
+
+    if (eff === "encoder_function") {
+      const cfg = normalizeEncoderConfig((st as MacropadBinding).encoder_config);
+      const trig = trigger || (st as MacropadBinding).trigger || "cw";
+      const mult = Math.max(1, Math.abs(stepCount));
+      const dir: 1 | -1 = trig === "ccw" ? -1 : stepCount < 0 ? -1 : 1;
+      const isSmartHome = cfg.fn.startsWith("smarthome_");
+      const isDirectLed = cfg.fn.startsWith("direct_led_");
+      const isVariable = cfg.fn === "variable";
+      const isPc = !isSmartHome && !isDirectLed && !isVariable;
+
+      if (trig === "enc_press") {
+        const pa = cfg.press_action || "none";
+        if (pa === "none") {
+          return { ok: true, message: `${dryRun ? "[SIM] " : ""}Keine Druck-Aktion konfiguriert.` };
+        }
+        if (pa === "next_profile") {
+          const prevIdx = effCtrl.active_profile ?? 0;
+          const nextIdx = switchMacropadProfile(effCtrl, undefined, 1);
+          const activeSet = this.activeLayers.get(effCtrl.id) || new Set<string>();
+          activeSet.delete(`layer_${prevIdx}`);
+          if ((effCtrl.layers_config || []).some((l) => l.id === `layer_${nextIdx}`)) {
+            activeSet.add(`layer_${nextIdx}`);
+          }
+          this.activeLayers.set(effCtrl.id, activeSet);
+          if (!dryRun) {
+            effCtrl.updated_at = new Date().toISOString();
+            this.persistenceCallback?.(effCtrl);
+          }
+          return {
+            ok: true,
+            message: `${dryRun ? "[SIM] " : ""}Profil → ${effCtrl.profiles?.[nextIdx]?.name || `Profil ${nextIdx + 1}`}`,
+            eventsToFire: [{ event: "profile_change", meta: { profile_index: nextIdx } }],
+          };
+        }
+        if (isPc || pa === "play_pause" || pa === "hotkey" || (pa === "mute" && cfg.fn === "pc_volume")) {
+          return {
+            ok: true,
+            message: `${dryRun ? "[SIM] " : ""}Drehgeber-Druck (${pa}) lokal ausgeführt.`,
+          };
+        }
+        if (isVariable && cfg.variable_name) {
+          const defVal = cfg.reset_value ?? 0;
+          if (pa === "reset") {
+            this.setVariable(effCtrl, cfg.variable_name, "set", defVal, dryRun, simVars);
+            return {
+              ok: true,
+              message: `${dryRun ? "[SIM] " : ""}Variable „${cfg.variable_name}“ zurückgesetzt → ${defVal}`,
+              eventsToFire: [{ event: "variable_change", meta: { variable: cfg.variable_name, value: defVal } }],
+            };
+          }
+          const updated = this.setVariable(effCtrl, cfg.variable_name, "toggle", undefined, dryRun, simVars);
+          return {
+            ok: true,
+            message: `${dryRun ? "[SIM] " : ""}Variable „${updated.name}“ = ${String(updated.value)}`,
+            eventsToFire: [{ event: "variable_change", meta: { variable: updated.name, value: updated.value } }],
+          };
+        }
+        if (isDirectLed) {
+          const tid = cfg.direct_target_id || effCtrl.active_direct_target_id || effCtrl.direct_targets?.[0]?.id;
+          if (!tid) return { ok: false, message: "Kein Direkt-LED-Ziel konfiguriert." };
+          const state = this.readTargetState(`direct:${tid}`, dryRun);
+          if (pa === "reset") {
+            const rv = cfg.reset_value ?? resolveEncoderConfigDefaults(cfg.fn).reset_value ?? 80;
+            if (cfg.fn === "direct_led_hue") state.color = hslToHex(rv, 90, 50);
+            else if (cfg.fn === "direct_led_white") state.white = Math.round(rv);
+            else state.brightness = Math.round(rv);
+            state.on = rv > 0 || cfg.fn === "direct_led_hue";
+          } else {
+            state.on = !state.on;
+          }
+          return {
+            ok: true,
+            message: `${dryRun ? "[SIM] " : ""}Direkt-LED „${tid}“ (${pa}: ${state.on ? "EIN" : "AUS"})`,
+          };
+        }
+        // SmartHome press action
+        let bid = Number(cfg.bundle_id ?? st.bundle_id ?? effCtrl.active_smarthome_bundle_id ?? 0);
+        if (bid === -2) {
+          bid = Number(effCtrl.active_smarthome_bundle_id ?? this.hooks.listSmartHomeBundleIds?.()[0] ?? 0);
+        }
+        const ids =
+          bid === -1
+            ? this.hooks.listSmartHomeBundleIds
+              ? this.hooks.listSmartHomeBundleIds()
+              : []
+            : Number.isInteger(bid) && bid > 0
+              ? [bid]
+              : [];
+        if (ids.length === 0) {
+          return { ok: false, message: "Kein SmartHome-Zielgerät für Drehgeber ausgewählt." };
+        }
+        const msgs: string[] = [];
+        for (const targetBid of ids) {
+          const vt = this.readTargetState(`bundle:${targetBid}`, dryRun);
+          const payload: Record<string, unknown> = {};
+          if (pa === "mute" && cfg.fn === "smarthome_volume") {
+            const rv = cfg.reset_value ?? 40;
+            vt.volume = vt.volume > 0 ? 0 : rv;
+            payload.volume = vt.volume;
+          } else if (pa === "reset") {
+            const rv = cfg.reset_value ?? resolveEncoderConfigDefaults(cfg.fn).reset_value ?? 50;
+            if (cfg.fn === "smarthome_temp") {
+              vt.target_temp = Math.round(rv * 2) / 2;
+              payload.target_temp = vt.target_temp;
+            } else if (cfg.fn === "smarthome_volume") {
+              vt.volume = Math.round(rv);
+              payload.volume = vt.volume;
+            } else if (cfg.fn === "smarthome_hue") {
+              vt.color = hslToHex(rv, vt.saturation || 90, 50);
+              vt.on = true;
+              payload.on = true;
+              payload.color = vt.color;
+            } else if (cfg.fn === "smarthome_white") {
+              vt.white = Math.round(rv);
+              vt.on = true;
+              payload.on = true;
+              payload.white = vt.white;
+            } else if (cfg.fn === "smarthome_speed") {
+              vt.speed = Math.round(rv);
+              vt.on = vt.speed > 0;
+              payload.on = vt.on;
+              payload.speed = vt.speed;
+            } else if (cfg.fn === "smarthome_position") {
+              vt.position = Math.round(rv);
+              vt.on = vt.position > 0;
+              payload.position = vt.position;
+            } else {
+              vt.brightness = Math.round(rv);
+              vt.on = vt.brightness > 0;
+              payload.on = vt.on;
+              payload.brightness = vt.brightness;
+            }
+          } else {
+            vt.on = !vt.on;
+            payload.on = vt.on;
+          }
+          if (!dryRun && this.hooks.executeSmartHomeBundle) {
+            const r = await this.hooks.executeSmartHomeBundle({
+              controller: effCtrl,
+              bundleId: targetBid,
+              value: payload,
+            });
+            if (!r.ok) return { ok: false, message: r.message };
+            msgs.push(r.message);
+          } else {
+            msgs.push(`${dryRun ? "[SIM] " : ""}SmartHome #${targetBid} (${pa})`);
+          }
+        }
+        return { ok: true, message: msgs.join(" | ") };
+      }
+
+      // Encoder turn (cw / ccw)
+      if (isPc) {
+        return {
+          ok: true,
+          message: `${dryRun ? "[SIM] " : ""}PC-Drehgeber (${cfg.fn}, ${dir > 0 ? "↻" : "↺"} ×${mult}) ausgeführt.`,
+        };
+      }
+
+      const defs = resolveEncoderConfigDefaults(cfg.fn);
+      const stepCfg = {
+        mode: "relative" as const,
+        min: cfg.min ?? defs.min ?? 0,
+        max: cfg.max ?? defs.max ?? 100,
+        step: cfg.step ?? defs.step ?? 5,
+        direction: dir,
+        bounds: cfg.bounds || defs.bounds || "clamp",
+      };
+
+      if (isVariable) {
+        const varName = cfg.variable_name || "encoder_val";
+        const cur = Number((dryRun ? simVars?.get(varName) : this.getVariable(effCtrl, varName))?.value ?? stepCfg.min);
+        const res = computeValueStep(cur, stepCfg, mult);
+        this.setVariable(effCtrl, varName, "set", res.value, dryRun, simVars);
+        return {
+          ok: true,
+          message: `${dryRun ? "[SIM] " : ""}Variable „${varName}“ → ${res.value}`,
+          eventsToFire: [{ event: "variable_change", meta: { variable: varName, value: res.value } }],
+        };
+      }
+
+      if (isDirectLed) {
+        const tid = cfg.direct_target_id || effCtrl.active_direct_target_id || effCtrl.direct_targets?.[0]?.id;
+        if (!tid) return { ok: false, message: "Kein Direkt-LED-Ziel konfiguriert." };
+        const state = this.readTargetState(`direct:${tid}`, dryRun);
+        if (cfg.fn === "direct_led_hue") {
+          const curH = hexToHsl(state.color).h;
+          const res = computeValueStep(curH, stepCfg, mult);
+          state.color = hslToHex(res.value, 90, 50);
+          state.on = true;
+          return {
+            ok: true,
+            message: `${dryRun ? "[SIM] " : ""}Direkt-LED „${tid}“ Farbton → ${Math.round(res.value)}° (${state.color})`,
+          };
+        }
+        if (cfg.fn === "direct_led_white") {
+          const res = computeValueStep(state.white ?? 0, stepCfg, mult);
+          state.white = Math.round(res.value);
+          state.on = true;
+          return {
+            ok: true,
+            message: `${dryRun ? "[SIM] " : ""}Direkt-LED „${tid}“ Weiß → ${state.white}%`,
+          };
+        }
+        const res = computeValueStep(state.brightness ?? 80, stepCfg, mult);
+        state.brightness = Math.round(res.value);
+        state.on = state.brightness > 0;
+        return {
+          ok: true,
+          message: `${dryRun ? "[SIM] " : ""}Direkt-LED „${tid}“ Helligkeit → ${state.brightness}%`,
+        };
+      }
+
+      // SmartHome turn
+      let bid = Number(cfg.bundle_id ?? st.bundle_id ?? effCtrl.active_smarthome_bundle_id ?? 0);
+      if (bid === -2) {
+        bid = Number(effCtrl.active_smarthome_bundle_id ?? this.hooks.listSmartHomeBundleIds?.()[0] ?? 0);
+      }
+      const ids =
+        bid === -1
+          ? this.hooks.listSmartHomeBundleIds
+            ? this.hooks.listSmartHomeBundleIds()
+            : []
+          : Number.isInteger(bid) && bid > 0
+            ? [bid]
+            : [];
+      if (ids.length === 0) {
+        return { ok: false, message: "Kein SmartHome-Zielgerät für Drehgeber ausgewählt." };
+      }
+      const msgs: string[] = [];
+      for (const targetBid of ids) {
+        const vt = this.readTargetState(`bundle:${targetBid}`, dryRun);
+        const payload: Record<string, unknown> = {};
+        let desc = "";
+        if (cfg.fn === "smarthome_temp") {
+          const cur = Number.isFinite(Number(vt.target_temp)) ? Number(vt.target_temp) : 21;
+          const res = computeValueStep(cur, stepCfg, mult);
+          vt.target_temp = Math.max(5, Math.min(35, Math.round(res.value * 2) / 2));
+          payload.target_temp = vt.target_temp;
+          desc = `${vt.target_temp} °C`;
+        } else if (cfg.fn === "smarthome_volume") {
+          const cur = Number.isFinite(Number(vt.volume)) ? Number(vt.volume) : 50;
+          const res = computeValueStep(cur, stepCfg, mult);
+          vt.volume = Math.round(res.value);
+          payload.volume = vt.volume;
+          desc = `Lautstärke ${vt.volume}%`;
+        } else if (cfg.fn === "smarthome_hue") {
+          const curH = hexToHsl(vt.color).h;
+          const res = computeValueStep(curH, stepCfg, mult);
+          vt.color = hslToHex(res.value, vt.saturation || 90, 50);
+          vt.on = true;
+          payload.on = true;
+          payload.color = vt.color;
+          desc = `Farbe ${vt.color}`;
+        } else if (cfg.fn === "smarthome_white") {
+          const res = computeValueStep(vt.white ?? 0, stepCfg, mult);
+          vt.white = Math.round(res.value);
+          vt.on = true;
+          payload.on = true;
+          payload.white = vt.white;
+          desc = `Weiß ${vt.white}%`;
+        } else if (cfg.fn === "smarthome_speed") {
+          const cur = Number.isFinite(Number(vt.speed)) ? Number(vt.speed) : 50;
+          const res = computeValueStep(cur, stepCfg, mult);
+          vt.speed = Math.round(res.value);
+          vt.on = vt.speed > 0;
+          payload.on = vt.on;
+          payload.speed = vt.speed;
+          desc = `Geschwindigkeit ${vt.speed}%`;
+        } else if (cfg.fn === "smarthome_position") {
+          const cur = Number.isFinite(Number(vt.position)) ? Number(vt.position) : 0;
+          const res = computeValueStep(cur, stepCfg, mult);
+          vt.position = Math.round(res.value);
+          vt.on = vt.position > 0;
+          payload.position = vt.position;
+          desc = `Position ${vt.position}%`;
+        } else {
+          const res = computeValueStep(vt.brightness ?? 100, stepCfg, mult);
+          vt.brightness = Math.round(res.value);
+          vt.on = vt.brightness > 0;
+          payload.on = vt.on;
+          payload.brightness = vt.brightness;
+          desc = `Helligkeit ${vt.brightness}%`;
+        }
+        if (!dryRun && this.hooks.executeSmartHomeBundle) {
+          const r = await this.hooks.executeSmartHomeBundle({
+            controller: effCtrl,
+            bundleId: targetBid,
+            value: payload,
+          });
+          if (!r.ok) return { ok: false, message: r.message };
+          msgs.push(`${r.message} (${desc})`);
+        } else {
+          msgs.push(`${dryRun ? "[SIM] " : ""}SmartHome #${targetBid} → ${desc}`);
+        }
+      }
+      return { ok: true, message: msgs.join(" | ") };
+    }
 
     if (eff === "mode_step") {
       const mode = effCtrl.active_encoder_mode || "brightness";
@@ -1823,6 +2154,7 @@ export class MacroRuntimeCoordinator {
     binding: MacropadBinding;
     steps?: number;
     dryRun?: boolean;
+    trigger?: string;
   }): Promise<MacroRunStatus> {
     const ctrl = this.controllers.get(params.controllerId);
     if (!ctrl) {
@@ -1925,7 +2257,7 @@ export class MacroRuntimeCoordinator {
         }
       } else {
         const t0 = Date.now();
-        const res = await this.executeStepLike(ctrl, params.binding, params.steps ?? 1, dryRun, simVars);
+        const res = await this.executeStepLike(ctrl, params.binding, params.steps ?? 1, dryRun, simVars, params.trigger);
         if (res.eventsToFire?.length) collectedEvents.push(...res.eventsToFire);
         status.trace.push({
           block_id: params.binding.id,
@@ -2070,6 +2402,7 @@ export class MacroRuntimeCoordinator {
         binding: b,
         steps: params.steps ?? 1,
         dryRun,
+        trigger: params.trigger,
       });
       runs.push(r);
     }

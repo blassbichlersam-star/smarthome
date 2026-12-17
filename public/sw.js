@@ -1,4 +1,4 @@
-const CACHE_NAME = "smarthome-shell-v4";
+const CACHE_NAME = "smarthome-shell-v5";
 const SHELL_ASSETS = [
   "/",
   "/index.html",
@@ -21,7 +21,7 @@ self.addEventListener("install", (event) => {
       .then((cache) =>
         Promise.all(
           SHELL_ASSETS.map((asset) =>
-            fetch(new Request(asset, { cache: "reload" }))
+            fetch(new Request(asset, { cache: "no-store" }))
               .then((resp) => (resp.ok ? cache.put(asset, resp) : undefined))
               .catch(() => undefined),
           ),
@@ -51,7 +51,7 @@ self.addEventListener("fetch", (event) => {
 
   if (req.mode === "navigate") {
     event.respondWith(
-      fetch(req)
+      fetch(req, { cache: "no-store" })
         .then((resp) => {
           if (resp.ok) {
             const clone = resp.clone();
@@ -68,7 +68,7 @@ self.addEventListener("fetch", (event) => {
   const isCodeOrManifest = /\.(js|css|html|webmanifest)$/i.test(url.pathname) || url.pathname === "/";
   if (isCodeOrManifest) {
     event.respondWith(
-      fetch(req)
+      fetch(req, { cache: "no-store" })
         .then((resp) => {
           if (resp.ok) {
             const clone = resp.clone();

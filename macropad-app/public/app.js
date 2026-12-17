@@ -231,7 +231,139 @@ const ENCODER_TRIGGERS = [
   ["enc_release", "Drücken · Loslassen"],
 ];
 
+const ENCODER_FUNCTION_GROUPS = [
+  {
+    label: "PC-Funktionen (Lokal / USB-HID)",
+    items: [
+      ["pc_volume", "PC-Systemlautstärke (Lauter / Leiser)"],
+      ["pc_media", "PC-Mediensteuerung (Nächster / Vorheriger Titel)"],
+      ["pc_scroll", "PC-Navigation / Scroll / Zoom"],
+      ["pc_hotkey", "Benutzerdefinierte Tastenkombination (CW / CCW)"],
+    ],
+  },
+  {
+    label: "SmartHome-Geräte (per Server)",
+    items: [
+      ["smarthome_brightness", "SmartHome-Lampe · Helligkeit (%)"],
+      ["smarthome_temp", "SmartHome-Thermostat · Temperatur (°C)"],
+      ["smarthome_volume", "SmartHome-Gerät · Lautstärke (%)"],
+      ["smarthome_hue", "SmartHome-Lampe · Farbton (0–360°)"],
+      ["smarthome_white", "SmartHome-Lampe · Weiß-Anteil (%)"],
+      ["smarthome_speed", "SmartHome-Lüfter · Drehzahl (%)"],
+      ["smarthome_position", "SmartHome-Rollladen · Position (%)"],
+    ],
+  },
+  {
+    label: "Direkt-LEDs (BLE / GPIO / NeoPixel ohne Server)",
+    items: [
+      ["direct_led_brightness", "Direkt-LED · Helligkeit (%)"],
+      ["direct_led_hue", "Direkt-LED · Farbton (0–360°)"],
+      ["direct_led_white", "Direkt-LED · Weiß-Anteil (%)"],
+    ],
+  },
+  {
+    label: "Erweitert",
+    items: [["variable", "Variable / Zähler steuern"]],
+  },
+];
+
+const ENCODER_SCROLL_MODES = [
+  ["arrows_ud", "Hoch / Runter (Pfeiltasten ↑ / ↓)"],
+  ["arrows_lr", "Links / Rechts (Pfeiltasten ← / →)"],
+  ["zoom", "Zoom rein / raus (Strg + / Strg −)"],
+  ["page_ud", "Seite hoch / runter (Bild ↑ / Bild ↓)"],
+  ["tabs", "Tabs wechseln (Strg+Tab / Strg+Umschalt+Tab)"],
+  ["undo_redo", "Rückgängig / Wiederholen (Strg+Z / Strg+Umschalt+Z)"],
+];
+
+const ENCODER_PRESS_LABELS = {
+  none: "Keine automatische Druck-Aktion (separat regelbar)",
+  mute: "Stumm schalten (Mute)",
+  play_pause: "Play / Pause",
+  toggle: "Ziel Ein / Aus schalten",
+  reset: "Auf Standardwert zurücksetzen",
+  hotkey: "Tastenkombination senden",
+  next_profile: "Nächstes Geräte-Profil",
+};
+
+function encoderFnDefaults(fn) {
+  switch (fn) {
+    case "pc_volume":
+      return { target_kind: "hid", step: 2, min: 0, max: 100, bounds: "clamp", reset_value: 50, press_action: "mute" };
+    case "pc_media":
+      return { target_kind: "hid", step: 1, min: 0, max: 100, bounds: "clamp", press_action: "play_pause" };
+    case "pc_scroll":
+      return { target_kind: "hid", step: 1, scroll_mode: "arrows_ud", press_action: "none" };
+    case "pc_hotkey":
+      return { target_kind: "hid", step: 1, cw_keys: ["RIGHT"], ccw_keys: ["LEFT"], press_keys: ["ENTER"], press_action: "none" };
+    case "smarthome_brightness":
+      return { target_kind: "smarthome", step: 8, min: 0, max: 100, bounds: "clamp", reset_value: 80, press_action: "toggle" };
+    case "smarthome_temp":
+      return { target_kind: "smarthome", step: 0.5, min: 15, max: 30, bounds: "clamp", reset_value: 21, press_action: "toggle" };
+    case "smarthome_volume":
+      return { target_kind: "smarthome", step: 5, min: 0, max: 100, bounds: "clamp", reset_value: 40, press_action: "mute" };
+    case "smarthome_hue":
+      return { target_kind: "smarthome", step: 18, min: 0, max: 360, bounds: "wrap", reset_value: 0, press_action: "toggle" };
+    case "smarthome_white":
+      return { target_kind: "smarthome", step: 10, min: 0, max: 100, bounds: "clamp", reset_value: 50, press_action: "toggle" };
+    case "smarthome_speed":
+      return { target_kind: "smarthome", step: 10, min: 0, max: 100, bounds: "clamp", reset_value: 50, press_action: "toggle" };
+    case "smarthome_position":
+      return { target_kind: "smarthome", step: 10, min: 0, max: 100, bounds: "clamp", reset_value: 50, press_action: "toggle" };
+    case "direct_led_brightness":
+      return { target_kind: "direct_led", step: 8, min: 0, max: 100, bounds: "clamp", reset_value: 80, press_action: "toggle" };
+    case "direct_led_hue":
+      return { target_kind: "direct_led", step: 18, min: 0, max: 360, bounds: "wrap", reset_value: 0, press_action: "toggle" };
+    case "direct_led_white":
+      return { target_kind: "direct_led", step: 10, min: 0, max: 100, bounds: "clamp", reset_value: 50, press_action: "toggle" };
+    case "variable":
+      return { target_kind: "variable", step: 1, min: 0, max: 100, bounds: "clamp", reset_value: 0, press_action: "reset" };
+    default:
+      return { target_kind: "hid", step: 2, min: 0, max: 100, bounds: "clamp", reset_value: 50, press_action: "mute" };
+  }
+}
+
+function pickCompatibleSmartHomeBundleId(fn) {
+  const bundles = smarthomeTargets?.bundles || [];
+  if (!bundles.length) return null;
+  let match = null;
+  if (fn === "smarthome_temp") match = bundles.find((b) => b.type === "thermostat");
+  else if (fn === "smarthome_speed") match = bundles.find((b) => b.type === "fan");
+  else if (fn === "smarthome_position") match = bundles.find((b) => b.type === "cover");
+  else if (fn === "smarthome_hue") match = bundles.find((b) => b.type === "rgb" || b.type === "rgbw");
+  else if (fn === "smarthome_white") match = bundles.find((b) => b.type === "rgbw");
+  else if (fn === "smarthome_brightness") match = bundles.find((b) => ["dimmer", "rgb", "rgbw"].includes(b.type));
+  return (match || bundles[0]).id;
+}
+
+function createDefaultEncoderConfig(prof) {
+  const hasBundles = (smarthomeTargets?.bundles || []).length > 0 && project?.plugin_connected;
+  const hasDirect = (project?.direct_targets || []).length > 0;
+  const fn = prof?.mode === "macro" ? "pc_volume" : hasBundles ? "smarthome_brightness" : hasDirect ? "direct_led_brightness" : "pc_volume";
+  const defs = encoderFnDefaults(fn);
+  return {
+    fn,
+    bundle_id: fn.startsWith("smarthome_") ? pickCompatibleSmartHomeBundleId(fn) : null,
+    direct_target_id: fn.startsWith("direct_led_") ? (defaultDirectTargetId() || null) : null,
+    step: defs.step,
+    min: defs.min,
+    max: defs.max,
+    bounds: defs.bounds || "clamp",
+    reset_value: defs.reset_value,
+    scroll_mode: defs.scroll_mode || "arrows_ud",
+    cw_keys: defs.cw_keys,
+    ccw_keys: defs.ccw_keys,
+    press_keys: defs.press_keys,
+    press_action: defs.press_action || "none",
+  };
+}
+
 const ACTION_GROUPS = [
+  {
+    label: "Drehgeber-Funktion (Zentral · je Profil konfigurierbar)",
+    encoderOnly: true,
+    items: [["encoder:encoder_function", "Drehgeber-Funktion (PC-Lautstärke / SmartHome / LED / Custom)"]],
+  },
   {
     label: "Direkt-LED / BLE / PWM / WLAN",
     items: [
@@ -400,6 +532,19 @@ const BUILTIN_TEMPLATES = [
     rules: () => [
       { trigger: "click", action: "cycle_target", target_kind: "direct_led", include_all_target: true, step: 1 },
       { trigger: "double_click", action: "select_target", target_kind: "direct_led", direct_target_id: "__all__" },
+    ],
+  },
+  {
+    id: "tpl_enc_central_fn",
+    kind: "encoder",
+    name: "Drehgeber: Zentrale Funktion (PC-Lautstärke / SmartHome-Gerät / LED pro Profil)",
+    rules: () => [
+      {
+        trigger: "cw",
+        action: "encoder_function",
+        target_kind: "hid",
+        encoder_config: createDefaultEncoderConfig(project?.profiles?.[activeProfileIndex()]),
+      },
     ],
   },
   {
@@ -759,6 +904,46 @@ function triggerShort(trig) {
 function formatRuleActionSummary(b) {
   if (!b) return "Keine Aktion";
   switch (b.action) {
+    case "encoder_function": {
+      const cfg = b.encoder_config || { fn: "pc_volume" };
+      const fnNames = {
+        pc_volume: "PC-Lautstärke",
+        pc_media: "PC-Medien (Titel)",
+        pc_scroll: `PC-Navigation (${ENCODER_SCROLL_MODES.find(([k]) => k === cfg.scroll_mode)?.[1]?.split(" (")[0] || "Scroll"})`,
+        pc_hotkey: `PC-Hotkeys (${(cfg.cw_keys || []).join("+")} / ${(cfg.ccw_keys || []).join("+")})`,
+        smarthome_brightness: "SmartHome Helligkeit",
+        smarthome_temp: "SmartHome Temperatur",
+        smarthome_volume: "SmartHome Lautstärke",
+        smarthome_hue: "SmartHome Farbton",
+        smarthome_white: "SmartHome Weiß",
+        smarthome_speed: "SmartHome Lüfter",
+        smarthome_position: "SmartHome Rollladen",
+        direct_led_brightness: "Direkt-LED Helligkeit",
+        direct_led_hue: "Direkt-LED Farbton",
+        direct_led_white: "Direkt-LED Weiß",
+        variable: `Variable „${cfg.variable_name || "encoder_val"}“`,
+      };
+      let targetStr = "";
+      if (cfg.fn?.startsWith("smarthome_")) {
+        if (Number(cfg.bundle_id) === -1) targetStr = " · Alle";
+        else if (Number(cfg.bundle_id) === -2) targetStr = " · Aktiv";
+        else {
+          const fb = (smarthomeTargets.bundles || []).find((x) => x.id === Number(cfg.bundle_id));
+          if (fb) targetStr = ` · ${fb.name}`;
+        }
+      } else if (cfg.fn?.startsWith("direct_led_")) {
+        if (cfg.direct_target_id === "__all__") targetStr = " · Alle LEDs";
+        else if (cfg.direct_target_id === "__selected__") targetStr = " · Aktive LED";
+        else {
+          const fd = (project?.direct_targets || []).find((x) => x.id === cfg.direct_target_id);
+          if (fd) targetStr = ` · ${fd.name}`;
+        }
+      }
+      const unit = cfg.fn === "smarthome_temp" ? " °C" : cfg.fn?.endsWith("_hue") ? "°" : cfg.fn?.startsWith("pc_") ? "" : "%";
+      const stepHint = !cfg.fn?.startsWith("pc_") && cfg.step ? ` (±${cfg.step}${unit})` : "";
+      const pressHint = cfg.press_action && cfg.press_action !== "none" ? ` · Druck: ${ENCODER_PRESS_LABELS[cfg.press_action]?.split(" (")[0] || cfg.press_action}` : "";
+      return `${fnNames[cfg.fn] || cfg.fn}${targetStr}${stepHint}${pressHint}`;
+    }
     case "toggle":
       return b.target_kind === "smarthome" ? "SmartHome Ein/Aus" : "LED Ein/Aus";
     case "turn_on":
@@ -959,12 +1144,14 @@ function controlSymbolInfo(ctrl) {
       else icon = "bulb";
     }
     const summary =
-      rules.length === 1
-        ? `${triggerShort(first.trigger)}: ${formatRuleActionSummary(first)}`
-        : rules
-            .slice(0, 2)
-            .map((r) => `${triggerShort(r.trigger)}: ${formatRuleActionSummary(r)}`)
-            .join(" · ");
+      rules.length === 1 && first.action === "encoder_function"
+        ? formatRuleActionSummary(first)
+        : rules.length === 1
+          ? `${triggerShort(first.trigger)}: ${formatRuleActionSummary(first)}`
+          : rules
+              .slice(0, 2)
+              .map((r) => (r.action === "encoder_function" ? formatRuleActionSummary(r) : `${triggerShort(r.trigger)}: ${formatRuleActionSummary(r)}`))
+              .join(" · ");
     return { icon, summary, role: ctrl.kind, ruleCount: rules.length };
   }
 
@@ -2250,7 +2437,13 @@ function renderValidationStrip() {
 // --- Action Editor Helpers ---
 function actionCapabilityNotice(rule) {
   const notes = [];
-  if ((rule.action === "hotkey" || rule.action === "text" || rule.action === "media") && !boardSupportsUsbHid()) {
+  const encFn = rule.action === "encoder_function" ? rule.encoder_config?.fn || "pc_volume" : null;
+  const needsPcHid =
+    rule.action === "hotkey" ||
+    rule.action === "text" ||
+    rule.action === "media" ||
+    (encFn !== null && encFn.startsWith("pc_"));
+  if (needsPcHid && !boardSupportsUsbHid()) {
     if (boardSupportsBle()) {
       notes.push({
         warn: false,
@@ -2265,6 +2458,7 @@ function actionCapabilityNotice(rule) {
   }
   if (
     rule.target_kind === "smarthome" ||
+    (encFn !== null && encFn.startsWith("smarthome_")) ||
     ["set_bundle", "group_toggle", "group_brightness", "scene"].includes(rule.action)
   ) {
     if (!project.plugin_connected) {
@@ -2293,6 +2487,358 @@ function renderDynamicStepFields(stepObj, onMutate, isSubStep = false) {
     ["set_bundle", "group_toggle", "group_brightness", "scene"].includes(act);
 
   const fields = [];
+
+  if (act === "encoder_function") {
+    if (!stepObj.encoder_config) {
+      stepObj.encoder_config = createDefaultEncoderConfig(project?.profiles?.[activeProfileIndex()]);
+    }
+    const cfg = stepObj.encoder_config;
+    const fn = cfg.fn || "pc_volume";
+    const isSh = fn.startsWith("smarthome_");
+    const isDl = fn.startsWith("direct_led_");
+    const isVar = fn === "variable";
+    const isPc = !isSh && !isDl && !isVar;
+
+    const compatibleBundles = shBundles.filter((b) => {
+      if (fn === "smarthome_temp") return b.type === "thermostat";
+      if (fn === "smarthome_speed") return b.type === "fan";
+      if (fn === "smarthome_position") return b.type === "cover";
+      if (fn === "smarthome_hue") return b.type === "rgb" || b.type === "rgbw";
+      if (fn === "smarthome_white") return b.type === "rgbw";
+      if (fn === "smarthome_brightness") return ["dimmer", "rgb", "rgbw", "switch"].includes(b.type);
+      return true;
+    });
+    const listBundles = compatibleBundles.length > 0 ? compatibleBundles : shBundles;
+
+    const allowedPressOptions = ["none"];
+    if (fn === "pc_volume" || fn === "smarthome_volume") allowedPressOptions.push("mute");
+    if (isPc) allowedPressOptions.push("play_pause");
+    if (isSh || isDl || isVar) allowedPressOptions.push("toggle", "reset");
+    allowedPressOptions.push("hotkey", "next_profile");
+
+    const unitLabel = fn === "smarthome_temp" ? "°C" : fn.endsWith("_hue") ? "°" : "%";
+
+    fields.push(
+      h(
+        "div",
+        { class: "card-box" },
+        h(
+          "label",
+          { class: "field" },
+          "Was soll der Drehgeber in diesem Profil steuern?",
+          h(
+            "select",
+            {
+              onchange: (e) => {
+                const nextFn = e.target.value;
+                const defs = encoderFnDefaults(nextFn);
+                cfg.fn = nextFn;
+                stepObj.target_kind = defs.target_kind;
+                cfg.step = defs.step;
+                cfg.min = defs.min;
+                cfg.max = defs.max;
+                cfg.bounds = defs.bounds || "clamp";
+                cfg.reset_value = defs.reset_value;
+                cfg.press_action = defs.press_action || "none";
+                if (defs.scroll_mode) cfg.scroll_mode = defs.scroll_mode;
+                if (defs.cw_keys) cfg.cw_keys = [...defs.cw_keys];
+                if (defs.ccw_keys) cfg.ccw_keys = [...defs.ccw_keys];
+                if (defs.press_keys) cfg.press_keys = [...defs.press_keys];
+                if (nextFn.startsWith("smarthome_")) {
+                  cfg.bundle_id = pickCompatibleSmartHomeBundleId(nextFn);
+                  stepObj.bundle_id = cfg.bundle_id;
+                  cfg.direct_target_id = null;
+                  stepObj.direct_target_id = null;
+                } else if (nextFn.startsWith("direct_led_")) {
+                  cfg.direct_target_id = defaultDirectTargetId() || null;
+                  stepObj.direct_target_id = cfg.direct_target_id;
+                  cfg.bundle_id = null;
+                  stepObj.bundle_id = null;
+                } else {
+                  cfg.bundle_id = null;
+                  stepObj.bundle_id = null;
+                  cfg.direct_target_id = null;
+                  stepObj.direct_target_id = null;
+                }
+                onMutate(true);
+              },
+            },
+            ENCODER_FUNCTION_GROUPS.map((grp) =>
+              h(
+                "optgroup",
+                { label: grp.label },
+                grp.items.map(([val, lbl]) => h("option", { value: val, selected: fn === val }, lbl)),
+              ),
+            ),
+          ),
+        ),
+
+        isSh
+          ? shBundles.length
+            ? h(
+                "label",
+                { class: "field" },
+                "SmartHome-Zielgerät",
+                h(
+                  "select",
+                  {
+                    onchange: (e) => {
+                      const v = e.target.value !== "" ? Number(e.target.value) : null;
+                      cfg.bundle_id = v;
+                      stepObj.bundle_id = v;
+                      onMutate(true);
+                    },
+                  },
+                  [
+                    h("option", { value: "", selected: cfg.bundle_id === null || cfg.bundle_id === undefined }, "– SmartHome-Gerät wählen –"),
+                    h("option", { value: "-2", selected: Number(cfg.bundle_id) === -2 }, "★ Aktive Auswahl (über Auswahl-Taste)"),
+                    fn !== "smarthome_temp"
+                      ? h("option", { value: "-1", selected: Number(cfg.bundle_id) === -1 }, `✦ Alle passenden Geräte (${listBundles.length})`)
+                      : null,
+                    ...listBundles.map((b) =>
+                      h("option", { value: String(b.id), selected: Number(cfg.bundle_id) === b.id }, `${b.name} (${b.type})`),
+                    ),
+                  ],
+                ),
+              )
+            : h(
+                "div",
+                { class: "status-banner warn" },
+                "Keine SmartHome-Geräte geladen. ",
+                h("button", { type: "button", class: "sm", onclick: () => openHardwareModal("smarthome") }, "SmartHome verbinden"),
+              )
+          : null,
+
+        isDl
+          ? targets.length
+            ? h(
+                "label",
+                { class: "field" },
+                "Direkt-LED-Ziel",
+                h(
+                  "select",
+                  {
+                    onchange: (e) => {
+                      cfg.direct_target_id = e.target.value || null;
+                      stepObj.direct_target_id = cfg.direct_target_id;
+                      onMutate(true);
+                    },
+                  },
+                  [
+                    h("option", { value: "__selected__", selected: cfg.direct_target_id === "__selected__" }, "★ Aktive LED-Auswahl"),
+                    h("option", { value: "__all__", selected: cfg.direct_target_id === "__all__" }, `✦ Alle Direkt-LEDs (${targets.length})`),
+                    ...targets.map((t) => h("option", { value: t.id, selected: (cfg.direct_target_id || targets[0]?.id) === t.id }, t.name)),
+                  ],
+                ),
+              )
+            : h(
+                "div",
+                { class: "status-banner info" },
+                "Noch keine Direkt-LED eingerichtet. ",
+                h("button", { type: "button", class: "sm", onclick: () => openHardwareModal("leds") }, "Direkt-LED hinzufügen"),
+              )
+          : null,
+
+        isVar
+          ? h(
+              "label",
+              { class: "field" },
+              "Variablenname",
+              h("input", {
+                type: "text",
+                value: cfg.variable_name || "",
+                placeholder: "z. B. encoder_val",
+                onchange: (e) => {
+                  cfg.variable_name = e.target.value.trim();
+                  onMutate(true);
+                },
+              }),
+            )
+          : null,
+
+        fn === "pc_scroll"
+          ? h(
+              "label",
+              { class: "field" },
+              "Scroll- / Navigations-Funktion",
+              h(
+                "select",
+                {
+                  onchange: (e) => {
+                    cfg.scroll_mode = e.target.value;
+                    onMutate(true);
+                  },
+                },
+                ENCODER_SCROLL_MODES.map(([v, l]) => h("option", { value: v, selected: (cfg.scroll_mode || "arrows_ud") === v }, l)),
+              ),
+            )
+          : null,
+
+        fn === "pc_hotkey"
+          ? h(
+              "div",
+              { class: "grid-2" },
+              h(
+                "label",
+                { class: "field" },
+                "Rechts drehen (CW) · Tasten (+)",
+                h("input", {
+                  type: "text",
+                  class: "mono",
+                  placeholder: "z. B. CTRL+RIGHT",
+                  value: (cfg.cw_keys || ["RIGHT"]).join("+"),
+                  onchange: (e) => {
+                    cfg.cw_keys = e.target.value.split("+").map((s) => s.trim()).filter(Boolean);
+                    onMutate(true);
+                  },
+                }),
+              ),
+              h(
+                "label",
+                { class: "field" },
+                "Links drehen (CCW) · Tasten (+)",
+                h("input", {
+                  type: "text",
+                  class: "mono",
+                  placeholder: "z. B. CTRL+LEFT",
+                  value: (cfg.ccw_keys || ["LEFT"]).join("+"),
+                  onchange: (e) => {
+                    cfg.ccw_keys = e.target.value.split("+").map((s) => s.trim()).filter(Boolean);
+                    onMutate(true);
+                  },
+                }),
+              ),
+            )
+          : null,
+
+        !isPc
+          ? h(
+              "div",
+              { class: "grid-2" },
+              h(
+                "label",
+                { class: "field" },
+                `Schrittweite pro Rastung (${isVar ? "Stufen" : unitLabel})`,
+                h("input", {
+                  type: "number",
+                  step: fn === "smarthome_temp" ? "0.5" : "1",
+                  min: fn === "smarthome_temp" ? "0.5" : "1",
+                  max: "180",
+                  value: String(cfg.step ?? encoderFnDefaults(fn).step ?? 5),
+                  onchange: (e) => {
+                    const num = Number(e.target.value);
+                    cfg.step = Number.isFinite(num) && num > 0 ? num : (encoderFnDefaults(fn).step ?? 5);
+                    onMutate(true);
+                  },
+                }),
+              ),
+              h(
+                "label",
+                { class: "field" },
+                "Verhalten an Grenzen",
+                h(
+                  "select",
+                  {
+                    onchange: (e) => {
+                      cfg.bounds = e.target.value;
+                      onMutate(true);
+                    },
+                  },
+                  [
+                    ["clamp", "Bei Min/Max stoppen (Clamp)"],
+                    ["wrap", "Umlauf (0 ↔ Max)"],
+                    ["bounce", "Richtung umkehren (Bounce)"],
+                  ].map(([v, l]) => h("option", { value: v, selected: (cfg.bounds || "clamp") === v }, l)),
+                ),
+              ),
+              h(
+                "label",
+                { class: "field" },
+                `Minimum${isVar ? "" : ` (${unitLabel})`}`,
+                h("input", {
+                  type: "number",
+                  step: fn === "smarthome_temp" ? "0.5" : "1",
+                  value: String(cfg.min ?? encoderFnDefaults(fn).min ?? 0),
+                  onchange: (e) => {
+                    cfg.min = Number(e.target.value);
+                    onMutate(true);
+                  },
+                }),
+              ),
+              h(
+                "label",
+                { class: "field" },
+                `Maximum${isVar ? "" : ` (${unitLabel})`}`,
+                h("input", {
+                  type: "number",
+                  step: fn === "smarthome_temp" ? "0.5" : "1",
+                  value: String(cfg.max ?? encoderFnDefaults(fn).max ?? 100),
+                  onchange: (e) => {
+                    cfg.max = Number(e.target.value);
+                    onMutate(true);
+                  },
+                }),
+              ),
+            )
+          : null,
+
+        h(
+          "div",
+          { class: "grid-2" },
+          h(
+            "label",
+            { class: "field" },
+            "Drehgeber drücken (Optional)",
+            h(
+              "select",
+              {
+                onchange: (e) => {
+                  cfg.press_action = e.target.value;
+                  onMutate(true);
+                },
+              },
+              allowedPressOptions.map((k) =>
+                h("option", { value: k, selected: (cfg.press_action || "none") === k }, ENCODER_PRESS_LABELS[k] || k),
+              ),
+            ),
+          ),
+          cfg.press_action === "hotkey"
+            ? h(
+                "label",
+                { class: "field" },
+                "Druck-Hotkey (+)",
+                h("input", {
+                  type: "text",
+                  class: "mono",
+                  placeholder: "z. B. ENTER oder CTRL+M",
+                  value: (cfg.press_keys || ["ENTER"]).join("+"),
+                  onchange: (e) => {
+                    cfg.press_keys = e.target.value.split("+").map((s) => s.trim()).filter(Boolean);
+                    onMutate(true);
+                  },
+                }),
+              )
+            : cfg.press_action === "reset" && !isPc
+              ? h(
+                  "label",
+                  { class: "field" },
+                  `Standard- / Reset-Wert${isVar ? "" : ` (${unitLabel})`}`,
+                  h("input", {
+                    type: "number",
+                    step: fn === "smarthome_temp" ? "0.5" : "1",
+                    value: String(cfg.reset_value ?? encoderFnDefaults(fn).reset_value ?? 50),
+                    onchange: (e) => {
+                      cfg.reset_value = Number(e.target.value);
+                      onMutate(true);
+                    },
+                  }),
+                )
+              : null,
+        ),
+      ),
+    );
+    return fields;
+  }
 
   if (act === "cycle_target") {
     const names = isSmartHome
@@ -3706,7 +4252,7 @@ function renderRuleEditorCard(ctrl, rule, idxInVisible, totalVisible) {
             },
           },
         ),
-        h("span", { class: "rule-trigger-title" }, triggerLabel(rule.trigger)),
+        h("span", { class: "rule-trigger-title" }, rule.action === "encoder_function" ? "Drehgeber (↻/↺ + opt. Druck)" : triggerLabel(rule.trigger)),
       ),
       h(
         "div",
@@ -3800,9 +4346,13 @@ function renderRuleEditorCard(ctrl, rule, idxInVisible, totalVisible) {
   );
 
   if (isExpanded) {
-    const currentGroupKey = `${rule.target_kind || (rule.action === "next_profile" || rule.action === "set_profile" ? "profile" : "direct_led")}:${rule.action}`;
+    const currentGroupKey =
+      rule.action === "encoder_function"
+        ? "encoder:encoder_function"
+        : `${rule.target_kind || (rule.action === "next_profile" || rule.action === "set_profile" ? "profile" : "direct_led")}:${rule.action}`;
     const showHold = ["long_press", "hold_repeat", "enc_long", "enc_hold_repeat"].includes(rule.trigger);
     const showRepeat = ["hold_repeat", "enc_hold_repeat"].includes(rule.trigger);
+    const visibleActionGroups = ACTION_GROUPS.filter((grp) => !grp.encoderOnly || ctrl.kind === "encoder");
 
     card.append(
       h(
@@ -3811,21 +4361,28 @@ function renderRuleEditorCard(ctrl, rule, idxInVisible, totalVisible) {
         h(
           "div",
           { class: "grid-2" },
-          h(
-            "label",
-            { class: "field" },
-            "Auslöser",
-            h(
-              "select",
-              {
-                onchange: (e) => {
-                  rule.trigger = e.target.value;
-                  onMutate(true);
-                },
-              },
-              triggers.map(([v, l]) => h("option", { value: v, selected: rule.trigger === v }, l)),
-            ),
-          ),
+          rule.action === "encoder_function"
+            ? h(
+                "div",
+                { class: "field" },
+                "Auslöser",
+                h("div", { class: "meta-line", style: "padding:9px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);" }, "Rechts (↻) / Links (↺) + opt. Druck"),
+              )
+            : h(
+                "label",
+                { class: "field" },
+                "Auslöser",
+                h(
+                  "select",
+                  {
+                    onchange: (e) => {
+                      rule.trigger = e.target.value;
+                      onMutate(true);
+                    },
+                  },
+                  triggers.map(([v, l]) => h("option", { value: v, selected: rule.trigger === v }, l)),
+                ),
+              ),
           h(
             "label",
             { class: "field" },
@@ -3872,9 +4429,18 @@ function renderRuleEditorCard(ctrl, rule, idxInVisible, totalVisible) {
             {
               onchange: (e) => {
                 const [tk, act] = e.target.value.split(":");
-                rule.target_kind = tk;
                 rule.action = act;
-                if (tk === "direct_led" && !rule.direct_target_id) {
+                if (act === "encoder_function") {
+                  rule.trigger = "cw";
+                  rule.encoder_config = rule.encoder_config || createDefaultEncoderConfig(project.profiles?.[pIdx]);
+                  const defs = encoderFnDefaults(rule.encoder_config.fn);
+                  rule.target_kind = defs.target_kind;
+                  rule.bundle_id = rule.encoder_config.bundle_id ?? null;
+                  rule.direct_target_id = rule.encoder_config.direct_target_id ?? null;
+                } else {
+                  rule.target_kind = tk;
+                }
+                if (rule.target_kind === "direct_led" && !rule.direct_target_id && act !== "encoder_function") {
                   rule.direct_target_id = defaultDirectTargetId() || null;
                 }
                 if (act === "next_profile") {
@@ -3907,7 +4473,7 @@ function renderRuleEditorCard(ctrl, rule, idxInVisible, totalVisible) {
                 onMutate(true);
               },
             },
-            ACTION_GROUPS.map((grp) =>
+            visibleActionGroups.map((grp) =>
               h(
                 "optgroup",
                 { label: grp.label },
@@ -4373,18 +4939,39 @@ function renderInspector() {
             type: "button",
             class: "sm primary",
             onclick: () => {
-              const newRule = {
-                id: uid("b"),
-                trigger: ctrl.kind === "encoder" ? "cw" : "click",
-                action: prof?.mode === "macro" ? "hotkey" : "toggle",
-                target_kind: prof?.mode === "macro" ? "hid" : "direct_led",
-                direct_target_id: prof?.mode === "macro" ? null : defaultDirectTargetId() || null,
-                keys: prof?.mode === "macro" ? ["Ctrl", "C"] : undefined,
-                profile_index: pIdx,
-                delay_ms: 0,
-                condition: { kind: "always" },
-                order: (ctrl.bindings || []).length,
-              };
+              const isEnc = ctrl.kind === "encoder";
+              const hasEncFnInProf = isEnc && activeProfileRules.some((r) => r.action === "encoder_function");
+              let newRule;
+              if (isEnc && !hasEncFnInProf) {
+                const encCfg = createDefaultEncoderConfig(prof);
+                const defs = encoderFnDefaults(encCfg.fn);
+                newRule = {
+                  id: uid("b"),
+                  trigger: "cw",
+                  action: "encoder_function",
+                  target_kind: defs.target_kind,
+                  bundle_id: encCfg.bundle_id ?? null,
+                  direct_target_id: encCfg.direct_target_id ?? null,
+                  encoder_config: encCfg,
+                  profile_index: pIdx,
+                  delay_ms: 0,
+                  condition: { kind: "always" },
+                  order: (ctrl.bindings || []).length,
+                };
+              } else {
+                newRule = {
+                  id: uid("b"),
+                  trigger: isEnc ? "cw" : "click",
+                  action: prof?.mode === "macro" ? "hotkey" : "toggle",
+                  target_kind: prof?.mode === "macro" ? "hid" : "direct_led",
+                  direct_target_id: prof?.mode === "macro" ? null : defaultDirectTargetId() || null,
+                  keys: prof?.mode === "macro" ? ["Ctrl", "C"] : undefined,
+                  profile_index: pIdx,
+                  delay_ms: 0,
+                  condition: { kind: "always" },
+                  order: (ctrl.bindings || []).length,
+                };
+              }
               if (!Array.isArray(ctrl.bindings)) ctrl.bindings = [];
               ctrl.bindings.push(newRule);
               editingRuleId = newRule.id;

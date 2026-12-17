@@ -3539,20 +3539,26 @@
             ? h(
                 "table",
                 { class: "diag-table" },
-                h("thead", {}, h("tr", {}, h("th", {}, "Ziel"), h("th", {}, "Status"), h("th", {}, "Hell"), h("th", {}, "Farbe"))),
+                h("thead", {}, h("tr", {}, h("th", {}, "Ziel"), h("th", {}, "Status"), h("th", {}, "Werte"), h("th", {}, "Farbe"))),
                 h(
                   "tbody",
                   {},
-                  Object.entries(virtualTargets).map(([tid, st]) =>
-                    h(
+                  Object.entries(virtualTargets).map(([tid, st]) => {
+                    const extras = [];
+                    if (st.brightness !== undefined) extras.push(`Hell ${st.brightness}%`);
+                    if (st.target_temp !== undefined) extras.push(`${Number(st.target_temp).toFixed(1)} °C`);
+                    if (st.volume !== undefined && st.volume !== 50) extras.push(`Vol ${st.volume}%`);
+                    if (st.speed !== undefined && st.speed !== 50) extras.push(`Lüfter ${st.speed}%`);
+                    if (st.position !== undefined && st.position !== 0) extras.push(`Pos ${st.position}%`);
+                    return h(
                       "tr",
                       {},
                       h("td", {}, st.name || tid),
                       h("td", {}, st.on ? "Ein" : "Aus"),
-                      h("td", {}, `${st.brightness}%`),
-                      h("td", { class: "mono" }, st.color),
-                    ),
-                  ),
+                      h("td", {}, extras.join(" · ") || `${st.brightness ?? 0}%`),
+                      h("td", { class: "mono" }, st.color || "–"),
+                    );
+                  }),
                 ),
               )
             : h("div", { class: "meta-line" }, "Noch keine simulierten Ziel-Änderungen."),

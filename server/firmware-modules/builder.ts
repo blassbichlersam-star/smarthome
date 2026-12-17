@@ -1,12 +1,13 @@
 import type { BoardDef } from "../boards.js";
-import type {
-  ControllerTimingConfig,
-  MacropadCondition,
-  MacropadControl,
-  MacropadController,
-  MacropadLocalMacro,
-  MacropadProfile,
-  MacropadStatusLedConfig,
+import {
+  normalizeEncoderConfig,
+  type ControllerTimingConfig,
+  type MacropadCondition,
+  type MacropadControl,
+  type MacropadController,
+  type MacropadLocalMacro,
+  type MacropadProfile,
+  type MacropadStatusLedConfig,
 } from "../macropad.js";
 import {
   generateBleClientConnectHelperCpp,
@@ -442,7 +443,74 @@ export function buildModularMacropadFirmware(
         }
       }
 
-      if (bind.action === "sequence" || bind.action === "multi_toggle") {
+      if (bind.action === "encoder_function") {
+        const cfg = normalizeEncoderConfig(bind.encoder_config);
+        const absStep = Math.max(1, Math.round(cfg.step ?? 10));
+        const scrollKeyMap: Record<string, { cw: string[]; ccw: string[] }> = {
+          arrows_ud: { cw: ["UP"], ccw: ["DOWN"] },
+          arrows_lr: { cw: ["RIGHT"], ccw: ["LEFT"] },
+          zoom: { cw: ["CTRL", "="], ccw: ["CTRL", "-"] },
+          page_ud: { cw: ["PAGEUP"], ccw: ["PAGEDOWN"] },
+          tabs: { cw: ["CTRL", "TAB"], ccw: ["CTRL", "SHIFT", "TAB"] },
+          undo_redo: { cw: ["CTRL", "SHIFT", "Z"], ccw: ["CTRL", "Z"] },
+        };
+        const sk = scrollKeyMap[cfg.scroll_mode || "arrows_ud"] || scrollKeyMap.arrows_ud;
+        type StepArg = Parameters<typeof pushUnifiedStep>[0];
+        const emitEncRule = (trigName: string, stepObj: StepArg) => {
+          const sIdx = unifiedSteps.length;
+          pushUnifiedStep(stepObj);
+          unifiedRules.push(
+            `{ "${cEscape(ctrl.id)}", "${trigName}", ${pFilter}, URULE_SINGLE, ${sIdx}, 1, ${Math.max(0, Math.round(Number(bind.delay_ms) || 0))}, ${condInfo.code}, ${condInfo.targetIdx}, ${condInfo.param}, 0 }`,
+          );
+        };
+        if (cfg.fn === "pc_volume") {
+          emitEncRule("cw", { action: "media", target_kind: "hid", media: "vol_up" });
+          emitEncRule("ccw", { action: "media", target_kind: "hid", media: "vol_down" });
+        } else if (cfg.fn === "pc_media") {
+          emitEncRule("cw", { action: "media", target_kind: "hid", media: "next" });
+          emitEncRule("ccw", { action: "media", target_kind: "hid", media: "prev" });
+        } else if (cfg.fn === "pc_scroll") {
+          emitEncRule("cw", { action: "hotkey", target_kind: "hid", keys: sk.cw });
+          emitEncRule("ccw", { action: "hotkey", target_kind: "hid", keys: sk.ccw });
+        } else if (cfg.fn === "pc_hotkey") {
+          emitEncRule("cw", { action: "hotkey", target_kind: "hid", keys: cfg.cw_keys?.length ? cfg.cw_keys : ["RIGHT"] });
+          emitEncRule("ccw", { action: "hotkey", target_kind: "hid", keys: cfg.ccw_keys?.length ? cfg.ccw_keys : ["LEFT"] });
+        } else if (cfg.fn === "direct_led_brightness") {
+          emitEncRule("cw", { action: "step_brightness", target_kind: "direct_led", direct_target_id: cfg.direct_target_id, step: absStep });
+          emitEncRule("ccw", { action: "step_brightness", target_kind: "direct_led", direct_target_id: cfg.direct_target_id, step: -absStep });
+        } else if (cfg.fn === "direct_led_hue") {
+          emitEncRule("cw", { action: "step_hue", target_kind: "direct_led", direct_target_id: cfg.direct_target_id, step: absStep });
+          emitEncRule("ccw", { action: "step_hue", target_kind: "direct_led", direct_target_id: cfg.direct_target_id, step: -absStep });
+        } else if (cfg.fn === "direct_led_white") {
+          emitEncRule("cw", { action: "step_white", target_kind: "direct_led", direct_target_id: cfg.direct_target_id, step: absStep });
+          emitEncRule("ccw", { action: "step_white", target_kind: "direct_led", direct_target_id: cfg.direct_target_id, step: -absStep });
+        } else {
+          emitEncRule("cw", { action: "set_bundle", target_kind: "smarthome" });
+          emitEncRule("ccw", { action: "set_bundle", target_kind: "smarthome" });
+        }
+
+        const hasExplicitPress = sortedBindings.some(
+          (other) =>
+            other.id !== bind.id &&
+            other.trigger === "enc_press" &&
+            (other.profile_index === null || other.profile_index === undefined || other.profile_index === bind.profile_index),
+        );
+        if (!hasExplicitPress && cfg.press_action && cfg.press_action !== "none") {
+          if (cfg.press_action === "next_profile") {
+            emitEncRule("enc_press", { action: "next_profile", target_kind: "profile", step: 1 });
+          } else if (cfg.press_action === "play_pause") {
+            emitEncRule("enc_press", { action: "media", target_kind: "hid", media: "play_pause" });
+          } else if (cfg.press_action === "mute" && !cfg.fn.startsWith("smarthome_")) {
+            emitEncRule("enc_press", { action: "media", target_kind: "hid", media: "mute" });
+          } else if (cfg.press_action === "hotkey") {
+            emitEncRule("enc_press", { action: "hotkey", target_kind: "hid", keys: cfg.press_keys?.length ? cfg.press_keys : ["ENTER"] });
+          } else if (cfg.fn.startsWith("direct_led_")) {
+            emitEncRule("enc_press", { action: "toggle", target_kind: "direct_led", direct_target_id: cfg.direct_target_id });
+          } else {
+            emitEncRule("enc_press", { action: "set_bundle", target_kind: "smarthome" });
+          }
+        }
+      } else if (bind.action === "sequence" || bind.action === "multi_toggle") {
         const seqList = Array.isArray(bind.sequence_steps) ? bind.sequence_steps : [];
         if (seqList.length > 0) {
           const startIdx = unifiedSteps.length;
@@ -1322,9 +1390,12 @@ void executeUnifiedStep(size_t stepIdx, int16_t steps, const char* controlId) {
     return;
   }
   if (st.action == DACT_HID_HOTKEY) {
-    Serial.printf("{\\"t\\":\\"macro\\",\\"control_id\\":\\"%s\\",\\"kind\\":\\"hotkey\\",\\"payload\\":\\"%s\\"}\\n",
-                  controlId ? controlId : "", st.payload);
-${useUsbKeyboard ? "    triggerHidHotkey(st.payload);" : wantsBleHid ? "    triggerBleHidHotkey(st.payload);" : ""}
+    int reps = max(1, min(6, abs((int)steps)));
+    for (int r = 0; r < reps; r++) {
+      Serial.printf("{\\"t\\":\\"macro\\",\\"control_id\\":\\"%s\\",\\"kind\\":\\"hotkey\\",\\"payload\\":\\"%s\\"}\\n",
+                    controlId ? controlId : "", st.payload);
+${useUsbKeyboard ? "      triggerHidHotkey(st.payload);" : wantsBleHid ? "      triggerBleHidHotkey(st.payload);" : ""}
+    }
     setLedHealth(LED_TX_OK);
     return;
   }
@@ -1336,9 +1407,12 @@ ${useUsbKeyboard ? "    Keyboard.print(st.payload);" : wantsBleHid ? "    trigge
     return;
   }
   if (st.action == DACT_HID_MEDIA) {
-    Serial.printf("{\\"t\\":\\"macro\\",\\"control_id\\":\\"%s\\",\\"kind\\":\\"media\\",\\"payload\\":\\"%s\\"}\\n",
-                  controlId ? controlId : "", st.payload);
-${useUsbConsumer ? "    triggerHidMedia(st.payload);" : wantsBleHid ? "    triggerBleHidMedia(st.payload);" : ""}
+    int reps = max(1, min(6, abs((int)steps)));
+    for (int r = 0; r < reps; r++) {
+      Serial.printf("{\\"t\\":\\"macro\\",\\"control_id\\":\\"%s\\",\\"kind\\":\\"media\\",\\"payload\\":\\"%s\\"}\\n",
+                    controlId ? controlId : "", st.payload);
+${useUsbConsumer ? "      triggerHidMedia(st.payload);" : wantsBleHid ? "      triggerBleHidMedia(st.payload);" : ""}
+    }
     setLedHealth(LED_TX_OK);
     return;
   }
@@ -1355,8 +1429,11 @@ ${useUsbConsumer ? "    triggerHidMedia(st.payload);" : wantsBleHid ? "    trigg
     return;
   }
   int8_t resolved = (st.targetIdx == -3) ? activeDirectTargetIdx : st.targetIdx;
+  if (DIRECT_TARGET_COUNT == 0) {
+    Serial.printf("[DIRECT-LED WARN] Aktion %d ignoriert: DIRECT_TARGET_COUNT=0 (kein direktes LED-Ziel angelegt).\\n", (int)st.action);
+    return;
+  }
   if (resolved == -2) {
-    if (DIRECT_TARGET_COUNT == 0) return;
     uint8_t effAct = (uint8_t)st.action;
     if (st.action == DACT_TOGGLE) {
       bool anyOn = false;
@@ -1372,6 +1449,8 @@ ${useUsbConsumer ? "    triggerHidMedia(st.payload);" : wantsBleHid ? "    trigg
   }
   if (resolved >= 0 && (size_t)resolved < DIRECT_TARGET_COUNT) {
     applyDirectStepToIndex((size_t)resolved, (uint8_t)st.action, steps, st.step, st.r, st.g, st.b, st.brightness);
+  } else {
+    Serial.printf("[DIRECT-LED WARN] Ungueltiger Zielindex %d (Anzahl=%u).\\n", (int)resolved, (unsigned)DIRECT_TARGET_COUNT);
   }
 }
 
@@ -1491,6 +1570,12 @@ void emitMacropadTrigger(const char* controlId, const char* trigger, int steps =
     }
   }
 
+  Serial.printf("[TRIGGER] ctrl=%s trig=%s prof=%u unified=%s needsSH=%s wsReady=%s\\n",
+                controlId, trigger, profileBeforeTrigger,
+                anyUnifiedMatched ? "ja" : "nein",
+                needsSmartHome ? "ja" : "nein",
+                ${pluginEnabled ? '(wsReady ? "ja" : "nein")' : '"aus"'});
+
 #if SMARTHOME_PLUGIN_ENABLED
   if (wsReady) {
     JsonDocument doc;
@@ -1503,8 +1588,11 @@ void emitMacropadTrigger(const char* controlId, const char* trigger, int steps =
     doc["profile_index"] = profileBeforeTrigger;
     String out;
     serializeJson(doc, out);
+    Serial.printf("[SmartHome-WS TX] %s\\n", out.c_str());
     ws.sendTXT(out);
-  } else if (needsSmartHome || !anyUnifiedMatched) {
+  } else if (needsSmartHome || (!anyUnifiedMatched && strcmp(trigger, "press") != 0 && strcmp(trigger, "release") != 0 && strcmp(trigger, "enc_release") != 0)) {
+    Serial.printf("[SmartHome-WS WARN] Ereignis nicht gesendet (wsReady=false, wifi=%d, pending=%s)\\n",
+                  (int)WiFi.status(), wsPendingApproval ? "ja" : "nein");
     setLedHealth(LED_ERROR, "SmartHome-WebSocket nicht verbunden");
   }
 #else
@@ -1643,7 +1731,12 @@ ${useDirectBle ? "  initPairedBleTargets();" : ""}
 
 ${
   useWifi
-    ? `  setLedHealth(LED_CONNECTING);
+    ? `  Serial.printf("\\n[BOOT] %s (%s) | Profil=%u (%s) | SSID=%s\\n",
+                CONTROLLER_NAME, CONTROLLER_ID, activeProfile, profiles[activeProfile].name, WIFI_SSID);
+  if (strlen(WIFI_PASS) == 0) {
+    Serial.println("[WiFi WARNUNG] WIFI_PASS ist leer!");
+  }
+  setLedHealth(LED_CONNECTING);
   WiFi.mode(WIFI_STA);
   WiFi.begin(WIFI_SSID, WIFI_PASS);
   uint32_t waitStart = millis();
@@ -1652,10 +1745,11 @@ ${
     delay(150);
   }
   if (WiFi.status() != WL_CONNECTED) {
+    Serial.printf("[WiFi FEHLER] Status=%d nach 15s (MAC=%s)\\n", (int)WiFi.status(), WiFi.macAddress().c_str());
     setLedHealth(LED_ERROR, "WLAN-Verbindung fehlgeschlagen");
   } else {
-    Serial.print("[WiFi] Verbunden, IP: ");
-    Serial.println(WiFi.localIP());
+    Serial.printf("[WiFi] Verbunden! IP=%s, MAC=%s, RSSI=%d dBm\\n",
+                  WiFi.localIP().toString().c_str(), WiFi.macAddress().c_str(), WiFi.RSSI());
     setLedHealth(${pluginEnabled ? "LED_CONNECTING" : "LED_OK"});
   }`
     : "  setLedHealth(LED_OK);"
@@ -1665,6 +1759,7 @@ ${
     String initialToken = String(DEVICE_TOKEN);
     initialToken.trim();
     if (initialToken == "DEVICE_ID.SECRET_HIER_EINSETZEN") initialToken = "";
+    const char* tokSrc = initialToken.length() > 0 ? "DEVICE_TOKEN" : "kein";
 ${
   supportsPrefs
     ? `    Preferences shPrefs;
@@ -1672,11 +1767,18 @@ ${
       String savedTok = shPrefs.getString("token", "");
       shPrefs.end();
       savedTok.trim();
-      if (savedTok.length() > 0) initialToken = savedTok;
+      if (savedTok.length() > 0) {
+        initialToken = savedTok;
+        tokSrc = "NVS-Preferences (Befehl CLEAR_TOKEN zum Loeschen)";
+      }
     }`
     : ""
 }
     wsActiveToken = initialToken;
+    int dotPos = wsActiveToken.indexOf('.');
+    String tokPrefix = dotPos > 0 ? wsActiveToken.substring(0, dotPos) : String(wsActiveToken.length() > 0 ? "gesetzt" : "leer");
+    Serial.printf("[SmartHome-AUTH] Token-Quelle=%s, Device-Prefix=%s, Len=%u\\n",
+                  tokSrc, tokPrefix.c_str(), (unsigned)wsActiveToken.length());
     ws.onEvent(onWsEvent);
     if (wsActiveToken.length() > 0) {
       wsAuthHeader = String("Authorization: Bearer ") + wsActiveToken;

@@ -45,6 +45,8 @@ export interface BundleState {
   locked?: boolean;
   // Fan
   speed?: number;
+  // Audio / Media volume (optional on controllable bundles)
+  volume?: number;
   // Camera
   motion?: boolean;
   stream_url?: string;
@@ -171,6 +173,8 @@ export function clean(t: BundleType, value: unknown, old: BundleState): BundleSt
     } else if (t === "fan" && k === "speed" && typeof v === "number" && Number.isFinite(v)) {
       s.speed = Math.max(0, Math.min(100, Math.round(v)));
       if (s.speed === 0) s.on = false;
+    } else if (k === "volume" && typeof v === "number" && Number.isFinite(v)) {
+      s.volume = Math.max(0, Math.min(100, Math.round(v)));
     } else if (t === "alarm" && k === "armed" && typeof v === "boolean") {
       s.armed = v;
       s.on = v || Boolean(s.triggered);

@@ -82,7 +82,9 @@ import {
   MacropadController,
   MacropadEncoderMode,
   MacropadSequenceStep,
+  normalizeEncoderConfig,
   normalizeMacropadController,
+  resolveEncoderConfigDefaults,
   stepBrightness,
   stepHueHex,
   switchMacropadProfile,
@@ -4625,6 +4627,7 @@ async function applyBindingAction(
   binding: MacropadBinding,
   steps: number,
   execUser?: User | null,
+  trigger?: string,
 ): Promise<Array<{ bundle_id: number; ok: boolean; code?: string; message: string }>> {
   const results: Array<{ bundle_id: number; ok: boolean; code?: string; message: string }> = [];
   const stepCount = Number.isFinite(steps) && steps !== 0 ? Math.trunc(steps) : 1;
@@ -4667,6 +4670,206 @@ async function applyBindingAction(
         ? store.macropads.get(st.target_controller_id)!
         : ctrl;
     let eff = st.action;
+    if (eff === "encoder_function") {
+      const cfg = normalizeEncoderConfig((st as MacropadBinding).encoder_config);
+      const trig = trigger || (st as MacropadBinding).trigger || "cw";
+      const mult = Math.max(1, Math.abs(stepCount));
+      const dir: 1 | -1 = trig === "ccw" ? -1 : stepCount < 0 ? -1 : 1;
+      const isSmartHome = cfg.fn.startsWith("smarthome_");
+      const isDirectLed = cfg.fn.startsWith("direct_led_");
+      const isVariable = cfg.fn === "variable";
+      const isPc = !isSmartHome && !isDirectLed && !isVariable;
+
+      if (trig === "enc_press") {
+        const pa = cfg.press_action || "none";
+        if (pa === "none") {
+          results.push({ bundle_id: 0, ok: true, message: "Keine Druck-Aktion konfiguriert." });
+          return;
+        }
+        if (pa === "next_profile") {
+          const nextIdx = switchMacropadProfile(effCtrl, undefined, 1);
+          effCtrl.updated_at = new Date().toISOString();
+          store.save();
+          const profName = effCtrl.profiles?.[nextIdx]?.name || `Profil ${nextIdx + 1}`;
+          results.push({ bundle_id: 0, ok: true, message: `Profil gewechselt auf „${profName}“.` });
+          return;
+        }
+        if (isPc || pa === "play_pause" || pa === "hotkey" || (pa === "mute" && cfg.fn === "pc_volume")) {
+          results.push({ bundle_id: 0, ok: true, message: `Lokale Drehgeber-Druckaktion (${pa}) ausgeführt.` });
+          return;
+        }
+        if (isDirectLed) {
+          results.push({ bundle_id: 0, ok: true, message: "Direkt-LED-Druckaktion wird lokal auf dem ESP32 ausgeführt." });
+          return;
+        }
+        if (isVariable) {
+          const varName = cfg.variable_name || "encoder_val";
+          if (!Array.isArray(effCtrl.variables)) effCtrl.variables = [];
+          let v = effCtrl.variables.find((x) => x.name === varName);
+          if (!v) {
+            v = { id: `v_${varName}`, name: varName, scope: "controller", type: "number", value: cfg.reset_value ?? 0, default_value: cfg.reset_value ?? 0 };
+            effCtrl.variables.push(v);
+          }
+          v.value = pa === "reset" ? (cfg.reset_value ?? 0) : !Boolean(v.value);
+          if (v.scope === "global") macropadGlobalVars.set(v.name, v.value);
+          effCtrl.updated_at = new Date().toISOString();
+          store.save();
+          results.push({ bundle_id: 0, ok: true, message: `Variable „${v.name}“ = ${String(v.value)}` });
+          return;
+        }
+      } else {
+        if (isPc) {
+          results.push({ bundle_id: 0, ok: true, message: `PC-Drehgeber-Funktion (${cfg.fn}) lokal ausgeführt.` });
+          return;
+        }
+        if (isDirectLed) {
+          results.push({ bundle_id: 0, ok: true, message: "Direkt-LED-Drehgeber wird lokal auf dem ESP32 ausgeführt." });
+          return;
+        }
+        const defs = resolveEncoderConfigDefaults(cfg.fn);
+        const stepCfg = {
+          mode: "relative" as const,
+          min: cfg.min ?? defs.min ?? 0,
+          max: cfg.max ?? defs.max ?? 100,
+          step: cfg.step ?? defs.step ?? 5,
+          direction: dir,
+          bounds: cfg.bounds || defs.bounds || "clamp",
+        };
+        if (isVariable) {
+          const varName = cfg.variable_name || "encoder_val";
+          if (!Array.isArray(effCtrl.variables)) effCtrl.variables = [];
+          let v = effCtrl.variables.find((x) => x.name === varName);
+          if (!v) {
+            v = { id: `v_${varName}`, name: varName, scope: "controller", type: "number", value: stepCfg.min, default_value: stepCfg.min };
+            effCtrl.variables.push(v);
+          }
+          const computed = computeValueStep(Number(v.value), stepCfg, mult);
+          v.value = computed.value;
+          if (v.scope === "global") macropadGlobalVars.set(v.name, v.value);
+          effCtrl.updated_at = new Date().toISOString();
+          store.save();
+          results.push({ bundle_id: 0, ok: true, message: `Variable „${v.name}“ → ${v.value}` });
+          return;
+        }
+      }
+
+      // SmartHome execution (cw / ccw / enc_press)
+      let bid = Number(cfg.bundle_id ?? st.bundle_id ?? effCtrl.active_smarthome_bundle_id ?? 0);
+      if (bid === -2) {
+        const firstControl = Array.from(store.bundles.values()).find(
+          (x) => CONTROL.has(x.type) && (!execUser || store.getLevelForBundle(execUser, x) >= 2),
+        );
+        bid =
+          effCtrl.active_smarthome_bundle_id !== null && effCtrl.active_smarthome_bundle_id !== undefined
+            ? Number(effCtrl.active_smarthome_bundle_id)
+            : firstControl?.id ?? 0;
+      }
+      const targetsToRun =
+        bid === -1
+          ? Array.from(store.bundles.values()).filter(
+              (x) => CONTROL.has(x.type) && (!execUser || store.getLevelForBundle(execUser, x) >= 2),
+            )
+          : Number.isInteger(bid) && store.bundles.has(bid)
+            ? [store.bundles.get(bid)!]
+            : [];
+      if (targetsToRun.length === 0) {
+        results.push({
+          bundle_id: bid > 0 ? bid : 0,
+          ok: false,
+          code: bid === -1 && execUser ? "PERMISSION_DENIED" : "NOT_FOUND",
+          message:
+            bid === -1 && execUser
+              ? `Keine Steuerungsberechtigung für Zielgeräte als Benutzer „${execUser.name}“.`
+              : "Zielgerät nicht gefunden oder nicht zugewiesen.",
+        });
+        return;
+      }
+
+      if (trig === "enc_press") {
+        const pa = cfg.press_action || "toggle";
+        if (pa === "toggle" && targetsToRun.length > 1) {
+          const anyOn = targetsToRun.some((x) => Boolean(x.state.on));
+          for (const b of targetsToRun) {
+            await execBundle(b.id, { on: !anyOn });
+          }
+          return;
+        }
+        for (const b of targetsToRun) {
+          if (pa === "mute" && cfg.fn === "smarthome_volume") {
+            const curVol = Number(b.state.volume ?? 40);
+            await execBundle(b.id, { volume: curVol > 0 ? 0 : (cfg.reset_value ?? 40) });
+          } else if (pa === "reset") {
+            const rv = cfg.reset_value ?? resolveEncoderConfigDefaults(cfg.fn).reset_value ?? 50;
+            if (cfg.fn === "smarthome_temp" && b.type === "thermostat") {
+              await execBundle(b.id, { target_temp: Math.round(rv * 2) / 2 });
+            } else if (cfg.fn === "smarthome_volume") {
+              await execBundle(b.id, { volume: Math.round(rv) });
+            } else if (cfg.fn === "smarthome_hue" && (b.type === "rgb" || b.type === "rgbw")) {
+              await execBundle(b.id, { on: true, color: hslToHex(rv, 90, 50) });
+            } else if (cfg.fn === "smarthome_white" && b.type === "rgbw") {
+              await execBundle(b.id, { on: true, white: Math.round(rv) });
+            } else if (cfg.fn === "smarthome_speed" && b.type === "fan") {
+              await execBundle(b.id, { on: rv > 0, speed: Math.round(rv) });
+            } else if (cfg.fn === "smarthome_position" && b.type === "cover") {
+              await execBundle(b.id, { position: Math.round(rv) });
+            } else if (b.type !== "switch") {
+              await execBundle(b.id, { on: rv > 0, brightness: Math.round(rv) });
+            } else {
+              await execBundle(b.id, { on: rv > 0 });
+            }
+          } else {
+            await execBundle(b.id, { on: !Boolean(b.state.on) });
+          }
+        }
+        return;
+      }
+
+      const defs = resolveEncoderConfigDefaults(cfg.fn);
+      const stepCfg = {
+        mode: "relative" as const,
+        min: cfg.min ?? defs.min ?? 0,
+        max: cfg.max ?? defs.max ?? 100,
+        step: cfg.step ?? defs.step ?? 5,
+        direction: dir,
+        bounds: cfg.bounds || defs.bounds || "clamp",
+      };
+      for (const b of targetsToRun) {
+        if (cfg.fn === "smarthome_temp") {
+          const cur = Number(b.state.target_temp ?? 21);
+          const computed = computeValueStep(cur, stepCfg, mult);
+          const nextTemp = Math.max(5, Math.min(35, Math.round(computed.value * 2) / 2));
+          await execBundle(b.id, { target_temp: nextTemp });
+        } else if (cfg.fn === "smarthome_volume") {
+          const cur = Number(b.state.volume ?? 50);
+          const computed = computeValueStep(cur, stepCfg, mult);
+          await execBundle(b.id, { volume: Math.round(computed.value) });
+        } else if (cfg.fn === "smarthome_hue") {
+          const curH = hexToHsl(b.state.color || "#ffffff").h;
+          const computed = computeValueStep(curH, stepCfg, mult);
+          await execBundle(b.id, { on: true, color: hslToHex(computed.value, 90, 50) });
+        } else if (cfg.fn === "smarthome_white") {
+          const cur = Number(b.state.white ?? 0);
+          const computed = computeValueStep(cur, stepCfg, mult);
+          await execBundle(b.id, { on: true, white: Math.round(computed.value) });
+        } else if (cfg.fn === "smarthome_speed") {
+          const cur = Number(b.state.speed ?? 50);
+          const computed = computeValueStep(cur, stepCfg, mult);
+          const spd = Math.round(computed.value);
+          await execBundle(b.id, { on: spd > 0, speed: spd });
+        } else if (cfg.fn === "smarthome_position") {
+          const cur = Number(b.state.position ?? 0);
+          const computed = computeValueStep(cur, stepCfg, mult);
+          await execBundle(b.id, { position: Math.round(computed.value) });
+        } else {
+          const cur = Number(b.state.brightness ?? 100);
+          const computed = computeValueStep(cur, stepCfg, mult);
+          const br = Math.round(computed.value);
+          await execBundle(b.id, b.type === "switch" ? { on: br > 0 } : { on: br > 0, brightness: br });
+        }
+      }
+      return;
+    }
+
     if (eff === "mode_step") {
       const mode = effCtrl.active_encoder_mode || "brightness";
       eff =
@@ -4775,13 +4978,23 @@ async function applyBindingAction(
           ? hexToHsl(b.state.color || "#ffffff").h
           : vc.property === "white"
             ? Number(b.state.white ?? 0)
-            : Number(b.state.brightness ?? 100);
+            : vc.property === "volume"
+              ? Number(b.state.volume ?? 50)
+              : Number(b.state.brightness ?? 100);
       const computed = computeValueStep(curNum, vc, mult);
       if (vc.bounds === "bounce") vc.direction = computed.nextDirection;
       if (vc.property === "hue" && (b.type === "rgb" || b.type === "rgbw")) {
         await execBundle(b.id, { on: true, color: hslToHex(computed.value, 90, 50) });
       } else if (vc.property === "white" && b.type === "rgbw") {
         await execBundle(b.id, { on: true, white: Math.round(computed.value) });
+      } else if (vc.property === "volume") {
+        await execBundle(b.id, { volume: Math.round(computed.value) });
+      } else if (b.type === "thermostat") {
+        await execBundle(b.id, { target_temp: Math.max(5, Math.min(35, Math.round(computed.value * 2) / 2)) });
+      } else if (b.type === "fan") {
+        await execBundle(b.id, { on: computed.value > 0, speed: Math.round(computed.value) });
+      } else if (b.type === "cover") {
+        await execBundle(b.id, { position: Math.round(computed.value) });
       } else if (b.type !== "switch") {
         await execBundle(b.id, { on: computed.value > 0, brightness: Math.round(computed.value) });
       }
@@ -5314,7 +5527,25 @@ async function executeMacropadEvent(params: {
 
   const matching = [...(control.bindings || [])]
     .filter((b) => {
-      if (b.disabled || b.trigger !== params.trigger || b.action === "none") return false;
+      if (b.disabled || b.action === "none") return false;
+      let triggerMatches = b.trigger === params.trigger;
+      if (!triggerMatches && b.action === "encoder_function") {
+        const encCfg = normalizeEncoderConfig(b.encoder_config);
+        if (params.trigger === "cw" || params.trigger === "ccw") {
+          triggerMatches = true;
+        } else if (params.trigger === "enc_press" && encCfg.press_action && encCfg.press_action !== "none") {
+          const hasExplicitPress = (control.bindings || []).some(
+            (other) =>
+              other.id !== b.id &&
+              !other.disabled &&
+              other.action !== "none" &&
+              other.trigger === "enc_press" &&
+              (other.profile_index === null || other.profile_index === undefined || other.profile_index === curProfIdx),
+          );
+          triggerMatches = !hasExplicitPress;
+        }
+      }
+      if (!triggerMatches) return false;
       const hasCustomProf = b.profile_index !== null && b.profile_index !== undefined;
       if (hasCustomProf) {
         const siblingConflict =
@@ -5366,7 +5597,7 @@ async function executeMacropadEvent(params: {
 
   const allExecuted: Array<{ bundle_id: number; ok: boolean; code?: string; message: string }> = [];
   for (const b of matching) {
-    const res = await applyBindingAction(ctrl, b, params.steps ?? 1, execUser);
+    const res = await applyBindingAction(ctrl, b, params.steps ?? 1, execUser, params.trigger);
     allExecuted.push(...res);
   }
   const allOk = allExecuted.every((e) => e.ok);
@@ -6025,8 +6256,10 @@ app.get("/api/plugins/macropad/targets", (req: Request, res: Response) => {
         locked: b.type === "lock",
         speed: b.type === "fan",
         armed: b.type === "alarm",
+        volume: true,
         supported_properties: [
           "on",
+          "volume",
           ...(b.type === "dimmer" || b.type === "rgb" || b.type === "rgbw" ? ["brightness"] : []),
           ...(b.type === "rgb" || b.type === "rgbw" ? ["color"] : []),
           ...(b.type === "rgbw" ? ["white"] : []),
@@ -7584,7 +7817,16 @@ app.get("/tokens.css", (_req: Request, res: Response) => {
 app.get(["/boards", "/boards/"], (_req: Request, res: Response) => {
   res.sendFile(path.join(publicDir, "index.html"));
 });
-app.use("/", express.static(publicDir));
+app.use(
+  "/",
+  express.static(publicDir, {
+    setHeaders: (res, filePath) => {
+      if (/\.(html|js|css|webmanifest)$/i.test(filePath)) {
+        res.setHeader("Cache-Control", "no-cache, must-revalidate");
+      }
+    },
+  }),
+);
 
 app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
   const status = typeof (err as { status?: number })?.status === "number" ? (err as { status: number }).status : 500;

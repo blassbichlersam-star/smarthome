@@ -134,7 +134,59 @@ export type MacropadActionType =
   | "led_effect_stop"
   | "flow"
   | "open_program"
-  | "cross_pad_action";
+  | "cross_pad_action"
+  | "encoder_function";
+
+export type EncoderFunctionKind =
+  | "pc_volume"
+  | "pc_media"
+  | "pc_scroll"
+  | "pc_hotkey"
+  | "smarthome_brightness"
+  | "smarthome_temp"
+  | "smarthome_volume"
+  | "smarthome_hue"
+  | "smarthome_white"
+  | "smarthome_speed"
+  | "smarthome_position"
+  | "direct_led_brightness"
+  | "direct_led_hue"
+  | "direct_led_white"
+  | "variable";
+
+export type EncoderPressActionKind =
+  | "none"
+  | "mute"
+  | "play_pause"
+  | "toggle"
+  | "reset"
+  | "hotkey"
+  | "next_profile";
+
+export type EncoderScrollMode =
+  | "arrows_ud"
+  | "arrows_lr"
+  | "zoom"
+  | "page_ud"
+  | "tabs"
+  | "undo_redo";
+
+export interface EncoderFunctionConfig {
+  fn: EncoderFunctionKind;
+  bundle_id?: number | null;
+  direct_target_id?: string | null;
+  variable_name?: string;
+  step?: number;
+  min?: number;
+  max?: number;
+  bounds?: "clamp" | "wrap" | "bounce";
+  reset_value?: number;
+  scroll_mode?: EncoderScrollMode;
+  cw_keys?: string[];
+  ccw_keys?: string[];
+  press_keys?: string[];
+  press_action?: EncoderPressActionKind;
+}
 
 export type MacropadConditionKind =
   | "always"
@@ -479,6 +531,7 @@ export interface MacropadBinding {
   order?: number;
   disabled?: boolean;
   label?: string;
+  encoder_config?: EncoderFunctionConfig;
 }
 
 export interface MacropadSavedMacro {
@@ -907,6 +960,120 @@ export function computeValueStep(
     }
   }
   return { value: Math.max(lo, Math.min(hi, Math.round(raw * 1000) / 1000)), nextDirection: dir };
+}
+
+export const ENCODER_FUNCTION_KINDS: readonly EncoderFunctionKind[] = [
+  "pc_volume",
+  "pc_media",
+  "pc_scroll",
+  "pc_hotkey",
+  "smarthome_brightness",
+  "smarthome_temp",
+  "smarthome_volume",
+  "smarthome_hue",
+  "smarthome_white",
+  "smarthome_speed",
+  "smarthome_position",
+  "direct_led_brightness",
+  "direct_led_hue",
+  "direct_led_white",
+  "variable",
+];
+
+export function resolveEncoderConfigDefaults(fn: EncoderFunctionKind): Omit<EncoderFunctionConfig, "fn" | "bundle_id" | "direct_target_id" | "variable_name"> {
+  switch (fn) {
+    case "pc_volume":
+      return { step: 2, min: 0, max: 100, bounds: "clamp", reset_value: 50, press_action: "mute" };
+    case "pc_media":
+      return { step: 1, min: 0, max: 100, bounds: "clamp", press_action: "play_pause" };
+    case "pc_scroll":
+      return { step: 1, scroll_mode: "arrows_ud", press_action: "none" };
+    case "pc_hotkey":
+      return { step: 1, cw_keys: ["RIGHT"], ccw_keys: ["LEFT"], press_keys: ["ENTER"], press_action: "none" };
+    case "smarthome_brightness":
+    case "direct_led_brightness":
+      return { step: 8, min: 0, max: 100, bounds: "clamp", reset_value: 80, press_action: "toggle" };
+    case "smarthome_temp":
+      return { step: 0.5, min: 15, max: 30, bounds: "clamp", reset_value: 21, press_action: "toggle" };
+    case "smarthome_volume":
+      return { step: 5, min: 0, max: 100, bounds: "clamp", reset_value: 40, press_action: "mute" };
+    case "smarthome_hue":
+    case "direct_led_hue":
+      return { step: 18, min: 0, max: 360, bounds: "wrap", reset_value: 0, press_action: "toggle" };
+    case "smarthome_white":
+    case "direct_led_white":
+      return { step: 10, min: 0, max: 100, bounds: "clamp", reset_value: 50, press_action: "toggle" };
+    case "smarthome_speed":
+      return { step: 10, min: 0, max: 100, bounds: "clamp", reset_value: 50, press_action: "toggle" };
+    case "smarthome_position":
+      return { step: 10, min: 0, max: 100, bounds: "clamp", reset_value: 50, press_action: "toggle" };
+    case "variable":
+      return { step: 1, min: 0, max: 100, bounds: "clamp", reset_value: 0, press_action: "reset" };
+  }
+}
+
+export function encoderFunctionTargetKind(fn: EncoderFunctionKind): MacropadBinding["target_kind"] {
+  if (fn.startsWith("smarthome_")) return "smarthome";
+  if (fn.startsWith("direct_led_")) return "direct_led";
+  if (fn === "variable") return "variable";
+  return "hid";
+}
+
+export function normalizeEncoderConfig(raw?: Partial<EncoderFunctionConfig> | null): EncoderFunctionConfig {
+  const fn: EncoderFunctionKind =
+    raw?.fn && ENCODER_FUNCTION_KINDS.includes(raw.fn) ? raw.fn : "pc_volume";
+  const def = resolveEncoderConfigDefaults(fn);
+  const rawStep = Number(raw?.step);
+  const step = Number.isFinite(rawStep) && rawStep > 0 ? Math.min(180, rawStep) : (def.step ?? 5);
+  const min = Number.isFinite(Number(raw?.min)) ? Number(raw?.min) : (def.min ?? 0);
+  const max = Number.isFinite(Number(raw?.max)) ? Number(raw?.max) : (def.max ?? 100);
+  const lo = Math.min(min, max);
+  const hi = Math.max(min, max);
+  const bounds: "clamp" | "wrap" | "bounce" =
+    raw?.bounds === "wrap" || raw?.bounds === "bounce" || raw?.bounds === "clamp"
+      ? raw.bounds
+      : (def.bounds ?? "clamp");
+  const scrollMode: EncoderScrollMode =
+    raw?.scroll_mode === "arrows_lr" ||
+    raw?.scroll_mode === "zoom" ||
+    raw?.scroll_mode === "page_ud" ||
+    raw?.scroll_mode === "tabs" ||
+    raw?.scroll_mode === "undo_redo" ||
+    raw?.scroll_mode === "arrows_ud"
+      ? raw.scroll_mode
+      : (def.scroll_mode ?? "arrows_ud");
+  const pressAction: EncoderPressActionKind =
+    raw?.press_action === "none" ||
+    raw?.press_action === "mute" ||
+    raw?.press_action === "play_pause" ||
+    raw?.press_action === "toggle" ||
+    raw?.press_action === "reset" ||
+    raw?.press_action === "hotkey" ||
+    raw?.press_action === "next_profile"
+      ? raw.press_action
+      : (def.press_action ?? "none");
+  const resetVal = Number.isFinite(Number(raw?.reset_value))
+    ? Math.max(lo, Math.min(hi, Number(raw?.reset_value)))
+    : def.reset_value;
+
+  return {
+    fn,
+    bundle_id: raw?.bundle_id !== null && raw?.bundle_id !== undefined && Number.isFinite(Number(raw.bundle_id))
+      ? Number(raw.bundle_id)
+      : null,
+    direct_target_id: raw?.direct_target_id ? String(raw.direct_target_id) : null,
+    variable_name: raw?.variable_name ? String(raw.variable_name).trim().slice(0, 48) : undefined,
+    step,
+    min: lo,
+    max: hi,
+    bounds,
+    reset_value: resetVal,
+    scroll_mode: scrollMode,
+    cw_keys: Array.isArray(raw?.cw_keys) ? raw.cw_keys.map(String).filter(Boolean) : def.cw_keys,
+    ccw_keys: Array.isArray(raw?.ccw_keys) ? raw.ccw_keys.map(String).filter(Boolean) : def.ccw_keys,
+    press_keys: Array.isArray(raw?.press_keys) ? raw.press_keys.map(String).filter(Boolean) : def.press_keys,
+    press_action: pressAction,
+  };
 }
 
 export function createProfileVersionSnapshot(ctrl: MacropadController, note = "Manueller Schnappschuss"): MacropadProfileVersion {
@@ -1563,36 +1730,46 @@ export function normalizeMacropadController(input: Partial<MacropadController>, 
         bindings: Array.isArray(c.bindings)
           ? c.bindings
               .map((b, bIdx) => {
+                const normalizedEncCfg =
+                  b.action === "encoder_function"
+                    ? normalizeEncoderConfig({
+                        ...(b.encoder_config || {}),
+                        bundle_id: b.encoder_config?.bundle_id ?? b.bundle_id ?? null,
+                        direct_target_id: b.encoder_config?.direct_target_id ?? b.direct_target_id ?? null,
+                      })
+                    : undefined;
                 const tk: MacropadBinding["target_kind"] =
-                  b.target_kind === "direct_led" ||
-                  b.target_kind === "profile" ||
-                  b.target_kind === "hid" ||
-                  b.target_kind === "system" ||
-                  b.target_kind === "ble" ||
-                  b.target_kind === "smarthome" ||
-                  b.target_kind === "layer" ||
-                  b.target_kind === "variable" ||
-                  b.target_kind === "led_group"
-                    ? b.target_kind
-                    : b.action === "next_profile" || b.action === "set_profile"
-                      ? "profile"
-                      : b.action === "layer_switch" || b.action === "layer_hold" || b.action === "layer_toggle" || b.action === "layer_pop"
-                        ? "layer"
-                        : b.action === "variable_set" || b.action === "timer_control"
-                          ? "variable"
-                          : b.action === "led_group_set" || b.action === "led_effect_start" || b.action === "led_effect_stop"
-                            ? "led_group"
-                            : b.action === "hotkey" || b.action === "text" || b.action === "media"
-                              ? "hid"
-                              : b.action === "stop_repeat" ||
-                                  b.action === "toggle_flag" ||
-                                  b.action === "led_feedback" ||
-                                  b.action === "esp_restart" ||
-                                  b.action === "open_program"
-                                ? "system"
-                                : b.action === "ble_command"
-                                  ? "ble"
-                                  : "smarthome";
+                  b.action === "encoder_function" && normalizedEncCfg
+                    ? encoderFunctionTargetKind(normalizedEncCfg.fn)
+                    : b.target_kind === "direct_led" ||
+                        b.target_kind === "profile" ||
+                        b.target_kind === "hid" ||
+                        b.target_kind === "system" ||
+                        b.target_kind === "ble" ||
+                        b.target_kind === "smarthome" ||
+                        b.target_kind === "layer" ||
+                        b.target_kind === "variable" ||
+                        b.target_kind === "led_group"
+                      ? b.target_kind
+                      : b.action === "next_profile" || b.action === "set_profile"
+                        ? "profile"
+                        : b.action === "layer_switch" || b.action === "layer_hold" || b.action === "layer_toggle" || b.action === "layer_pop"
+                          ? "layer"
+                          : b.action === "variable_set" || b.action === "timer_control"
+                            ? "variable"
+                            : b.action === "led_group_set" || b.action === "led_effect_start" || b.action === "led_effect_stop"
+                              ? "led_group"
+                              : b.action === "hotkey" || b.action === "text" || b.action === "media"
+                                ? "hid"
+                                : b.action === "stop_repeat" ||
+                                    b.action === "toggle_flag" ||
+                                    b.action === "led_feedback" ||
+                                    b.action === "esp_restart" ||
+                                    b.action === "open_program"
+                                  ? "system"
+                                  : b.action === "ble_command"
+                                    ? "ble"
+                                    : "smarthome";
                 const cond: MacropadCondition | undefined =
                   b.condition && typeof b.condition === "object" && b.condition.kind
                     ? {
@@ -1678,8 +1855,18 @@ export function normalizeMacropadController(input: Partial<MacropadController>, 
                       : null,
                   target_layer_id: b.target_layer_id ? String(b.target_layer_id) : null,
                   target_controller_id: b.target_controller_id ? String(b.target_controller_id) : null,
-                  direct_target_id: b.direct_target_id ? String(b.direct_target_id) : null,
-                  bundle_id: b.bundle_id !== null && b.bundle_id !== undefined ? Number(b.bundle_id) : null,
+                  direct_target_id:
+                    normalizedEncCfg
+                      ? (normalizedEncCfg.direct_target_id ?? null)
+                      : b.direct_target_id
+                        ? String(b.direct_target_id)
+                        : null,
+                  bundle_id:
+                    normalizedEncCfg
+                      ? (normalizedEncCfg.bundle_id ?? null)
+                      : b.bundle_id !== null && b.bundle_id !== undefined
+                        ? Number(b.bundle_id)
+                        : null,
                   group_id: b.group_id !== null && b.group_id !== undefined ? Number(b.group_id) : null,
                   combo_keys: Array.isArray(b.combo_keys) ? b.combo_keys.map(String).filter(Boolean) : undefined,
                   step: b.step !== undefined ? Number(b.step) : undefined,
@@ -1730,6 +1917,7 @@ export function normalizeMacropadController(input: Partial<MacropadController>, 
                   order: b.order !== undefined && Number.isFinite(Number(b.order)) ? Math.round(Number(b.order)) : bIdx,
                   disabled: Boolean(b.disabled),
                   label: b.label ? String(b.label) : undefined,
+                  encoder_config: normalizedEncCfg,
                 };
               })
               .sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
