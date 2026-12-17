@@ -50,6 +50,7 @@ import {
   computeCanonicalDeviceKey,
   connectionTypesForBoard,
   ConnectionType,
+  DeviceRole,
   DeviceType,
   inferAddressType,
   normalizeMac,
@@ -276,7 +277,9 @@ app.use((req: Request, res: Response, next: NextFunction) => {
 
     const csrfExemptPaths = new Set(["/api/login", "/api/setup", "/api/logout"]);
     const isDeviceTokenRoute =
-      req.path.startsWith("/api/ota/") || /^\/api\/devices\/\d+\/telemetry$/.test(req.path);
+      req.path.startsWith("/api/ota/") ||
+      /^\/api\/devices\/\d+\/telemetry$/.test(req.path) ||
+      req.path === "/api/devices/macropad/command";
     const hasBearer =
       typeof req.headers.authorization === "string" &&
       req.headers.authorization.toLowerCase().startsWith("bearer ");
@@ -462,13 +465,149 @@ function bundleView(b: Bundle, lv: PermLevelNum) {
   };
 }
 
+function parseDeviceRoleAndUser(
+  rawRole: unknown,
+  rawUserId: unknown,
+  existing?: Device,
+):
+  | { ok: true; deviceRole: DeviceRole; macropadUserId: number | null }
+  | { ok: false; status: number; code: string; detail: string } {
+  let deviceRole: DeviceRole;
+  if (rawRole !== undefined && rawRole !== null && rawRole !== "") {
+    const normalized = String(rawRole).trim().toLowerCase();
+    if (normalized !== "microcontroller" && normalized !== "macropad") {
+      return {
+        ok: false,
+        status: 422,
+        code: "INVALID_DEVICE_ROLE",
+        detail: "Ungültiger Gerätetyp. Erlaubt sind „microcontroller“ oder „macropad“.",
+      };
+    }
+    deviceRole = normalized;
+  } else {
+    deviceRole = existing?.device_role || (existing?.device_type === "macropad" ? "macropad" : "microcontroller");
+  }
+
+  if (deviceRole === "microcontroller") {
+    return { ok: true, deviceRole: "microcontroller", macropadUserId: null };
+  }
+
+  const candidateRaw =
+    rawUserId !== undefined
+      ? rawUserId
+      : existing && existing.device_role === "macropad"
+        ? existing.macropad_user_id
+        : undefined;
+
+  if (candidateRaw === undefined || candidateRaw === null || candidateRaw === "") {
+    return {
+      ok: false,
+      status: 422,
+      code: "MACROPAD_USER_REQUIRED",
+      detail: "Für ein Macropad muss ein vorhandener Server-Benutzer ausgewählt werden.",
+    };
+  }
+  const uid = Number(candidateRaw);
+  if (!Number.isInteger(uid) || uid <= 0) {
+    return {
+      ok: false,
+      status: 422,
+      code: "MACROPAD_USER_REQUIRED",
+      detail: "Ungültige Benutzer-ID für die Macropad-Ausführung.",
+    };
+  }
+  const u = store.users.get(uid);
+  if (!u) {
+    return {
+      ok: false,
+      status: 422,
+      code: "MACROPAD_USER_NOT_FOUND",
+      detail: "Der ausgewählte Server-Benutzer wurde nicht gefunden.",
+    };
+  }
+  if (u.role === "admin") {
+    return {
+      ok: false,
+      status: 422,
+      code: "MACROPAD_ADMIN_FORBIDDEN",
+      detail:
+        "Ein Macropad darf aus Sicherheitsgründen nicht mit Administratorrechten verknüpft werden. Bitte einen normalen Benutzer auswählen.",
+    };
+  }
+  if (!u.active) {
+    return {
+      ok: false,
+      status: 422,
+      code: "MACROPAD_USER_INACTIVE",
+      detail: `Benutzer „${u.name}“ ist deaktiviert und kann nicht für ein Macropad verwendet werden.`,
+    };
+  }
+  return { ok: true, deviceRole: "macropad", macropadUserId: u.id };
+}
+
+function resolveMacropadExecutionUser(
+  dev: Device,
+  opts?: { allowLegacyUnscoped?: boolean },
+):
+  | { ok: true; user: User | null; scoped: boolean }
+  | { ok: false; code: string; message: string } {
+  const effectiveRole: DeviceRole =
+    dev.device_role || (dev.device_type === "macropad" ? "macropad" : "microcontroller");
+  if (dev.kind !== "microcontroller" || effectiveRole !== "macropad") {
+    return {
+      ok: false,
+      code: "NOT_A_MACROPAD",
+      message: "Gerät ist als normaler Microcontroller konfiguriert und darf keine Macropad-Befehle ausführen.",
+    };
+  }
+  if (dev.macropad_user_id !== null && dev.macropad_user_id !== undefined) {
+    const u = store.users.get(dev.macropad_user_id);
+    if (!u) {
+      return {
+        ok: false,
+        code: "MACROPAD_USER_INVALID",
+        message: "Der diesem Macropad zugewiesene Server-Benutzer existiert nicht mehr.",
+      };
+    }
+    if (u.role !== "user") {
+      return {
+        ok: false,
+        code: "MACROPAD_ADMIN_FORBIDDEN",
+        message: "Aus Sicherheitsgründen dürfen Macropad-Befehle nicht mit Administratorrechten ausgeführt werden.",
+      };
+    }
+    if (!u.active) {
+      return {
+        ok: false,
+        code: "MACROPAD_USER_INVALID",
+        message: `Der zugewiesene Server-Benutzer „${u.name}“ ist deaktiviert.`,
+      };
+    }
+    return { ok: true, user: u, scoped: true };
+  }
+  if (opts?.allowLegacyUnscoped && dev.studio_legacy_unscoped) {
+    return { ok: true, user: null, scoped: false };
+  }
+  return {
+    ok: false,
+    code: "MACROPAD_USER_INVALID",
+    message: "Diesem Macropad ist kein gültiger Server-Benutzer zugewiesen.",
+  };
+}
+
 function deviceEditorView(d: Device) {
+  const isMcu = d.kind === "microcontroller";
+  const role: DeviceRole | undefined = isMcu
+    ? d.device_role || (d.device_type === "macropad" ? "macropad" : "microcontroller")
+    : undefined;
   return {
     id: d.id,
     device_uid: d.device_uid,
     name: d.name,
     kind: d.kind,
     device_type: d.device_type,
+    device_role: role,
+    macropad_user_id: isMcu && role === "macropad" ? d.macropad_user_id ?? null : null,
     manufacturer: d.manufacturer,
     model: d.model,
     board_id: d.board_id,
@@ -487,6 +626,14 @@ function deviceFullView(d: Device) {
   const grp = store.groups.get(d.group_id)?.name || "Unzugeordnet";
   const secGrp = d.secondary_group_id ? store.groups.get(d.secondary_group_id)?.name || null : null;
   const warn = store.evaluateDeviceWarning(d);
+  const isMcu = d.kind === "microcontroller";
+  const role: DeviceRole | undefined = isMcu
+    ? d.device_role || (d.device_type === "macropad" ? "macropad" : "microcontroller")
+    : undefined;
+  const mpUser =
+    isMcu && role === "macropad" && typeof d.macropad_user_id === "number"
+      ? store.users.get(d.macropad_user_id)
+      : undefined;
   return {
     id: d.id,
     device_uid: d.device_uid,
@@ -494,6 +641,10 @@ function deviceFullView(d: Device) {
     name: d.name,
     kind: d.kind,
     device_type: d.device_type,
+    device_role: role,
+    macropad_user_id: isMcu && role === "macropad" ? d.macropad_user_id ?? null : null,
+    macropad_user_name: isMcu && role === "macropad" ? mpUser?.name || null : null,
+    macropad_user_active: isMcu && role === "macropad" ? Boolean(mpUser && mpUser.active && mpUser.role === "user") : false,
     manufacturer: d.manufacturer,
     model: d.model,
     connection_type: d.connection_type,
@@ -757,7 +908,12 @@ function pushConfigToDevice(dev: Device) {
               ? "in_pullup"
               : "in",
   }));
-  sendToDevice(dev.id, { t: "config", rev: Math.floor(Date.now() / 1000), pins });
+  sendToDevice(dev.id, {
+    t: "config",
+    rev: Math.floor(Date.now() / 1000),
+    device_role: dev.device_role || (dev.device_type === "macropad" ? "macropad" : "microcontroller"),
+    pins,
+  });
 }
 
 interface UiClient {
@@ -1356,6 +1512,12 @@ app.delete("/api/admin/users/:uid", (req: Request, res: Response) => {
   store.users.delete(uid);
   for (const key of Array.from(store.perms.keys())) {
     if (key.startsWith(`${uid}:`)) store.perms.delete(key);
+  }
+  for (const dev of store.devices.values()) {
+    if (dev.macropad_user_id === uid) {
+      dev.macropad_user_id = null;
+      dev.studio_legacy_unscoped = false;
+    }
   }
   store.save();
   store.db.appendAudit({ user_id: admin.id, username: admin.name, action: "user.deleted", target_type: "user", target_id: String(uid), details: { name: deletedName }, ip: req.ip || null });
@@ -1958,6 +2120,9 @@ function createMicrocontrollerRecord(params: {
   mac?: string;
   connection?: Record<string, unknown>;
   capabilities?: string[];
+  device_role?: DeviceRole;
+  macropad_user_id?: number | null;
+  studio_legacy_unscoped?: boolean;
   online?: boolean;
   sensors?: Array<{ id: string; name: string; kind: string; pin: number; unit?: string }>;
   outputs?: Array<{ id: string; name: string; kind: string; pin: number }>;
@@ -1966,11 +2131,19 @@ function createMicrocontrollerRecord(params: {
   const protos = (board.supported_protocols || ["usb", "serial"]) as HardwareProtocol[];
   const addressType = inferAddressType(params.connection_type);
   const needsToken = ["websocket", "wifi", "mqtt", "http"].includes(params.connection_type);
+  const resolvedRole: DeviceRole = params.device_role === "macropad" ? "macropad" : "microcontroller";
+  const baseCaps = params.capabilities ? [...params.capabilities] : ["gpio", "pwm", "adc", "digital_in", "digital_out"];
+  if (resolvedRole === "macropad" && !baseCaps.includes("macropad")) {
+    baseCaps.push("macropad");
+  }
 
   const dev = store.createDevice({
     name: params.name,
     kind: "microcontroller",
-    device_type: "microcontroller",
+    device_type: resolvedRole === "macropad" ? "macropad" : "microcontroller",
+    device_role: resolvedRole,
+    macropad_user_id: resolvedRole === "macropad" ? params.macropad_user_id ?? null : null,
+    studio_legacy_unscoped: resolvedRole === "macropad" && Boolean(params.studio_legacy_unscoped),
     manufacturer: board.manufacturer || "Generisch",
     model: board.name,
     connection_type: params.connection_type,
@@ -1982,7 +2155,7 @@ function createMicrocontrollerRecord(params: {
     secondary_group_id: params.secondary_group_id,
     address: params.address,
     address_type: addressType,
-    capabilities: params.capabilities || ["gpio", "pwm", "adc", "digital_in", "digital_out"],
+    capabilities: baseCaps,
     supported_protocols: protos,
     connection: {
       host: params.connection?.host ? String(params.connection.host) : undefined,
@@ -2204,6 +2377,12 @@ app.post("/api/devices/microcontroller", async (req: Request, res: Response) => 
     return;
   }
 
+  const roleCheck = parseDeviceRoleAndUser(req.body?.device_role, req.body?.macropad_user_id);
+  if (!roleCheck.ok) {
+    res.status(roleCheck.status).json({ detail: roleCheck.detail, code: roleCheck.code });
+    return;
+  }
+
   const created = createMicrocontrollerRecord({
     name,
     board_id: boardId,
@@ -2215,6 +2394,9 @@ app.post("/api/devices/microcontroller", async (req: Request, res: Response) => 
     mac,
     connection: connObj,
     capabilities: Array.isArray(req.body?.capabilities) ? req.body.capabilities : undefined,
+    device_role: roleCheck.deviceRole,
+    macropad_user_id: roleCheck.macropadUserId,
+    studio_legacy_unscoped: false,
     online: false,
     sensors: Array.isArray(req.body?.sensors) ? req.body.sensors : [],
     outputs: Array.isArray(req.body?.outputs) ? req.body.outputs : [],
@@ -2232,7 +2414,21 @@ app.post("/api/devices/microcontroller", async (req: Request, res: Response) => 
     healthCheck = await comms.checkDeviceConnection(created.device);
   }
 
-  store.db.appendAudit({ user_id: admin.id, username: admin.name, action: "device.created", target_type: "device", target_id: String(created.device.id), details: { kind: "microcontroller", board_id: boardId, connection_type: connectionType }, ip: req.ip || null });
+  store.db.appendAudit({
+    user_id: admin.id,
+    username: admin.name,
+    action: "device.created",
+    target_type: "device",
+    target_id: String(created.device.id),
+    details: {
+      kind: "microcontroller",
+      board_id: boardId,
+      connection_type: connectionType,
+      device_role: created.device.device_role,
+      macropad_user_id: created.device.macropad_user_id ?? null,
+    },
+    ip: req.ip || null,
+  });
   res.status(201).json({
     device: deviceFullView(created.device),
     token: created.token || null,
@@ -2265,6 +2461,11 @@ app.post("/api/devices", async (req: Request, res: Response) => {
     res.status(422).json({ detail: { errors: [`Variante '${variant}' gibt es bei ${b.name} nicht.`] } });
     return;
   }
+  const roleCheck = parseDeviceRoleAndUser(req.body?.device_role, req.body?.macropad_user_id);
+  if (!roleCheck.ok) {
+    res.status(roleCheck.status).json({ detail: roleCheck.detail, code: roleCheck.code });
+    return;
+  }
   const connType = (req.body?.connection_type || (connectionTypesForBoard(b).includes("websocket") ? "websocket" : "usb")) as ConnectionType;
   const address = String(req.body?.address || req.body?.mac || `/dev/ttyUSB0`).trim();
   const dup = store.findDuplicateDevice({
@@ -2286,11 +2487,27 @@ app.post("/api/devices", async (req: Request, res: Response) => {
     connection_type: connType,
     address,
     mac: req.body?.mac,
+    device_role: roleCheck.deviceRole,
+    macropad_user_id: roleCheck.macropadUserId,
+    studio_legacy_unscoped: false,
   });
   if (connType === "usb" || connType === "serial") {
     await comms.checkDeviceConnection(created.device);
   }
-  store.db.appendAudit({ user_id: admin.id, username: admin.name, action: "device.created", target_type: "device", target_id: String(created.device.id), details: { board_id: boardId, connection_type: connType }, ip: req.ip || null });
+  store.db.appendAudit({
+    user_id: admin.id,
+    username: admin.name,
+    action: "device.created",
+    target_type: "device",
+    target_id: String(created.device.id),
+    details: {
+      board_id: boardId,
+      connection_type: connType,
+      device_role: created.device.device_role,
+      macropad_user_id: created.device.macropad_user_id ?? null,
+    },
+    ip: req.ip || null,
+  });
   res.status(201).json(deviceEditorView(created.device));
 });
 
@@ -2448,6 +2665,30 @@ app.patch("/api/admin/devices/:did", (req: Request, res: Response) => {
     return;
   }
 
+  if (req.body?.device_role !== undefined || req.body?.macropad_user_id !== undefined) {
+    if (dev.kind !== "microcontroller") {
+      res.status(422).json({
+        detail: "Die Unterscheidung zwischen Macropad und Microcontroller gilt nur für Mikrocontroller-Geräte.",
+        code: "INVALID_DEVICE_KIND",
+      });
+      return;
+    }
+    const roleCheck = parseDeviceRoleAndUser(req.body?.device_role, req.body?.macropad_user_id, dev);
+    if (!roleCheck.ok) {
+      res.status(roleCheck.status).json({ detail: roleCheck.detail, code: roleCheck.code });
+      return;
+    }
+    dev.device_role = roleCheck.deviceRole;
+    dev.device_type = roleCheck.deviceRole === "macropad" ? "macropad" : "microcontroller";
+    dev.macropad_user_id = roleCheck.macropadUserId;
+    dev.studio_legacy_unscoped = false;
+    if (roleCheck.deviceRole === "macropad") {
+      if (!dev.capabilities.includes("macropad")) dev.capabilities.push("macropad");
+    } else {
+      dev.capabilities = dev.capabilities.filter((c) => c !== "macropad");
+    }
+  }
+
   if (req.body?.name !== undefined) {
     const nextName = String(req.body.name).trim().slice(0, 60);
     if (!nextName) {
@@ -2515,7 +2756,11 @@ app.patch("/api/admin/devices/:did", (req: Request, res: Response) => {
     connection: dev.connection,
   });
   if (Array.isArray(req.body?.capabilities)) {
-    dev.capabilities = req.body.capabilities.map((c: unknown) => String(c));
+    const nextCaps = req.body.capabilities.map((c: unknown) => String(c));
+    if (dev.kind === "microcontroller" && dev.device_role === "macropad" && !nextCaps.includes("macropad")) {
+      nextCaps.push("macropad");
+    }
+    dev.capabilities = nextCaps;
   }
   if (req.body?.ble && typeof req.body.ble === "object" && dev.kind === "ble") {
     dev.ble = {
@@ -2542,7 +2787,20 @@ app.patch("/api/admin/devices/:did", (req: Request, res: Response) => {
 
   store.pruneLayouts();
   store.save();
-  store.db.appendAudit({ user_id: admin.id, username: admin.name, action: "device.updated", target_type: "device", target_id: String(did), details: { name: dev.name, connection_type: dev.connection_type }, ip: req.ip || null });
+  store.db.appendAudit({
+    user_id: admin.id,
+    username: admin.name,
+    action: "device.updated",
+    target_type: "device",
+    target_id: String(did),
+    details: {
+      name: dev.name,
+      connection_type: dev.connection_type,
+      device_role: dev.device_role ?? null,
+      macropad_user_id: dev.macropad_user_id ?? null,
+    },
+    ip: req.ip || null,
+  });
   if (dev.kind === "microcontroller") pushConfigToDevice(dev);
   hub.refresh();
   res.json({ ok: true, device: deviceFullView(dev) });
@@ -2807,6 +3065,25 @@ app.post("/api/admin/pairing-requests/:reqId/approve", (req: Request, res: Respo
       res.status(404).json({ detail: "Ausgewähltes Zielgerät nicht gefunden." });
       return;
     }
+    const roleCheck =
+      req.body?.device_role !== undefined || req.body?.macropad_user_id !== undefined
+        ? parseDeviceRoleAndUser(req.body?.device_role, req.body?.macropad_user_id, targetDev)
+        : null;
+    if (roleCheck && !roleCheck.ok) {
+      res.status(roleCheck.status).json({ detail: roleCheck.detail, code: roleCheck.code });
+      return;
+    }
+    if (roleCheck && roleCheck.ok) {
+      targetDev.device_role = roleCheck.deviceRole;
+      targetDev.device_type = roleCheck.deviceRole === "macropad" ? "macropad" : "microcontroller";
+      targetDev.macropad_user_id = roleCheck.macropadUserId;
+      targetDev.studio_legacy_unscoped = false;
+      if (roleCheck.deviceRole === "macropad") {
+        if (!targetDev.capabilities.includes("macropad")) targetDev.capabilities.push("macropad");
+      } else {
+        targetDev.capabilities = targetDev.capabilities.filter((c) => c !== "macropad");
+      }
+    }
     if (pairing.mac) {
       targetDev.mac = normalizeMac(pairing.mac) || pairing.mac;
     }
@@ -2827,7 +3104,26 @@ app.post("/api/admin/pairing-requests/:reqId/approve", (req: Request, res: Respo
       mac: macVal,
     });
     if (dup && dup.kind === "microcontroller") {
+      const roleCheck =
+        req.body?.device_role !== undefined || req.body?.macropad_user_id !== undefined
+          ? parseDeviceRoleAndUser(req.body?.device_role, req.body?.macropad_user_id, dup)
+          : null;
+      if (roleCheck && !roleCheck.ok) {
+        res.status(roleCheck.status).json({ detail: roleCheck.detail, code: roleCheck.code });
+        return;
+      }
       targetDev = dup;
+      if (roleCheck && roleCheck.ok) {
+        targetDev.device_role = roleCheck.deviceRole;
+        targetDev.device_type = roleCheck.deviceRole === "macropad" ? "macropad" : "microcontroller";
+        targetDev.macropad_user_id = roleCheck.macropadUserId;
+        targetDev.studio_legacy_unscoped = false;
+        if (roleCheck.deviceRole === "macropad") {
+          if (!targetDev.capabilities.includes("macropad")) targetDev.capabilities.push("macropad");
+        } else {
+          targetDev.capabilities = targetDev.capabilities.filter((c) => c !== "macropad");
+        }
+      }
       if (macVal && !targetDev.mac) targetDev.mac = macVal;
       if (pairing.chip) targetDev.chip = pairing.chip;
       if (pairing.fw) targetDev.fw_version = pairing.fw;
@@ -2837,6 +3133,11 @@ app.post("/api/admin/pairing-requests/:reqId/approve", (req: Request, res: Respo
         issueIfMissing: true,
       });
     } else {
+      const roleCheck = parseDeviceRoleAndUser(req.body?.device_role, req.body?.macropad_user_id);
+      if (!roleCheck.ok) {
+        res.status(roleCheck.status).json({ detail: roleCheck.detail, code: roleCheck.code });
+        return;
+      }
       const requestedBoardId = String(req.body?.board_id || pairing.suggested_board_id || "").trim();
       const board = boards[requestedBoardId] || boards[pairing.suggested_board_id] || boards["esp32-devkit-30"] || Object.values(boards)[0];
       if (!board) {
@@ -2855,9 +3156,13 @@ app.post("/api/admin/pairing-requests/:reqId/approve", (req: Request, res: Respo
         connection_type: "websocket",
         address: addrVal,
         mac: macVal,
-        capabilities: pairing.controller_id
-          ? ["macropad", "button", "encoder", "gpio", "ota"]
-          : ["gpio", "pwm", "adc", "digital_in", "digital_out", "ota"],
+        device_role: roleCheck.deviceRole,
+        macropad_user_id: roleCheck.macropadUserId,
+        studio_legacy_unscoped: false,
+        capabilities:
+          roleCheck.deviceRole === "macropad" || pairing.controller_id
+            ? ["macropad", "button", "encoder", "gpio", "ota"]
+            : ["gpio", "pwm", "adc", "digital_in", "digital_out", "ota"],
         online: false,
       });
       targetDev = created.device;
@@ -2873,7 +3178,7 @@ app.post("/api/admin/pairing-requests/:reqId/approve", (req: Request, res: Respo
     }
   }
 
-  if (pairing.controller_id) {
+  if (pairing.controller_id && targetDev.device_role === "macropad") {
     const mp = store.macropads.get(pairing.controller_id);
     if (mp) {
       mp.smarthome_device_id = targetDev.id;
@@ -2901,7 +3206,14 @@ app.post("/api/admin/pairing-requests/:reqId/approve", (req: Request, res: Respo
     action: "device.pairing_approved",
     target_type: "device",
     target_id: String(targetDev.id),
-    details: { request_id: pairing.id, mac: pairing.mac || null, chip: pairing.chip, controller_id: pairing.controller_id || null },
+    details: {
+      request_id: pairing.id,
+      mac: pairing.mac || null,
+      chip: pairing.chip,
+      controller_id: pairing.controller_id || null,
+      device_role: targetDev.device_role || "microcontroller",
+      macropad_user_id: targetDev.macropad_user_id ?? null,
+    },
     ip: req.ip || null,
   });
 
@@ -3231,6 +3543,11 @@ app.post("/api/admin/flash", async (req: Request, res: Response) => {
   }
 
   const validGroupId = store.groups.has(reqGroupId) ? reqGroupId : UNASSIGNED_GROUP_ID;
+  const flashRoleCheck = parseDeviceRoleAndUser(req.body?.device_role, req.body?.macropad_user_id);
+  if (!flashRoleCheck.ok) {
+    res.status(flashRoleCheck.status).json({ detail: flashRoleCheck.detail, code: flashRoleCheck.code });
+    return;
+  }
 
   if (!testMcu) {
     const toolchain = await detectFlashToolchainsAsync();
@@ -3252,6 +3569,9 @@ app.post("/api/admin/flash", async (req: Request, res: Response) => {
       connection_type: "websocket",
       address: port,
       connection: { host, serial_port: port },
+      device_role: flashRoleCheck.deviceRole,
+      macropad_user_id: flashRoleCheck.macropadUserId,
+      studio_legacy_unscoped: false,
       online: false,
     });
     const issuedToken = store.issueDeviceToken(created.device.id);
@@ -3417,6 +3737,12 @@ app.post("/api/admin/flash", async (req: Request, res: Response) => {
     let dev: Device;
     if (existingId && store.devices.has(existingId)) {
       dev = store.devices.get(existingId)!;
+      if (req.body?.device_role !== undefined || req.body?.macropad_user_id !== undefined) {
+        dev.device_role = flashRoleCheck.deviceRole;
+        dev.device_type = flashRoleCheck.deviceRole === "macropad" ? "macropad" : "microcontroller";
+        dev.macropad_user_id = flashRoleCheck.macropadUserId;
+        dev.studio_legacy_unscoped = false;
+      }
       dev.online = true;
       dev.status = "online";
       dev.offline_since = undefined;
@@ -3431,6 +3757,9 @@ app.post("/api/admin/flash", async (req: Request, res: Response) => {
         connection_type: "websocket",
         address: port,
         mac: mac || undefined,
+        device_role: flashRoleCheck.deviceRole,
+        macropad_user_id: flashRoleCheck.macropadUserId,
+        studio_legacy_unscoped: false,
         online: true,
       }).device;
     }
@@ -4206,12 +4535,19 @@ function requireMacropadPlugin(req: Request, res: Response): boolean {
 
 function controllerView(ctrl: MacropadController) {
   const dev = ctrl.smarthome_device_id ? store.devices.get(ctrl.smarthome_device_id) : undefined;
+  const mpUser =
+    dev && dev.device_role === "macropad" && typeof dev.macropad_user_id === "number"
+      ? store.users.get(dev.macropad_user_id)
+      : undefined;
   return {
     ...ctrl,
     device_token: undefined,
     has_device_token: Boolean(dev?.token_hash && !dev.token_revoked),
     device_online: Boolean(dev?.online),
     device_status: dev?.status || (ctrl.smarthome_device_id ? "unknown" : "unlinked"),
+    device_role: dev ? dev.device_role || "microcontroller" : null,
+    macropad_user_id: dev && dev.device_role === "macropad" ? dev.macropad_user_id ?? null : null,
+    macropad_user_name: dev && dev.device_role === "macropad" ? mpUser?.name || null : null,
     last_seen: dev?.last_seen || null,
   };
 }
@@ -4235,6 +4571,7 @@ function evaluateBindingCondition(
   ctrl: MacropadController,
   cond: MacropadCondition | undefined,
   binding: MacropadBinding,
+  execUser?: User | null,
 ): boolean {
   return evaluateCompoundCondition(ctrl, binding.compound_condition, cond, {
     activeLayers: getCtrlLayersSet(ctrl),
@@ -4261,6 +4598,7 @@ function evaluateBindingCondition(
       if (!Number.isInteger(bid)) return undefined;
       const b = store.bundles.get(bid);
       if (!b) return undefined;
+      if (execUser && store.getLevelForBundle(execUser, b) < 1) return undefined;
       return {
         id: String(b.id),
         name: b.name,
@@ -4275,7 +4613,10 @@ function evaluateBindingCondition(
         value: Number(b.state?.value ?? 0),
       };
     },
-    anySmartHomeOn: () => Array.from(store.bundles.values()).some((x) => CONTROL.has(x.type) && Boolean(x.state?.on)),
+    anySmartHomeOn: () =>
+      Array.from(store.bundles.values()).some(
+        (x) => CONTROL.has(x.type) && (!execUser || store.getLevelForBundle(execUser, x) >= 1) && Boolean(x.state?.on),
+      ),
   });
 }
 
@@ -4283,8 +4624,9 @@ async function applyBindingAction(
   ctrl: MacropadController,
   binding: MacropadBinding,
   steps: number,
-): Promise<Array<{ bundle_id: number; ok: boolean; message: string }>> {
-  const results: Array<{ bundle_id: number; ok: boolean; message: string }> = [];
+  execUser?: User | null,
+): Promise<Array<{ bundle_id: number; ok: boolean; code?: string; message: string }>> {
+  const results: Array<{ bundle_id: number; ok: boolean; code?: string; message: string }> = [];
   const stepCount = Number.isFinite(steps) && steps !== 0 ? Math.trunc(steps) : 1;
 
   if (binding.delay_ms && binding.delay_ms > 0) {
@@ -4294,20 +4636,29 @@ async function applyBindingAction(
   const execBundle = async (bundleId: number, value: Record<string, unknown>) => {
     const b = store.bundles.get(bundleId);
     if (!b) {
-      results.push({ bundle_id: bundleId, ok: false, message: `Zielgerät #${bundleId} wurde nicht gefunden (evtl. gelöscht).` });
+      results.push({ bundle_id: bundleId, ok: false, code: "NOT_FOUND", message: `Zielgerät #${bundleId} wurde nicht gefunden (evtl. gelöscht).` });
       return;
     }
     if (!CONTROL.has(b.type)) {
-      results.push({ bundle_id: bundleId, ok: false, message: `Zielgerät #${bundleId} (${b.type}) ist ein reiner Sensor und nicht direkt steuerbar.` });
+      results.push({ bundle_id: bundleId, ok: false, code: "NOT_CONTROLLABLE", message: `Zielgerät #${bundleId} (${b.type}) ist ein reiner Sensor und nicht direkt steuerbar.` });
+      return;
+    }
+    if (execUser && store.getLevelForBundle(execUser, b) < 2) {
+      results.push({
+        bundle_id: b.id,
+        ok: false,
+        code: "PERMISSION_DENIED",
+        message: `Keine Steuerungsberechtigung für „${b.name}“ als Benutzer „${execUser.name}“.`,
+      });
       return;
     }
     const r = await comms.executeBundleCommand({
       bundle: b,
       value,
-      userId: 0,
+      userId: execUser ? execUser.id : 0,
       reqId: `mp_${Date.now()}`,
     });
-    results.push({ bundle_id: b.id, ok: r.ok, message: r.message });
+    results.push({ bundle_id: b.id, ok: r.ok, code: r.ok ? "OK" : "EXECUTION_ERROR", message: r.message });
   };
 
   const runStepLike = async (st: Partial<MacropadSequenceStep> & { action: string }) => {
@@ -4406,7 +4757,16 @@ async function applyBindingAction(
       const bid = Number(vc.bundle_id ?? st.bundle_id ?? effCtrl.active_smarthome_bundle_id);
       const b = store.bundles.get(bid);
       if (!b || !CONTROL.has(b.type)) {
-        results.push({ bundle_id: bid || 0, ok: false, message: `Zielgerät #${bid || 0} wurde nicht gefunden oder ist ein reiner Sensor und nicht steuerbar.` });
+        results.push({ bundle_id: bid || 0, ok: false, code: "NOT_FOUND", message: `Zielgerät #${bid || 0} wurde nicht gefunden oder ist ein reiner Sensor und nicht steuerbar.` });
+        return;
+      }
+      if (execUser && store.getLevelForBundle(execUser, b) < 2) {
+        results.push({
+          bundle_id: b.id,
+          ok: false,
+          code: "PERMISSION_DENIED",
+          message: `Keine Steuerungsberechtigung für „${b.name}“ als Benutzer „${execUser.name}“.`,
+        });
         return;
       }
       const mult = Math.abs(stepCount);
@@ -4497,11 +4857,22 @@ async function applyBindingAction(
       }
 
       const controllableIds = Array.from(store.bundles.values())
-        .filter((b) => CONTROL.has(b.type))
+        .filter((b) => CONTROL.has(b.type) && (!execUser || store.getLevelForBundle(execUser, b) >= 2))
         .map((b) => b.id);
       if (eff === "select_target") {
         const picked = Number(st.bundle_id);
-        effCtrl.active_smarthome_bundle_id = Number.isInteger(picked) ? picked : controllableIds[0] ?? null;
+        const pickedBundle = Number.isInteger(picked) ? store.bundles.get(picked) : undefined;
+        if (execUser && pickedBundle && store.getLevelForBundle(execUser, pickedBundle) < 2) {
+          results.push({
+            bundle_id: pickedBundle.id,
+            ok: false,
+            code: "PERMISSION_DENIED",
+            message: `Keine Steuerungsberechtigung für „${pickedBundle.name}“ als Benutzer „${execUser.name}“.`,
+          });
+          return;
+        }
+        effCtrl.active_smarthome_bundle_id =
+          pickedBundle && CONTROL.has(pickedBundle.type) ? picked : controllableIds[0] ?? null;
       } else if (controllableIds.length > 0) {
         const includeAll = (st as { include_all_target?: boolean }).include_all_target !== false && controllableIds.length > 1;
         const opts: number[] = includeAll ? [...controllableIds, -1] : controllableIds;
@@ -4512,6 +4883,14 @@ async function applyBindingAction(
         const curIdx = rawIdx >= 0 ? rawIdx : 0;
         const dir = Number(st.step ?? 1) < 0 ? -1 : 1;
         effCtrl.active_smarthome_bundle_id = opts[(curIdx + dir + opts.length) % opts.length];
+      } else if (execUser) {
+        results.push({
+          bundle_id: 0,
+          ok: false,
+          code: "PERMISSION_DENIED",
+          message: `Benutzer „${execUser.name}“ hat keine steuerbaren Zielgeräte.`,
+        });
+        return;
       }
       effCtrl.updated_at = new Date().toISOString();
       store.save();
@@ -4542,10 +4921,30 @@ async function applyBindingAction(
     if (eff === "group_toggle" || eff === "group_brightness") {
       const gid = Number(st.group_id);
       if (!Number.isInteger(gid) || !store.groups.has(gid)) {
-        results.push({ bundle_id: 0, ok: false, message: "Zielgruppe nicht gefunden." });
+        results.push({ bundle_id: 0, ok: false, code: "NOT_FOUND", message: "Zielgruppe nicht gefunden." });
         return;
       }
-      const groupBundles = store.bundlesForGroup(gid).filter((b) => CONTROL.has(b.type));
+      if (execUser && store.getLevel(execUser, gid) < 2) {
+        results.push({
+          bundle_id: 0,
+          ok: false,
+          code: "PERMISSION_DENIED",
+          message: `Keine Steuerungsberechtigung für Gruppe #${gid} als Benutzer „${execUser.name}“.`,
+        });
+        return;
+      }
+      const groupBundles = store.bundlesForGroup(gid).filter(
+        (b) => CONTROL.has(b.type) && (!execUser || store.getLevelForBundle(execUser, b) >= 2),
+      );
+      if (groupBundles.length === 0 && execUser) {
+        results.push({
+          bundle_id: 0,
+          ok: false,
+          code: "PERMISSION_DENIED",
+          message: `Keine steuerbaren Geräte in Gruppe #${gid} für Benutzer „${execUser.name}“.`,
+        });
+        return;
+      }
       if (eff === "group_toggle") {
         const anyOn = groupBundles.some((b) => Boolean(b.state.on));
         for (const b of groupBundles) {
@@ -4564,7 +4963,9 @@ async function applyBindingAction(
 
     let bid = Number(st.bundle_id);
     if (bid === -2) {
-      const firstControl = Array.from(store.bundles.values()).find((x) => CONTROL.has(x.type));
+      const firstControl = Array.from(store.bundles.values()).find(
+        (x) => CONTROL.has(x.type) && (!execUser || store.getLevelForBundle(execUser, x) >= 2),
+      );
       bid =
         ctrl.active_smarthome_bundle_id !== null && ctrl.active_smarthome_bundle_id !== undefined
           ? Number(ctrl.active_smarthome_bundle_id)
@@ -4573,13 +4974,23 @@ async function applyBindingAction(
 
     const targetsToRun =
       bid === -1
-        ? Array.from(store.bundles.values()).filter((x) => CONTROL.has(x.type))
+        ? Array.from(store.bundles.values()).filter(
+            (x) => CONTROL.has(x.type) && (!execUser || store.getLevelForBundle(execUser, x) >= 2),
+          )
         : Number.isInteger(bid) && store.bundles.has(bid)
           ? [store.bundles.get(bid)!]
           : [];
 
     if (targetsToRun.length === 0) {
-      results.push({ bundle_id: bid || 0, ok: false, message: "Ziel-Bündel nicht gefunden oder nicht zugewiesen." });
+      results.push({
+        bundle_id: bid > 0 ? bid : 0,
+        ok: false,
+        code: bid === -1 && execUser ? "PERMISSION_DENIED" : "NOT_FOUND",
+        message:
+          bid === -1 && execUser
+            ? `Keine Steuerungsberechtigung für Zielgeräte als Benutzer „${execUser.name}“.`
+            : "Ziel-Bündel nicht gefunden oder nicht zugewiesen.",
+      });
       return;
     }
 
@@ -4650,22 +5061,24 @@ async function applyBindingAction(
           getVariable: (name) => (ctrl.variables || []).find((v) => v.name === name),
           getTargetState: (tid) => {
             const b = store.bundles.get(Number(tid));
-            return b
-              ? {
-                  id: String(b.id),
-                  on: Boolean(b.state?.on),
-                  brightness: Number(b.state?.brightness ?? 100),
-                  color: String(b.state?.color ?? "#ffffff"),
-                  white: Number(b.state?.white ?? 0),
-                  saturation: 100,
-                  color_temp: 3200,
-                  volume: 50,
-                  effect_speed: 50,
-                  value: 0,
-                }
-              : undefined;
+            if (!b || (execUser && store.getLevelForBundle(execUser, b) < 1)) return undefined;
+            return {
+              id: String(b.id),
+              on: Boolean(b.state?.on),
+              brightness: Number(b.state?.brightness ?? 100),
+              color: String(b.state?.color ?? "#ffffff"),
+              white: Number(b.state?.white ?? 0),
+              saturation: 100,
+              color_temp: 3200,
+              volume: 50,
+              effect_speed: 50,
+              value: 0,
+            };
           },
-          anySmartHomeOn: () => Array.from(store.bundles.values()).some((x) => CONTROL.has(x.type) && Boolean(x.state?.on)),
+          anySmartHomeOn: () =>
+            Array.from(store.bundles.values()).some(
+              (x) => CONTROL.has(x.type) && (!execUser || store.getLevelForBundle(execUser, x) >= 1) && Boolean(x.state?.on),
+            ),
         });
         await runFlowBlockList(pass ? blk.children || [] : blk.else_children || []);
       } else if (blk.kind === "repeat" || blk.kind === "loop") {
@@ -4741,6 +5154,7 @@ async function applyBindingAction(
 async function executeMacropadEvent(params: {
   controllerId?: string;
   deviceId?: number;
+  execUser?: User | null;
   controlId: string;
   trigger: string;
   steps?: number;
@@ -4751,18 +5165,22 @@ async function executeMacropadEvent(params: {
   source: "ws" | "http";
 }): Promise<{
   ok: boolean;
+  code?: string;
   deduplicated?: boolean;
   message: string;
   cmd_id?: string;
   lifecycle_stage?: CommandLifecycleStage;
   controller_id?: string;
+  executed_as_user_id?: number | null;
+  executed_as_user_name?: string | null;
   active_profile?: number;
   active_layers?: string[];
   active_encoder_mode?: MacropadEncoderMode;
   active_direct_target_id?: string | null;
   active_smarthome_bundle_id?: number | null;
-  executed: Array<{ bundle_id: number; ok: boolean; message: string }>;
+  executed: Array<{ bundle_id: number; ok: boolean; code?: string; message: string }>;
 }> {
+  const execUser = params.execUser ?? null;
   const cmdRec = recordMacropadCommand({
     cmdId: params.cmdId,
     controllerId: params.controllerId || String(params.deviceId || "unknown"),
@@ -4774,6 +5192,7 @@ async function executeMacropadEvent(params: {
     advanceMacropadCommand(cmdRec.record.cmd_id, "failed", "Macropad-Plugin deaktiviert", "MACROPAD_PLUGIN_DISABLED");
     return {
       ok: false,
+      code: "MACROPAD_PLUGIN_DISABLED",
       cmd_id: cmdRec.record.cmd_id,
       lifecycle_stage: "failed",
       message: "Macropad-Plugin ist auf dem SmartHome-Server deaktiviert.",
@@ -4784,10 +5203,13 @@ async function executeMacropadEvent(params: {
   if (cmdRec.duplicate) {
     return {
       ok: true,
+      code: "OK",
       deduplicated: true,
       cmd_id: cmdRec.record.cmd_id,
       lifecycle_stage: cmdRec.record.stage,
       controller_id: cmdRec.record.controller_id,
+      executed_as_user_id: execUser?.id ?? null,
+      executed_as_user_name: execUser?.name ?? null,
       message: "Doppelter Befehl erkannt und ignoriert (Idempotenz-Schutz).",
       executed: [],
     };
@@ -4806,6 +5228,7 @@ async function executeMacropadEvent(params: {
     advanceMacropadCommand(cmdRec.record.cmd_id, "failed", "Controller nicht synchronisiert", "NOT_FOUND");
     return {
       ok: false,
+      code: "NOT_FOUND",
       cmd_id: cmdRec.record.cmd_id,
       lifecycle_stage: "failed",
       message: "Macropad-Controller ist nicht synchronisiert. Bitte im Macropad Studio unter „Pins & LEDs → SmartHome“ neu verbinden.",
@@ -4817,33 +5240,54 @@ async function executeMacropadEvent(params: {
   if (params.controlId === "__direct__" && params.bundleIdOverride) {
     const b = store.bundles.get(params.bundleIdOverride);
     if (!b || !CONTROL.has(b.type)) {
-      advanceMacropadCommand(cmdRec.record.cmd_id, "failed", "Zielgerät nicht gefunden oder nicht steuerbar.");
+      advanceMacropadCommand(cmdRec.record.cmd_id, "failed", "Zielgerät nicht gefunden oder nicht steuerbar.", "NOT_FOUND");
       return {
         ok: false,
+        code: "NOT_FOUND",
         cmd_id: cmdRec.record.cmd_id,
         lifecycle_stage: "failed",
         controller_id: ctrl.id,
+        executed_as_user_id: execUser?.id ?? null,
+        executed_as_user_name: execUser?.name ?? null,
         message: "Zielgerät nicht gefunden oder nicht steuerbar (bitte im Macropad-Profil neu zuweisen).",
         executed: [],
+      };
+    }
+    if (execUser && store.getLevelForBundle(execUser, b) < 2) {
+      const denyMsg = `Keine Steuerungsberechtigung für „${b.name}“ als Benutzer „${execUser.name}“.`;
+      advanceMacropadCommand(cmdRec.record.cmd_id, "failed", denyMsg, "PERMISSION_DENIED");
+      return {
+        ok: false,
+        code: "PERMISSION_DENIED",
+        cmd_id: cmdRec.record.cmd_id,
+        lifecycle_stage: "failed",
+        controller_id: ctrl.id,
+        executed_as_user_id: execUser.id,
+        executed_as_user_name: execUser.name,
+        message: denyMsg,
+        executed: [{ bundle_id: b.id, ok: false, code: "PERMISSION_DENIED", message: denyMsg }],
       };
     }
     const r = await comms.executeBundleCommand({
       bundle: b,
       value: params.valueOverride || { on: true },
-      userId: 0,
+      userId: execUser ? execUser.id : 0,
       reqId: cmdRec.record.cmd_id,
     });
     advanceMacropadCommand(cmdRec.record.cmd_id, r.ok ? "executed" : "failed", r.message);
     return {
       ok: r.ok,
+      code: r.ok ? "OK" : "EXECUTION_ERROR",
       cmd_id: cmdRec.record.cmd_id,
       lifecycle_stage: r.ok ? "executed" : "failed",
       controller_id: ctrl.id,
+      executed_as_user_id: execUser?.id ?? null,
+      executed_as_user_name: execUser?.name ?? null,
       active_profile: ctrl.active_profile,
       active_layers: Array.from(getCtrlLayersSet(ctrl)),
       active_encoder_mode: ctrl.active_encoder_mode,
       message: r.message,
-      executed: [{ bundle_id: b.id, ok: r.ok, message: r.message }],
+      executed: [{ bundle_id: b.id, ok: r.ok, code: r.ok ? "OK" : "EXECUTION_ERROR", message: r.message }],
     };
   }
 
@@ -4852,9 +5296,12 @@ async function executeMacropadEvent(params: {
     advanceMacropadCommand(cmdRec.record.cmd_id, "failed", `Steuerelement '${params.controlId}' nicht gefunden.`);
     return {
       ok: false,
+      code: "NOT_FOUND",
       cmd_id: cmdRec.record.cmd_id,
       lifecycle_stage: "failed",
       controller_id: ctrl.id,
+      executed_as_user_id: execUser?.id ?? null,
+      executed_as_user_name: execUser?.name ?? null,
       message: `Steuerelement '${params.controlId}' nicht gefunden.`,
       executed: [],
     };
@@ -4885,7 +5332,7 @@ async function executeMacropadEvent(params: {
           if (b.profile_index !== curProfIdx) return false;
         }
       }
-      return evaluateBindingCondition(ctrl!, b.condition, b);
+      return evaluateBindingCondition(ctrl!, b.condition, b, execUser);
     })
     .sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
 
@@ -4903,9 +5350,12 @@ async function executeMacropadEvent(params: {
     });
     return {
       ok: true,
+      code: "OK",
       cmd_id: cmdRec.record.cmd_id,
       lifecycle_stage: "executed",
       controller_id: ctrl.id,
+      executed_as_user_id: execUser?.id ?? null,
+      executed_as_user_name: execUser?.name ?? null,
       active_profile: ctrl.active_profile,
       active_layers: Array.from(getCtrlLayersSet(ctrl)),
       active_encoder_mode: ctrl.active_encoder_mode,
@@ -4914,16 +5364,22 @@ async function executeMacropadEvent(params: {
     };
   }
 
-  const allExecuted: Array<{ bundle_id: number; ok: boolean; message: string }> = [];
+  const allExecuted: Array<{ bundle_id: number; ok: boolean; code?: string; message: string }> = [];
   for (const b of matching) {
-    const res = await applyBindingAction(ctrl, b, params.steps ?? 1);
+    const res = await applyBindingAction(ctrl, b, params.steps ?? 1, execUser);
     allExecuted.push(...res);
   }
   const allOk = allExecuted.every((e) => e.ok);
+  const firstFailCode = allExecuted.find((e) => !e.ok && e.code)?.code;
   const summary =
     allExecuted.map((e) => e.message).filter(Boolean).join(" | ") || `${matching.length} Aktion(en) ausgeführt.`;
 
-  advanceMacropadCommand(cmdRec.record.cmd_id, allOk ? "executed" : "failed", summary, allOk ? undefined : summary);
+  advanceMacropadCommand(
+    cmdRec.record.cmd_id,
+    allOk ? "executed" : "failed",
+    summary,
+    allOk ? undefined : firstFailCode || summary,
+  );
 
   addMacropadLog({
     at: new Date().toISOString(),
@@ -4937,9 +5393,12 @@ async function executeMacropadEvent(params: {
 
   return {
     ok: allOk,
+    code: allOk ? "OK" : firstFailCode || "EXECUTION_ERROR",
     cmd_id: cmdRec.record.cmd_id,
     lifecycle_stage: allOk ? "executed" : "failed",
     controller_id: ctrl.id,
+    executed_as_user_id: execUser?.id ?? null,
+    executed_as_user_name: execUser?.name ?? null,
     active_profile: ctrl.active_profile,
     active_layers: Array.from(getCtrlLayersSet(ctrl)),
     active_encoder_mode: ctrl.active_encoder_mode,
@@ -4949,6 +5408,445 @@ async function executeMacropadEvent(params: {
     executed: allExecuted,
   };
 }
+
+async function executeDirectMacropadCommand(
+  dev: Device,
+  rawMsg: Record<string, unknown>,
+  source: "ws" | "http",
+  ip?: string | null,
+): Promise<{
+  ok: boolean;
+  status: number;
+  code: string;
+  cmd_id: string;
+  deduplicated?: boolean;
+  executed_as_user_id?: number | null;
+  executed_as_user_name?: string | null;
+  message: string;
+  executed: Array<{ bundle_id: number; ok: boolean; code?: string; message: string }>;
+}> {
+  const rawCmdId = rawMsg?.cmd_id ? String(rawMsg.cmd_id).trim().slice(0, 80) : undefined;
+  const userRes = resolveMacropadExecutionUser(dev, { allowLegacyUnscoped: false });
+  if (!userRes.ok || !userRes.user) {
+    const denyCode = !userRes.ok ? userRes.code : "MACROPAD_USER_INVALID";
+    const denyMsg = !userRes.ok ? userRes.message : "Kein gültiger Ausführungsbenutzer.";
+    store.db.appendAudit({
+      user_id: null,
+      username: dev.name,
+      action: "macropad.command_denied",
+      target_type: "device",
+      target_id: String(dev.id),
+      details: { code: denyCode, reason: denyMsg, source },
+      ip: ip || null,
+    });
+    return {
+      ok: false,
+      status: 403,
+      code: denyCode,
+      cmd_id: rawCmdId || `mpcmd_${Date.now()}`,
+      message: denyMsg,
+      executed: [],
+    };
+  }
+
+  const execUser = userRes.user;
+  const action = String(rawMsg?.action ?? rawMsg?.command ?? "").trim().toLowerCase();
+  const cmdRec = recordMacropadCommand({
+    cmdId: rawCmdId,
+    controllerId: `dev_${dev.id}`,
+    controlId: action || "command",
+    trigger: source,
+  });
+  const cmdId = cmdRec.record.cmd_id;
+
+  if (cmdRec.duplicate) {
+    return {
+      ok: true,
+      status: 200,
+      code: "OK",
+      cmd_id: cmdId,
+      deduplicated: true,
+      executed_as_user_id: execUser.id,
+      executed_as_user_name: execUser.name,
+      message: "Doppelter Befehl erkannt und ignoriert (Idempotenz-Schutz).",
+      executed: [],
+    };
+  }
+
+  advanceMacropadCommand(cmdId, "processed");
+
+  const bundleActions = new Set([
+    "bundle_control",
+    "set_bundle",
+    "set",
+    "toggle",
+    "turn_on",
+    "turn_off",
+    "step_brightness",
+    "step_hue",
+    "step_white",
+    "set_color",
+  ]);
+  const groupActions = new Set(["group_toggle", "group_brightness", "group_bulk"]);
+  const sceneActions = new Set(["scene", "scene_activate"]);
+
+  if (bundleActions.has(action)) {
+    const bid = Number(rawMsg?.bundle_id ?? rawMsg?.target_bundle_id);
+    if (!Number.isInteger(bid) || !store.bundles.has(bid)) {
+      const msg = "Ziel-Bündel nicht gefunden.";
+      advanceMacropadCommand(cmdId, "failed", msg, "NOT_FOUND");
+      return {
+        ok: false,
+        status: 404,
+        code: "NOT_FOUND",
+        cmd_id: cmdId,
+        executed_as_user_id: execUser.id,
+        executed_as_user_name: execUser.name,
+        message: msg,
+        executed: [],
+      };
+    }
+    const b = store.bundles.get(bid)!;
+    if (!CONTROL.has(b.type)) {
+      const msg = `Ziel-Bündel #${b.id} (${b.type}) ist nicht steuerbar.`;
+      advanceMacropadCommand(cmdId, "failed", msg, "NOT_CONTROLLABLE");
+      return {
+        ok: false,
+        status: 400,
+        code: "NOT_CONTROLLABLE",
+        cmd_id: cmdId,
+        executed_as_user_id: execUser.id,
+        executed_as_user_name: execUser.name,
+        message: msg,
+        executed: [],
+      };
+    }
+    if (store.getLevelForBundle(execUser, b) < 2) {
+      const msg = `Keine Steuerungsberechtigung für „${b.name}“ als Benutzer „${execUser.name}“.`;
+      advanceMacropadCommand(cmdId, "failed", msg, "PERMISSION_DENIED");
+      store.db.appendAudit({
+        user_id: execUser.id,
+        username: execUser.name,
+        action: "macropad.command_denied",
+        target_type: "bundle",
+        target_id: String(b.id),
+        details: { device_id: dev.id, action, code: "PERMISSION_DENIED", source },
+        ip: ip || null,
+      });
+      return {
+        ok: false,
+        status: 403,
+        code: "PERMISSION_DENIED",
+        cmd_id: cmdId,
+        executed_as_user_id: execUser.id,
+        executed_as_user_name: execUser.name,
+        message: msg,
+        executed: [{ bundle_id: b.id, ok: false, code: "PERMISSION_DENIED", message: msg }],
+      };
+    }
+
+    let val: Record<string, unknown> = {};
+    const stepNum = rawMsg?.steps !== undefined && Number.isFinite(Number(rawMsg.steps)) && Number(rawMsg.steps) !== 0
+      ? Math.trunc(Number(rawMsg.steps))
+      : 1;
+    if (action === "toggle") {
+      val = { on: !Boolean(b.state?.on) };
+    } else if (action === "turn_on") {
+      val = rawMsg?.brightness !== undefined ? { on: true, brightness: Number(rawMsg.brightness) } : { on: true };
+    } else if (action === "turn_off") {
+      val = { on: false };
+    } else if (action === "step_brightness") {
+      const delta = Number(rawMsg?.step ?? 10) * stepNum;
+      const nextBr = stepBrightness(b.state?.brightness, delta);
+      val = { on: nextBr > 0, brightness: nextBr };
+    } else if (action === "step_white") {
+      const delta = Number(rawMsg?.step ?? 10) * stepNum;
+      const nextWh = stepBrightness(b.state?.white ?? 0, delta);
+      val = { on: true, white: nextWh };
+    } else if (action === "step_hue") {
+      const delta = Number(rawMsg?.step ?? 24) * stepNum;
+      val = { on: true, color: stepHueHex(b.state?.color, delta) };
+    } else if (action === "set_color") {
+      val =
+        rawMsg?.brightness !== undefined
+          ? { on: true, color: String(rawMsg?.color || "#ffffff"), brightness: Number(rawMsg.brightness) }
+          : { on: true, color: String(rawMsg?.color || "#ffffff") };
+    } else if (rawMsg?.value && typeof rawMsg.value === "object" && !Array.isArray(rawMsg.value)) {
+      val = rawMsg.value as Record<string, unknown>;
+    } else {
+      val = { on: true };
+    }
+
+    const r = await comms.executeBundleCommand({
+      bundle: b,
+      value: val,
+      userId: execUser.id,
+      reqId: cmdId,
+    });
+    advanceMacropadCommand(cmdId, r.ok ? "executed" : "failed", r.message, r.ok ? undefined : r.message);
+    store.db.appendAudit({
+      user_id: execUser.id,
+      username: execUser.name,
+      action: "macropad.command_executed",
+      target_type: "bundle",
+      target_id: String(b.id),
+      details: { device_id: dev.id, action, ok: r.ok, source },
+      ip: ip || null,
+    });
+    return {
+      ok: r.ok,
+      status: r.ok ? 200 : 502,
+      code: r.ok ? "OK" : "EXECUTION_ERROR",
+      cmd_id: cmdId,
+      executed_as_user_id: execUser.id,
+      executed_as_user_name: execUser.name,
+      message: r.message,
+      executed: [{ bundle_id: b.id, ok: r.ok, code: r.ok ? "OK" : "EXECUTION_ERROR", message: r.message }],
+    };
+  }
+
+  if (groupActions.has(action)) {
+    const gid = Number(rawMsg?.group_id);
+    if (!Number.isInteger(gid) || !store.groups.has(gid)) {
+      const msg = "Zielgruppe nicht gefunden.";
+      advanceMacropadCommand(cmdId, "failed", msg, "NOT_FOUND");
+      return {
+        ok: false,
+        status: 404,
+        code: "NOT_FOUND",
+        cmd_id: cmdId,
+        executed_as_user_id: execUser.id,
+        executed_as_user_name: execUser.name,
+        message: msg,
+        executed: [],
+      };
+    }
+    if (store.getLevel(execUser, gid) < 2) {
+      const msg = `Keine Steuerungsberechtigung für Gruppe #${gid} als Benutzer „${execUser.name}“.`;
+      advanceMacropadCommand(cmdId, "failed", msg, "PERMISSION_DENIED");
+      store.db.appendAudit({
+        user_id: execUser.id,
+        username: execUser.name,
+        action: "macropad.command_denied",
+        target_type: "group",
+        target_id: String(gid),
+        details: { device_id: dev.id, action, code: "PERMISSION_DENIED", source },
+        ip: ip || null,
+      });
+      return {
+        ok: false,
+        status: 403,
+        code: "PERMISSION_DENIED",
+        cmd_id: cmdId,
+        executed_as_user_id: execUser.id,
+        executed_as_user_name: execUser.name,
+        message: msg,
+        executed: [],
+      };
+    }
+    const groupBundles = store
+      .bundlesForGroup(gid)
+      .filter((b) => CONTROL.has(b.type) && store.getLevelForBundle(execUser, b) >= 2);
+    if (groupBundles.length === 0) {
+      const msg = `Keine steuerbaren Geräte in Gruppe #${gid} für Benutzer „${execUser.name}“.`;
+      advanceMacropadCommand(cmdId, "failed", msg, "PERMISSION_DENIED");
+      return {
+        ok: false,
+        status: 403,
+        code: "PERMISSION_DENIED",
+        cmd_id: cmdId,
+        executed_as_user_id: execUser.id,
+        executed_as_user_name: execUser.name,
+        message: msg,
+        executed: [],
+      };
+    }
+    const executed: Array<{ bundle_id: number; ok: boolean; code?: string; message: string }> = [];
+    if (action === "group_toggle") {
+      const anyOn = groupBundles.some((b) => Boolean(b.state?.on));
+      for (const b of groupBundles) {
+        const r = await comms.executeBundleCommand({ bundle: b, value: { on: !anyOn }, userId: execUser.id, reqId: cmdId });
+        executed.push({ bundle_id: b.id, ok: r.ok, code: r.ok ? "OK" : "EXECUTION_ERROR", message: r.message });
+      }
+    } else if (action === "group_brightness") {
+      const delta = Number(rawMsg?.step ?? 10);
+      for (const b of groupBundles) {
+        if (b.type === "switch") continue;
+        const nextBr = stepBrightness(b.state?.brightness, delta);
+        const r = await comms.executeBundleCommand({
+          bundle: b,
+          value: { on: nextBr > 0 ? true : Boolean(b.state?.on), brightness: nextBr },
+          userId: execUser.id,
+          reqId: cmdId,
+        });
+        executed.push({ bundle_id: b.id, ok: r.ok, code: r.ok ? "OK" : "EXECUTION_ERROR", message: r.message });
+      }
+    } else {
+      const val =
+        rawMsg?.value && typeof rawMsg.value === "object" && !Array.isArray(rawMsg.value)
+          ? (rawMsg.value as Record<string, unknown>)
+          : { on: true };
+      for (const b of groupBundles) {
+        const r = await comms.executeBundleCommand({ bundle: b, value: val, userId: execUser.id, reqId: cmdId });
+        executed.push({ bundle_id: b.id, ok: r.ok, code: r.ok ? "OK" : "EXECUTION_ERROR", message: r.message });
+      }
+    }
+    const allOk = executed.every((e) => e.ok);
+    const summary = executed.map((e) => e.message).filter(Boolean).join(" | ") || `Gruppe #${gid} gesteuert.`;
+    advanceMacropadCommand(cmdId, allOk ? "executed" : "failed", summary, allOk ? undefined : summary);
+    store.db.appendAudit({
+      user_id: execUser.id,
+      username: execUser.name,
+      action: "macropad.command_executed",
+      target_type: "group",
+      target_id: String(gid),
+      details: { device_id: dev.id, action, ok: allOk, count: executed.length, source },
+      ip: ip || null,
+    });
+    return {
+      ok: allOk,
+      status: allOk ? 200 : 502,
+      code: allOk ? "OK" : "EXECUTION_ERROR",
+      cmd_id: cmdId,
+      executed_as_user_id: execUser.id,
+      executed_as_user_name: execUser.name,
+      message: summary,
+      executed,
+    };
+  }
+
+  if (sceneActions.has(action)) {
+    const sceneId = Number(rawMsg?.scene_id);
+    if (!Number.isInteger(sceneId) || sceneId <= 0) {
+      const msg = "Ungültige Szenen-ID.";
+      advanceMacropadCommand(cmdId, "failed", msg, "NOT_FOUND");
+      return {
+        ok: false,
+        status: 400,
+        code: "NOT_FOUND",
+        cmd_id: cmdId,
+        executed_as_user_id: execUser.id,
+        executed_as_user_name: execUser.name,
+        message: msg,
+        executed: [],
+      };
+    }
+    const row = store.db.getScene(sceneId);
+    if (!row) {
+      const msg = "Szene nicht gefunden.";
+      advanceMacropadCommand(cmdId, "failed", msg, "NOT_FOUND");
+      return {
+        ok: false,
+        status: 404,
+        code: "NOT_FOUND",
+        cmd_id: cmdId,
+        executed_as_user_id: execUser.id,
+        executed_as_user_name: execUser.name,
+        message: msg,
+        executed: [],
+      };
+    }
+    let scene;
+    try {
+      scene = automations.parseSceneRow(row);
+    } catch {
+      const msg = "Szene enthält ungültige Aktionsdaten.";
+      advanceMacropadCommand(cmdId, "failed", msg, "EXECUTION_ERROR");
+      return {
+        ok: false,
+        status: 500,
+        code: "EXECUTION_ERROR",
+        cmd_id: cmdId,
+        executed_as_user_id: execUser.id,
+        executed_as_user_name: execUser.name,
+        message: msg,
+        executed: [],
+      };
+    }
+    const perm = automations.canUserExecuteActions(execUser, scene.actions, new Set([sceneId]));
+    if (!perm.ok) {
+      advanceMacropadCommand(cmdId, "failed", perm.error, "PERMISSION_DENIED");
+      store.db.appendAudit({
+        user_id: execUser.id,
+        username: execUser.name,
+        action: "macropad.command_denied",
+        target_type: "scene",
+        target_id: String(sceneId),
+        details: { device_id: dev.id, action, reason: perm.error, code: "PERMISSION_DENIED", source },
+        ip: ip || null,
+      });
+      return {
+        ok: false,
+        status: 403,
+        code: "PERMISSION_DENIED",
+        cmd_id: cmdId,
+        executed_as_user_id: execUser.id,
+        executed_as_user_name: execUser.name,
+        message: perm.error,
+        executed: [],
+      };
+    }
+    const sceneRes = await automations.activateScene(sceneId);
+    const msg = `Szene „${scene.name}“ als „${execUser.name}“ aktiviert.`;
+    advanceMacropadCommand(cmdId, sceneRes.ok ? "executed" : "failed", msg);
+    store.db.appendAudit({
+      user_id: execUser.id,
+      username: execUser.name,
+      action: "macropad.command_executed",
+      target_type: "scene",
+      target_id: String(sceneId),
+      details: { device_id: dev.id, action, ok: sceneRes.ok, source },
+      ip: ip || null,
+    });
+    return {
+      ok: sceneRes.ok,
+      status: sceneRes.ok ? 200 : 502,
+      code: sceneRes.ok ? "OK" : "EXECUTION_ERROR",
+      cmd_id: cmdId,
+      executed_as_user_id: execUser.id,
+      executed_as_user_name: execUser.name,
+      message: msg,
+      executed: [],
+    };
+  }
+
+  const forbiddenMsg = `Aktion „${action || "unbekannt"}“ ist für Macropads nicht erlaubt.`;
+  advanceMacropadCommand(cmdId, "failed", forbiddenMsg, "FORBIDDEN_ACTION");
+  store.db.appendAudit({
+    user_id: execUser.id,
+    username: execUser.name,
+    action: "macropad.command_denied",
+    target_type: "device",
+    target_id: String(dev.id),
+    details: { action, code: "FORBIDDEN_ACTION", source },
+    ip: ip || null,
+  });
+  return {
+    ok: false,
+    status: 403,
+    code: "FORBIDDEN_ACTION",
+    cmd_id: cmdId,
+    executed_as_user_id: execUser.id,
+    executed_as_user_name: execUser.name,
+    message: forbiddenMsg,
+    executed: [],
+  };
+}
+
+app.post("/api/devices/macropad/command", async (req: Request, res: Response) => {
+  const dev = authenticateDeviceBearer(req);
+  if (!dev) {
+    res.status(401).json({ detail: "Ungültiger oder fehlender Geräte-Token.", code: "UNAUTHORIZED" });
+    return;
+  }
+  const result = await executeDirectMacropadCommand(
+    dev,
+    (req.body && typeof req.body === "object" ? req.body : {}) as Record<string, unknown>,
+    "http",
+    req.ip || null,
+  );
+  res.status(result.status).json(result);
+});
 
 app.post("/api/plugins/macropad/pairing-request", (req: Request, res: Response) => {
   if (!store.isMacropadPluginEnabled()) {
@@ -5223,6 +6121,16 @@ app.post("/api/plugins/macropad/controllers/sync", (req: Request, res: Response)
     (normalized.smarthome_device_id ? store.devices.get(normalized.smarthome_device_id) : undefined) ||
     (existing?.smarthome_device_id ? store.devices.get(existing.smarthome_device_id) : undefined);
 
+  let roleOverride: { deviceRole: DeviceRole; macropadUserId: number | null } | null = null;
+  if (req.body?.device_role !== undefined || req.body?.macropad_user_id !== undefined) {
+    const roleCheck = parseDeviceRoleAndUser(req.body?.device_role, req.body?.macropad_user_id, targetDev);
+    if (!roleCheck.ok) {
+      res.status(roleCheck.status).json({ detail: roleCheck.detail, code: roleCheck.code });
+      return;
+    }
+    roleOverride = { deviceRole: roleCheck.deviceRole, macropadUserId: roleCheck.macropadUserId };
+  }
+
   const requestedGroupId = Number(req.body?.group_id);
   const groupId = Number.isInteger(requestedGroupId) && store.groups.has(requestedGroupId) ? requestedGroupId : UNASSIGNED_GROUP_ID;
 
@@ -5248,6 +6156,9 @@ app.post("/api/plugins/macropad/controllers/sync", (req: Request, res: Response)
         connection_type: "websocket",
         address: addrVal,
         mac: macVal,
+        device_role: roleOverride ? roleOverride.deviceRole : "macropad",
+        macropad_user_id: roleOverride ? roleOverride.macropadUserId : null,
+        studio_legacy_unscoped: !(roleOverride && roleOverride.macropadUserId != null),
         capabilities: ["macropad", "button", "encoder", "gpio"],
         online: false,
       });
@@ -5258,7 +6169,15 @@ app.post("/api/plugins/macropad/controllers/sync", (req: Request, res: Response)
 
   if (targetDev) {
     targetDev.name = normalized.name;
-    if (!targetDev.capabilities.includes("macropad")) targetDev.capabilities.push("macropad");
+    if (roleOverride) {
+      targetDev.device_role = roleOverride.deviceRole;
+      targetDev.device_type = roleOverride.deviceRole === "macropad" ? "macropad" : "microcontroller";
+      targetDev.macropad_user_id = roleOverride.macropadUserId;
+      targetDev.studio_legacy_unscoped = false;
+    }
+    if ((targetDev.device_role || "macropad") === "macropad" && !targetDev.capabilities.includes("macropad")) {
+      targetDev.capabilities.push("macropad");
+    }
     normalized.smarthome_device_id = targetDev.id;
     if (!issuedToken && (req.body?.rotate_token || !targetDev.token_hash || targetDev.token_revoked)) {
       issuedToken = store.issueDeviceToken(targetDev.id);
@@ -5301,9 +6220,27 @@ app.post("/api/plugins/macropad/controllers/:id/trigger", async (req: Request, r
     res.status(400).json({ detail: "control_id ist erforderlich." });
     return;
   }
+  const ctrl = store.macropads.get(id);
+  const linkedDev = ctrl?.smarthome_device_id ? store.devices.get(ctrl.smarthome_device_id) : undefined;
+  let execUser: User | null = null;
+  if (linkedDev) {
+    const userRes = resolveMacropadExecutionUser(linkedDev, { allowLegacyUnscoped: true });
+    if (!userRes.ok) {
+      res.status(403).json({
+        ok: false,
+        code: userRes.code,
+        detail: userRes.message,
+        message: userRes.message,
+        executed: [],
+      });
+      return;
+    }
+    execUser = userRes.user;
+  }
   const profileIndex = req.body?.profile_index !== undefined ? Number(req.body.profile_index) : undefined;
   const result = await executeMacropadEvent({
     controllerId: id,
+    execUser,
     controlId,
     trigger,
     steps,
@@ -5313,7 +6250,7 @@ app.post("/api/plugins/macropad/controllers/:id/trigger", async (req: Request, r
     valueOverride: req.body?.value && typeof req.body.value === "object" ? req.body.value : undefined,
     source: "http",
   });
-  res.status(result.ok ? 200 : 400).json(result);
+  res.status(result.ok ? 200 : result.code === "PERMISSION_DENIED" ? 403 : 400).json(result);
 });
 
 app.get("/api/plugins/macropad/logs", (req: Request, res: Response) => {
@@ -7025,7 +7962,16 @@ wssDev.on("connection", (ws: WebSocket, ctxInput: DeviceWsConnectionCtx | number
           ws.close(4002);
           return;
         }
-        if (!isHello && sessionDeviceId === null && (msg?.t === "telemetry" || msg?.t === "macropad_event" || msg?.t === "event" || msg?.t === "ping")) {
+        if (
+          !isHello &&
+          sessionDeviceId === null &&
+          (msg?.t === "telemetry" ||
+            msg?.t === "macropad_event" ||
+            msg?.t === "command" ||
+            msg?.t === "macropad_command" ||
+            msg?.t === "event" ||
+            msg?.t === "ping")
+        ) {
           queueOrUpdatePendingPairing({
             chip: msg.chip,
             fw: msg.fw,
@@ -7116,9 +8062,48 @@ wssDev.on("connection", (ws: WebSocket, ctxInput: DeviceWsConnectionCtx | number
         comms.recordDeviceHeartbeat(activeDeviceId);
         if (msg.fw) activeDev.fw_version = String(msg.fw);
         comms.ingestDeviceTelemetry(activeDev, msg, msg.bundle_id !== undefined ? Number(msg.bundle_id) : undefined);
+      } else if ((msg?.t === "command" || msg?.t === "macropad_command") && activeDev) {
+        comms.recordDeviceHeartbeat(activeDeviceId);
+        executeDirectMacropadCommand(activeDev, msg as Record<string, unknown>, "ws", null)
+          .then((r) => {
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(
+                JSON.stringify({
+                  t: "command_ack",
+                  proto: 2,
+                  cmd_id: r.cmd_id,
+                  deduplicated: Boolean(r.deduplicated),
+                  ok: r.ok,
+                  code: r.code,
+                  executed_as_user_id: r.executed_as_user_id ?? null,
+                  executed_as_user_name: r.executed_as_user_name ?? null,
+                  executed: r.executed,
+                  message: r.message,
+                }),
+              );
+            }
+          })
+          .catch((err) => {
+            console.error(`[Macropad-WS] Fehler bei Befehl für Gerät #${activeDeviceId}:`, err);
+          });
       } else if (msg?.t === "macropad_event" && activeDev) {
         comms.recordDeviceHeartbeat(activeDeviceId);
         const cmdId = msg.cmd_id ? String(msg.cmd_id) : undefined;
+        const effectiveRole: DeviceRole =
+          activeDev.device_role || (activeDev.device_type === "macropad" ? "macropad" : "microcontroller");
+        if (effectiveRole !== "macropad") {
+          ws.send(
+            JSON.stringify({
+              t: "macropad_ack",
+              proto: 2,
+              cmd_id: cmdId,
+              ok: false,
+              code: "NOT_A_MACROPAD",
+              message: "Gerät ist als normaler Microcontroller konfiguriert und darf keine Macropad-Befehle ausführen.",
+            }),
+          );
+          return;
+        }
         if (!store.isMacropadPluginEnabled()) {
           ws.send(
             JSON.stringify({
@@ -7132,9 +8117,33 @@ wssDev.on("connection", (ws: WebSocket, ctxInput: DeviceWsConnectionCtx | number
           );
           return;
         }
+        const userRes = resolveMacropadExecutionUser(activeDev, { allowLegacyUnscoped: true });
+        if (!userRes.ok) {
+          store.db.appendAudit({
+            user_id: null,
+            username: activeDev.name,
+            action: "macropad.command_denied",
+            target_type: "device",
+            target_id: String(activeDev.id),
+            details: { code: userRes.code, reason: userRes.message, source: "ws_macropad_event" },
+            ip: null,
+          });
+          ws.send(
+            JSON.stringify({
+              t: "macropad_ack",
+              proto: 2,
+              cmd_id: cmdId,
+              ok: false,
+              code: userRes.code,
+              message: userRes.message,
+            }),
+          );
+          return;
+        }
         executeMacropadEvent({
           controllerId: msg.controller_id ? String(msg.controller_id) : undefined,
           deviceId: activeDeviceId,
+          execUser: userRes.user,
           controlId: String(msg.control_id || ""),
           trigger: String(msg.trigger || "click"),
           steps: msg.steps !== undefined ? Number(msg.steps) : 1,
@@ -7152,8 +8161,10 @@ wssDev.on("connection", (ws: WebSocket, ctxInput: DeviceWsConnectionCtx | number
                   lifecycle_stage: r.lifecycle_stage,
                   deduplicated: Boolean(r.deduplicated),
                   ok: r.ok,
-                  code: r.ok ? "OK" : "EXECUTION_ERROR",
+                  code: r.ok ? "OK" : r.code || "EXECUTION_ERROR",
                   controller_id: r.controller_id,
+                  executed_as_user_id: userRes.user?.id ?? r.executed_as_user_id ?? null,
+                  executed_as_user_name: userRes.user?.name ?? r.executed_as_user_name ?? null,
                   control_id: String(msg.control_id || ""),
                   trigger: String(msg.trigger || "click"),
                   active_profile: r.active_profile,

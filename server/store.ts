@@ -14,6 +14,7 @@ import {
   ConnectionConfig,
   ConnectionType,
   ConnectivityStatus,
+  DeviceRole,
   DeviceStatus,
   DeviceType,
   McuDeviceConfig,
@@ -61,7 +62,10 @@ export interface Device {
   canonical_key?: string;
   name: string;
   kind: "microcontroller" | "ble";
+  device_role?: DeviceRole;
   device_type: DeviceType;
+  macropad_user_id?: number | null;
+  studio_legacy_unscoped?: boolean;
   manufacturer: string;
   model: string;
   connection_type: ConnectionType;
@@ -368,29 +372,65 @@ export class Store {
         this.groups.set(UNASSIGNED_GROUP_ID, { id: UNASSIGNED_GROUP_ID, name: "Unzugeordnet" });
       }
       this.perms = new Map(raw.perms || []);
+      const loadedMacropads = new Map(
+        Array.isArray(raw.macropads)
+          ? raw.macropads.map((m) => {
+              const normalized = normalizeMacropadController(m);
+              return [normalized.id, normalized] as const;
+            })
+          : [],
+      );
+      const macropadDeviceIds = new Set<number>();
+      for (const mp of loadedMacropads.values()) {
+        if (mp.smarthome_device_id) macropadDeviceIds.add(mp.smarthome_device_id);
+      }
       this.devices = new Map(
-        (raw.devices || []).map((d) => [
-          d.id,
-          {
-            ...d,
-            canonical_key:
-              d.canonical_key ||
-              computeCanonicalDeviceKey({
-                kind: d.kind,
-                connection_type: d.connection_type,
-                address: d.address || d.ble_address,
-                mac: d.mac,
-                connection: d.connection,
-              }),
-            secondary_group_id: d.secondary_group_id ?? null,
-            // Real hardware connections start unverified ("unknown") until health-checked / connected
-            online: false,
-            status: "unknown",
-            connectivity_status: "unknown",
-            missed_heartbeats: 0,
-            offline_since: d.offline_since,
-          },
-        ]),
+        (raw.devices || []).map((d) => {
+          const isMcu = d.kind === "microcontroller";
+          const resolvedRole: DeviceRole | undefined = isMcu
+            ? d.device_role === "macropad" || d.device_role === "microcontroller"
+              ? d.device_role
+              : d.device_type === "macropad" || macropadDeviceIds.has(d.id)
+                ? "macropad"
+                : "microcontroller"
+            : undefined;
+          const resolvedType: DeviceType = isMcu
+            ? resolvedRole === "macropad"
+              ? "macropad"
+              : "microcontroller"
+            : d.device_type;
+          const resolvedUid =
+            isMcu && resolvedRole === "macropad" && typeof d.macropad_user_id === "number"
+              ? d.macropad_user_id
+              : null;
+          return [
+            d.id,
+            {
+              ...d,
+              device_role: resolvedRole,
+              device_type: resolvedType,
+              macropad_user_id: resolvedUid,
+              studio_legacy_unscoped:
+                isMcu && resolvedRole === "macropad" && resolvedUid === null && Boolean(d.studio_legacy_unscoped),
+              canonical_key:
+                d.canonical_key ||
+                computeCanonicalDeviceKey({
+                  kind: d.kind,
+                  connection_type: d.connection_type,
+                  address: d.address || d.ble_address,
+                  mac: d.mac,
+                  connection: d.connection,
+                }),
+              secondary_group_id: d.secondary_group_id ?? null,
+              // Real hardware connections start unverified ("unknown") until health-checked / connected
+              online: false,
+              status: "unknown",
+              connectivity_status: "unknown",
+              missed_heartbeats: 0,
+              offline_since: d.offline_since,
+            },
+          ];
+        }),
       );
       this.bundles = new Map((raw.bundles || []).map((b) => [b.id, b]));
       this.layouts = new Map(raw.layouts || []);
@@ -758,10 +798,30 @@ export class Store {
       });
     const secondary =
       input.secondary_group_id && input.secondary_group_id !== input.group_id ? input.secondary_group_id : null;
+    const isMcu = input.kind === "microcontroller";
+    const resolvedRole: DeviceRole | undefined = isMcu
+      ? input.device_role === "macropad" || input.device_type === "macropad"
+        ? "macropad"
+        : "microcontroller"
+      : undefined;
+    const resolvedType: DeviceType = isMcu
+      ? resolvedRole === "macropad"
+        ? "macropad"
+        : "microcontroller"
+      : input.device_type;
+    const resolvedUid =
+      isMcu && resolvedRole === "macropad" && typeof input.macropad_user_id === "number"
+        ? input.macropad_user_id
+        : null;
     const device: Device = {
       ...input,
       id,
       device_uid,
+      device_role: resolvedRole,
+      device_type: resolvedType,
+      macropad_user_id: resolvedUid,
+      studio_legacy_unscoped:
+        isMcu && resolvedRole === "macropad" && resolvedUid === null && Boolean(input.studio_legacy_unscoped),
       canonical_key,
       connectivity_status: input.connectivity_status || (input.online ? "online" : "unknown"),
       missed_heartbeats: input.missed_heartbeats ?? 0,
@@ -1013,7 +1073,45 @@ export class Store {
         this.groups.set(UNASSIGNED_GROUP_ID, { id: UNASSIGNED_GROUP_ID, name: "Unzugeordnet" });
       }
       this.perms = new Map(snap.perms || []);
-      this.devices = new Map((snap.devices || []).map((d) => [d.id, d]));
+      const restoredMacropads = Array.isArray(snap.macropads)
+        ? new Map(snap.macropads.map((m) => [m.id, normalizeMacropadController(m)]))
+        : new Map(this.macropads);
+      const restoredMpDeviceIds = new Set<number>();
+      for (const mp of restoredMacropads.values()) {
+        if (mp.smarthome_device_id) restoredMpDeviceIds.add(mp.smarthome_device_id);
+      }
+      this.devices = new Map(
+        (snap.devices || []).map((d) => {
+          const isMcu = d.kind === "microcontroller";
+          const resolvedRole: DeviceRole | undefined = isMcu
+            ? d.device_role === "macropad" || d.device_role === "microcontroller"
+              ? d.device_role
+              : d.device_type === "macropad" || restoredMpDeviceIds.has(d.id)
+                ? "macropad"
+                : "microcontroller"
+            : undefined;
+          const resolvedType: DeviceType = isMcu
+            ? resolvedRole === "macropad"
+              ? "macropad"
+              : "microcontroller"
+            : d.device_type;
+          const resolvedUid =
+            isMcu && resolvedRole === "macropad" && typeof d.macropad_user_id === "number"
+              ? d.macropad_user_id
+              : null;
+          return [
+            d.id,
+            {
+              ...d,
+              device_role: resolvedRole,
+              device_type: resolvedType,
+              macropad_user_id: resolvedUid,
+              studio_legacy_unscoped:
+                isMcu && resolvedRole === "macropad" && resolvedUid === null && Boolean(d.studio_legacy_unscoped),
+            },
+          ];
+        }),
+      );
       this.bundles = new Map((snap.bundles || []).map((b) => [b.id, b]));
       this.layouts = new Map(snap.layouts || []);
       if (Array.isArray(snap.settings)) {
@@ -1029,7 +1127,7 @@ export class Store {
       if (snap.bleConfig) this.bleConfig = { ...this.bleConfig, ...snap.bleConfig };
       this.bleIgnored = new Set(snap.bleIgnored || []);
       if (Array.isArray(snap.macropads)) {
-        this.macropads = new Map(snap.macropads.map((m) => [m.id, normalizeMacropadController(m)]));
+        this.macropads = restoredMacropads;
       }
       this.save();
       return { ok: true };

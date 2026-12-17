@@ -2,8 +2,11 @@ import { BoardDef, HardwareProtocol } from "./boards.js";
 
 export type DeviceCategory = "microcontroller" | "ble";
 
+export type DeviceRole = "microcontroller" | "macropad";
+
 export type DeviceType =
   | "microcontroller"
+  | "macropad"
   | "ble_generic"
   | "ble_sensor"
   | "ble_temp_humidity"

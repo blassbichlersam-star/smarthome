@@ -638,10 +638,26 @@ function setControlStatus(bundleId, text, mode = "") {
 }
 
 let pendingPairings = [];
-let pairingMetaCache = { devices: [], groups: [], loadedAt: 0 };
+let pairingMetaCache = { devices: [], groups: [], users: [], loadedAt: 0 };
 const pairingBusyIds = new Set();
 let pairingPollTimer = null;
 let lastPairingRenderSig = "";
+
+function eligibleMacropadUsers(usersList) {
+  return (usersList || []).filter((u) => u && u.role === "user" && u.active);
+}
+
+function formatUserPermSummary(userObj, groupsList) {
+  if (!userObj) return "";
+  const levels = userObj.levels || {};
+  const parts = [];
+  for (const g of groupsList || []) {
+    if (g.id === 1) continue;
+    const lv = levels[g.id] || levels[String(g.id)] || "keine";
+    if (lv !== "keine") parts.push(`${g.name}: ${lv}`);
+  }
+  return parts.length ? parts.slice(0, 3).join(", ") + (parts.length > 3 ? " …" : "") : "keine Gruppen-Rechte";
+}
 
 function stopPairingPoll() {
   if (pairingPollTimer) {
@@ -678,7 +694,9 @@ $("#pairingTopbarBtn")?.addEventListener("click", () => {
 });
 
 function pairingSignature(list) {
-  return JSON.stringify(
+  const userIds = eligibleMacropadUsers(pairingMetaCache.users).map((u) => `${u.id}:${u.name}`);
+  return JSON.stringify([
+    userIds,
     (list || []).map((r) => [
       r.id,
       r.kind || "device",
@@ -689,7 +707,7 @@ function pairingSignature(list) {
       r.name || "",
       pairingBusyIds.has(r.id),
     ]),
-  );
+  ]);
 }
 
 async function ensurePairingAdminMeta(force = false) {
@@ -699,10 +717,12 @@ async function ensurePairingAdminMeta(force = false) {
     return pairingMetaCache;
   }
   try {
-    const devs = await api("/api/admin/devices");
+    const ov = await api("/api/admin/overview");
+    const devs = Array.isArray(ov?.devices) ? ov.devices : [];
     pairingMetaCache = {
-      devices: Array.isArray(devs) ? devs.filter((d) => d.kind === "microcontroller") : [],
-      groups: Array.isArray(me?.groups) ? me.groups : [],
+      devices: devs.filter((d) => d.kind === "microcontroller"),
+      groups: Array.isArray(ov?.groups) ? ov.groups : Array.isArray(me?.groups) ? me.groups : [],
+      users: Array.isArray(ov?.users) ? ov.users : [],
       loadedAt: Date.now(),
     };
   } catch {
@@ -732,7 +752,19 @@ function buildPairingCard(req) {
   const isStudio = req.kind === "macropad_studio";
   const mcuDevices = pairingMetaCache.devices || [];
   const groups = pairingMetaCache.groups.length ? pairingMetaCache.groups : me.groups || [];
+  const mpUsers = eligibleMacropadUsers(pairingMetaCache.users);
   const defaultMode = req.matched_device_id ? `link:${req.matched_device_id}` : "create";
+  const matchedDev = req.matched_device_id ? mcuDevices.find((d) => d.id === req.matched_device_id) : null;
+  const initialRole = matchedDev
+    ? matchedDev.device_role || "microcontroller"
+    : req.controller_id
+      ? "macropad"
+      : "microcontroller";
+  const initialMpUserId = matchedDev?.macropad_user_id
+    ? String(matchedDev.macropad_user_id)
+    : mpUsers[0]?.id
+      ? String(mpUsers[0].id)
+      : "";
 
   const targetSel = !isStudio
     ? h(
@@ -765,13 +797,68 @@ function buildPairingCard(req) {
         groups.map((g) => h("option", { value: String(g.id), selected: g.id === 1 }, g.name)),
       )
     : null;
+  const roleSel = !isStudio
+    ? h(
+        "select",
+        { "aria-label": "Gerätetyp (Macropad oder Microcontroller)", class: "pairing-role-select" },
+        h("option", { value: "microcontroller", selected: initialRole === "microcontroller" }, "Normaler Microcontroller"),
+        h("option", { value: "macropad", selected: initialRole === "macropad" }, "Macropad (Benutzer-Berechtigung)"),
+      )
+    : null;
+  const userSel = !isStudio
+    ? h(
+        "select",
+        { "aria-label": "Ausführender Server-Benutzer", class: "pairing-user-select" },
+        mpUsers.length
+          ? mpUsers.map((u) =>
+              h(
+                "option",
+                { value: String(u.id), selected: String(u.id) === initialMpUserId },
+                `${u.name} (${formatUserPermSummary(u, groups)})`,
+              ),
+            )
+          : h("option", { value: "" }, "Kein aktiver Benutzer (role: user) vorhanden"),
+      )
+    : null;
+  const roleHintEl = !isStudio ? h("div", { class: "pairing-role-hint" }) : null;
   const newFieldsWrap = !isStudio ? h("div", { class: "pairing-create-fields" }, nameIn, groupSel) : null;
-  if (targetSel && newFieldsWrap) {
-    const syncFieldsVis = () => {
-      newFieldsWrap.hidden = targetSel.value !== "create";
+  if (targetSel && roleSel && userSel && newFieldsWrap && roleHintEl) {
+    const syncRoleUi = () => {
+      const isMp = roleSel.value === "macropad";
+      userSel.hidden = !isMp;
+      userSel.disabled = !isMp || mpUsers.length === 0;
+      if (!isMp) {
+        roleHintEl.className = "pairing-role-hint";
+        roleHintEl.textContent = "Standard-Microcontroller: liefert Sensordaten und steuert eigene Ausgänge.";
+      } else if (!mpUsers.length) {
+        roleHintEl.className = "pairing-role-hint warn";
+        roleHintEl.textContent = "Hinweis: Lege zuerst unter Verwaltung → Benutzer einen normalen Benutzer an (keine Admin-Rechte).";
+      } else {
+        const picked = mpUsers.find((u) => String(u.id) === userSel.value) || mpUsers[0];
+        roleHintEl.className = "pairing-role-hint";
+        roleHintEl.textContent = `Befehle dieses Macropads werden mit den Rechten von „${picked?.name || ""}“ ausgeführt.`;
+      }
     };
-    targetSel.addEventListener("change", syncFieldsVis);
-    syncFieldsVis();
+    const syncTargetMode = () => {
+      newFieldsWrap.hidden = targetSel.value !== "create";
+      if (targetSel.value.startsWith("link:")) {
+        const devId = Number(targetSel.value.slice(5));
+        const linked = mcuDevices.find((d) => d.id === devId);
+        if (linked) {
+          roleSel.value = linked.device_role || "microcontroller";
+          if (linked.macropad_user_id && mpUsers.some((u) => u.id === linked.macropad_user_id)) {
+            userSel.value = String(linked.macropad_user_id);
+          } else if (mpUsers[0]) {
+            userSel.value = String(mpUsers[0].id);
+          }
+        }
+      }
+      syncRoleUi();
+    };
+    targetSel.addEventListener("change", syncTargetMode);
+    roleSel.addEventListener("change", syncRoleUi);
+    userSel.addEventListener("change", syncRoleUi);
+    syncTargetMode();
   }
 
   const busy = pairingBusyIds.has(req.id);
@@ -807,7 +894,7 @@ function buildPairingCard(req) {
       h("div", { class: "pairing-meta mono small" }, metaParts.join(" · ")),
       isStudio
         ? h("div", { class: "small muted" }, "Erlaubt Macropad Studio einmalig den Zugriff auf diesen SmartHome-Server (kein Schlüssel nötig).")
-        : h("div", { class: "pairing-controls" }, targetSel, newFieldsWrap),
+        : [h("div", { class: "pairing-controls" }, targetSel, newFieldsWrap, roleSel, userSel), roleHintEl],
     ),
     h(
       "div",
@@ -819,18 +906,29 @@ function buildPairingCard(req) {
           class: "primary sm",
           disabled: busy,
           onclick: act(async () => {
+            if (!isStudio && roleSel && roleSel.value === "macropad" && (!userSel || !userSel.value)) {
+              toast("Für ein Macropad muss zuerst ein aktiver Server-Benutzer (role: user) ausgewählt werden.");
+              return;
+            }
             pairingBusyIds.add(req.id);
             renderPairingBanner(true);
             try {
               let payload = {};
               if (!isStudio && targetSel) {
                 const val = targetSel.value;
+                const rolePayload = roleSel
+                  ? {
+                      device_role: roleSel.value,
+                      macropad_user_id: roleSel.value === "macropad" ? Number(userSel.value) : null,
+                    }
+                  : {};
                 payload = val.startsWith("link:")
-                  ? { action: "link", device_id: Number(val.slice(5)) }
+                  ? { action: "link", device_id: Number(val.slice(5)), ...rolePayload }
                   : {
                       action: "create",
                       name: nameIn.value.trim() || req.name || req.chip || "ESP32",
                       group_id: Number(groupSel.value) || 1,
+                      ...rolePayload,
                     };
               }
               const r = await api(`/api/admin/pairing-requests/${encodeURIComponent(req.id)}/approve`, "POST", payload);
@@ -839,7 +937,7 @@ function buildPairingCard(req) {
               toast(
                 isStudio
                   ? `Macropad Studio „${r?.device?.name || req.name}“ angenommen.`
-                  : `Gerät „${r?.device?.name || payload.name || "Controller"}“ angenommen und verbunden.`,
+                  : `Gerät „${r?.device?.name || payload.name || "Controller"}“ als ${r?.device?.device_role === "macropad" ? "Macropad" : "Microcontroller"} angenommen.`,
               );
               await ensurePairingAdminMeta(true);
               if (view.type === "devices") loadDevicesView();
@@ -2917,6 +3015,7 @@ const loadDevicesView = act(async () => {
     api("/api/hardware/profiles"),
   ]);
   let groups = ov.groups || [];
+  let users = ov.users || [];
   let addMenuOpen = false;
 
   const outerBox = h("section", { class: "devices-outer-box", "aria-label": "Geräteübersicht" });
@@ -3007,6 +3106,7 @@ const loadDevicesView = act(async () => {
     const [latestDevs, ovNow] = await Promise.all([api("/api/admin/devices"), api("/api/admin/overview")]);
     devices = latestDevs;
     groups = ovNow.groups || groups;
+    users = ovNow.users || users;
     renderDevicesBox();
   }
 
@@ -3017,6 +3117,25 @@ const loadDevicesView = act(async () => {
         ? `${d.group_name} · Sekundär: ${d.secondary_group_name}`
         : d.group_name || "Unzugeordnet";
       const showWarn = Boolean(d.warning_active && !d.warning_acknowledged);
+      const isMcu = d.kind !== "ble";
+      const isMacropad = isMcu && (d.device_role === "macropad" || d.device_type === "macropad");
+      const roleBadge = isMcu
+        ? isMacropad
+          ? h(
+              "span",
+              { class: `dt-role-badge ${d.macropad_user_active ? "macropad" : "warn"}` },
+              svgIcon("keypad", 12),
+              "Macropad",
+            )
+          : h("span", { class: "dt-role-badge mcu" }, svgIcon("cpu", 12), "Microcontroller")
+        : null;
+      const roleSummary = isMacropad
+        ? d.macropad_user_name
+          ? d.macropad_user_active
+            ? `Benutzer: ${d.macropad_user_name}`
+            : `Benutzer inaktiv: ${d.macropad_user_name}`
+          : "Kein Benutzer zugewiesen"
+        : null;
 
       return h(
         "div",
@@ -3039,8 +3158,9 @@ const loadDevicesView = act(async () => {
           { class: "dt-row1" },
           h("span", { class: `dt-status-pill ${sm.cls}` }, svgIcon(sm.icon, 13), sm.label),
           h("span", { class: "dt-name" }, d.name),
+          roleBadge,
         ),
-        h("div", { class: "dt-row2" }, `Gruppe: ${grpText}`),
+        h("div", { class: "dt-row2" }, roleSummary ? `${roleSummary} · Gruppe: ${grpText}` : `Gruppe: ${grpText}`),
         h("div", { class: "dt-row3" }, formatAddr(d)),
       );
     };
@@ -3845,12 +3965,15 @@ const loadDevicesView = act(async () => {
     }
 
     const firstBoard = profiles.boards[0] || { id: "esp32-devkit-30", variants: [{ id: "a", name: "Standard" }], connection_types: ["websocket", "usb"], supported_protocols: ["wifi", "usb", "serial"] };
+    const mpEligibleInit = eligibleMacropadUsers(users);
 
     const wiz = {
       step: 1,
       family: inferFamilyFromBoardId(firstBoard.id),
       boardId: firstBoard.id,
       variant: firstBoard.variants?.[0]?.id || "a",
+      deviceRole: "microcontroller",
+      macropadUserId: mpEligibleInit[0]?.id ? String(mpEligibleInit[0].id) : "",
       name: "",
       groupId: defaultGid,
       secondaryGroupId: "",
@@ -3970,6 +4093,8 @@ const loadDevicesView = act(async () => {
         name: effectiveName,
         board_id: wiz.boardId,
         variant: wiz.variant,
+        device_role: wiz.deviceRole,
+        macropad_user_id: wiz.deviceRole === "macropad" ? Number(wiz.macropadUserId) || null : null,
         group_id: +wiz.groupId,
         secondary_group_id: wiz.secondaryGroupId ? +wiz.secondaryGroupId : null,
         connection_type: wiz.connectionType,
@@ -4109,6 +4234,31 @@ const loadDevicesView = act(async () => {
         const secSel = sel(groupOptions(true), wiz.secondaryGroupId, (val) => {
           wiz.secondaryGroupId = val;
         });
+        const mpUsers = eligibleMacropadUsers(users);
+        const roleSel = sel(
+          [
+            ["microcontroller", "Normaler Microcontroller (Standardfunktion)"],
+            ["macropad", "Macropad (Befehle als Server-Benutzer ausführen)"],
+          ],
+          wiz.deviceRole,
+          (val) => {
+            wiz.deviceRole = val;
+            if (val === "macropad" && !wiz.macropadUserId && mpUsers[0]?.id) {
+              wiz.macropadUserId = String(mpUsers[0].id);
+            }
+            renderWizard();
+          },
+        );
+        const mpUserSel = sel(
+          mpUsers.length
+            ? mpUsers.map((u) => [String(u.id), `${u.name} (${formatUserPermSummary(u, groups)})`])
+            : [["", "Kein aktiver Benutzer (role: user) vorhanden"]],
+          wiz.macropadUserId,
+          (val) => {
+            wiz.macropadUserId = val;
+            renderWizard();
+          },
+        );
         const missingNote =
           b && !b.supported_protocols.includes("wifi") && !b.supported_protocols.includes("ble")
             ? " Hinweis: Kein natives WLAN/BLE — nur USB/Seriell."
@@ -4119,7 +4269,22 @@ const loadDevicesView = act(async () => {
         stepContent = h(
           "div",
           { class: "cfg-section" },
-          h("h3", {}, "Schritt 2: Modell, Name & Gruppe festlegen"),
+          h("h3", {}, "Schritt 2: Gerätetyp, Modell, Name & Gruppe festlegen"),
+          h(
+            "div",
+            { class: "cfg-grid" },
+            field("Gerätetyp", roleSel),
+            wiz.deviceRole === "macropad" ? field("Ausführender Server-Benutzer", mpUserSel) : null,
+          ),
+          wiz.deviceRole === "macropad"
+            ? h(
+                "div",
+                { class: "notice-box" + (!mpUsers.length ? " warn" : "") },
+                mpUsers.length
+                  ? "Macropad-Modus: Befehle dieses Geräts werden direkt mit den Berechtigungen des gewählten Server-Benutzers ausgeführt (ohne Administrator- oder Root-Rechte)."
+                  : "Kein aktiver Standard-Benutzer vorhanden. Bitte lege zuerst unter Verwaltung → Benutzer einen normalen Benutzer (keinen Admin) an.",
+              )
+            : null,
           h("div", { class: "cfg-grid" }, field("Platine / Modell", boardSel), field("Variante", varSel)),
           b
             ? h("div", { class: "notice-box" }, `Architektur: ${b.architecture} · Protokolle: ${(b.supported_protocols || []).join(", ").toUpperCase()}.${missingNote}`)
@@ -4135,6 +4300,11 @@ const loadDevicesView = act(async () => {
                 type: "button",
                 class: "primary",
                 onclick: async () => {
+                  msgCenter.clear();
+                  if (wiz.deviceRole === "macropad" && !wiz.macropadUserId) {
+                    msgCenter.add("error", "Für ein Macropad muss ein aktiver Server-Benutzer ausgewählt werden.");
+                    return;
+                  }
                   wiz.step = 3;
                   await loadHardwareEnvironment();
                   renderWizard();
@@ -4402,6 +4572,8 @@ const loadDevicesView = act(async () => {
                       port: wiz.address.trim(),
                       variant,
                       board_id: wiz.boardId,
+                      device_role: wiz.deviceRole,
+                      macropad_user_id: wiz.deviceRole === "macropad" ? Number(wiz.macropadUserId) || null : null,
                       name: wiz.name.trim() || undefined,
                       group_id: +wiz.groupId,
                       wifi_ssid: wiz.wifiSsid.trim() || undefined,
@@ -4661,6 +4833,7 @@ const loadDevicesView = act(async () => {
       api(`/api/admin/devices/${did}/logs`).catch(() => ({ logs: [] })),
     ]);
     groups = ovNow.groups || groups;
+    users = ovNow.users || users;
     const dev = detail.device;
     const devBundles = detail.bundles || [];
     const devLogs = logRes.logs || [];
@@ -4672,6 +4845,53 @@ const loadDevicesView = act(async () => {
     const nameIn = h("input", { value: dev.name, maxlength: 60, required: true });
     const grpSel = sel(groupOptions(false), dev.group_id, () => {});
     const secSel = sel(groupOptions(true), dev.secondary_group_id || "", () => {});
+    const mpUsers = eligibleMacropadUsers(users);
+    const curRole = dev.kind === "microcontroller" ? dev.device_role || "microcontroller" : "ble";
+    const curMpUid = dev.macropad_user_id ? String(dev.macropad_user_id) : mpUsers[0]?.id ? String(mpUsers[0].id) : "";
+    const mpUserOpts = mpUsers.map((u) => [String(u.id), `${u.name} (${formatUserPermSummary(u, groups)})`]);
+    if (dev.macropad_user_id && !mpUsers.some((u) => u.id === dev.macropad_user_id)) {
+      mpUserOpts.unshift([
+        String(dev.macropad_user_id),
+        `${dev.macropad_user_name || "Benutzer #" + dev.macropad_user_id} (ungültig/inaktiv — bitte ändern)`,
+      ]);
+    }
+    if (mpUserOpts.length === 0) {
+      mpUserOpts.push(["", "Kein aktiver Benutzer (role: user) vorhanden"]);
+    }
+    const roleSel =
+      dev.kind === "microcontroller"
+        ? sel(
+            [
+              ["microcontroller", "Normaler Microcontroller (Standard)"],
+              ["macropad", "Macropad (Benutzer-Berechtigung)"],
+            ],
+            curRole,
+            () => syncRoleSection(),
+          )
+        : null;
+    const mpUserSel = dev.kind === "microcontroller" ? sel(mpUserOpts, curMpUid, () => syncRoleSection()) : null;
+    const mpUserFieldWrap = mpUserSel ? field("Ausführender Server-Benutzer", mpUserSel) : null;
+    const roleNoticeEl = dev.kind === "microcontroller" ? h("div", { class: "notice-box" }) : null;
+    function syncRoleSection() {
+      if (!roleSel || !mpUserSel || !mpUserFieldWrap || !roleNoticeEl) return;
+      const isMp = roleSel.value === "macropad";
+      mpUserFieldWrap.hidden = !isMp;
+      if (!isMp) {
+        roleNoticeEl.className = "notice-box";
+        roleNoticeEl.textContent = "Standard-Microcontroller: liefert Sensordaten und steuert seine eigenen Pins/Ausgänge.";
+      } else if (!mpUsers.length) {
+        roleNoticeEl.className = "notice-box warn";
+        roleNoticeEl.textContent = "Kein aktiver Standard-Benutzer (role: user) verfügbar. Bitte unter Verwaltung → Benutzer einen Benutzer anlegen.";
+      } else {
+        const picked = mpUsers.find((u) => String(u.id) === mpUserSel.value);
+        roleNoticeEl.className = picked ? "notice-box" : "notice-box warn";
+        roleNoticeEl.textContent = picked
+          ? `Macropad-Befehle dieses Geräts werden automatisch auf die Berechtigungen von „${picked.name}“ beschränkt (keine Admin-/Root-Rechte).`
+          : "Der aktuell ausgewählte Benutzer ist inaktiv oder ungültig. Bitte einen aktiven Standard-Benutzer auswählen.";
+      }
+    }
+    syncRoleSection();
+
     const allowedConns = dev.kind === "ble" ? ["ble"] : (dev.supported_protocols || ["usb", "serial"]).filter((p) => ["usb", "serial", "wifi", "websocket", "mqtt", "http", "ble"].includes(p));
     const connSel = sel(allowedConns.map((c) => [c, c.toUpperCase()]), dev.connection_type, () => {});
     const addrIn = h("input", { class: "mono", value: dev.address || "", required: true });
@@ -4737,6 +4957,14 @@ const loadDevicesView = act(async () => {
                   mqtt_topic: mqttTopicIn.value.trim() || undefined,
                 },
               };
+              if (dev.kind === "microcontroller" && roleSel && mpUserSel) {
+                if (roleSel.value === "macropad" && !mpUserSel.value) {
+                  msgCenter.add("error", "Für ein Macropad muss ein aktiver Server-Benutzer ausgewählt werden.");
+                  return;
+                }
+                payload.device_role = roleSel.value;
+                payload.macropad_user_id = roleSel.value === "macropad" ? Number(mpUserSel.value) : null;
+              }
               if (dev.kind === "ble") {
                 payload.ble = {
                   plugin_id: dev.ble?.plugin_id || "generic_gatt",
@@ -4766,9 +4994,11 @@ const loadDevicesView = act(async () => {
         h(
           "div",
           { class: "cfg-section" },
-          h("h3", {}, "Allgemein & Gruppen"),
+          h("h3", {}, "Allgemein, Gerätetyp & Gruppen"),
           h("div", { class: "small muted" }, `${dev.manufacturer} · ${dev.model} · Typ: ${dev.device_type} · UID: ${dev.device_uid} · Verpasste Heartbeats: ${dev.missed_heartbeats || 0}`),
           h("div", { class: "cfg-grid" }, field("Gerätename", nameIn), field("Primäre Gruppe (Pflicht)", grpSel), field("Sekundäre Gruppe (optional)", secSel)),
+          roleSel ? h("div", { class: "cfg-grid" }, field("Gerätetyp", roleSel), mpUserFieldWrap) : null,
+          roleNoticeEl,
           h(
             "div",
             { class: "btns" },
