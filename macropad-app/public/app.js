@@ -5164,6 +5164,49 @@ function closeModal() {
   setChildren($("#modalRoot"));
 }
 
+function hasValidDeviceToken(token) {
+  const t = String(token || "").trim();
+  if (!t || t === "DEVICE_ID.SECRET_HIER_EINSETZEN") return false;
+  const dot = t.indexOf(".");
+  return dot > 0 && dot < t.length - 1;
+}
+
+async function syncControllerWithSmartHome(ctrl, { rotateToken = false, persist = true } = {}) {
+  if (!ctrl) throw new Error("Kein Controller ausgewählt.");
+  const url = ctrl.smarthome_url || "http://127.0.0.1:3000";
+  const pluginKey = ctrl.smarthome_plugin_key || "";
+  const conn = await api("/api/smarthome/connect", "POST", { url, pluginKey });
+  smarthomeTargets = conn.targets || { bundles: [], groups: [] };
+  const res = await api("/api/smarthome/sync", "POST", {
+    url,
+    pluginKey,
+    controller: ctrl,
+    rotate_token: rotateToken || !hasValidDeviceToken(ctrl.device_token),
+    persist,
+  });
+  ctrl.plugin_connected = true;
+  ctrl.smarthome_url = conn.url || res.local_controller?.smarthome_url || url;
+  if (res.local_controller?.smarthome_device_id) {
+    ctrl.smarthome_device_id = res.local_controller.smarthome_device_id;
+  } else if (res.controller?.smarthome_device_id) {
+    ctrl.smarthome_device_id = res.controller.smarthome_device_id;
+  } else if (res.device?.id) {
+    ctrl.smarthome_device_id = res.device.id;
+  }
+  if (res.device_token) {
+    ctrl.device_token = res.device_token;
+  } else if (res.local_controller?.device_token) {
+    ctrl.device_token = res.local_controller.device_token;
+  }
+  if (res.local_controller?.last_sync_at) {
+    ctrl.last_sync_at = res.local_controller.last_sync_at;
+  }
+  if (persist && project && ctrl.id === project.id) {
+    await saveProject(true);
+  }
+  return res;
+}
+
 let flashPreviewMeta = null;
 
 function openFlashModal() {
@@ -5703,6 +5746,39 @@ function renderFlashModal(root) {
         !validationState.valid
           ? h("div", { class: "status-banner err" }, `Pin-Fehler: ${validationState.errors?.[0] || "Bitte Pins korrigieren."}`)
           : null,
+        project?.plugin_connected && (!hasValidDeviceToken(project?.device_token) || flashPreviewMeta?.missingDeviceToken)
+          ? h(
+              "div",
+              { class: "status-banner warn row-inline", style: "justify-content:space-between;" },
+              h(
+                "span",
+                {},
+                "Kein SmartHome-Geräte-Token gespeichert – ohne gültiges Token lehnt SmartHome den WebSocket (HTTP 403) ab und der ESP32 blinkt rot.",
+              ),
+              h(
+                "button",
+                {
+                  type: "button",
+                  class: "sm primary",
+                  onclick: async () => {
+                    try {
+                      await syncControllerWithSmartHome(project, { rotateToken: true, persist: true });
+                      flashPreviewMeta = await api(
+                        `/api/macropads/${encodeURIComponent(project.id)}/firmware`,
+                        "POST",
+                        buildFirmwarePayload(),
+                      );
+                      renderModal();
+                      toast("Mit SmartHome synchronisiert & Geräte-Token gespeichert.");
+                    } catch (err) {
+                      toast(err.message);
+                    }
+                  },
+                },
+                "Jetzt mit SmartHome synchronisieren & Token holen",
+              ),
+            )
+          : null,
         usesBleHid
           ? h(
               "div",
@@ -5855,6 +5931,9 @@ function renderFlashModal(root) {
                   flashLogText = "Prüfe ESP32-Flash-Toolchain & kompiliere Firmware (beim ersten Mal ggf. einige Minuten)...";
                   renderModal();
                   try {
+                    if (project?.plugin_connected && !hasValidDeviceToken(project?.device_token)) {
+                      await syncControllerWithSmartHome(project, { rotateToken: true, persist: true }).catch(() => {});
+                    }
                     await saveProject(true);
                     const startRes = await fetch(`/api/macropads/${encodeURIComponent(project.id)}/upload`, {
                       method: "POST",
@@ -6800,7 +6879,13 @@ function renderHardwareModal(root) {
       { class: "card-box" },
       h("strong", {}, "Optional: Mit SmartHome-Server verbinden"),
       project.plugin_connected
-        ? h("div", { class: "status-banner ok" }, `✓ Mit SmartHome verbunden (${smarthomeTargets.bundles?.length || 0} Geräte, ${smarthomeTargets.groups?.length || 0} Gruppen geladen).`)
+        ? h(
+            "div",
+            { class: hasValidDeviceToken(project.device_token) ? "status-banner ok" : "status-banner warn" },
+            hasValidDeviceToken(project.device_token)
+              ? `✓ Mit SmartHome verbunden & Geräte-Token gespeichert (${smarthomeTargets.bundles?.length || 0} Geräte, ${smarthomeTargets.groups?.length || 0} Gruppen).`
+              : "⚠ Mit SmartHome verbunden, aber noch kein Geräte-Token gespeichert – bitte synchronisieren oder neues Token erzeugen, sonst blinkt der ESP32 rot.",
+          )
         : h("div", { class: "status-banner info" }, "Verbinde dich mit deinem SmartHome-Server, um Geräte, Gruppen & Szenen auf Tasten zu legen."),
       h(
         "label",
@@ -6841,19 +6926,10 @@ function renderHardwareModal(root) {
             class: "sm primary",
             onclick: async () => {
               try {
-                const conn = await api("/api/smarthome/connect", "POST", {
-                  url: project.smarthome_url,
-                  pluginKey: project.smarthome_plugin_key || "",
+                await syncControllerWithSmartHome(project, {
+                  rotateToken: !hasValidDeviceToken(project.device_token),
+                  persist: true,
                 });
-                smarthomeTargets = conn.targets || { bundles: [], groups: [] };
-                const res = await api("/api/smarthome/sync", "POST", {
-                  url: project.smarthome_url,
-                  pluginKey: project.smarthome_plugin_key || "",
-                  controller: project,
-                });
-                project.plugin_connected = true;
-                if (res.device_token) project.device_token = res.device_token;
-                await saveProject(true);
                 renderModal();
                 toast("Mit SmartHome-Server verbunden & synchronisiert.");
               } catch (err) {
@@ -6863,6 +6939,25 @@ function renderHardwareModal(root) {
           },
           "Verbinden & synchronisieren",
         ),
+        project.plugin_connected
+          ? h(
+              "button",
+              {
+                type: "button",
+                class: "sm",
+                onclick: async () => {
+                  try {
+                    await syncControllerWithSmartHome(project, { rotateToken: true, persist: true });
+                    renderModal();
+                    toast("Neues SmartHome-Geräte-Token erzeugt & gespeichert.");
+                  } catch (err) {
+                    toast(err.message);
+                  }
+                },
+              },
+              "Neues Geräte-Token erzeugen",
+            )
+          : null,
       ),
     );
   }
@@ -7315,20 +7410,18 @@ function renderWizardModal(root) {
                 w.shTestError = "";
                 w.shTestStatus = "";
                 try {
-                  const conn = await api("/api/smarthome/connect", "POST", {
-                    url: d.smarthome_url,
-                    pluginKey: d.smarthome_plugin_key || "",
+                  await syncControllerWithSmartHome(d, {
+                    rotateToken: !hasValidDeviceToken(d.device_token),
+                    persist: false,
                   });
-                  smarthomeTargets = conn.targets || { bundles: [], groups: [] };
-                  d.plugin_connected = true;
-                  w.shTestStatus = `Verbunden (${smarthomeTargets.bundles?.length || 0} Geräte, ${smarthomeTargets.groups?.length || 0} Gruppen geladen).`;
+                  w.shTestStatus = `Verbunden & synchronisiert (${smarthomeTargets.bundles?.length || 0} Geräte, ${smarthomeTargets.groups?.length || 0} Gruppen${hasValidDeviceToken(d.device_token) ? ", Geräte-Token aktiv" : ""}).`;
                 } catch (err) {
                   w.shTestError = err.message;
                 }
                 renderModal();
               },
             },
-            "Verbindung testen & Ziele laden",
+            "Verbinden, synchronisieren & Ziele laden",
           ),
         ),
         w.shTestStatus ? h("div", { class: "status-banner ok" }, w.shTestStatus) : null,
@@ -8334,6 +8427,9 @@ function renderWizardModal(root) {
                     flashLogText = "Richte Flash-Toolchain ein & kompiliere Firmware...";
                     renderModal();
                     try {
+                      if (d.plugin_connected && !hasValidDeviceToken(d.device_token)) {
+                        await syncControllerWithSmartHome(d, { rotateToken: true, persist: false }).catch(() => {});
+                      }
                       const startRes = await fetch(`/api/macropads/${encodeURIComponent(d.id)}/upload`, {
                         method: "POST",
                         headers: { "Content-Type": "application/json" },
@@ -8469,6 +8565,12 @@ function renderWizardModal(root) {
       allProjects.push(savedCtrl);
     }
     project = savedCtrl;
+    if (project.plugin_connected) {
+      await syncControllerWithSmartHome(project, {
+        rotateToken: !hasValidDeviceToken(project.device_token),
+        persist: true,
+      }).catch(() => {});
+    }
     ensureDefaultProfiles(project);
     selectedControlId = project.controls?.[0]?.id || null;
     editingRuleId = null;

@@ -3589,3 +3589,191 @@ test("Macropad profile switching: forward/backward cycling, profile_is condition
   }
 });
 
+test("Firmware WebSocket setup order/SSL/token guard, Studio token sync/preservation, and SmartHome /ws/device online flow", async () => {
+  const boards = loadBoards(path.resolve(process.cwd(), "boards"));
+  const esp32 = boards["esp32-devkit-30"];
+  assert.ok(esp32);
+
+  // 1) Firmware output: onEvent before begin/beginSSL, heartbeat, global wsAuthHeader, TLS for https, delayed red blink, WiFi reconnect
+  const ctrlHttps = normalizeMacropadController({
+    id: "mp_ws_diag_1",
+    name: "WS Diag Pad",
+    board_id: esp32.id,
+    variant: "a",
+    wiring_mode: "direct",
+    plugin_connected: true,
+    smarthome_url: "https://smarthome.local:8443",
+    device_token: "12.sec.ret.with.dots",
+    controls: [{ id: "k1", label: "K1", kind: "button", row: 0, col: 0, pin: 13, bindings: [] }],
+  });
+
+  const fwTls = buildMacropadFirmwareFiles(ctrlHttps, {
+    board: esp32,
+    wifiSsid: "HomeWifi",
+    wifiPass: "HomePass",
+    serverHost: "192.168.1.50",
+    serverPort: 8443,
+    deviceToken: "12.sec.ret.with.dots",
+  });
+  const ino = fwTls.sketchIno;
+  const onEventPos = ino.indexOf("ws.onEvent(onWsEvent);");
+  const beginSslPos = ino.indexOf("ws.beginSSL(SH_HOST, SH_PORT,");
+  assert.equal(onEventPos > 0 && beginSslPos > onEventPos, true);
+  assert.equal(ino.includes("const bool SH_USE_TLS = true;"), true);
+  assert.equal(ino.includes("ws.enableHeartbeat(15000, 3000, 2);"), true);
+  assert.equal(ino.includes("String wsAuthHeader = \"\";"), true);
+  assert.equal(ino.includes("wsTokenValid"), true);
+  assert.equal(ino.includes("maintainSmartHomeWs(now);"), true);
+  assert.equal(ino.includes("WStype_ERROR"), true);
+  assert.equal(ino.includes("wsEverConnected || wsDisconnectCount >= 2"), true);
+  assert.equal(ino.includes("WiFi.reconnect();"), true);
+
+  // 2) SmartHome + Macropad Studio end-to-end token rotation, preservation, firmware warning, and /ws/device online status
+  const srv = await startSmartHomeTestServer();
+  const prevMem = process.env.MACROPAD_MEMORY_ONLY;
+  process.env.MACROPAD_MEMORY_ONLY = "1";
+  const mpApp = createMacropadApp({ desktop: false });
+  const mpServer = mpApp.listen(0, "127.0.0.1");
+  await new Promise<void>((resolve) => mpServer.once("listening", () => resolve()));
+  const mpUrl = `http://127.0.0.1:${(mpServer.address() as { port: number }).port}`;
+
+  try {
+    const hdrs = await loginAdmin(srv.baseUrl);
+    const enableRes = await fetch(`${srv.baseUrl}/api/admin/settings`, {
+      method: "PUT",
+      headers: hdrs,
+      body: JSON.stringify({ macropad_plugin_enabled: true }),
+    });
+    const enableJson = (await enableRes.json()) as { macropad_plugin_key: string };
+
+    // Firmware build without token warns + sets missingDeviceToken: true while returning HTTP 200
+    const noTokFwRes = await fetch(`${mpUrl}/api/macropads/mp_ws_e2e/firmware`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        controller: {
+          id: "mp_ws_e2e",
+          name: "E2E Pad",
+          board_id: esp32.id,
+          variant: "a",
+          plugin_connected: true,
+          smarthome_url: "https://smarthome.local:443",
+          controls: [{ id: "k1", label: "K1", kind: "button", row: 0, col: 0, pin: 13, bindings: [] }],
+        },
+      }),
+    });
+    assert.equal(noTokFwRes.status, 200);
+    const noTokFwJson = (await noTokFwRes.json()) as {
+      missingDeviceToken: boolean;
+      useTls: boolean;
+      validation: { warnings: string[] };
+    };
+    assert.equal(noTokFwJson.missingDeviceToken, true);
+    assert.equal(noTokFwJson.useTls, true);
+    assert.equal(
+      noTokFwJson.validation.warnings.some((w) => w.includes("Geräte-Token")),
+      true,
+    );
+
+    // Create project in Studio
+    const createRes = await fetch(`${mpUrl}/api/macropads`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        id: "mp_ws_e2e",
+        name: "E2E Pad",
+        board_id: esp32.id,
+        variant: "a",
+        plugin_connected: true,
+        smarthome_url: srv.baseUrl,
+        controls: [{ id: "k1", label: "K1", kind: "button", row: 0, col: 0, pin: 13, bindings: [] }],
+      }),
+    });
+    assert.equal(createRes.status, 201);
+    const createdCtrl = (await createRes.json()) as Record<string, unknown>;
+
+    // First sync creates SmartHome device & issues token
+    const sync1Res = await fetch(`${mpUrl}/api/smarthome/sync`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        url: srv.baseUrl,
+        pluginKey: enableJson.macropad_plugin_key,
+        controller: createdCtrl,
+      }),
+    });
+    assert.equal(sync1Res.status, 200);
+    const sync1Json = (await sync1Res.json()) as {
+      device_token: string | null;
+      local_controller: { device_token: string | null; smarthome_device_id: number };
+    };
+    assert.ok(sync1Json.device_token && sync1Json.device_token.includes("."));
+
+    // Even if client calls /api/smarthome/sync again with stale device_token: null & without rotate_token,
+    // Studio preserves stored token / auto-rotates so a valid token is always available!
+    const sync2Res = await fetch(`${mpUrl}/api/smarthome/sync`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        url: srv.baseUrl,
+        pluginKey: enableJson.macropad_plugin_key,
+        controller: { ...createdCtrl, device_token: null },
+      }),
+    });
+    assert.equal(sync2Res.status, 200);
+    const sync2Json = (await sync2Res.json()) as {
+      local_controller: { device_token: string | null };
+    };
+    assert.ok(sync2Json.local_controller.device_token && sync2Json.local_controller.device_token.includes("."));
+
+    // PUT /api/macropads/:id with stale device_token: null must not wipe existing valid token
+    const putRes = await fetch(`${mpUrl}/api/macropads/mp_ws_e2e`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...createdCtrl, device_token: null, plugin_connected: true }),
+    });
+    assert.equal(putRes.status, 200);
+    const putJson = (await putRes.json()) as { device_token: string | null };
+    assert.equal(putJson.device_token, sync2Json.local_controller.device_token);
+
+    // Reject invalid token on /ws/device with 403
+    await assert.rejects(
+      () =>
+        new Promise<void>((resolve, reject) => {
+          const badWs = new WebSocket(srv.baseUrl.replace("http://", "ws://") + "/ws/device", {
+            headers: { Authorization: "Bearer DEVICE_ID.SECRET_HIER_EINSETZEN" },
+          });
+          badWs.once("open", () => {
+            badWs.close();
+            resolve();
+          });
+          badWs.once("error", reject);
+        }),
+    );
+
+    // Connect valid token (even with extra whitespace in Bearer header) and verify device goes online
+    const ws = new WebSocket(srv.baseUrl.replace("http://", "ws://") + "/ws/device", {
+      headers: { Authorization: `Bearer  ${putJson.device_token}` },
+    });
+    await new Promise<void>((resolve, reject) => {
+      ws.once("open", () => resolve());
+      ws.once("error", reject);
+    });
+    ws.send(JSON.stringify({ t: "hello", proto: 2, chip: "esp32", fw: "macropad-2.1.0", mac: "AA:BB:CC:DD:EE:FF" }));
+    await new Promise((r) => setTimeout(r, 150));
+
+    const devsRes = await fetch(`${srv.baseUrl}/api/admin/devices`, { headers: hdrs });
+    assert.equal(devsRes.status, 200);
+    const devsJson = (await devsRes.json()) as Array<{ id: number; online: boolean }>;
+    const myDev = devsJson.find((d) => d.id === sync1Json.local_controller.smarthome_device_id);
+    assert.ok(myDev);
+    assert.equal(myDev.online, true);
+    ws.close();
+  } finally {
+    process.env.MACROPAD_MEMORY_ONLY = prevMem;
+    await new Promise<void>((resolve) => mpServer.close(() => resolve()));
+    await srv.stop();
+  }
+});
+
+

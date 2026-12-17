@@ -899,9 +899,21 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
       res.status(404).json({ detail: "Macropad-Projekt nicht gefunden." });
       return;
     }
+    const incomingToken = req.body?.device_token;
+    const preserveToken =
+      req.body?.plugin_connected !== false &&
+      (incomingToken === null || incomingToken === undefined || incomingToken === "") &&
+      isValidDeviceToken(existing.device_token);
+    const incomingSmId = req.body?.smarthome_device_id;
+    const preserveSmId =
+      req.body?.plugin_connected !== false &&
+      (incomingSmId === null || incomingSmId === undefined) &&
+      typeof existing.smarthome_device_id === "number";
     const updated = normalizeMacropadController({
       ...existing,
       ...req.body,
+      ...(preserveToken ? { device_token: existing.device_token } : {}),
+      ...(preserveSmId ? { smarthome_device_id: existing.smarthome_device_id } : {}),
       id,
       updated_at: new Date().toISOString(),
     });
@@ -1111,6 +1123,20 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
     res.json(result);
   });
 
+  function isValidDeviceToken(token: unknown): boolean {
+    const t = String(token || "").trim();
+    if (!t || t === "DEVICE_ID.SECRET_HIER_EINSETZEN") return false;
+    const dot = t.indexOf(".");
+    return dot > 0 && dot < t.length - 1;
+  }
+
+  function resolveServerUseTls(explicitUseTls: unknown, smarthomeUrl: string | null | undefined, port: number): boolean {
+    if (typeof explicitUseTls === "boolean") return explicitUseTls;
+    const rawUrl = String(smarthomeUrl || "").trim().toLowerCase();
+    if (rawUrl.startsWith("https://")) return true;
+    return port === 443;
+  }
+
   app.post("/api/macropads/:id/firmware", (req: Request, res: Response) => {
     const id = String(req.params.id);
     const saved = projects.get(id);
@@ -1131,19 +1157,42 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
         // fallback below
       }
     }
+    const effectivePort = serverPort || 3000;
+    const useTls = resolveServerUseTls(req.body?.use_tls, ctrl.smarthome_url, effectivePort);
+    const effectiveToken = req.body?.device_token
+      ? String(req.body.device_token).trim()
+      : isValidDeviceToken(ctrl.device_token)
+        ? String(ctrl.device_token).trim()
+        : isValidDeviceToken(saved?.device_token)
+          ? String(saved?.device_token).trim()
+          : undefined;
     const rawFiles = buildMacropadFirmwareFiles(ctrl, {
       board,
       wifiSsid: req.body?.wifi_ssid ? String(req.body.wifi_ssid) : "",
       wifiPass: req.body?.wifi_pass ? String(req.body.wifi_pass) : "",
       serverHost,
-      serverPort: serverPort || 3000,
-      deviceToken: req.body?.device_token ? String(req.body.device_token) : ctrl.device_token || undefined,
+      serverPort: effectivePort,
+      useTls,
+      deviceToken: effectiveToken,
     });
     const autoReconnectByTarget = (ctrl.direct_targets || []).map(
       (t) => (t as unknown as { auto_reconnect?: boolean }).auto_reconnect !== false,
     );
     const files = prepareStudioFirmwareFiles(rawFiles, board.chip, { autoReconnectByTarget });
-    res.json({ ...files, validation, resolvedServerHost: serverHost, resolvedServerPort: serverPort || 3000 });
+    const missingDeviceToken = Boolean(files.pluginEnabled && !isValidDeviceToken(effectiveToken));
+    if (missingDeviceToken) {
+      validation.warnings.push(
+        "Kein gültiges SmartHome-Geräte-Token vorhanden – bitte im Tab „SmartHome“ synchronisieren oder neues Token erzeugen.",
+      );
+    }
+    res.json({
+      ...files,
+      validation,
+      resolvedServerHost: serverHost,
+      resolvedServerPort: effectivePort,
+      useTls,
+      missingDeviceToken,
+    });
   });
 
   const managedToolchainDir = path.join(APP_PATHS.dataDir, "toolchain");
@@ -2424,7 +2473,7 @@ try {
   app.post("/api/macropads/:id/upload", async (req: Request, res: Response) => {
     const id = String(req.params.id);
     const saved = projects.get(id);
-    const ctrl = normalizeMacropadController(req.body?.controller || saved || {}, id);
+    let ctrl = normalizeMacropadController(req.body?.controller || saved || {}, id);
     const board = boards[ctrl.board_id];
     if (!board) {
       res.status(404).json({ detail: `Board '${ctrl.board_id}' nicht gefunden.` });
@@ -2442,6 +2491,33 @@ try {
       await stopSerialBridge();
     }
 
+    if (
+      ctrl.plugin_connected &&
+      !req.body?.device_token &&
+      !isValidDeviceToken(ctrl.device_token) &&
+      !isValidDeviceToken(saved?.device_token) &&
+      ctrl.smarthome_url
+    ) {
+      try {
+        const synced = await syncMacropadWithSmartHome({
+          url: ctrl.smarthome_url,
+          pluginKey: String(
+            req.body?.plugin_key ||
+              req.body?.controller?.smarthome_plugin_key ||
+              (ctrl as unknown as Record<string, unknown>).smarthome_plugin_key ||
+              "",
+          ),
+          controller: ctrl,
+          rotateToken: true,
+        });
+        if (synced.ok && synced.local_controller) {
+          ctrl = synced.local_controller;
+        }
+      } catch {
+        // Best-effort sync before flashing: keep build functional if SmartHome is currently offline
+      }
+    }
+
     const serverHost = resolveEsp32ServerHost(req.body?.server_host, ctrl.smarthome_url);
     let serverPort = Number(req.body?.server_port || 0);
     if (!serverPort && ctrl.smarthome_url) {
@@ -2452,6 +2528,15 @@ try {
         // ignore
       }
     }
+    const effectivePort = serverPort || 3000;
+    const useTls = resolveServerUseTls(req.body?.use_tls, ctrl.smarthome_url, effectivePort);
+    const effectiveToken = req.body?.device_token
+      ? String(req.body.device_token).trim()
+      : isValidDeviceToken(ctrl.device_token)
+        ? String(ctrl.device_token).trim()
+        : isValidDeviceToken(saved?.device_token)
+          ? String(saved?.device_token).trim()
+          : undefined;
 
     const wifiSsid = req.body?.wifi_ssid ? String(req.body.wifi_ssid).trim() : "";
     if (wifiSsid && wifiSsid !== studioState.last_wifi_ssid) {
@@ -2464,8 +2549,9 @@ try {
       wifiSsid,
       wifiPass: req.body?.wifi_pass ? String(req.body.wifi_pass) : "",
       serverHost,
-      serverPort: serverPort || 3000,
-      deviceToken: req.body?.device_token ? String(req.body.device_token) : ctrl.device_token || undefined,
+      serverPort: effectivePort,
+      useTls,
+      deviceToken: effectiveToken,
     });
     const autoReconnectByTarget = (ctrl.direct_targets || []).map(
       (t) => (t as unknown as { auto_reconnect?: boolean }).auto_reconnect !== false,
@@ -2807,49 +2893,95 @@ try {
     }
   });
 
+  async function syncMacropadWithSmartHome(params: {
+    url: unknown;
+    pluginKey?: string;
+    controller: Partial<MacropadController>;
+    groupId?: unknown;
+    rotateToken?: boolean;
+    persist?: boolean;
+  }): Promise<{
+    ok: boolean;
+    status: number;
+    data: {
+      detail?: string;
+      controller?: MacropadController;
+      device?: { id: number };
+      device_token?: string | null;
+    };
+    local_controller?: MacropadController;
+  }> {
+    const baseUrl = normalizeBaseUrl(params.url);
+    const pluginKey = String(params.pluginKey || "").trim();
+    const ctrlId = String(params.controller?.id || "");
+    const existing = projects.get(ctrlId);
+    const norm = normalizeMacropadController({
+      ...existing,
+      ...params.controller,
+      ...(!isValidDeviceToken(params.controller?.device_token) && isValidDeviceToken(existing?.device_token)
+        ? { device_token: existing?.device_token }
+        : {}),
+      smarthome_url: baseUrl,
+    });
+    const shouldRotate = Boolean(params.rotateToken) || !isValidDeviceToken(norm.device_token);
+    const syncRes = await fetch(`${baseUrl}/api/plugins/macropad/controllers/sync`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(pluginKey ? { "X-Macropad-Plugin-Key": pluginKey } : {}),
+      },
+      body: JSON.stringify({
+        controller: { ...norm, device_token: undefined },
+        group_id: params.groupId,
+        rotate_token: shouldRotate,
+      }),
+    });
+    const data = (await syncRes.json().catch(() => ({}))) as {
+      detail?: string;
+      controller?: MacropadController;
+      device?: { id: number };
+      device_token?: string | null;
+    };
+    if (!syncRes.ok) {
+      return { ok: false, status: syncRes.status, data };
+    }
+    if (data.controller?.smarthome_device_id) {
+      norm.smarthome_device_id = data.controller.smarthome_device_id;
+    } else if (data.device?.id) {
+      norm.smarthome_device_id = data.device.id;
+    }
+    if (data.device_token) {
+      norm.device_token = data.device_token;
+    }
+    norm.plugin_connected = true;
+    norm.last_sync_at = new Date().toISOString();
+    if (params.persist !== false) {
+      projects.set(norm.id, norm);
+      saveProjects();
+    }
+    return { ok: true, status: syncRes.status, data, local_controller: norm };
+  }
+
   app.post("/api/smarthome/sync", async (req: Request, res: Response) => {
     try {
-      const baseUrl = normalizeBaseUrl(req.body?.url);
-      const pluginKey = String(req.body?.pluginKey || "").trim();
       const ctrlInput = req.body?.controller;
       if (!ctrlInput?.id) {
         res.status(400).json({ detail: "Controller-Daten fehlen." });
         return;
       }
-      const norm = normalizeMacropadController({ ...projects.get(String(ctrlInput.id)), ...ctrlInput, smarthome_url: baseUrl });
-      const syncRes = await fetch(`${baseUrl}/api/plugins/macropad/controllers/sync`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          ...(pluginKey ? { "X-Macropad-Plugin-Key": pluginKey } : {}),
-        },
-        body: JSON.stringify({
-          controller: { ...norm, device_token: undefined },
-          group_id: req.body?.group_id,
-          rotate_token: Boolean(req.body?.rotate_token),
-        }),
+      const synced = await syncMacropadWithSmartHome({
+        url: req.body?.url,
+        pluginKey: String(req.body?.pluginKey || "").trim(),
+        controller: ctrlInput,
+        groupId: req.body?.group_id,
+        rotateToken: Boolean(req.body?.rotate_token),
+        persist: req.body?.persist !== false,
       });
-      const data = (await syncRes.json().catch(() => ({}))) as {
-        detail?: string;
-        controller?: MacropadController;
-        device?: { id: number };
-        device_token?: string | null;
-      };
-      if (!syncRes.ok) {
-        res.status(syncRes.status).json(data);
+      if (!synced.ok) {
+        res.status(synced.status).json(synced.data);
         return;
       }
-      if (data.controller?.smarthome_device_id) {
-        norm.smarthome_device_id = data.controller.smarthome_device_id;
-      }
-      if (data.device_token) {
-        norm.device_token = data.device_token;
-      }
-      norm.plugin_connected = true;
-      norm.last_sync_at = new Date().toISOString();
-      projects.set(norm.id, norm);
-      saveProjects();
-      res.json({ ...data, local_controller: norm });
+      res.json({ ...synced.data, local_controller: synced.local_controller });
     } catch (err) {
       res.status(502).json({ detail: err instanceof Error ? err.message : "Synchronisierung fehlgeschlagen." });
     }

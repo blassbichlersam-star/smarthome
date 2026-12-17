@@ -6200,10 +6200,18 @@ wssDev.on("connection", (ws: WebSocket, deviceId: number) => {
       const msg = JSON.parse(data.toString());
       if (!welcomed) {
         if (msg?.t !== "hello" || (msg?.proto !== 1 && msg?.proto !== 2) || !dev) {
+          console.warn(
+            `[WS-Device] Hello abgelehnt (device=${deviceId}, t=${String(msg?.t || "")}, proto=${String(msg?.proto ?? "")}, hasDev=${Boolean(dev)}).`,
+          );
           ws.close(4002);
           return;
         }
-        if (dev.mac && msg.mac && String(msg.mac).toLowerCase() !== dev.mac.toLowerCase()) {
+        const expectedMac = (normalizeMac(dev.mac) || dev.mac || "").toLowerCase();
+        const actualMac = (normalizeMac(String(msg.mac || "")) || String(msg.mac || "")).toLowerCase();
+        if (expectedMac && actualMac && actualMac !== expectedMac) {
+          console.warn(
+            `[WS-Device] MAC-Abweichung bei Hello (device=${deviceId}, erwartet=${expectedMac}, erhalten=${actualMac}).`,
+          );
           ws.close(4002);
           return;
         }
@@ -6391,18 +6399,27 @@ export function handleWsUpgrade(req: http.IncomingMessage, socket: import("node:
     }
 
     if (url.pathname === "/ws/device") {
-      const auth = req.headers.authorization || "";
-      const [scheme, token] = auth.split(" ");
-      const [devIdStr, secret] = (token || "").split(".");
+      const rawAuth = String(req.headers.authorization || "").trim();
+      const authMatch = rawAuth.match(/^Bearer\s+([^\s]+)$/i);
+      const token = authMatch ? authMatch[1] : "";
+      const dotIdx = token.indexOf(".");
+      const devIdStr = dotIdx > 0 ? token.slice(0, dotIdx) : "";
+      const secret = dotIdx > 0 ? token.slice(dotIdx + 1) : "";
       const dev = devIdStr ? store.devices.get(Number(devIdStr)) : undefined;
-      if (
-        scheme?.toLowerCase() !== "bearer" ||
-        !dev ||
-        !secret ||
-        dev.token_revoked ||
-        !dev.token_hash ||
-        !safeTimingEqual(dev.token_hash, sha256(secret))
-      ) {
+      const hashOk = Boolean(dev && secret && dev.token_hash && safeTimingEqual(dev.token_hash, sha256(secret)));
+      if (!authMatch || !dev || !secret || dev.token_revoked || !hashOk) {
+        const reason = !rawAuth
+          ? "missing_auth_header"
+          : !authMatch
+            ? "invalid_auth_scheme"
+            : !devIdStr || !secret
+              ? "malformed_token"
+              : !dev
+                ? "unknown_device"
+                : dev.token_revoked
+                  ? "token_revoked"
+                  : "token_hash_mismatch";
+        console.warn(`[WS-Upgrade] /ws/device abgelehnt (${reason}, device=${devIdStr || "?"}).`);
         closeWsUpgradeSocket(socket, "HTTP/1.1 403 Forbidden");
         return;
       }

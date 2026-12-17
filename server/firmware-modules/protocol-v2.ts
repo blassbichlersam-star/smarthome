@@ -6,9 +6,30 @@ export function generateProtocolV2WsCpp(opts: {
   pluginEnabled: boolean;
 }): string {
   if (!opts.pluginEnabled) return "";
-  return `void onWsEvent(WStype_t type, uint8_t* payload, size_t len) {
+  return `bool wsEverConnected = false;
+uint16_t wsDisconnectCount = 0;
+uint32_t lastWsPingSentMs = 0;
+
+void maintainSmartHomeWs(uint32_t now) {
+  if (!wsReady) return;
+  if ((uint32_t)(now - lastWsPingSentMs) >= 25000UL) {
+    lastWsPingSentMs = now;
+    JsonDocument ping;
+    ping["t"] = "ping";
+    ping["ts"] = now;
+    String out;
+    serializeJson(ping, out);
+    ws.sendTXT(out);
+  }
+}
+
+void onWsEvent(WStype_t type, uint8_t* payload, size_t len) {
   if (type == WStype_CONNECTED) {
     wsReady = true;
+    wsEverConnected = true;
+    wsDisconnectCount = 0;
+    lastWsPingSentMs = millis();
+    Serial.printf("[SmartHome-WS] Verbunden mit %s:%u/ws/device\\n", SH_HOST, SH_PORT);
     JsonDocument hello;
     hello["t"] = "hello";
     hello["proto"] = ${SMARTHOME_PROTOCOL_VERSION};
@@ -22,12 +43,23 @@ export function generateProtocolV2WsCpp(opts: {
     setLedHealth(LED_TX_OK);
   } else if (type == WStype_DISCONNECTED) {
     wsReady = false;
-    setLedHealth(LED_ERROR, "Verbindung zum SmartHome-Server verloren");
+    wsDisconnectCount++;
+    Serial.printf("[SmartHome-WS] Getrennt von %s:%u/ws/device (Versuch #%u)\\n",
+                  SH_HOST, SH_PORT, (unsigned)wsDisconnectCount);
+    if (wsEverConnected || wsDisconnectCount >= 2) {
+      setLedHealth(LED_ERROR, "Verbindung zum SmartHome-Server verloren");
+    } else if (currentHealth != LED_ERROR) {
+      setLedHealth(LED_CONNECTING);
+    }
+  } else if (type == WStype_ERROR) {
+    Serial.printf("[SmartHome-WS FEHLER] %s:%u -> %.*s\\n",
+                  SH_HOST, SH_PORT, (int)len, payload ? (const char*)payload : "");
   } else if (type == WStype_TEXT) {
     JsonDocument doc;
     if (deserializeJson(doc, payload, len) == DeserializationError::Ok) {
       const char* t = doc["t"] | "";
       if (strcmp(t, "ping") == 0) {
+        lastWsPingSentMs = millis();
         JsonDocument pong;
         pong["t"] = "pong";
         pong["ts"] = doc["ts"];

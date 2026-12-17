@@ -164,6 +164,7 @@ export function buildModularMacropadFirmware(
 
   const serverHost = opts.serverHost || "192.168.178.10";
   const serverPort = opts.serverPort || 3000;
+  const serverUseTls = Boolean(opts.useTls ?? (controller.smarthome_url?.trim().toLowerCase().startsWith("https://") || serverPort === 443));
   const deviceToken = opts.deviceToken || controller.device_token || "DEVICE_ID.SECRET_HIER_EINSETZEN";
   const pluginEnabled = Boolean(controller.plugin_connected && isNetworked);
 
@@ -644,13 +645,18 @@ ${
 const char* WIFI_PASS = "${cEscape(opts.wifiPass || "DEIN_WLAN_PASSWORT")}";
 const char* SH_HOST = "${cEscape(serverHost)}";
 const uint16_t SH_PORT = ${serverPort};
+const bool SH_USE_TLS = ${serverUseTls ? "true" : "false"};
 const char* DEVICE_TOKEN = "${cEscape(deviceToken)}";
 WebSocketsClient ws;
 bool wsReady = false;
+bool wsTokenValid = false;
+String wsAuthHeader = "";
+uint32_t lastWifiRetryMs = 0;
 `
     : useDirectHttp
       ? `const char* WIFI_SSID = "${cEscape(opts.wifiSsid || "DEIN_WLAN")}";
 const char* WIFI_PASS = "${cEscape(opts.wifiPass || "DEIN_WLAN_PASSWORT")}";
+uint32_t lastWifiRetryMs = 0;
 `
       : ""
 }
@@ -1644,25 +1650,53 @@ ${
   if (WiFi.status() != WL_CONNECTED) {
     setLedHealth(LED_ERROR, "WLAN-Verbindung fehlgeschlagen");
   } else {
-    setLedHealth(LED_OK);
+    Serial.print("[WiFi] Verbunden, IP: ");
+    Serial.println(WiFi.localIP());
+    setLedHealth(${pluginEnabled ? "LED_CONNECTING" : "LED_OK"});
   }`
     : "  setLedHealth(LED_OK);"
 }
 #if SMARTHOME_PLUGIN_ENABLED
-  String authHeader = String("Authorization: Bearer ") + DEVICE_TOKEN;
-  ws.setExtraHeaders(authHeader.c_str());
-  ws.begin(SH_HOST, SH_PORT, "/ws/device");
-  ws.onEvent(onWsEvent);
-  ws.setReconnectInterval(3000);
+  wsTokenValid = (strlen(DEVICE_TOKEN) >= 5 &&
+                  strcmp(DEVICE_TOKEN, "DEVICE_ID.SECRET_HIER_EINSETZEN") != 0 &&
+                  strchr(DEVICE_TOKEN, '.') != nullptr);
+  if (!wsTokenValid) {
+    setLedHealth(LED_ERROR, "Kein gueltiges SmartHome DEVICE_TOKEN konfiguriert");
+    Serial.println("[SmartHome-WS FEHLER] Kein gueltiges DEVICE_TOKEN in der Firmware! Bitte im Macropad Studio unter Pins & LEDs -> SmartHome synchronisieren und neu flashen.");
+  } else {
+    wsAuthHeader = String("Authorization: Bearer ") + DEVICE_TOKEN;
+    ws.onEvent(onWsEvent);
+    ws.setExtraHeaders(wsAuthHeader.c_str());
+    ws.setReconnectInterval(3000);
+    ws.enableHeartbeat(15000, 3000, 2);
+    Serial.printf("[SmartHome-WS] Verbinde mit %s://%s:%u/ws/device ...\\n",
+                  SH_USE_TLS ? "wss" : "ws", SH_HOST, SH_PORT);
+    if (SH_USE_TLS) {
+      ws.beginSSL(SH_HOST, SH_PORT, "/ws/device");
+    } else {
+      ws.begin(SH_HOST, SH_PORT, "/ws/device");
+    }
+  }
 #endif
 }
 
 void loop() {
+  uint32_t now = millis();
+${
+  useWifi
+    ? `  if (WiFi.status() != WL_CONNECTED && (uint32_t)(now - lastWifiRetryMs) >= 10000UL) {
+    lastWifiRetryMs = now;
+    WiFi.reconnect();
+  }`
+    : ""
+}
 #if SMARTHOME_PLUGIN_ENABLED
-  ws.loop();
+  if (wsTokenValid && WiFi.status() == WL_CONNECTED) {
+    ws.loop();
+    maintainSmartHomeWs(now);
+  }
 #endif
   pollMacropadSerial();
-  uint32_t now = millis();
   processScheduledTasks(now);
   refreshStatusLeds(now);
 ${useBleDevice ? "  maintainBleConnections(now);" : ""}
