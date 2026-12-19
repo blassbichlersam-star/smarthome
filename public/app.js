@@ -1551,9 +1551,11 @@ document.addEventListener("keydown", (e) => {
   }
 });
 
-// --- Dashboard & Widget-Logik (M4 + Priorität 1) ---
-const hit = (a, c) => a.x < c.x + c.w && c.x < a.x + a.w && a.y < c.y + c.h && c.y < a.y + a.h;
+// --- Dashboard & Widget-Logik (M4 + Priorität 1 + Homarr Drag & Drop) ---
+const GridLayout = () => window.SHGridLayout;
+const hit = (a, c) => (GridLayout() ? GridLayout().hits(a, c) : a.x < c.x + c.w && c.x < a.x + a.w && a.y < c.y + c.h && c.y < a.y + a.h);
 function fit(it, others) {
+  if (GridLayout()) return GridLayout().findFirstFreeSlot(it, others, 12);
   for (let y = 0; ; y++) {
     for (let x = 0; x + it.w <= 12; x++) {
       const t = { ...it, x, y };
@@ -1565,19 +1567,81 @@ function bundleInGroup(b, gid) {
   return Boolean(b && (b.group_id === gid || b.secondary_group_id === gid));
 }
 function items() {
-  const out = view.layout.filter((i) => bundleInGroup(store.get(i.bundle_id), view.gid));
+  const out = view.layout
+    .filter((i) => bundleInGroup(store.get(i.bundle_id), view.gid))
+    .map((i) => (GridLayout() ? GridLayout().cloneItem(i) : { ...i }));
   const have = new Set(out.map((i) => i.bundle_id));
   for (const b of store.values()) {
     if (bundleInGroup(b, view.gid) && !have.has(b.id)) {
       out.push(fit({ bundle_id: b.id, x: 0, y: 0, w: 3, h: 2, label: "" }, out));
     }
   }
-  return out;
+  return GridLayout() ? GridLayout().sortWidgetsReadingOrder(out) : out;
 }
 const place = (el, it) => {
   el.style.gridColumn = `${it.x + 1} / span ${it.w}`;
   el.style.gridRow = `${it.y + 1} / span ${it.h}`;
 };
+
+let autoSaveLayoutTimer = null;
+async function persistLayoutQuietly(snapshotItems, rollbackItems) {
+  try {
+    await api(`/api/groups/${view.gid}/layout`, "PUT", { widgets: snapshotItems });
+    view.layout = snapshotItems.map((x) => ({ ...x }));
+    announce("Dashboard-Anordnung gespeichert.");
+  } catch (err) {
+    if (Array.isArray(rollbackItems)) {
+      view.items = rollbackItems.map((x) => ({ ...x }));
+      draw();
+    }
+    toast(`Layout konnte nicht gespeichert werden: ${err?.message || "Fehler"}`, "error");
+  }
+}
+function scheduleAutoSaveLayout(nextItems, rollbackItems) {
+  if (view.editing || me?.role !== "admin") return;
+  if (autoSaveLayoutTimer) clearTimeout(autoSaveLayoutTimer);
+  autoSaveLayoutTimer = setTimeout(() => {
+    autoSaveLayoutTimer = null;
+    persistLayoutQuietly(nextItems.map((x) => ({ ...x })), rollbackItems);
+  }, 180);
+}
+
+function animateGridFlip(gridEl, prevRects, skipBundleId) {
+  if (!gridEl || !prevRects || window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches) return;
+  const nodes = gridEl.querySelectorAll(".w[data-b]");
+  for (const node of nodes) {
+    const bid = Number(node.getAttribute("data-b"));
+    if (bid === skipBundleId) continue;
+    const prev = prevRects.get(bid);
+    if (!prev) continue;
+    const next = node.getBoundingClientRect();
+    const dx = prev.left - next.left;
+    const dy = prev.top - next.top;
+    if (Math.abs(dx) < 1 && Math.abs(dy) < 1) continue;
+    node.style.transition = "none";
+    node.style.transform = `translate3d(${dx}px, ${dy}px, 0)`;
+    // Force layout flush so the transition glides cleanly back to identity
+    node.getBoundingClientRect();
+    node.style.transition = "transform 210ms cubic-bezier(0.22, 1, 0.36, 1)";
+    node.style.transform = "";
+    const cleanup = () => {
+      node.style.transition = "";
+      node.removeEventListener("transitionend", cleanup);
+    };
+    node.addEventListener("transitionend", cleanup);
+  }
+}
+
+function captureWidgetRects(gridEl, skipBundleId) {
+  const map = new Map();
+  if (!gridEl) return map;
+  for (const node of gridEl.querySelectorAll(".w[data-b]")) {
+    const bid = Number(node.getAttribute("data-b"));
+    if (bid === skipBundleId) continue;
+    map.set(bid, node.getBoundingClientRect());
+  }
+  return map;
+}
 
 const loadGroup = act(async () => {
   const d = await api(`/api/groups/${view.gid}/dashboard`);
@@ -1779,37 +1843,36 @@ function moveWidgetOrder(it, delta) {
 }
 
 function moveWidgetStep(it, dx, dy, gripEl) {
-  const others = view.items.filter((o) => o !== it);
-  let nx = Math.max(0, Math.min(12 - it.w, it.x + dx));
-  let ny = Math.max(0, it.y + dy);
-  let candidate = { ...it, x: nx, y: ny };
+  const rollback = view.items.map((x) => ({ ...x }));
+  const gl = GridLayout();
+  const nx = Math.max(0, Math.min(12 - it.w, it.x + dx));
+  const ny = Math.max(0, it.y + dy);
+  const res = gl ? gl.resolveGridPlacement(view.items, it.bundle_id, nx, ny, { allowSwap: true, compact: true }) : null;
 
-  if (others.some((o) => hit(candidate, o))) {
-    // Freie Nachbarposition in Bewegungsrichtung suchen
-    let found = null;
-    for (let step = 1; step <= 8 && !found; step++) {
-      const tx = Math.max(0, Math.min(12 - it.w, it.x + dx * step));
-      const ty = Math.max(0, it.y + dy * step);
-      const test = { ...it, x: tx, y: ty };
-      if (!others.some((o) => hit(test, o))) found = test;
+  if (res && res.valid) {
+    const gridEl = gripEl?.closest?.(".grid");
+    const prevRects = captureWidgetRects(gridEl, -1);
+    view.items = res.items;
+    const moved = view.items.find((x) => x.bundle_id === it.bundle_id);
+    if (gridEl) {
+      for (const item of view.items) {
+        const node = gridEl.querySelector(`.w[data-b="${item.bundle_id}"]`);
+        if (node) place(node, item);
+      }
+      animateGridFlip(gridEl, prevRects, -1);
     }
-    if (!found) {
-      announce("Verschieben in diese Richtung durch anderes Widget blockiert.");
-      return;
-    }
-    candidate = found;
+    const targetIt = moved || it;
+    const title = targetIt.label || store.get(targetIt.bundle_id)?.name || "Widget";
+    gripEl?.setAttribute(
+      "aria-label",
+      `Widget „${title}“ verschieben, aktuell Spalte ${targetIt.x + 1}, Zeile ${targetIt.y + 1}. Ziehen oder Pfeiltasten verwenden.`,
+    );
+    announce(`„${title}“ verschoben auf Spalte ${targetIt.x + 1}, Zeile ${targetIt.y + 1}.`);
+    scheduleAutoSaveLayout(view.items, rollback);
+    return;
   }
 
-  it.x = candidate.x;
-  it.y = candidate.y;
-  const el = gripEl.closest(".w");
-  if (el) place(el, it);
-  const title = it.label || store.get(it.bundle_id)?.name || "Widget";
-  gripEl.setAttribute(
-    "aria-label",
-    `Widget „${title}“ verschieben, aktuell Spalte ${it.x + 1}, Zeile ${it.y + 1}. Pfeiltasten verwenden.`,
-  );
-  announce(`„${title}“ verschoben auf Spalte ${it.x + 1}, Zeile ${it.y + 1}.`);
+  announce("Verschieben in diese Richtung nicht möglich.");
 }
 
 function statusMeta(item) {
@@ -1944,31 +2007,37 @@ function widget(it) {
     );
 
   let gripBtn = null;
-  if (ed) {
+  const canDrag = me?.role === "admin";
+  if (canDrag) {
     gripBtn = h(
       "button",
       {
         type: "button",
-        class: "grip",
-        "aria-label": `Widget „${title}“ verschieben, aktuell Spalte ${it.x + 1}, Zeile ${it.y + 1}. Pfeiltasten verwenden.`,
-        onpointerdown: (e) => drag(e, it, el, gripBtn),
+        class: "grip" + (ed ? "" : " is-subtle"),
+        title: "Box verschieben (Ziehen oder Pfeiltasten)",
+        "aria-label": `Widget „${title}“ verschieben, aktuell Spalte ${it.x + 1}, Zeile ${it.y + 1}. Ziehen oder Pfeiltasten verwenden.`,
+        onpointerdown: (e) => {
+          const liveItem = view.items.find((x) => x.bundle_id === it.bundle_id) || it;
+          drag(e, liveItem, el, gripBtn);
+        },
         onkeydown: (e) => {
+          const liveItem = view.items.find((x) => x.bundle_id === it.bundle_id) || it;
           if (e.key === "ArrowLeft") {
             e.preventDefault();
-            moveWidgetStep(it, -1, 0, gripBtn);
+            moveWidgetStep(liveItem, -1, 0, gripBtn);
           } else if (e.key === "ArrowRight") {
             e.preventDefault();
-            moveWidgetStep(it, 1, 0, gripBtn);
+            moveWidgetStep(liveItem, 1, 0, gripBtn);
           } else if (e.key === "ArrowUp") {
             e.preventDefault();
-            moveWidgetStep(it, 0, -1, gripBtn);
+            moveWidgetStep(liveItem, 0, -1, gripBtn);
           } else if (e.key === "ArrowDown") {
             e.preventDefault();
-            moveWidgetStep(it, 0, 1, gripBtn);
+            moveWidgetStep(liveItem, 0, 1, gripBtn);
           }
         },
       },
-      svgIcon("grip", 20),
+      svgIcon("grip", 18),
     );
   }
 
@@ -2085,34 +2154,273 @@ function resize(it, k, v, max) {
 }
 
 function drag(ev, it, el, gripBtn) {
-  const r = el.parentElement.getBoundingClientRect();
-  const cw = r.width / 12;
-  const s = { x: it.x, y: it.y, px: ev.clientX, py: ev.clientY };
-  el.setPointerCapture(ev.pointerId);
-  const mv = (e) => {
-    const n = {
-      ...it,
-      x: Math.max(0, Math.min(12 - it.w, s.x + Math.round((e.clientX - s.px) / cw))),
-      y: Math.max(0, s.y + Math.round((e.clientY - s.py) / 96)),
-    };
-    if (!view.items.some((o) => o !== it && hit(n, o))) {
-      it.x = n.x;
-      it.y = n.y;
-      place(el, it);
+  if (ev.button !== undefined && ev.button !== 0 && ev.pointerType === "mouse") return;
+  const gridEl = el.parentElement;
+  if (!gridEl) return;
+  const gl = GridLayout();
+  const isMobile = window.matchMedia?.("(max-width: 760px)")?.matches || false;
+  const origItems = view.items.map((x) => ({ ...x }));
+  const origItem = origItems.find((x) => x.bundle_id === it.bundle_id) || { ...it };
+  const startRect = el.getBoundingClientRect();
+  const gridRect = gridEl.getBoundingClientRect();
+  const cs = getComputedStyle(gridEl);
+  const colGap = parseFloat(cs.columnGap) || 12;
+  const rowGap = parseFloat(cs.rowGap) || 12;
+  const rowH = parseFloat(cs.gridAutoRows) || 84;
+  const colPitch = (gridRect.width + colGap) / 12;
+  const rowPitch = rowH + rowGap;
+
+  const startPx = ev.clientX;
+  const startPy = ev.clientY;
+  const pointerId = ev.pointerId;
+  let dragging = false;
+  let cancelled = false;
+  let validDrop = true;
+  let rafId = 0;
+  let latestX = startPx;
+  let latestY = startPy;
+  let lastTargetKey = `${origItem.x}:${origItem.y}`;
+  let previewItems = origItems.map((x) => ({ ...x }));
+
+  let originGhost = null;
+  let dropPreview = null;
+  let lastMobileIdx = gl
+    ? gl.sortWidgetsReadingOrder(origItems).findIndex((x) => x.bundle_id === origItem.bundle_id)
+    : -1;
+
+  function applyLayoutToDom(layoutList, skipId) {
+    const prevRects = captureWidgetRects(gridEl, skipId);
+    for (const item of layoutList) {
+      const node = gridEl.querySelector(`.w[data-b="${item.bundle_id}"]`);
+      if (!node || item.bundle_id === skipId) continue;
+      if (isMobile) {
+        node.style.order = String(layoutList.indexOf(item));
+      } else {
+        place(node, item);
+      }
+    }
+    animateGridFlip(gridEl, prevRects, skipId);
+  }
+
+  function startVisualDrag() {
+    dragging = true;
+    gridEl.classList.add("is-dragging-grid");
+    document.body.classList.add("is-grid-dragging");
+
+    // 1. Grayed-out original placeholder keeping exact original footprint
+    originGhost = h(
+      "div",
+      { class: "grid-origin-ghost", "aria-hidden": "true" },
+      h("span", { class: "grid-ghost-lbl" }, "Ursprüngliche Position"),
+    );
+    if (isMobile) {
+      originGhost.style.minHeight = `${Math.round(startRect.height)}px`;
+      originGhost.style.order = String(lastMobileIdx);
+    } else {
+      place(originGhost, origItem);
+    }
+    gridEl.insertBefore(originGhost, el);
+
+    // 2. Clear target placement preview
+    dropPreview = h("div", { class: "grid-drop-preview", "aria-hidden": "true" });
+    if (isMobile) {
+      dropPreview.style.minHeight = `${Math.round(startRect.height)}px`;
+      dropPreview.style.order = String(lastMobileIdx);
+    } else {
+      place(dropPreview, origItem);
+    }
+    gridEl.appendChild(dropPreview);
+
+    // 3. Promote active card to smooth 1:1 floating element
+    el.classList.add("is-dragging");
+    el.style.position = "fixed";
+    el.style.left = `${startRect.left}px`;
+    el.style.top = `${startRect.top}px`;
+    el.style.width = `${startRect.width}px`;
+    el.style.height = `${startRect.height}px`;
+    el.style.margin = "0";
+    el.style.zIndex = "950";
+    el.style.pointerEvents = "none";
+    el.style.transform = "translate3d(0px, 0px, 0px) scale(1.02)";
+    if (isMobile) {
+      el.style.minHeight = "0";
+    }
+  }
+
+  function updateDragFrame() {
+    rafId = 0;
+    if (!dragging || cancelled) return;
+    const dx = latestX - startPx;
+    const dy = latestY - startPy;
+    el.style.transform = `translate3d(${dx}px, ${dy}px, 0px) scale(1.02)`;
+
+    const liveGridRect = gridEl.getBoundingClientRect();
+    validDrop = gl ? gl.isValidDropPoint(latestX, latestY, liveGridRect, 80) : true;
+    el.classList.toggle("is-drag-invalid", !validDrop);
+    if (dropPreview) dropPreview.hidden = !validDrop;
+
+    if (!validDrop) {
+      if (lastTargetKey !== "INVALID") {
+        lastTargetKey = "INVALID";
+        previewItems = origItems.map((x) => ({ ...x }));
+        applyLayoutToDom(origItems, origItem.bundle_id);
+      }
+      return;
+    }
+
+    if (isMobile) {
+      const siblingNodes = Array.from(gridEl.querySelectorAll(".w[data-b]")).filter(
+        (n) => Number(n.getAttribute("data-b")) !== origItem.bundle_id,
+      );
+      let targetIdx = 0;
+      for (const sNode of siblingNodes) {
+        const sr = sNode.getBoundingClientRect();
+        if (latestY > sr.top + sr.height / 2) targetIdx += 1;
+      }
+      const key = `m:${targetIdx}`;
+      if (key !== lastTargetKey && gl) {
+        lastTargetKey = key;
+        const res = gl.reorderMobileList(origItems, origItem.bundle_id, targetIdx);
+        if (res.valid) {
+          previewItems = res.items;
+          const orderedIds = gl.sortWidgetsReadingOrder(origItems).map((x) => x.bundle_id);
+          const filtered = orderedIds.filter((id) => id !== origItem.bundle_id);
+          filtered.splice(targetIdx, 0, origItem.bundle_id);
+          for (const node of siblingNodes) {
+            const bid = Number(node.getAttribute("data-b"));
+            node.style.order = String(filtered.indexOf(bid));
+          }
+          if (dropPreview) dropPreview.style.order = String(targetIdx);
+        }
+      }
+      return;
+    }
+
+    const tx = Math.max(0, Math.min(12 - origItem.w, origItem.x + Math.round(dx / colPitch)));
+    const ty = Math.max(0, origItem.y + Math.round(dy / rowPitch));
+    const key = `${tx}:${ty}`;
+    if (key !== lastTargetKey && gl) {
+      lastTargetKey = key;
+      const res = gl.resolveGridPlacement(origItems, origItem.bundle_id, tx, ty, {
+        allowSwap: true,
+        compact: true,
+      });
+      if (res.valid) {
+        previewItems = res.items;
+        applyLayoutToDom(previewItems, origItem.bundle_id);
+        const targetPos = previewItems.find((x) => x.bundle_id === origItem.bundle_id) || { ...origItem, x: tx, y: ty };
+        if (dropPreview) place(dropPreview, targetPos);
+      }
+    }
+  }
+
+  const onMove = (e) => {
+    if (e.pointerId !== pointerId) return;
+    latestX = e.clientX;
+    latestY = e.clientY;
+    if (!dragging) {
+      if (Math.hypot(latestX - startPx, latestY - startPy) < 4) return;
+      startVisualDrag();
+    }
+    e.preventDefault();
+    if (!rafId) rafId = requestAnimationFrame(updateDragFrame);
+  };
+
+  const onKeyDown = (e) => {
+    if (e.key === "Escape" && dragging) {
+      e.preventDefault();
+      cancelled = true;
+      finish();
     }
   };
-  const up = () => {
-    el.removeEventListener("pointermove", mv);
-    el.removeEventListener("pointerup", up);
-    const title = it.label || store.get(it.bundle_id)?.name || "Widget";
-    gripBtn?.setAttribute(
-      "aria-label",
-      `Widget „${title}“ verschieben, aktuell Spalte ${it.x + 1}, Zeile ${it.y + 1}. Pfeiltasten verwenden.`,
-    );
-    announce(`„${title}“ abgelegt auf Spalte ${it.x + 1}, Zeile ${it.y + 1}.`);
+
+  function cleanupStyles() {
+    if (rafId) {
+      cancelAnimationFrame(rafId);
+      rafId = 0;
+    }
+    gridEl.classList.remove("is-dragging-grid");
+    document.body.classList.remove("is-grid-dragging");
+    originGhost?.remove();
+    dropPreview?.remove();
+    el.classList.remove("is-dragging", "is-drag-invalid");
+    el.style.position = "";
+    el.style.left = "";
+    el.style.top = "";
+    el.style.width = "";
+    el.style.height = "";
+    el.style.margin = "";
+    el.style.zIndex = "";
+    el.style.pointerEvents = "";
+    el.style.transform = "";
+    if (isMobile) el.style.minHeight = "";
+    for (const node of gridEl.querySelectorAll(".w[data-b]")) {
+      node.style.order = "";
+    }
+  }
+
+  function finish() {
+    window.removeEventListener("pointermove", onMove);
+    window.removeEventListener("pointerup", onUp);
+    window.removeEventListener("pointercancel", onCancel);
+    window.removeEventListener("keydown", onKeyDown);
+    try {
+      gripBtn?.releasePointerCapture?.(pointerId);
+    } catch {
+      // ignore
+    }
+
+    if (!dragging) return;
+
+    const shouldCommit = !cancelled && validDrop;
+    cleanupStyles();
+
+    if (shouldCommit) {
+      const changed = gl ? !gl.layoutsEqual(origItems, previewItems) : true;
+      view.items = previewItems.map((x) => ({ ...x }));
+      draw();
+      const updated = view.items.find((x) => x.bundle_id === origItem.bundle_id) || origItem;
+      const title = updated.label || store.get(updated.bundle_id)?.name || "Widget";
+      announce(`„${title}“ abgelegt auf Spalte ${updated.x + 1}, Zeile ${updated.y + 1}.`);
+      if (changed && !view.editing && me?.role === "admin") {
+        persistLayoutQuietly(
+          view.items.map((x) => ({ ...x })),
+          origItems,
+        );
+      }
+    } else {
+      view.items = origItems.map((x) => ({ ...x }));
+      draw();
+      announce("Verschieben abgebrochen – ursprüngliche Position wiederhergestellt.");
+    }
+  }
+
+  const onUp = (e) => {
+    if (e.pointerId !== pointerId) return;
+    finish();
   };
-  el.addEventListener("pointermove", mv);
-  el.addEventListener("pointerup", up);
+
+  const onCancel = (e) => {
+    if (e.pointerId !== pointerId) return;
+    cancelled = true;
+    finish();
+  };
+
+  ePreventSafe(ev);
+  try {
+    gripBtn?.setPointerCapture?.(pointerId);
+  } catch {
+    // ignore
+  }
+  window.addEventListener("pointermove", onMove, { passive: false });
+  window.addEventListener("pointerup", onUp);
+  window.addEventListener("pointercancel", onCancel);
+  window.addEventListener("keydown", onKeyDown);
+}
+
+function ePreventSafe(ev) {
+  if (ev && typeof ev.preventDefault === "function") ev.preventDefault();
+  if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
 }
 
 function widgetBody(b) {

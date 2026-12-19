@@ -18,12 +18,36 @@ export interface AutomationCondition {
   before_hhmm?: string;
 }
 
+export type ExecutionMode = "sequential" | "parallel";
+
 export type AutomationAction =
   | { type: "bundle_control"; bundle_id: number; value: Record<string, unknown> }
   | { type: "scene_activate"; scene_id: number }
   | { type: "group_bulk"; group_id: number; on?: boolean; value?: Record<string, unknown> }
   | { type: "notify"; title: string; message: string; channel?: "all" | "push" | "telegram" | "email" }
-  | { type: "mqtt_publish"; topic: string; payload: unknown };
+  | { type: "mqtt_publish"; topic: string; payload: unknown }
+  | { type: "delay"; delay_ms: number }
+  | { type: "parallel"; actions: AutomationAction[] };
+
+export interface AutomationStepResult {
+  index: number;
+  type: AutomationAction["type"];
+  label: string;
+  ok: boolean;
+  skipped?: boolean;
+  duration_ms: number;
+  message: string;
+  error?: string;
+  sub_steps?: AutomationStepResult[];
+}
+
+export interface AutomationRunResult {
+  ok: boolean;
+  status: "ok" | "partial" | "error";
+  summary: string[];
+  steps: AutomationStepResult[];
+  skipped?: boolean;
+}
 
 export interface ParsedAutomation {
   id: number;
@@ -32,6 +56,8 @@ export interface ParsedAutomation {
   trigger: TriggerType;
   conditions: AutomationCondition[];
   actions: AutomationAction[];
+  execution_mode: ExecutionMode;
+  stop_on_error: boolean;
   cooldown_s: number;
   last_triggered_at: string | null;
   created_at: string;
@@ -407,9 +433,25 @@ export function validateConditions(raw: unknown): { ok: true; conditions: Automa
   return { ok: true, conditions: out };
 }
 
-export function validateActions(raw: unknown): { ok: true; actions: AutomationAction[] } | { ok: false; error: string } {
+export const MAX_ACTIONS_PER_RULE = 50;
+export const MAX_PARALLEL_SUB_ACTIONS = 20;
+export const MAX_DELAY_MS = 300_000;
+
+export function normalizeLegacyActions(raw: unknown): AutomationAction[] {
+  if (Array.isArray(raw)) return raw as AutomationAction[];
+  if (isPlainObject(raw) && typeof raw.type === "string") {
+    return [raw as unknown as AutomationAction];
+  }
+  return [];
+}
+
+function validateActionsInternal(
+  raw: unknown,
+  allowParallel: boolean,
+  maxItems: number,
+): { ok: true; actions: AutomationAction[] } | { ok: false; error: string } {
   if (!Array.isArray(raw)) return { ok: false, error: "Aktionen müssen ein Array sein." };
-  if (raw.length > 50) return { ok: false, error: "Maximal 50 Aktionen erlaubt." };
+  if (raw.length > maxItems) return { ok: false, error: `Maximal ${maxItems} Aktionen erlaubt.` };
   const out: AutomationAction[] = [];
   for (const act of raw) {
     if (!isPlainObject(act)) return { ok: false, error: "Jede Aktion muss ein Objekt sein." };
@@ -505,6 +547,22 @@ export function validateActions(raw: unknown): { ok: true; actions: AutomationAc
         return { ok: false, error: "Ungültiges MQTT-Publish-Topic." };
       }
       out.push({ type: "mqtt_publish", topic, payload: act.payload ?? "" });
+    } else if (act.type === "delay") {
+      const ms = Number(act.delay_ms);
+      if (!Number.isFinite(ms) || ms < 0 || ms > MAX_DELAY_MS) {
+        return { ok: false, error: `delay_ms muss zwischen 0 und ${MAX_DELAY_MS} ms liegen.` };
+      }
+      out.push({ type: "delay", delay_ms: Math.round(ms) });
+    } else if (act.type === "parallel") {
+      if (!allowParallel) {
+        return { ok: false, error: "Verschachtelte parallel-Blöcke sind nicht erlaubt." };
+      }
+      if (!Array.isArray(act.actions) || act.actions.length === 0) {
+        return { ok: false, error: "parallel-Block benötigt mindestens eine Aktion." };
+      }
+      const sub = validateActionsInternal(act.actions, false, MAX_PARALLEL_SUB_ACTIONS);
+      if (!sub.ok) return sub;
+      out.push({ type: "parallel", actions: sub.actions });
     } else {
       return { ok: false, error: "Unbekannter Aktionstyp." };
     }
@@ -512,16 +570,86 @@ export function validateActions(raw: unknown): { ok: true; actions: AutomationAc
   return { ok: true, actions: out };
 }
 
+export function validateActions(raw: unknown): { ok: true; actions: AutomationAction[] } | { ok: false; error: string } {
+  return validateActionsInternal(raw, true, MAX_ACTIONS_PER_RULE);
+}
+
+function collectSceneRefs(actions: AutomationAction[]): number[] {
+  const refs: number[] = [];
+  for (const act of actions) {
+    if (act.type === "scene_activate") refs.push(act.scene_id);
+    else if (act.type === "parallel" && Array.isArray(act.actions)) {
+      refs.push(...collectSceneRefs(act.actions));
+    }
+  }
+  return refs;
+}
+
+function sumExplicitDelayMs(actions: AutomationAction[]): number {
+  let total = 0;
+  for (const act of actions) {
+    if (act.type === "delay") {
+      total += Math.max(0, Math.min(MAX_DELAY_MS, Number(act.delay_ms) || 0));
+    } else if (act.type === "parallel" && Array.isArray(act.actions)) {
+      let maxBranch = 0;
+      for (const sub of act.actions) {
+        if (sub.type === "delay") {
+          maxBranch = Math.max(maxBranch, Math.max(0, Math.min(MAX_DELAY_MS, Number(sub.delay_ms) || 0)));
+        }
+      }
+      total += maxBranch;
+    }
+  }
+  return total;
+}
+
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<boolean> {
+  const clamped = Math.max(0, Math.round(ms));
+  if (clamped <= 0) return Promise.resolve(true);
+  if (signal?.aborted) return Promise.resolve(false);
+  return new Promise<boolean>((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve(true);
+    }, clamped);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function describeActionValue(val: Record<string, unknown>): string {
+  const parts: string[] = [];
+  if (typeof val.on === "boolean") parts.push(val.on ? "Ein" : "Aus");
+  if (val.brightness !== undefined) parts.push(`${val.brightness}%`);
+  if (val.color) parts.push(String(val.color));
+  if (val.white !== undefined) parts.push(`Weiß ${val.white}%`);
+  if (val.effect) parts.push(`Effekt ${val.effect}`);
+  if (val.target_temp !== undefined) parts.push(`${val.target_temp}°C`);
+  if (val.position !== undefined) parts.push(`Pos ${val.position}%`);
+  if (val.speed !== undefined) parts.push(`Stufe ${val.speed}%`);
+  if (val.volume !== undefined) parts.push(`Vol ${val.volume}%`);
+  if (typeof val.locked === "boolean") parts.push(val.locked ? "Verriegelt" : "Entriegelt");
+  if (typeof val.armed === "boolean") parts.push(val.armed ? "Scharf" : "Unscharf");
+  if (val.mode) parts.push(`Modus ${val.mode}`);
+  return parts.length ? parts.join(" · ") : Object.keys(val).join(", ") || "Aktion";
+}
+
 export class AutomationEngine {
   private scheduleTimer: NodeJS.Timeout | null = null;
   private lastScheduleMinuteKey = "";
   private firedScheduleSlots = new Set<string>();
   private ticking = false;
+  private runningAutomationIds = new Set<number>();
+  private abortController = new AbortController();
 
   constructor(private readonly deps: AutomationDeps) {}
 
   public start() {
     this.stop();
+    this.abortController = new AbortController();
     this.scheduleTimer = setInterval(() => {
       if (this.ticking) return;
       this.ticking = true;
@@ -541,16 +669,23 @@ export class AutomationEngine {
       clearInterval(this.scheduleTimer);
       this.scheduleTimer = null;
     }
+    this.abortController.abort();
   }
 
   public parseAutomationRow(row: ReturnType<Store["db"]["listAutomations"]>[number]): ParsedAutomation {
+    const rawActions = row.actions_json ? JSON.parse(row.actions_json) : [];
+    const actions = normalizeLegacyActions(rawActions);
+    const rawConds = row.conditions_json ? JSON.parse(row.conditions_json) : [];
+    const conditions = Array.isArray(rawConds) ? (rawConds as AutomationCondition[]) : [];
     return {
       id: row.id,
       name: row.name,
       enabled: Boolean(row.enabled),
       trigger: JSON.parse(row.trigger_json) as TriggerType,
-      conditions: JSON.parse(row.conditions_json || "[]") as AutomationCondition[],
-      actions: JSON.parse(row.actions_json || "[]") as AutomationAction[],
+      conditions,
+      actions,
+      execution_mode: row.execution_mode === "parallel" ? "parallel" : "sequential",
+      stop_on_error: Boolean(row.stop_on_error),
       cooldown_s: row.cooldown_s,
       last_triggered_at: row.last_triggered_at,
       created_at: row.created_at,
@@ -559,12 +694,13 @@ export class AutomationEngine {
   }
 
   public parseSceneRow(row: ReturnType<Store["db"]["listScenes"]>[number]): ParsedScene {
+    const rawActions = row.actions_json ? JSON.parse(row.actions_json) : [];
     return {
       id: row.id,
       name: row.name,
       icon: row.icon,
       description: row.description,
-      actions: JSON.parse(row.actions_json || "[]") as AutomationAction[],
+      actions: normalizeLegacyActions(rawActions),
       created_at: row.created_at,
       updated_at: row.updated_at,
     };
@@ -597,14 +733,9 @@ export class AutomationEngine {
   public wouldCreateSceneCycle(sceneId: number | null, proposedActions: AutomationAction[]): boolean {
     const sceneGraph = new Map<number, number[]>();
     for (const sc of this.listScenes()) {
-      const refs = sc.actions
-        .filter((a): a is Extract<AutomationAction, { type: "scene_activate" }> => a.type === "scene_activate")
-        .map((a) => a.scene_id);
-      sceneGraph.set(sc.id, refs);
+      sceneGraph.set(sc.id, collectSceneRefs(sc.actions));
     }
-    const directRefs = proposedActions
-      .filter((a): a is Extract<AutomationAction, { type: "scene_activate" }> => a.type === "scene_activate")
-      .map((a) => a.scene_id);
+    const directRefs = collectSceneRefs(proposedActions);
 
     if (sceneId !== null) {
       sceneGraph.set(sceneId, directRefs);
@@ -691,6 +822,11 @@ export class AutomationEngine {
         return { ok: false, error: "MQTT-Publish-Aktionen erfordern Administratorrechte." };
       } else if (act.type === "notify") {
         return { ok: false, error: "Benachrichtigungsaktionen in Szenen erfordern Administratorrechte." };
+      } else if (act.type === "delay") {
+        continue;
+      } else if (act.type === "parallel") {
+        const subCheck = this.canUserExecuteActions(user, act.actions, visitedScenes, depth + 1);
+        if (!subCheck.ok) return subCheck;
       }
     }
     return { ok: true };
@@ -726,6 +862,11 @@ export class AutomationEngine {
         }
       } else if (act.type === "mqtt_publish") {
         return false;
+      } else if (act.type === "delay") {
+        continue;
+      } else if (act.type === "parallel") {
+        const synthetic: ParsedScene = { ...scene, actions: act.actions };
+        if (!this.canUserViewScene(user, synthetic, visitedScenes, depth + 1)) return false;
       }
     }
     return true;
@@ -768,6 +909,11 @@ export class AutomationEngine {
         }
       } else if (act.type === "mqtt_publish") {
         return false;
+      } else if (act.type === "delay") {
+        continue;
+      } else if (act.type === "parallel") {
+        const subAuto: ParsedAutomation = { ...auto, actions: act.actions };
+        if (!this.canUserViewAutomation(user, subAuto)) return false;
       }
     }
     return true;
@@ -824,149 +970,419 @@ export class AutomationEngine {
     return true;
   }
 
+  private labelForAction(act: AutomationAction): string {
+    if (act.type === "bundle_control") {
+      const b = this.deps.store.bundles.get(act.bundle_id);
+      const name = b?.name || `Bündel #${act.bundle_id}`;
+      return `${name} → ${describeActionValue(act.value || {})}`;
+    }
+    if (act.type === "scene_activate") {
+      const row = this.deps.store.db.getScene(act.scene_id);
+      return `Szene „${row?.name || `#${act.scene_id}`}“`;
+    }
+    if (act.type === "group_bulk") {
+      const g = this.deps.store.groups.get(act.group_id);
+      const rawVal: Record<string, unknown> = { ...(act.value || {}) };
+      if (typeof act.on === "boolean" && rawVal.on === undefined) rawVal.on = act.on;
+      return `Gruppe „${g?.name || `#${act.group_id}`}“ → ${describeActionValue(rawVal)}`;
+    }
+    if (act.type === "notify") {
+      return `Benachrichtigung: ${act.title || "Smarthome-Automation"}`;
+    }
+    if (act.type === "mqtt_publish") {
+      return `MQTT ${act.topic}`;
+    }
+    if (act.type === "delay") {
+      const sec = (Number(act.delay_ms) || 0) / 1000;
+      return `Warten (${sec % 1 === 0 ? sec : sec.toFixed(1)} s)`;
+    }
+    if (act.type === "parallel") {
+      return `Parallel (${act.actions.length} Aktionen)`;
+    }
+    return "Unbekannte Aktion";
+  }
+
+  private async executeSingleAction(
+    act: AutomationAction,
+    index: number,
+    ctx: { visitedScenes: Set<number>; depth: number; deadlineMs: number; signal?: AbortSignal },
+  ): Promise<AutomationStepResult> {
+    const started = Date.now();
+    const label = this.labelForAction(act);
+    if (ctx.signal?.aborted) {
+      return {
+        index,
+        type: act.type,
+        label,
+        ok: false,
+        skipped: true,
+        duration_ms: 0,
+        message: "Abgebrochen (Systemstopp)",
+        error: "Ausführung abgebrochen",
+      };
+    }
+    if (Date.now() > ctx.deadlineMs) {
+      return {
+        index,
+        type: act.type,
+        label,
+        ok: false,
+        skipped: true,
+        duration_ms: 0,
+        message: "Zeitlimit für Aktionsausführung überschritten.",
+        error: "Zeitlimit überschritten",
+      };
+    }
+    try {
+      if (act.type === "bundle_control") {
+        const res = await this.deps.executeBundle(act.bundle_id, act.value || {});
+        return {
+          index,
+          type: act.type,
+          label,
+          ok: res.ok,
+          duration_ms: Date.now() - started,
+          message: res.ok ? `${label}: OK` : `${label}: ${res.message}`,
+          ...(res.ok ? {} : { error: res.message }),
+        };
+      }
+      if (act.type === "scene_activate") {
+        const res = await this.activateScene(act.scene_id, {
+          visitedScenes: ctx.visitedScenes,
+          depth: ctx.depth + 1,
+          deadlineMs: ctx.deadlineMs,
+          signal: ctx.signal,
+        });
+        return {
+          index,
+          type: act.type,
+          label,
+          ok: res.ok,
+          duration_ms: Date.now() - started,
+          message: res.ok ? `${label}: aktiviert` : `${label}: ${res.summary.join(", ")}`,
+          ...(res.ok ? {} : { error: res.summary.join("; ") }),
+          sub_steps: res.steps,
+        };
+      }
+      if (act.type === "group_bulk") {
+        const rawVal: Record<string, unknown> = {
+          ...(act.value && typeof act.value === "object" ? act.value : {}),
+        };
+        if (typeof act.on === "boolean" && rawVal.on === undefined) rawVal.on = act.on;
+        const bundles = this.deps.store.bundlesForGroup(act.group_id).filter((b) => CONTROL.has(b.type));
+        const byDevice = new Map<number, typeof bundles>();
+        let skipped = 0;
+        for (const b of bundles) {
+          const filtered = filterPayloadForBundle(b.type, rawVal);
+          if (Object.keys(filtered).length === 0) {
+            skipped += 1;
+            continue;
+          }
+          const arr = byDevice.get(b.device_id) || [];
+          arr.push(b);
+          byDevice.set(b.device_id, arr);
+        }
+        const subSteps: AutomationStepResult[] = [];
+        let subIdx = 0;
+        let failedCount = 0;
+        await Promise.all(
+          Array.from(byDevice.values()).map(async (devBundles) => {
+            for (const b of devBundles) {
+              const bStart = Date.now();
+              const filtered = filterPayloadForBundle(b.type, rawVal);
+              const r = await this.deps.executeBundle(b.id, filtered);
+              if (!r.ok) failedCount += 1;
+              subSteps.push({
+                index: subIdx++,
+                type: "bundle_control",
+                label: `${b.name} → ${describeActionValue(filtered)}`,
+                ok: r.ok,
+                duration_ms: Date.now() - bStart,
+                message: r.ok ? "OK" : r.message,
+                ...(r.ok ? {} : { error: r.message }),
+              });
+            }
+          }),
+        );
+        const executed = subSteps.length;
+        const ok = failedCount === 0;
+        const msg = `${label} (${executed} Ziele${skipped > 0 ? `, ${skipped} übersprungen` : ""}${failedCount > 0 ? `, ${failedCount} fehlgeschlagen` : ""})`;
+        return {
+          index,
+          type: act.type,
+          label,
+          ok,
+          duration_ms: Date.now() - started,
+          message: msg,
+          ...(ok ? {} : { error: `${failedCount} von ${executed} Geräten fehlgeschlagen` }),
+          sub_steps: subSteps,
+        };
+      }
+      if (act.type === "notify") {
+        await this.deps.sendNotification({
+          eventType: "automation",
+          title: act.title || "Smarthome-Automation",
+          message: act.message || "Regel ausgelöst.",
+          channel: act.channel || "all",
+        });
+        return {
+          index,
+          type: act.type,
+          label,
+          ok: true,
+          duration_ms: Date.now() - started,
+          message: `Benachrichtigung: ${act.title}`,
+        };
+      }
+      if (act.type === "mqtt_publish") {
+        const r = await this.deps.publishMqtt(act.topic, act.payload);
+        return {
+          index,
+          type: act.type,
+          label,
+          ok: r.ok,
+          duration_ms: Date.now() - started,
+          message: `MQTT ${act.topic}: ${r.ok ? "gesendet" : r.error}`,
+          ...(r.ok ? {} : { error: r.error || "MQTT-Publish fehlgeschlagen" }),
+        };
+      }
+      if (act.type === "delay") {
+        const delayMs = Math.max(0, Math.min(MAX_DELAY_MS, Math.round(Number(act.delay_ms) || 0)));
+        const completed = await sleepAbortable(delayMs, ctx.signal);
+        return {
+          index,
+          type: act.type,
+          label,
+          ok: completed,
+          skipped: !completed,
+          duration_ms: Date.now() - started,
+          message: completed ? `${label}: abgeschlossen` : `${label}: abgebrochen`,
+          ...(completed ? {} : { error: "Wartezeit unterbrochen" }),
+        };
+      }
+      if (act.type === "parallel") {
+        const res = await this.runActions(act.actions, {
+          visitedScenes: ctx.visitedScenes,
+          depth: ctx.depth + 1,
+          deadlineMs: ctx.deadlineMs,
+          executionMode: "parallel",
+          stopOnError: false,
+          signal: ctx.signal,
+        });
+        return {
+          index,
+          type: act.type,
+          label,
+          ok: res.ok,
+          duration_ms: Date.now() - started,
+          message: res.ok
+            ? `${label}: alle erfolgreich`
+            : `${label}: ${res.steps.filter((s) => !s.ok).length} von ${res.steps.length} fehlgeschlagen`,
+          ...(res.ok ? {} : { error: res.steps.filter((s) => !s.ok).map((s) => s.error || s.message).join("; ") }),
+          sub_steps: res.steps,
+        };
+      }
+      return {
+        index,
+        type: (act as { type: AutomationAction["type"] }).type,
+        label,
+        ok: false,
+        duration_ms: Date.now() - started,
+        message: "Unbekannter Aktionstyp",
+        error: "Unbekannter Aktionstyp",
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Aktion fehlgeschlagen";
+      return {
+        index,
+        type: act.type,
+        label,
+        ok: false,
+        duration_ms: Date.now() - started,
+        message: `${label}: Fehler (${msg})`,
+        error: msg,
+      };
+    }
+  }
+
+  private actionDeviceBucket(act: AutomationAction): string | null {
+    if (act.type === "bundle_control") {
+      const b = this.deps.store.bundles.get(act.bundle_id);
+      return b ? `dev:${b.device_id}` : `bnd:${act.bundle_id}`;
+    }
+    return null;
+  }
+
   public async runActions(
     actions: AutomationAction[],
-    ctx?: { visitedScenes?: Set<number>; depth?: number; deadlineMs?: number },
-  ): Promise<{ ok: boolean; summary: string[] }> {
-    const summary: string[] = [];
-    let allOk = true;
+    ctx?: {
+      visitedScenes?: Set<number>;
+      depth?: number;
+      deadlineMs?: number;
+      executionMode?: ExecutionMode;
+      stopOnError?: boolean;
+      signal?: AbortSignal;
+    },
+  ): Promise<AutomationRunResult> {
     const visitedScenes = ctx?.visitedScenes ?? new Set<number>();
     const depth = ctx?.depth ?? 0;
-    const deadlineMs = ctx?.deadlineMs ?? Date.now() + 10_000;
+    const executionMode: ExecutionMode = ctx?.executionMode === "parallel" ? "parallel" : "sequential";
+    const stopOnError = Boolean(ctx?.stopOnError);
+    const signal = ctx?.signal ?? this.abortController.signal;
+    const delayBudgetMs = Math.min(600_000, sumExplicitDelayMs(actions));
+    const deadlineMs = ctx?.deadlineMs ?? Date.now() + 15_000 + delayBudgetMs;
 
-    for (const act of actions) {
-      if (Date.now() > deadlineMs) {
-        allOk = false;
-        summary.push("Zeitlimit für Aktionsausführung überschritten.");
-        break;
-      }
-      try {
-        if (act.type === "bundle_control") {
-          const res = await this.deps.executeBundle(act.bundle_id, act.value || {});
-          if (!res.ok) allOk = false;
-          summary.push(`Bundle #${act.bundle_id}: ${res.ok ? "OK" : res.message}`);
-        } else if (act.type === "scene_activate") {
-          const res = await this.activateScene(act.scene_id, {
-            visitedScenes,
-            depth: depth + 1,
-            deadlineMs,
-          });
-          if (!res.ok) allOk = false;
-          summary.push(`Szene #${act.scene_id}: ${res.ok ? "aktiviert" : res.summary.join(", ")}`);
-        } else if (act.type === "group_bulk") {
-          const rawVal: Record<string, unknown> = {
-            ...(act.value && typeof act.value === "object" ? act.value : {}),
-          };
-          if (typeof act.on === "boolean" && rawVal.on === undefined) rawVal.on = act.on;
-          const bundles = this.deps.store.bundlesForGroup(act.group_id).filter((b) => CONTROL.has(b.type));
-          // Group by device_id so independent devices run in parallel while same-device commands stay serialized
-          const byDevice = new Map<number, typeof bundles>();
-          let skipped = 0;
-          for (const b of bundles) {
-            const filtered = filterPayloadForBundle(b.type, rawVal);
-            if (Object.keys(filtered).length === 0) {
-              skipped += 1;
-              continue;
-            }
-            const arr = byDevice.get(b.device_id) || [];
-            arr.push(b);
-            byDevice.set(b.device_id, arr);
+    const steps: AutomationStepResult[] = new Array(actions.length);
+
+    if (executionMode === "parallel" && actions.length > 1) {
+      // Group commands targeting the same device so they stay safely serialized,
+      // while independent devices, scenes, notifications, and MQTT run in parallel.
+      const buckets = new Map<string, Array<{ act: AutomationAction; index: number }>>();
+      actions.forEach((act, index) => {
+        const key = this.actionDeviceBucket(act) || `slot:${index}`;
+        const list = buckets.get(key) || [];
+        list.push({ act, index });
+        buckets.set(key, list);
+      });
+
+      await Promise.all(
+        Array.from(buckets.values()).map(async (bucket) => {
+          for (const item of bucket) {
+            steps[item.index] = await this.executeSingleAction(item.act, item.index, {
+              visitedScenes,
+              depth,
+              deadlineMs,
+              signal,
+            });
           }
-          let executed = 0;
-          await Promise.all(
-            Array.from(byDevice.values()).map(async (devBundles) => {
-              for (const b of devBundles) {
-                const filtered = filterPayloadForBundle(b.type, rawVal);
-                const r = await this.deps.executeBundle(b.id, filtered);
-                executed += 1;
-                if (!r.ok) allOk = false;
-              }
-            }),
-          );
-          const desc =
-            typeof rawVal.on === "boolean" && Object.keys(rawVal).length === 1
-              ? rawVal.on ? "Ein" : "Aus"
-              : Object.entries(rawVal)
-                  .map(([k, v]) => `${k}=${String(v)}`)
-                  .join(", ");
-          summary.push(
-            `Gruppe #${act.group_id} -> ${desc} (${executed} Ziele${skipped > 0 ? `, ${skipped} übersprungen` : ""})`,
-          );
-        } else if (act.type === "notify") {
-          await this.deps.sendNotification({
-            eventType: "automation",
-            title: act.title || "Smarthome-Automation",
-            message: act.message || "Regel ausgelöst.",
-            channel: act.channel || "all",
-          });
-          summary.push(`Benachrichtigung: ${act.title}`);
-        } else if (act.type === "mqtt_publish") {
-          const r = await this.deps.publishMqtt(act.topic, act.payload);
-          if (!r.ok) allOk = false;
-          summary.push(`MQTT ${act.topic}: ${r.ok ? "gesendet" : r.error}`);
+        }),
+      );
+    } else {
+      let aborted = false;
+      for (let i = 0; i < actions.length; i++) {
+        const act = actions[i];
+        if (aborted) {
+          steps[i] = {
+            index: i,
+            type: act.type,
+            label: this.labelForAction(act),
+            ok: false,
+            skipped: true,
+            duration_ms: 0,
+            message: "Übersprungen wegen vorherigem Fehler",
+          };
+          continue;
         }
-      } catch (err) {
-        allOk = false;
-        const msg = err instanceof Error ? err.message : "Aktion fehlgeschlagen";
-        summary.push(`Aktion (${act?.type || "unbekannt"}): Fehler (${msg})`);
+        const res = await this.executeSingleAction(act, i, {
+          visitedScenes,
+          depth,
+          deadlineMs,
+          signal,
+        });
+        steps[i] = res;
+        if (!res.ok && stopOnError) {
+          aborted = true;
+        }
       }
     }
-    return { ok: allOk, summary };
+
+    const validSteps = steps.filter(Boolean);
+    const okCount = validSteps.filter((s) => s.ok).length;
+    const failCount = validSteps.filter((s) => !s.ok).length;
+    const status: "ok" | "partial" | "error" =
+      failCount === 0 ? "ok" : okCount > 0 ? "partial" : "error";
+    const summary = validSteps.map((s) =>
+      s.ok ? s.message : s.skipped ? `ÜBERSPRUNGEN: ${s.label}` : `FEHLER: ${s.message}`,
+    );
+
+    return {
+      ok: failCount === 0,
+      status,
+      summary,
+      steps: validSteps,
+    };
   }
 
   public async activateScene(
     sceneId: number,
-    ctx?: { visitedScenes?: Set<number>; depth?: number; deadlineMs?: number },
-  ): Promise<{ ok: boolean; summary: string[] }> {
+    ctx?: { visitedScenes?: Set<number>; depth?: number; deadlineMs?: number; signal?: AbortSignal },
+  ): Promise<AutomationRunResult> {
     const depth = ctx?.depth ?? 0;
-    const deadlineMs = ctx?.deadlineMs ?? Date.now() + 10_000;
     const visitedScenes = ctx?.visitedScenes ?? new Set<number>();
 
     if (depth > 5) {
-      return { ok: false, summary: [`Maximale Szenen-Verschachtelungstiefe überschritten (Szene #${sceneId}).`] };
+      const msg = `Maximale Szenen-Verschachtelungstiefe überschritten (Szene #${sceneId}).`;
+      return { ok: false, status: "error", summary: [msg], steps: [] };
     }
-    if (Date.now() > deadlineMs) {
-      return { ok: false, summary: ["Zeitlimit für Szenenausführung überschritten."] };
+    if (ctx?.deadlineMs !== undefined && Date.now() > ctx.deadlineMs) {
+      const msg = "Zeitlimit für Szenenausführung überschritten.";
+      return { ok: false, status: "error", summary: [msg], steps: [] };
     }
     if (visitedScenes.has(sceneId)) {
-      return { ok: false, summary: [`Zyklische Szenenreferenz verhindert (Szene #${sceneId}).`] };
+      const msg = `Zyklische Szenenreferenz verhindert (Szene #${sceneId}).`;
+      return { ok: false, status: "error", summary: [msg], steps: [] };
     }
 
     const row = this.deps.store.db.getScene(sceneId);
-    if (!row) return { ok: false, summary: ["Szene nicht gefunden."] };
+    if (!row) {
+      return { ok: false, status: "error", summary: ["Szene nicht gefunden."], steps: [] };
+    }
 
     let scene: ParsedScene;
     try {
       scene = this.parseSceneRow(row);
     } catch {
-      return { ok: false, summary: ["Szene enthält ungültige Aktionsdaten."] };
+      return { ok: false, status: "error", summary: ["Szene enthält ungültige Aktionsdaten."], steps: [] };
     }
 
     const nextVisited = new Set(visitedScenes);
     nextVisited.add(sceneId);
+    const delayBudgetMs = Math.min(600_000, sumExplicitDelayMs(scene.actions));
+    const deadlineMs = ctx?.deadlineMs ?? Date.now() + 15_000 + delayBudgetMs;
     return this.runActions(scene.actions, {
       visitedScenes: nextVisited,
       depth,
       deadlineMs,
+      signal: ctx?.signal,
     });
   }
 
-  public async triggerAutomationNow(id: number, reason = "Manuell gestartet"): Promise<{ ok: boolean; summary: string[] }> {
+  public async triggerAutomationNow(id: number, reason = "Manuell gestartet"): Promise<AutomationRunResult> {
     const row = this.deps.store.db.getAutomation(id);
-    if (!row) return { ok: false, summary: ["Automation nicht gefunden."] };
+    if (!row) return { ok: false, status: "error", summary: ["Automation nicht gefunden."], steps: [] };
+    if (this.runningAutomationIds.has(id)) {
+      const msg = "Automation läuft bereits – doppelte Ausführung verhindert.";
+      this.deps.store.db.recordAutomationRun(id, "skipped", `${reason}: ${msg}`, JSON.stringify([]));
+      return { ok: false, status: "error", summary: [msg], steps: [], skipped: true };
+    }
     let auto: ParsedAutomation;
     try {
       auto = this.parseAutomationRow(row);
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Ungültige Automationsdaten";
-      this.deps.store.db.recordAutomationRun(id, "error", `${reason}: ${msg}`);
-      return { ok: false, summary: [msg] };
+      this.deps.store.db.recordAutomationRun(id, "error", `${reason}: ${msg}`, JSON.stringify([]));
+      return { ok: false, status: "error", summary: [msg], steps: [] };
     }
-    const res = await this.runActions(auto.actions);
-    const nowIso = new Date().toISOString();
-    this.deps.store.db.updateAutomation(id, { last_triggered_at: nowIso });
-    this.deps.store.db.recordAutomationRun(id, res.ok ? "ok" : "error", `${reason}: ${res.summary.join(" | ")}`);
-    return res;
+
+    this.runningAutomationIds.add(id);
+    const startIso = new Date().toISOString();
+    this.deps.store.db.updateAutomation(id, { last_triggered_at: startIso });
+    try {
+      const res = await this.runActions(auto.actions, {
+        executionMode: auto.execution_mode,
+        stopOnError: auto.stop_on_error,
+        signal: this.abortController.signal,
+      });
+      this.deps.store.db.recordAutomationRun(
+        id,
+        res.ok ? "ok" : "error",
+        `${reason}: ${res.summary.join(" | ")}`,
+        JSON.stringify(res.steps),
+      );
+      return res;
+    } finally {
+      this.runningAutomationIds.delete(id);
+    }
   }
 
   private withinCooldown(auto: ParsedAutomation, nowMs: number): boolean {

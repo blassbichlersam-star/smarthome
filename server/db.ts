@@ -53,6 +53,8 @@ export interface AutomationRow {
   trigger_json: string;
   conditions_json: string;
   actions_json: string;
+  execution_mode: string;
+  stop_on_error: number;
   cooldown_s: number;
   last_triggered_at: string | null;
   created_at: string;
@@ -65,6 +67,7 @@ export interface AutomationRunRow {
   ts: string;
   status: string;
   summary: string | null;
+  steps_json: string | null;
 }
 
 export interface SceneRow {
@@ -224,6 +227,8 @@ export class SmarthomeDatabase {
         trigger_json TEXT NOT NULL,
         conditions_json TEXT NOT NULL,
         actions_json TEXT NOT NULL,
+        execution_mode TEXT NOT NULL DEFAULT 'sequential',
+        stop_on_error INTEGER NOT NULL DEFAULT 0,
         cooldown_s INTEGER NOT NULL DEFAULT 60,
         last_triggered_at TEXT,
         created_at TEXT NOT NULL,
@@ -235,7 +240,8 @@ export class SmarthomeDatabase {
         automation_id INTEGER NOT NULL,
         ts TEXT NOT NULL,
         status TEXT NOT NULL,
-        summary TEXT
+        summary TEXT,
+        steps_json TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_auto_runs_aid ON automation_runs(automation_id, ts);
 
@@ -323,6 +329,19 @@ export class SmarthomeDatabase {
       CREATE INDEX IF NOT EXISTS idx_cmd_hist_bundle ON command_history(bundle_id, ts);
       CREATE INDEX IF NOT EXISTS idx_cmd_hist_device ON command_history(device_id, ts);
     `);
+
+    // Idempotent additive migrations for existing SQLite databases
+    this.ensureColumn("automations", "execution_mode", "TEXT NOT NULL DEFAULT 'sequential'");
+    this.ensureColumn("automations", "stop_on_error", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("automation_runs", "steps_json", "TEXT");
+  }
+
+  private ensureColumn(table: string, column: string, definition: string) {
+    if (!/^[a-z_]+$/.test(table) || !/^[a-z_]+$/.test(column)) return;
+    const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === column)) {
+      this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition};`);
+    }
   }
 
   // --- Sessions ---
@@ -661,7 +680,7 @@ export class SmarthomeDatabase {
   listAutomations(): AutomationRow[] {
     return this.db
       .prepare(
-        `SELECT id, name, enabled, trigger_json, conditions_json, actions_json, cooldown_s, last_triggered_at, created_at, updated_at
+        `SELECT id, name, enabled, trigger_json, conditions_json, actions_json, execution_mode, stop_on_error, cooldown_s, last_triggered_at, created_at, updated_at
          FROM automations ORDER BY id ASC`,
       )
       .all() as unknown as AutomationRow[];
@@ -670,7 +689,7 @@ export class SmarthomeDatabase {
   getAutomation(id: number): AutomationRow | undefined {
     return this.db
       .prepare(
-        `SELECT id, name, enabled, trigger_json, conditions_json, actions_json, cooldown_s, last_triggered_at, created_at, updated_at
+        `SELECT id, name, enabled, trigger_json, conditions_json, actions_json, execution_mode, stop_on_error, cooldown_s, last_triggered_at, created_at, updated_at
          FROM automations WHERE id = ?`,
       )
       .get(id) as AutomationRow | undefined;
@@ -682,13 +701,17 @@ export class SmarthomeDatabase {
     trigger_json: string;
     conditions_json: string;
     actions_json: string;
+    execution_mode?: string;
+    stop_on_error?: boolean;
     cooldown_s: number;
   }): AutomationRow {
     const now = new Date().toISOString();
+    const execMode = input.execution_mode === "parallel" ? "parallel" : "sequential";
+    const stopOnErr = input.stop_on_error ? 1 : 0;
     const res = this.db
       .prepare(
-        `INSERT INTO automations (name, enabled, trigger_json, conditions_json, actions_json, cooldown_s, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO automations (name, enabled, trigger_json, conditions_json, actions_json, execution_mode, stop_on_error, cooldown_s, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         input.name,
@@ -696,6 +719,8 @@ export class SmarthomeDatabase {
         input.trigger_json,
         input.conditions_json,
         input.actions_json,
+        execMode,
+        stopOnErr,
         input.cooldown_s,
         now,
         now,
@@ -711,6 +736,8 @@ export class SmarthomeDatabase {
       trigger_json: string;
       conditions_json: string;
       actions_json: string;
+      execution_mode: string;
+      stop_on_error: boolean;
       cooldown_s: number;
       last_triggered_at: string | null;
     }>,
@@ -718,10 +745,17 @@ export class SmarthomeDatabase {
     const cur = this.getAutomation(id);
     if (!cur) return undefined;
     const now = new Date().toISOString();
+    const nextMode =
+      patch.execution_mode !== undefined
+        ? patch.execution_mode === "parallel"
+          ? "parallel"
+          : "sequential"
+        : cur.execution_mode || "sequential";
+    const nextStop = patch.stop_on_error === undefined ? Number(cur.stop_on_error || 0) : patch.stop_on_error ? 1 : 0;
     this.db
       .prepare(
         `UPDATE automations
-         SET name = ?, enabled = ?, trigger_json = ?, conditions_json = ?, actions_json = ?, cooldown_s = ?, last_triggered_at = ?, updated_at = ?
+         SET name = ?, enabled = ?, trigger_json = ?, conditions_json = ?, actions_json = ?, execution_mode = ?, stop_on_error = ?, cooldown_s = ?, last_triggered_at = ?, updated_at = ?
          WHERE id = ?`,
       )
       .run(
@@ -730,6 +764,8 @@ export class SmarthomeDatabase {
         patch.trigger_json ?? cur.trigger_json,
         patch.conditions_json ?? cur.conditions_json,
         patch.actions_json ?? cur.actions_json,
+        nextMode,
+        nextStop,
         patch.cooldown_s ?? cur.cooldown_s,
         patch.last_triggered_at === undefined ? cur.last_triggered_at : patch.last_triggered_at,
         now,
@@ -743,15 +779,15 @@ export class SmarthomeDatabase {
     this.db.prepare(`DELETE FROM automation_runs WHERE automation_id = ?`).run(id);
   }
 
-  recordAutomationRun(automationId: number, status: string, summary: string) {
+  recordAutomationRun(automationId: number, status: string, summary: string, stepsJson?: string | null) {
     this.db
-      .prepare(`INSERT INTO automation_runs (automation_id, ts, status, summary) VALUES (?, ?, ?, ?)`)
-      .run(automationId, new Date().toISOString(), status, summary);
+      .prepare(`INSERT INTO automation_runs (automation_id, ts, status, summary, steps_json) VALUES (?, ?, ?, ?, ?)`)
+      .run(automationId, new Date().toISOString(), status, summary, stepsJson ?? null);
   }
 
   listAutomationRuns(limit = 50): AutomationRunRow[] {
     return this.db
-      .prepare(`SELECT id, automation_id, ts, status, summary FROM automation_runs ORDER BY id DESC LIMIT ?`)
+      .prepare(`SELECT id, automation_id, ts, status, summary, steps_json FROM automation_runs ORDER BY id DESC LIMIT ?`)
       .all(Math.max(1, Math.min(500, limit))) as unknown as AutomationRunRow[];
   }
 
@@ -953,7 +989,7 @@ export class SmarthomeDatabase {
     return {
       automations: this.listAutomations(),
       automation_runs: this.db
-        .prepare(`SELECT id, automation_id, ts, status, summary FROM automation_runs ORDER BY id ASC`)
+        .prepare(`SELECT id, automation_id, ts, status, summary, steps_json FROM automation_runs ORDER BY id ASC`)
         .all() as unknown as AutomationRunRow[],
       scenes: this.listScenes(),
       favorites: this.db
@@ -1147,20 +1183,33 @@ export class SmarthomeDatabase {
       if (Array.isArray(data.automations)) {
         this.db.exec("DELETE FROM automations;");
         const stmt = this.db.prepare(
-          `INSERT INTO automations (id, name, enabled, trigger_json, conditions_json, actions_json, cooldown_s, last_triggered_at, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO automations (id, name, enabled, trigger_json, conditions_json, actions_json, execution_mode, stop_on_error, cooldown_s, last_triggered_at, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         );
         for (const a of data.automations) {
-          stmt.run(a.id, a.name, a.enabled, a.trigger_json, a.conditions_json, a.actions_json, a.cooldown_s, a.last_triggered_at ?? null, a.created_at, a.updated_at);
+          stmt.run(
+            a.id,
+            a.name,
+            a.enabled,
+            a.trigger_json,
+            a.conditions_json,
+            a.actions_json,
+            a.execution_mode === "parallel" ? "parallel" : "sequential",
+            a.stop_on_error ? 1 : 0,
+            a.cooldown_s,
+            a.last_triggered_at ?? null,
+            a.created_at,
+            a.updated_at,
+          );
         }
       }
       if (Array.isArray(data.automation_runs)) {
         this.db.exec("DELETE FROM automation_runs;");
         const stmt = this.db.prepare(
-          `INSERT INTO automation_runs (id, automation_id, ts, status, summary) VALUES (?, ?, ?, ?, ?)`,
+          `INSERT INTO automation_runs (id, automation_id, ts, status, summary, steps_json) VALUES (?, ?, ?, ?, ?, ?)`,
         );
         for (const r of data.automation_runs) {
-          stmt.run(r.id, r.automation_id, r.ts, r.status, r.summary ?? null);
+          stmt.run(r.id, r.automation_id, r.ts, r.status, r.summary ?? null, r.steps_json ?? null);
         }
       }
       if (Array.isArray(data.scenes)) {
