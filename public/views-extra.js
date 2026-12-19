@@ -1335,20 +1335,26 @@
         setTimeout(() => URL.revokeObjectURL(a.href), 1000);
       }
 
+      const sketchCode = fw.code || fw.ino || "";
+      const sketchFile = fw.filename || `${dev.name.replace(/\W+/g, "_")}.ino`;
+      const boardLabel = fw.platformio_board || fw.board_id || dev.board_id || "";
+      const fwVer = fw.firmware_version || "2.0.0";
+      const wsInfo = fw.ws_url ? ` · Ziel: ${fw.ws_url}` : "";
+
       setChildren(
         dlg,
         h(
           "div",
           { style: "display:grid;gap:14px" },
           h("div", { class: "dlg-head" }, h("h2", {}, `Firmware & OTA: ${dev.name}`), h("button", { type: "button", class: "ghost sm", "aria-label": "Dialog schließen", onclick: () => dlg.close() }, svgIcon("close", 18))),
-          h("div", { class: "notice-box" }, `Board: ${dev.model} (${fw.platformio_board}) · Firmware-Version: ${fw.firmware_version || "2.0.0"} · Protokolle: WS + MQTT + OTA + Sensor-Treiber`),
+          h("div", { class: "notice-box" }, `Board: ${dev.model} (${boardLabel}) · Firmware-Version: ${fwVer}${wsInfo} · Protokolle: WS + MQTT + OTA + Sensor-Treiber`),
           h(
             "div",
             { class: "btns" },
-            h("button", { type: "button", class: "primary", onclick: () => downloadText(`${dev.name.replace(/\W+/g, "_")}.ino`, fw.ino) }, svgIcon("download", 15), "Sketch (.ino) herunterladen"),
-            h("button", { type: "button", onclick: () => downloadText("platformio.ini", fw.platformio_ini) }, svgIcon("download", 15), "platformio.ini herunterladen"),
+            h("button", { type: "button", class: "primary", onclick: () => downloadText(sketchFile, sketchCode) }, svgIcon("download", 15), "Sketch (.ino) herunterladen"),
+            h("button", { type: "button", onclick: () => downloadText("platformio.ini", fw.platformio_ini || "") }, svgIcon("download", 15), "platformio.ini herunterladen"),
           ),
-          h("details", { class: "cfg-section" }, h("summary", { style: "cursor:pointer;font-weight:600" }, "Quellcode-Vorschau (.ino)"), h("pre", { class: "modal-tech-pre", style: "max-height:240px;overflow:auto" }, fw.ino)),
+          h("details", { class: "cfg-section" }, h("summary", { style: "cursor:pointer;font-weight:600" }, "Quellcode-Vorschau (.ino)"), h("pre", { class: "modal-tech-pre", style: "max-height:240px;overflow:auto" }, sketchCode)),
           relSel
             ? h(
                 "div",

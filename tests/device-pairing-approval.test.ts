@@ -297,10 +297,100 @@ test("Generic microcontroller firmware supports empty token and pairing approval
     boardName: "ESP32 DevKit",
     chip: "ESP32",
   });
-  assert.equal(bundle.code.includes("if (devToken.length() > 0)"), true);
+  assert.equal(bundle.code.includes("if (devToken.length() > 0"), true);
   assert.equal(bundle.code.includes('strcmp(msgType, "pending_approval") == 0'), true);
   assert.equal(bundle.code.includes('strcmp(msgType, "approved") == 0'), true);
   assert.equal(bundle.code.includes('strcmp(msgType, "rejected") == 0'), true);
+  assert.equal(bundle.code.includes("#include <Preferences.h>"), true);
+  assert.equal(bundle.code.includes("WiFiClientSecure"), true);
+  assert.equal(bundle.code.includes("webSocket.enableHeartbeat("), true);
+  const onEvtIdx = bundle.code.indexOf("webSocket.onEvent(onWsEvent);");
+  const beginIdx = bundle.code.indexOf("webSocket.begin(");
+  const beginSslIdx = bundle.code.indexOf("webSocket.beginSSL(");
+  assert.ok(onEvtIdx > 0 && beginSslIdx > onEvtIdx && beginIdx > onEvtIdx, "onEvent must be registered before begin/beginSSL");
+  assert.equal(bundle.code.includes("wsPendingApproval = true;"), true);
+  assert.equal(bundle.code.includes("wsRejectedByAdmin = true;"), true);
+  assert.equal(bundle.code.includes("webSocket.disconnect();"), true);
+  assert.equal(bundle.platformio_board, "esp32dev");
+  assert.equal(bundle.firmware_version, "2.0.0");
+  assert.equal(bundle.ws_url, "ws://192.168.1.10:3000/ws/device");
+});
+
+test("Firmware endpoint generates wss:// port 443 behind HTTPS reverse proxy and views-extra reads fw.code", async () => {
+  const srv = await startServer();
+  try {
+    const admin = await loginAs(srv.baseUrl, "admin", "PairingAdminPassword!2026");
+    const createRes = await fetch(`${srv.baseUrl}/api/devices/microcontroller`, {
+      method: "POST",
+      headers: admin.headers,
+      body: JSON.stringify({
+        name: "LED Monitor",
+        board_id: "esp32c3-supermini",
+        variant: "a",
+        group_id: 1,
+        connection_type: "websocket",
+        address: "192.168.1.55",
+      }),
+    });
+    assert.ok(createRes.status === 200 || createRes.status === 201, `Expected 200/201, got ${createRes.status}`);
+    const created = (await createRes.json()) as { device: { id: number } };
+
+    // Simulate HTTPS reverse proxy (even when SMARTHOME_TRUST_PROXY is unset)
+    const fwRes = await fetch(`${srv.baseUrl}/api/admin/devices/${created.device.id}/firmware`, {
+      headers: {
+        ...admin.headers,
+        "X-Forwarded-Proto": "https",
+        "X-Forwarded-Host": "smarthome.example.win",
+      },
+    });
+    assert.equal(fwRes.status, 200);
+    const fw = (await fwRes.json()) as {
+      code: string;
+      ws_url: string;
+      platformio_board: string;
+      firmware_version: string;
+      serial_provisioning: string;
+    };
+    assert.equal(fw.ws_url, "wss://smarthome.example.win/ws/device");
+    assert.ok(fw.code.includes('String wsHost   = "smarthome.example.win";'));
+    assert.ok(fw.code.includes("uint16_t wsPort = 443;"));
+    assert.ok(fw.code.includes("bool wsSsl      = true;"));
+    assert.ok(fw.serial_provisioning.includes('"ssl":true'));
+    assert.ok(fw.platformio_board);
+    assert.equal(fw.firmware_version, "2.0.0");
+
+    // Verify invalid ws_url override (e.g. non-ws scheme or credentials) is safely ignored
+    const badRes = await fetch(
+      `${srv.baseUrl}/api/admin/devices/${created.device.id}/firmware?ws_url=${encodeURIComponent("https://user:pass@evil.example/x")}`,
+      {
+        headers: {
+          ...admin.headers,
+          "X-Forwarded-Proto": "https",
+          "X-Forwarded-Host": "smarthome.example.win",
+        },
+      },
+    );
+    assert.equal(badRes.status, 200);
+    const badFw = (await badRes.json()) as { ws_url: string };
+    assert.equal(badFw.ws_url, "wss://smarthome.example.win/ws/device");
+
+    // Verify valid explicit wss:// override works
+    const customRes = await fetch(
+      `${srv.baseUrl}/api/admin/devices/${created.device.id}/firmware?ws_url=${encodeURIComponent("wss://custom.example.win:8443/ws/device")}`,
+      { headers: admin.headers },
+    );
+    assert.equal(customRes.status, 200);
+    const customFw = (await customRes.json()) as { ws_url: string; code: string };
+    assert.equal(customFw.ws_url, "wss://custom.example.win:8443/ws/device");
+    assert.ok(customFw.code.includes("uint16_t wsPort = 8443;"));
+
+    // Verify views-extra.js Firmware modal reads fw.code and displays fw.ws_url
+    const viewsExtra = fs.readFileSync(path.resolve(process.cwd(), "public", "views-extra.js"), "utf8");
+    assert.ok(viewsExtra.includes("fw.code || fw.ino"));
+    assert.ok(viewsExtra.includes("fw.ws_url"));
+  } finally {
+    await srv.stop();
+  }
 });
 
 test("Macropad Studio without plugin key triggers admin banner request, grants plugin_key on approve, and /ws/device accepts hello without proto", async () => {

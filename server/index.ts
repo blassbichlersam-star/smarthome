@@ -201,6 +201,66 @@ function isHttpsRequest(req: Request): boolean {
   return false;
 }
 
+function resolveFirmwareWsUrl(req: Request): string {
+  const overrideRaw = typeof req.query?.ws_url === "string" ? req.query.ws_url.trim() : "";
+  if (overrideRaw) {
+    try {
+      const parsed = new URL(overrideRaw);
+      if ((parsed.protocol === "ws:" || parsed.protocol === "wss:") && parsed.hostname && !parsed.username && !parsed.password) {
+        const cleanPath = `${parsed.pathname && parsed.pathname !== "/" ? parsed.pathname : "/ws/device"}${parsed.search || ""}`;
+        const portPart = parsed.port ? `:${parsed.port}` : "";
+        return `${parsed.protocol}//${parsed.hostname}${portPart}${cleanPath}`;
+      }
+    } catch {
+      // ignore invalid override and fall back to request-derived URL
+    }
+  }
+
+  let isTls = isHttpsRequest(req);
+  if (!isTls) {
+    const xfProto = req.headers["x-forwarded-proto"];
+    if (typeof xfProto === "string" && xfProto.split(",")[0].trim().toLowerCase() === "https") {
+      isTls = true;
+    }
+  }
+  if (!isTls) {
+    const cfVisitor = req.headers["cf-visitor"];
+    if (typeof cfVisitor === "string" && /"scheme"\s*:\s*"https"/i.test(cfVisitor)) {
+      isTls = true;
+    }
+  }
+  if (!isTls) {
+    for (const hdr of [req.headers.origin, req.headers.referer]) {
+      if (typeof hdr === "string" && hdr.toLowerCase().startsWith("https://")) {
+        try {
+          const u = new URL(hdr);
+          const reqHost = String(req.headers["x-forwarded-host"] || req.headers.host || "").split(",")[0].trim().toLowerCase();
+          if (reqHost && u.host.toLowerCase() === reqHost) {
+            isTls = true;
+            break;
+          }
+        } catch {
+          // ignore invalid header
+        }
+      }
+    }
+  }
+
+  const rawHost = String(req.headers["x-forwarded-host"] || req.headers.host || `127.0.0.1:${PORT}`).split(",")[0].trim();
+  let hostHeader = rawHost || `127.0.0.1:${PORT}`;
+  if (isTls && /:80$/i.test(hostHeader)) {
+    hostHeader = hostHeader.replace(/:80$/i, "");
+  }
+  try {
+    const proto = isTls ? "wss" : "ws";
+    const u = new URL(`${proto}://${hostHeader}/ws/device`);
+    const portPart = u.port ? `:${u.port}` : "";
+    return `${proto}://${u.hostname}${portPart}/ws/device`;
+  } catch {
+    return `${isTls ? "wss" : "ws"}://127.0.0.1:${PORT}/ws/device`;
+  }
+}
+
 function isValidHstsDomain(req: Request): boolean {
   const rawHost =
     (TRUST_PROXY_SETTING && typeof req.headers["x-forwarded-host"] === "string"
@@ -3453,9 +3513,7 @@ app.get("/api/admin/devices/:did/firmware", (req: Request, res: Response) => {
     return;
   }
   const board = boards[dev.board_id];
-  const proto = isHttpsRequest(req) ? "wss" : "ws";
-  const host = req.headers.host || `127.0.0.1:${PORT}`;
-  const serverWsUrl = `${proto}://${host}/ws/device`;
+  const serverWsUrl = resolveFirmwareWsUrl(req);
   const token = store.issueDeviceToken(dev.id);
   const sensorDrivers = Array.from(store.bundles.values())
     .filter((b) => b.device_id === dev.id && b.options?.sensor_driver)
@@ -3560,7 +3618,7 @@ app.post("/api/admin/flash", async (req: Request, res: Response) => {
     }
 
     const board = boards[fwVar.board_id];
-    const proto = isHttpsRequest(req) ? "wss" : "ws";
+    const serverWsUrl = resolveFirmwareWsUrl(req);
     const host = req.headers.host || `127.0.0.1:${PORT}`;
     const created = createMicrocontrollerRecord({
       name: customName || `${fwVar.chip} (${port})`,
@@ -3580,7 +3638,7 @@ app.post("/api/admin/flash", async (req: Request, res: Response) => {
     const fwBundle = generateMicrocontrollerFirmware({
       device: created.device,
       token: issuedToken,
-      serverWsUrl: `${proto}://${host}/ws/device`,
+      serverWsUrl,
       wifiSsid: ssid,
       wifiPass: store.getSecretSetting("wifi_pass") || "",
       boardName: board?.name || fwVar.label,

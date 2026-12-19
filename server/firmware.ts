@@ -15,6 +15,9 @@ export interface GeneratedFirmwareBundle {
   code: string;
   platformio_ini: string;
   serial_provisioning: string;
+  platformio_board: string;
+  firmware_version: string;
+  ws_url: string;
 }
 
 function escapeCString(value: string): string {
@@ -93,7 +96,7 @@ ${sensorComments ? `\n * Sensor-Module:\n${sensorComments}` : ""}
  */
 
 #include <Arduino.h>
-${isEsp8266 ? "#include <ESP8266WiFi.h>\n#include <ESP8266mDNS.h>\n#include <ESP8266HTTPClient.h>\n#include <ESP8266httpUpdate.h>" : "#include <WiFi.h>\n#include <ESPmDNS.h>\n#include <HTTPClient.h>\n#include <Update.h>"}
+${isEsp8266 ? "#include <ESP8266WiFi.h>\n#include <ESP8266mDNS.h>\n#include <ESP8266HTTPClient.h>\n#include <ESP8266httpUpdate.h>" : "#include <WiFi.h>\n#include <ESPmDNS.h>\n#include <HTTPClient.h>\n#include <Update.h>\n#if defined(ESP32)\n#include <Preferences.h>\n#include <WiFiClientSecure.h>\n#endif"}
 #include <WebSocketsClient.h>
 #include <ArduinoJson.h>
 ${mqttEnabled ? "#include <PubSubClient.h>" : ""}
@@ -116,6 +119,56 @@ const uint32_t DEEP_SLEEP_SEC = ${deepSleepSec};
 ${mqttEnabled ? `String mqttHost = "${escapeCString(mqttHostClean)}";\nuint16_t mqttPort = ${mqttPort};\nString mqttTopicBase = "${escapeCString(mqttTopicBase)}";\nWiFiClient mqttNetClient;\nPubSubClient mqttClient(mqttNetClient);` : ""}
 
 WebSocketsClient webSocket;
+bool wsConnected = false;
+bool wsPendingApproval = false;
+bool wsRejectedByAdmin = false;
+bool wsInitialized = false;
+unsigned long lastWifiRetryMs = 0;
+
+bool isValidWsTokenStr(const String& tok) {
+  int dot = tok.indexOf('.');
+  if (dot <= 0 || dot >= (int)tok.length() - 1) return false;
+  if (tok.indexOf("HIER_EINSETZEN") >= 0 || tok.indexOf("DEVICE_ID") >= 0) return false;
+  for (int i = 0; i < dot; i++) {
+    if (!isDigit(tok.charAt(i))) return false;
+  }
+  return true;
+}
+
+String loadStoredWsToken() {
+#if defined(ESP32)
+  Preferences prefs;
+  if (prefs.begin("smarthome", true)) {
+    String stored = prefs.getString("dev_token", "");
+    prefs.end();
+    if (isValidWsTokenStr(stored)) return stored;
+  }
+#endif
+  return "";
+}
+
+void saveStoredWsToken(const String& tok) {
+#if defined(ESP32)
+  Preferences prefs;
+  if (prefs.begin("smarthome", false)) {
+    if (tok.length() > 0 && isValidWsTokenStr(tok)) {
+      prefs.putString("dev_token", tok);
+    } else {
+      prefs.remove("dev_token");
+    }
+    prefs.end();
+  }
+#else
+  (void)tok;
+#endif
+}
+
+String buildHttpBaseUrl() {
+  bool isDefaultPort = (wsSsl && wsPort == 443) || (!wsSsl && wsPort == 80);
+  String base = String(wsSsl ? "https://" : "http://") + wsHost;
+  if (!isDefaultPort) base += ":" + String(wsPort);
+  return base;
+}
 
 struct PinSlot {
   int pin;
@@ -198,6 +251,7 @@ void configurePins(JsonArray arr) {
 }
 
 void sendDiagnostics() {
+  if (!wsConnected || wsPendingApproval || wsRejectedByAdmin) return;
   StaticJsonDocument<320> doc;
   doc["t"] = "telemetry";
   doc["fw"] = FW_VERSION;
@@ -215,11 +269,10 @@ ${mqttEnabled ? `  if (mqttClient.connected()) {\n    mqttClient.publish((mqttTo
 }
 
 void reportOtaStatus(int jobId, const char* status, int progress, const char* errMsg, const char* version) {
-  if (WiFi.status() != WL_CONNECTED || wsHost.length() == 0) return;
-  WiFiClient client;
+  if (WiFi.status() != WL_CONNECTED || wsHost.length() == 0 || !isValidWsTokenStr(devToken)) return;
   HTTPClient http;
-  String statusUrl = String(wsSsl ? "https://" : "http://") + wsHost + ":" + String(wsPort) + "/api/ota/status";
-  if (!http.begin(client, statusUrl)) return;
+  String statusUrl = buildHttpBaseUrl() + "/api/ota/status";
+${isEsp8266 ? "  WiFiClient client;\n  if (!http.begin(client, statusUrl)) return;" : "  WiFiClient plainClient;\n#if defined(ESP32)\n  WiFiClientSecure tlsClient;\n  if (wsSsl) tlsClient.setInsecure();\n  bool begun = wsSsl ? http.begin(tlsClient, statusUrl) : http.begin(plainClient, statusUrl);\n#else\n  bool begun = http.begin(plainClient, statusUrl);\n#endif\n  if (!begun) return;"}
   http.addHeader("Authorization", "Bearer " + devToken);
   http.addHeader("Content-Type", "application/json");
   StaticJsonDocument<256> doc;
@@ -235,11 +288,10 @@ void reportOtaStatus(int jobId, const char* status, int progress, const char* er
 }
 
 void checkForOtaUpdate() {
-  if (WiFi.status() != WL_CONNECTED || wsHost.length() == 0) return;
-  WiFiClient client;
+  if (WiFi.status() != WL_CONNECTED || wsHost.length() == 0 || !isValidWsTokenStr(devToken)) return;
   HTTPClient http;
-  String checkUrl = String(wsSsl ? "https://" : "http://") + wsHost + ":" + String(wsPort) + "/api/ota/check?fw=" + FW_VERSION;
-  if (!http.begin(client, checkUrl)) return;
+  String checkUrl = buildHttpBaseUrl() + "/api/ota/check?fw=" + FW_VERSION;
+${isEsp8266 ? "  WiFiClient client;\n  if (!http.begin(client, checkUrl)) return;" : "  WiFiClient plainClient;\n#if defined(ESP32)\n  WiFiClientSecure tlsClient;\n  if (wsSsl) tlsClient.setInsecure();\n  bool begun = wsSsl ? http.begin(tlsClient, checkUrl) : http.begin(plainClient, checkUrl);\n#else\n  bool begun = http.begin(plainClient, checkUrl);\n#endif\n  if (!begun) return;"}
   http.addHeader("Authorization", "Bearer " + devToken);
   int code = http.GET();
   if (code == 200) {
@@ -250,10 +302,10 @@ void checkForOtaUpdate() {
       String nextVersion = String((const char*)(doc["version"] | ""));
       String expectedSha = String((const char*)(doc["sha256"] | ""));
       if (dlPath.length() > 0) {
-        String dlUrl = String(wsSsl ? "https://" : "http://") + wsHost + ":" + String(wsPort) + dlPath;
+        String dlUrl = buildHttpBaseUrl() + dlPath;
         Serial.println("[OTA] Starte Firmware-Update: " + dlUrl);
         reportOtaStatus(jobId, "downloading", 25, "", "");
-        ${isEsp8266 ? "// ESP8266httpUpdate.update(client, dlUrl);" : "HTTPClient dlHttp;\n        dlHttp.begin(client, dlUrl);\n        dlHttp.addHeader(\"Authorization\", \"Bearer \" + devToken);\n        int dlCode = dlHttp.GET();\n        if (dlCode == 200 && Update.begin(dlHttp.getSize())) {\n          reportOtaStatus(jobId, \"flashing\", 65, \"\", \"\");\n          size_t written = Update.writeStream(dlHttp.getStream());\n          if (written == (size_t)dlHttp.getSize() && Update.end(true)) {\n            reportOtaStatus(jobId, \"done\", 100, \"\", nextVersion.c_str());\n            Serial.println(\"[OTA] Erfolgreich, SHA-256 erwartet: \" + expectedSha + \", starte neu...\");\n            ESP.restart();\n          } else {\n            reportOtaStatus(jobId, \"error\", 0, \"OTA Schreiben/Prüfung fehlgeschlagen\", \"\");\n          }\n        } else {\n          reportOtaStatus(jobId, \"error\", 0, \"OTA Download fehlgeschlagen\", \"\");\n        }\n        dlHttp.end();"}
+        ${isEsp8266 ? "// ESP8266httpUpdate.update(client, dlUrl);" : "HTTPClient dlHttp;\n        bool dlBegun = false;\n#if defined(ESP32)\n        dlBegun = wsSsl ? dlHttp.begin(tlsClient, dlUrl) : dlHttp.begin(plainClient, dlUrl);\n#else\n        dlBegun = dlHttp.begin(plainClient, dlUrl);\n#endif\n        if (dlBegun) {\n          dlHttp.addHeader(\"Authorization\", \"Bearer \" + devToken);\n          int dlCode = dlHttp.GET();\n          if (dlCode == 200 && Update.begin(dlHttp.getSize())) {\n            reportOtaStatus(jobId, \"flashing\", 65, \"\", \"\");\n            size_t written = Update.writeStream(dlHttp.getStream());\n            if (written == (size_t)dlHttp.getSize() && Update.end(true)) {\n              reportOtaStatus(jobId, \"done\", 100, \"\", nextVersion.c_str());\n              Serial.println(\"[OTA] Erfolgreich, SHA-256 erwartet: \" + expectedSha + \", starte neu...\");\n              ESP.restart();\n            } else {\n              reportOtaStatus(jobId, \"error\", 0, \"OTA Schreiben/Prüfung fehlgeschlagen\", \"\");\n            }\n          } else {\n            reportOtaStatus(jobId, \"error\", 0, \"OTA Download fehlgeschlagen\", \"\");\n          }\n          dlHttp.end();\n        }"}
       }
     }
   }
@@ -279,13 +331,19 @@ void sendHello() {
 
 void onWsEvent(WStype_t type, uint8_t * payload, size_t length) {
   if (type == WStype_CONNECTED) {
-    Serial.println("[SmartHome] Verbunden mit Server");
+    wsConnected = true;
+    Serial.println("[SmartHome] Verbunden mit Server, sende Hello...");
     sendHello();
-    sendDiagnostics();
     return;
   }
   if (type == WStype_DISCONNECTED) {
+    wsConnected = false;
     Serial.println("[SmartHome] Verbindung getrennt");
+    return;
+  }
+  if (type == WStype_ERROR) {
+    wsConnected = false;
+    Serial.println("[SmartHome] WebSocket-Fehler (Host, Port oder TLS/SSL prüfen)");
     return;
   }
   if (type != WStype_TEXT) return;
@@ -305,21 +363,32 @@ void onWsEvent(WStype_t type, uint8_t * payload, size_t length) {
     return;
   }
   if (strcmp(msgType, "pending_approval") == 0) {
+    wsPendingApproval = true;
+    wsRejectedByAdmin = false;
+    saveStoredWsToken("");
     Serial.println("[SmartHome] Warte auf Administrator-Bestätigung auf der Website...");
     return;
   }
   if (strcmp(msgType, "approved") == 0) {
+    wsPendingApproval = false;
+    wsRejectedByAdmin = false;
     const char* tok = doc["token"] | "";
-    if (strlen(tok) > 0) {
+    if (strlen(tok) > 0 && isValidWsTokenStr(String(tok))) {
       devToken = String(tok);
+      saveStoredWsToken(devToken);
       wsAuthHeader = "Authorization: Bearer " + devToken;
       webSocket.setExtraHeaders(wsAuthHeader.c_str());
     }
     Serial.println("[SmartHome] Gerät durch Administrator freigegeben.");
+    sendDiagnostics();
     return;
   }
   if (strcmp(msgType, "rejected") == 0) {
+    wsPendingApproval = false;
+    wsRejectedByAdmin = true;
+    saveStoredWsToken("");
     Serial.println("[SmartHome] Verbindung durch Administrator abgelehnt.");
+    webSocket.disconnect();
     return;
   }
   if (strcmp(msgType, "ota") == 0) {
@@ -327,10 +396,12 @@ void onWsEvent(WStype_t type, uint8_t * payload, size_t length) {
     return;
   }
   if (strcmp(msgType, "config") == 0) {
+    wsPendingApproval = false;
     if (doc["pins"].is<JsonArray>()) {
       configurePins(doc["pins"].as<JsonArray>());
       Serial.printf("[SmartHome] %d Pins vom Editor uebernommen\\n", slotCount);
     }
+    sendDiagnostics();
   } else if (strcmp(msgType, "set") == 0) {
     String cmdId = String((const char*)(doc["cmd_id"] | ""));
     sendCmdAck(cmdId, "received", true);
@@ -348,10 +419,40 @@ void onWsEvent(WStype_t type, uint8_t * payload, size_t length) {
   }
 }
 
+void startWebSocketClient() {
+  wsConnected = false;
+  wsPendingApproval = false;
+  wsRejectedByAdmin = false;
+  if (!isValidWsTokenStr(devToken)) {
+    String stored = loadStoredWsToken();
+    if (stored.length() > 0) devToken = stored;
+  }
+  webSocket.onEvent(onWsEvent);
+  webSocket.enableHeartbeat(15000, 3000, 2);
+  if (devToken.length() > 0 && isValidWsTokenStr(devToken)) {
+    wsAuthHeader = "Authorization: Bearer " + devToken;
+    webSocket.setExtraHeaders(wsAuthHeader.c_str());
+  } else {
+    wsAuthHeader = "";
+    webSocket.setExtraHeaders("");
+  }
+  Serial.printf("[SmartHome] Verbinde WebSocket: %s://%s:%u%s\\n", wsSsl ? "wss" : "ws", wsHost.c_str(), wsPort, wsPath.c_str());
+  if (wsSsl) {
+    webSocket.beginSSL(wsHost.c_str(), wsPort, wsPath.c_str());
+  } else {
+    webSocket.begin(wsHost.c_str(), wsPort, wsPath.c_str());
+  }
+  webSocket.setReconnectInterval(4000);
+  wsInitialized = true;
+}
+
 void connectWifiAndWs() {
   if (wifiSsid.length() == 0) {
     Serial.println("[SmartHome] Warte auf WLAN-Daten per USB-Seriell (SMARTHOME_CFG {...})");
     return;
+  }
+  if (wifiPass.length() == 0) {
+    Serial.println("[SmartHome] Hinweis: WLAN-Passwort ist leer!");
   }
   WiFi.mode(WIFI_STA);
   WiFi.begin(wifiSsid.c_str(), wifiPass.c_str());
@@ -365,18 +466,10 @@ void connectWifiAndWs() {
     if (MDNS.begin("smarthome-mcu")) {
       MDNS.addService("smarthome", "tcp", 80);
     }
-    if (devToken.length() > 0) {
-      wsAuthHeader = "Authorization: Bearer " + devToken;
-      webSocket.setExtraHeaders(wsAuthHeader.c_str());
-    }
-    if (wsSsl) {
-      webSocket.beginSSL(wsHost.c_str(), wsPort, wsPath.c_str());
-    } else {
-      webSocket.begin(wsHost.c_str(), wsPort, wsPath.c_str());
-    }
-    webSocket.onEvent(onWsEvent);
-    webSocket.setReconnectInterval(4000);
+    startWebSocketClient();
 ${mqttEnabled ? `    if (mqttHost.length() > 0) {\n      mqttClient.setServer(mqttHost.c_str(), mqttPort);\n    }` : ""}
+  } else {
+    Serial.println("[SmartHome] WLAN-Verbindung fehlgeschlagen, versuche später erneut...");
   }
 }
 
@@ -403,6 +496,7 @@ void handleSerialLine(const String& line) {
   if (cfg["host"].is<const char*>()) wsHost = String((const char*)cfg["host"]);
   if (cfg["port"].is<int>()) wsPort = (uint16_t)(cfg["port"] | 3000);
   if (cfg["path"].is<const char*>()) wsPath = String((const char*)cfg["path"]);
+  if (cfg["ssl"].is<bool>()) wsSsl = cfg["ssl"].as<bool>();
   Serial.println("SMARTHOME_CFG_OK");
   connectWifiAndWs();
 }
@@ -424,27 +518,39 @@ void loop() {
       serialLine += c;
     }
   }
-  webSocket.loop();
+  if (WiFi.status() != WL_CONNECTED && wifiSsid.length() > 0 && millis() - lastWifiRetryMs > 10000) {
+    lastWifiRetryMs = millis();
+    Serial.println("[SmartHome] WLAN getrennt – verbinde neu...");
+    WiFi.reconnect();
+  }
+  if (WiFi.status() == WL_CONNECTED && !wsInitialized && !wsRejectedByAdmin) {
+    startWebSocketClient();
+  }
+  if (WiFi.status() == WL_CONNECTED && !wsRejectedByAdmin) {
+    webSocket.loop();
+  }
   ${isEsp8266 ? "MDNS.update();" : ""}
 ${mqttEnabled ? `  if (mqttHost.length() > 0 && WiFi.status() == WL_CONNECTED) {\n    if (!mqttClient.connected()) {\n      mqttClient.connect(DEVICE_CHIP, "${escapeCString(opts.mqttUser || "")}", "${escapeCString(opts.mqttPass || "")}", (mqttTopicBase + "/availability").c_str(), 1, true, "offline");\n      if (mqttClient.connected()) mqttClient.publish((mqttTopicBase + "/availability").c_str(), "online", true);\n    }\n    mqttClient.loop();\n  }` : ""}
   if (millis() - lastTelemetryMs > 5000) {
     lastTelemetryMs = millis();
-    for (int i = 0; i < slotCount; i++) {
-      if (slots[i].fn == "in" || slots[i].fn == "adc") {
-        int val = slots[i].fn == "adc" ? analogRead(slots[i].pin) : digitalRead(slots[i].pin);
-        if (val != slots[i].lastVal) {
-          slots[i].lastVal = val;
-          StaticJsonDocument<160> ev;
-          ev["t"] = "event";
-          ev["pin"] = slots[i].pin;
-          ev["v"] = val;
-          String out;
-          serializeJson(ev, out);
-          webSocket.sendTXT(out);
+    if (wsConnected && !wsPendingApproval && !wsRejectedByAdmin) {
+      for (int i = 0; i < slotCount; i++) {
+        if (slots[i].fn == "in" || slots[i].fn == "adc") {
+          int val = slots[i].fn == "adc" ? analogRead(slots[i].pin) : digitalRead(slots[i].pin);
+          if (val != slots[i].lastVal) {
+            slots[i].lastVal = val;
+            StaticJsonDocument<160> ev;
+            ev["t"] = "event";
+            ev["pin"] = slots[i].pin;
+            ev["v"] = val;
+            String out;
+            serializeJson(ev, out);
+            webSocket.sendTXT(out);
+          }
         }
       }
+      sendDiagnostics();
     }
-    sendDiagnostics();
     if (DEEP_SLEEP_SEC > 0) {
       delay(200);
       ESP.deepSleep((uint64_t)DEEP_SLEEP_SEC * 1000000ULL);
@@ -452,7 +558,7 @@ ${mqttEnabled ? `  if (mqttHost.length() > 0 && WiFi.status() == WL_CONNECTED) {
   }
   if (millis() - lastOtaCheckMs > 3600000UL) {
     lastOtaCheckMs = millis();
-    checkForOtaUpdate();
+    if (!wsPendingApproval && !wsRejectedByAdmin) checkForOtaUpdate();
   }
 }
 `;
@@ -472,6 +578,7 @@ ${extraLibs.map((lib) => `  ${lib}`).join("\n")}
     host: parsed.host,
     port: parsed.port,
     path: parsed.path,
+    ssl: parsed.ssl,
     token,
   })}`;
 
@@ -481,6 +588,8 @@ ${extraLibs.map((lib) => `  ${lib}`).join("\n")}
       .replace(/[^a-z0-9_-]+/g, "-")
       .replace(/^-+|-+$/g, "") || `device-${device.id}`;
 
+  const normalizedWsUrl = `${parsed.ssl ? "wss" : "ws"}://${parsed.host}${(parsed.ssl && parsed.port === 443) || (!parsed.ssl && parsed.port === 80) ? "" : `:${parsed.port}`}${parsed.path}`;
+
   return {
     filename: `smarthome-${safeSlug}.ino`,
     board_id: device.board_id,
@@ -488,6 +597,9 @@ ${extraLibs.map((lib) => `  ${lib}`).join("\n")}
     code,
     platformio_ini,
     serial_provisioning,
+    platformio_board: pio.board,
+    firmware_version: "2.0.0",
+    ws_url: normalizedWsUrl,
   };
 }
 
