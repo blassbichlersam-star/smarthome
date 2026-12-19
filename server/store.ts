@@ -544,6 +544,13 @@ export class Store {
     this.db.deleteSessionsForUser(userId);
   }
 
+  endOtherSessionsForUser(userId: number, keepTokenHash: string): number {
+    for (const [k, s] of this.sessions.entries()) {
+      if (s.userId === userId && k !== keepTokenHash) this.sessions.delete(k);
+    }
+    return this.db.deleteOtherSessionsForUser(userId, keepTokenHash);
+  }
+
   deleteSessionByRawToken(rawToken: string | undefined) {
     if (!rawToken) return;
     const h = sha256(rawToken);

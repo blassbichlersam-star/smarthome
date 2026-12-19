@@ -1,15 +1,18 @@
-const CACHE_NAME = "smarthome-shell-v5";
+const CACHE_NAME = "smarthome-shell-v7";
 const SHELL_ASSETS = [
   "/",
   "/index.html",
   "/style.css",
   "/tokens.css",
+  "/theme-manager.js",
   "/icons.js",
   "/i18n.js",
   "/board-editor.js",
   "/views-extra.js",
   "/app.js",
   "/icon.svg",
+  "/favicon.ico",
+  "/apple-touch-icon.png",
   "/manifest.webmanifest",
   "/pwa-192x192.png"
 ];

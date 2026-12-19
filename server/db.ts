@@ -358,6 +358,13 @@ export class SmarthomeDatabase {
     this.db.prepare(`DELETE FROM sessions WHERE user_id = ?`).run(userId);
   }
 
+  deleteOtherSessionsForUser(userId: number, keepTokenHash: string): number {
+    const info = this.db
+      .prepare(`DELETE FROM sessions WHERE user_id = ? AND token_hash <> ?`)
+      .run(userId, keepTokenHash);
+    return Number(info?.changes || 0);
+  }
+
   pruneExpiredSessions(nowSec: number) {
     this.db.prepare(`DELETE FROM sessions WHERE expires_at < ?`).run(nowSec);
   }
@@ -366,6 +373,41 @@ export class SmarthomeDatabase {
     return this.db
       .prepare(`SELECT token_hash, user_id, expires_at, csrf_token, created_at, user_agent, ip FROM sessions`)
       .all() as unknown as PersistedSessionRow[];
+  }
+
+  getTableStats(): { size_bytes: number; tables: Record<string, number> } {
+    let sizeBytes = 0;
+    if (this.sqlitePath !== ":memory:") {
+      try {
+        sizeBytes = fs.statSync(this.sqlitePath).size;
+      } catch {
+        sizeBytes = 0;
+      }
+    }
+    const allowedTables = [
+      "sessions",
+      "sensor_history",
+      "energy_readings",
+      "automations",
+      "automation_runs",
+      "scenes",
+      "favorites",
+      "notifications_log",
+      "firmware_releases",
+      "ota_jobs",
+      "audit_logs",
+      "command_history",
+    ];
+    const tables: Record<string, number> = {};
+    for (const tbl of allowedTables) {
+      try {
+        const row = this.db.prepare(`SELECT COUNT(*) AS cnt FROM ${tbl}`).get() as { cnt?: number } | undefined;
+        tables[tbl] = Number(row?.cnt || 0);
+      } catch {
+        tables[tbl] = 0;
+      }
+    }
+    return { size_bytes: sizeBytes, tables };
   }
 
   // --- Sensor History & Energy ---

@@ -44,6 +44,8 @@ function toast(msg, kind = "info", opts = null) {
             : "info";
   tEl.className = `show toast-${resolvedKind}${opts?.onClick ? " toast-clickable" : ""}`;
   tEl.textContent = "";
+  const iconName = resolvedKind === "success" ? "check" : resolvedKind === "warn" ? "warn" : resolvedKind === "error" ? "alert" : "info";
+  tEl.append(h("span", { class: "toast-ico", "aria-hidden": "true" }, svgIcon(iconName, 16)));
   const txt = h("span", { class: "toast-text" }, String(msg || ""));
   tEl.append(txt);
   if (opts?.actionLabel) {
@@ -71,26 +73,42 @@ function toast(msg, kind = "info", opts = null) {
   }, opts?.durationMs || (opts?.onClick ? 7000 : 3400));
 }
 
-async function withBusyButton(btn, busyLabel, fn) {
+async function withBusyButton(btn, busyLabel, fn, opts = null) {
   if (!btn || btn.dataset.busy === "1") return;
   btn.dataset.busy = "1";
   const prevDisabled = btn.disabled;
   const prevNodes = Array.from(btn.childNodes);
   btn.disabled = true;
+  btn.classList.remove("btn-ok", "btn-err");
   btn.classList.add("is-busy");
   btn.setAttribute("aria-busy", "true");
   btn.replaceChildren(h("span", { class: "btn-spin", "aria-hidden": "true" }), busyLabel || "Wird ausgeführt …");
+  let failed = false;
   try {
     return await fn();
   } catch (err) {
+    failed = true;
     toast(err?.message || "Aktion fehlgeschlagen.", "error");
     return undefined;
   } finally {
-    btn.dataset.busy = "0";
-    btn.disabled = prevDisabled;
     btn.classList.remove("is-busy");
     btn.removeAttribute("aria-busy");
-    btn.replaceChildren(...prevNodes);
+    const flashMs = opts?.flashMs ?? 0;
+    const flashLabel = failed ? opts?.errLabel : opts?.okLabel;
+    if (flashLabel && flashMs > 0) {
+      btn.classList.add(failed ? "btn-err" : "btn-ok");
+      btn.replaceChildren(svgIcon(failed ? "alert" : "check", 14), flashLabel);
+      setTimeout(() => {
+        btn.classList.remove("btn-ok", "btn-err");
+        btn.dataset.busy = "0";
+        btn.disabled = prevDisabled;
+        if (btn.isConnected) btn.replaceChildren(...prevNodes);
+      }, flashMs);
+    } else {
+      btn.dataset.busy = "0";
+      btn.disabled = prevDisabled;
+      if (btn.isConnected) btn.replaceChildren(...prevNodes);
+    }
   }
 }
 
@@ -104,6 +122,22 @@ let settingsOverlayOpen = false;
 let prevNonAdminView = null;
 
 let csrfToken = "";
+let fallbackSessionToken = "";
+try {
+  fallbackSessionToken = sessionStorage.getItem("sh_preview_session") || "";
+} catch {
+  fallbackSessionToken = "";
+}
+
+function setFallbackSessionToken(tok) {
+  fallbackSessionToken = tok ? String(tok) : "";
+  try {
+    if (fallbackSessionToken) sessionStorage.setItem("sh_preview_session", fallbackSessionToken);
+    else sessionStorage.removeItem("sh_preview_session");
+  } catch {
+    // ignore storage errors
+  }
+}
 
 function formatUiError(rawMsg, status = 0, fallback = "") {
   const msg = String(rawMsg || "").trim();
@@ -129,6 +163,9 @@ async function api(path, method = "GET", body) {
   if (csrfToken && upperMethod !== "GET" && upperMethod !== "HEAD") {
     headers["X-CSRF-Token"] = csrfToken;
   }
+  if (fallbackSessionToken) {
+    headers["Authorization"] = `Bearer ${fallbackSessionToken}`;
+  }
   let r;
   try {
     r = await fetch(path, {
@@ -143,6 +180,7 @@ async function api(path, method = "GET", body) {
   const d = await r.json().catch(() => ({}));
   if (r.status === 401 && path !== "/api/login") {
     csrfToken = "";
+    setFallbackSessionToken("");
     showLogin();
     throw new Error("Sitzung abgelaufen. Bitte erneut anmelden.");
   }
@@ -194,15 +232,20 @@ const act =
     }
   };
 
-// --- Einheitliches Theme (Sonne/Mond + aria-pressed) ---
+// --- Einheitliches Theme (delegiert an SHTheme mit Fallback) ---
 try {
-  const savedTheme = localStorage.getItem("theme");
-  if (savedTheme) document.documentElement.dataset.theme = savedTheme;
+  if (window.SHTheme) {
+    window.SHTheme.applyPrefs(window.SHTheme.loadPrefs(), false);
+  } else {
+    const savedTheme = localStorage.getItem("theme");
+    if (savedTheme) document.documentElement.dataset.theme = savedTheme;
+  }
 } catch {
   // ignore
 }
 
 function isDarkTheme() {
+  if (window.SHTheme) return window.SHTheme.isDark();
   return document.documentElement.dataset.theme
     ? document.documentElement.dataset.theme === "dark"
     : matchMedia("(prefers-color-scheme: dark)").matches;
@@ -220,16 +263,22 @@ function syncThemeButtons() {
 }
 
 function toggleTheme() {
-  const next = isDarkTheme() ? "light" : "dark";
-  document.documentElement.dataset.theme = next;
-  try {
-    localStorage.setItem("theme", next);
-  } catch {
-    // ignore
+  let next;
+  if (window.SHTheme) {
+    next = window.SHTheme.toggleMode();
+  } else {
+    next = isDarkTheme() ? "light" : "dark";
+    document.documentElement.dataset.theme = next;
+    try {
+      localStorage.setItem("theme", next);
+    } catch {
+      // ignore
+    }
   }
   syncThemeButtons();
   announce(next === "dark" ? "Dunkelmodus aktiviert." : "Hellmodus aktiviert.");
 }
+window.addEventListener("sh:themechange", () => syncThemeButtons());
 
 // --- Modal-Helfer & Modal-Meldungszentrum ---
 function createModalMessageCenter() {
@@ -479,9 +528,9 @@ function syncLangButton() {
 }
 
 function initStaticBrandAndTheme() {
-  setChildren($("#setupBrand"), logoSvg(24), h("span", {}, "Smarthome"));
-  setChildren($("#loginBrand"), logoSvg(24), h("span", {}, "Smarthome"));
-  setChildren($("#logoHome"), logoSvg(24), h("span", {}, "Smarthome"));
+  setChildren($("#setupBrand"), logoSvg(28), h("span", {}, "Smarthome"));
+  setChildren($("#loginBrand"), logoSvg(28), h("span", {}, "Smarthome"));
+  setChildren($("#logoHome"), logoSvg(26), h("span", {}, "Smarthome"));
   $("#logoHome").addEventListener("click", goHomeDashboard);
   $("#setupTheme").addEventListener("click", toggleTheme);
   $("#loginTheme").addEventListener("click", toggleTheme);
@@ -579,9 +628,13 @@ $("#setupForm").addEventListener("submit", async (e) => {
   try {
     const res = await api("/api/setup", "POST", { name: f.get("name"), password: pw });
     if (res.csrf_token) csrfToken = res.csrf_token;
+    if (res.session_token) setFallbackSessionToken(res.session_token);
     $("#setupErr").textContent = "";
     e.target.reset();
-    await boot();
+    const ok = await boot();
+    if (!ok) {
+      $("#loginErr").textContent = "Sitzung konnte im Browser nicht gespeichert werden. Bitte Cookies für diese Vorschau erlauben oder in neuem Tab öffnen.";
+    }
   } catch (err) {
     $("#setupErr").textContent = err.message;
   }
@@ -593,9 +646,13 @@ $("#loginForm").addEventListener("submit", async (e) => {
   try {
     const res = await api("/api/login", "POST", { name: f.get("name"), password: f.get("password") });
     if (res.csrf_token) csrfToken = res.csrf_token;
+    if (res.session_token) setFallbackSessionToken(res.session_token);
     $("#loginErr").textContent = "";
     e.target.reset();
-    await boot();
+    const ok = await boot();
+    if (!ok) {
+      $("#loginErr").textContent = "Anmeldung erfolgreich, aber der Browser hat die Sitzung blockiert. Bitte Cookies für die Vorschau erlauben oder in neuem Tab öffnen.";
+    }
   } catch (err) {
     $("#loginErr").textContent = err.message;
   }
@@ -636,14 +693,15 @@ async function boot() {
   const cfg = await loadAuthConfig();
   if (cfg.setupRequired) {
     await showLogin();
-    return;
+    return false;
   }
   try {
     me = await api("/api/me");
     if (me.csrf_token) csrfToken = me.csrf_token;
   } catch {
+    setFallbackSessionToken("");
     await showLogin();
-    return;
+    return false;
   }
   await refreshFavorites();
   $("#setup").hidden = true;
@@ -660,6 +718,7 @@ async function boot() {
     renderPairingBanner(true);
   }
   go(initialRouteForUser());
+  return true;
 }
 
 function connect() {
@@ -1208,7 +1267,9 @@ window.addEventListener("hashchange", () => {
   }
 });
 
-function closeSettingsOverlay() {
+function closeSettingsOverlay(skipUiSync = false) {
+  const shouldSkipSync = skipUiSync === true;
+  const wasOpen = settingsOverlayOpen;
   settingsOverlayOpen = false;
   const ov = $("#settingsOverlay");
   if (ov) {
@@ -1219,10 +1280,18 @@ function closeSettingsOverlay() {
   if (view.type === "admin") {
     const fallback = prevNonAdminView || (me?.groups?.[0] ? { type: "group", gid: me.groups[0].id } : { type: "favorites" });
     Object.assign(view, fallback);
+    if (!shouldSkipSync) {
+      syncLocationHash(view);
+      renderNav();
+      renderTopbarContext();
+      if (!$("#view").children.length) go(fallback);
+    }
+    return;
+  }
+  if (wasOpen && !shouldSkipSync && me) {
     syncLocationHash(view);
     renderNav();
     renderTopbarContext();
-    if (!$("#view").children.length) go(fallback);
   }
 }
 
@@ -1248,7 +1317,7 @@ function go(v) {
     loadAdmin();
     return;
   }
-  closeSettingsOverlay();
+  closeSettingsOverlay(true);
   prevNonAdminView = { type: v.type, gid: v.gid ?? null, deviceId: v.deviceId ?? null };
   Object.assign(view, { type: "group", gid: null, deviceId: null, editing: false }, v);
   if (v.type !== "devices" && sse) {
@@ -1391,19 +1460,19 @@ function renderNav() {
       ),
     ),
     me.groups.length ? h("div", { class: "nav-sec" }, t("nav_groups")) : null,
-    me.groups.map((g) => navItem("grid" in (window.SHIcons || {}) ? "grid" : "bolt", g.name, view.type === "group" && view.gid === g.id, () => go({ type: "group", gid: g.id }))),
+    me.groups.map((g) => navItem("grid" in (window.SHIcons || {}) ? "grid" : "bolt", g.name, !settingsOverlayOpen && view.type === "group" && view.gid === g.id, () => go({ type: "group", gid: g.id }))),
     h("div", { class: "nav-sec" }, t("nav_overview")),
-    navItem("star", t("nav_favorites"), view.type === "favorites", () => go({ type: "favorites" })),
-    navItem("play", t("nav_scenes"), view.type === "scenes", () => go({ type: "scenes" })),
-    navItem("flame", t("nav_automations"), view.type === "automations", () => go({ type: "automations" })),
-    navItem("chart", t("nav_energy"), view.type === "energy", () => go({ type: "energy" })),
-    navItem("bell", t("nav_messages"), view.type === "messages", () => go({ type: "messages" }), pendingCount),
+    navItem("star", t("nav_favorites"), !settingsOverlayOpen && view.type === "favorites", () => go({ type: "favorites" })),
+    navItem("play", t("nav_scenes"), !settingsOverlayOpen && view.type === "scenes", () => go({ type: "scenes" })),
+    navItem("flame", t("nav_automations"), !settingsOverlayOpen && view.type === "automations", () => go({ type: "automations" })),
+    navItem("chart", t("nav_energy"), !settingsOverlayOpen && view.type === "energy", () => go({ type: "energy" })),
+    navItem("bell", t("nav_messages"), !settingsOverlayOpen && view.type === "messages", () => go({ type: "messages" }), pendingCount),
     h("div", { class: "sp" }),
     me.role === "admin" ? h("div", { class: "nav-sec" }, t("nav_admin_sec")) : null,
-    me.role === "admin" ? navItem("cpu", t("nav_devices"), view.type === "devices", () => go({ type: "devices" })) : null,
-    me.role === "admin" ? navItem("fit", t("nav_boards"), view.type === "boards", () => go({ type: "boards" })) : null,
+    me.role === "admin" ? navItem("cpu", t("nav_devices"), !settingsOverlayOpen && view.type === "devices", () => go({ type: "devices" })) : null,
+    me.role === "admin" ? navItem("fit", t("nav_boards"), !settingsOverlayOpen && view.type === "boards", () => go({ type: "boards" })) : null,
     me.role === "admin" && me.features?.macropad_plugin
-      ? navItem("keypad", t("nav_macropad"), view.type === "macropad", () => go({ type: "macropad" }))
+      ? navItem("keypad", t("nav_macropad"), !settingsOverlayOpen && view.type === "macropad", () => go({ type: "macropad" }))
       : null,
     me.role === "admin" ? navItem("sliders", t("nav_admin"), settingsOverlayOpen || view.type === "admin", () => go({ type: "admin" })) : null,
   );
@@ -1438,6 +1507,7 @@ function renderOptionsDock() {
             onclick: async () => {
               await api("/api/logout", "POST").catch(() => {});
               csrfToken = "";
+              setFallbackSessionToken("");
               showLogin();
             },
           },
@@ -2633,9 +2703,10 @@ async function renderAdminCommandHistory(body) {
 }
 
 const loadAdmin = act(async () => {
-  const allowedTabs = ["users", "bundles", "mqtt", "notifications", "ota", "history", "pairings", "security"];
+  const allowedTabs = ["appearance", "users", "bundles", "mqtt", "notifications", "ota", "history", "pairings", "system", "security"];
   if (!allowedTabs.includes(adminTab)) adminTab = "users";
   const tabs = [
+    ["appearance", "Darstellung", "sun"],
     ["users", "Benutzer & Gruppen", "shield"],
     ["bundles", "Bündel & Geräte", "cpu"],
     ["mqtt", "MQTT & HA Discovery", "globe"],
@@ -2643,6 +2714,7 @@ const loadAdmin = act(async () => {
     ["ota", "Firmware & OTA", "upload"],
     ["history", "Befehlsverlauf", "chart"],
     ["pairings", `Geräteanfragen${pendingPairings.length ? ` (${pendingPairings.length})` : ""}`, "wifi"],
+    ["system", "System & Netzwerk", "sliders"],
     ["security", "Sicherheit & Backup", "lock"],
   ];
 
@@ -2714,8 +2786,26 @@ const loadAdmin = act(async () => {
           h(
             "div",
             { class: "bar-actions" },
-            h("button", { type: "button", class: "sm", onclick: () => loadAdmin() }, svgIcon("refresh", 14), "Aktualisieren"),
-            h("button", { type: "button", class: "sm", "aria-label": "Einstellungen schließen", onclick: closeSettingsOverlay }, svgIcon("close", 15), "Schließen"),
+            h(
+              "button",
+              {
+                type: "button",
+                class: "sm",
+                onclick: (e) =>
+                  withBusyButton(
+                    e.currentTarget,
+                    "Wird aktualisiert …",
+                    async () => {
+                      await loadAdmin();
+                      toast("Einstellungen aktualisiert.", "success");
+                    },
+                    { okLabel: "Aktuell", flashMs: 1200 },
+                  ),
+              },
+              svgIcon("refresh", 14),
+              "Aktualisieren",
+            ),
+            h("button", { type: "button", class: "sm", "aria-label": "Einstellungen schließen", onclick: () => closeSettingsOverlay() }, svgIcon("close", 15), "Schließen"),
           ),
         ),
         h(
@@ -2728,16 +2818,196 @@ const loadAdmin = act(async () => {
     ),
   );
 
-  if (adminTab === "users") await renderAdminUsersGroups(body);
+  if (adminTab === "appearance") {
+    if (window.SHTheme?.renderAppearancePanel) {
+      window.SHTheme.renderAppearancePanel(body, { h, setChildren, svgIcon, toast, announce, syncThemeButtons });
+    } else {
+      setChildren(body, h("p", { class: "muted" }, "Darstellungsmodul konnte nicht geladen werden."));
+    }
+  } else if (adminTab === "users") await renderAdminUsersGroups(body);
   else if (adminTab === "bundles") await renderAdminBundles(body);
   else if (adminTab === "mqtt") await extra?.renderAdminMqtt(body);
   else if (adminTab === "notifications") await extra?.renderAdminNotifications(body);
   else if (adminTab === "ota") await extra?.renderAdminOta(body);
   else if (adminTab === "history") await renderAdminCommandHistory(body);
   else if (adminTab === "pairings") await renderAdminPairings(body);
+  else if (adminTab === "system") await renderAdminSystem(body);
   else if (adminTab === "security") await extra?.renderAdminSecurity(body);
   renderOptionsDock();
 });
+
+async function renderAdminSystem(body) {
+  const fmtBytes = (b) => {
+    const n = Number(b || 0);
+    if (n >= 1024 * 1024 * 1024) return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+    if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+    if (n >= 1024) return `${(n / 1024).toFixed(0)} KB`;
+    return `${n} B`;
+  };
+  const fmtUptime = (sec) => {
+    const s = Math.max(0, Math.floor(Number(sec || 0)));
+    const d = Math.floor(s / 86400);
+    const hr = Math.floor((s % 86400) / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    return d > 0 ? `${d} T ${hr} Std ${m} Min` : hr > 0 ? `${hr} Std ${m} Min` : `${m} Min`;
+  };
+  const [sys, sessRes] = await Promise.all([
+    api("/api/admin/system"),
+    api("/api/auth/sessions").catch(() => ({ sessions: [] })),
+  ]);
+  const osTotal = Number(sys.memory?.os_total_bytes ?? 0);
+  const osFree = Number(sys.memory?.os_free_bytes ?? 0);
+  const osUsed = Math.max(0, osTotal - osFree);
+  const ramPct = Number(sys.memory?.os_used_percent ?? (osTotal > 0 ? Math.round((osUsed / osTotal) * 100) : 0));
+  const barCls = (pct) => (pct >= 88 ? "is-err" : pct >= 70 ? "is-warn" : "is-ok");
+  const sessions = sessRes.sessions || [];
+  const otherCount = sessions.filter((s) => !s.current).length;
+
+  setChildren(
+    body,
+    h(
+      "section",
+      { class: "panel" },
+      h(
+        "div",
+        { class: "bar", style: "margin-bottom:10px" },
+        h("h2", {}, "Systemzustand & Ressourcen"),
+        h(
+          "button",
+          {
+            type: "button",
+            class: "sm",
+            onclick: (e) =>
+              withBusyButton(
+                e.currentTarget,
+                "Wird aktualisiert …",
+                async () => {
+                  await renderAdminSystem(body);
+                  toast("Systemwerte aktualisiert.", "success");
+                },
+                { okLabel: "Aktuell", flashMs: 1200 },
+              ),
+          },
+          svgIcon("refresh", 14),
+          "Aktualisieren",
+        ),
+      ),
+      h(
+        "div",
+        { class: "sys-metric-grid" },
+        h(
+          "div",
+          { class: "sys-metric-card" },
+          h("span", { class: "small muted" }, "Arbeitsspeicher (System)"),
+          h("div", { class: "sys-metric-val" }, `${Math.round(ramPct)} %`),
+          h("div", { class: `sys-bar ${barCls(ramPct)}` }, h("span", { style: `width:${Math.min(100, ramPct)}%` })),
+          h("span", { class: "small muted" }, `${fmtBytes(osUsed)} von ${fmtBytes(osTotal)}`),
+        ),
+        h(
+          "div",
+          { class: "sys-metric-card" },
+          h("span", { class: "small muted" }, "Geräte online"),
+          h("div", { class: "sys-metric-val" }, `${sys.devices?.online ?? 0} / ${sys.devices?.total ?? 0}`),
+          h("span", { class: "small muted" }, `${sys.devices?.ble ?? 0} BLE · ${sys.devices?.microcontroller ?? 0} MCU · ${sys.devices?.macropads ?? 0} Macropad`),
+        ),
+        h(
+          "div",
+          { class: "sys-metric-card" },
+          h("span", { class: "small muted" }, "Datenbank (SQLite)"),
+          h("div", { class: "sys-metric-val" }, fmtBytes(sys.database?.size_bytes)),
+          h("span", { class: "small muted" }, `${sys.database?.tables?.devices ?? 0} Geräte · ${sys.database?.tables?.command_logs ?? 0} Befehlslogs`),
+        ),
+        h(
+          "div",
+          { class: "sys-metric-card" },
+          h("span", { class: "small muted" }, "Server-Laufzeit"),
+          h("div", { class: "sys-metric-val" }, fmtUptime(sys.uptime_s)),
+          h("span", { class: "small muted" }, `Node ${sys.node_version || "–"} · CPU-Last ${(sys.load_avg?.[0] ?? 0).toFixed(2)}`),
+        ),
+      ),
+    ),
+    h(
+      "section",
+      { class: "panel" },
+      h("h2", {}, "Netzwerk & Verbindungen"),
+      h(
+        "div",
+        { class: "sys-kv-grid" },
+        h("div", { class: "sys-kv-row" }, h("span", {}, "Plattform / Architektur"), h("strong", {}, sys.platform || "–")),
+        h("div", { class: "sys-kv-row" }, h("span", {}, "Node Heap-Belegung"), h("strong", {}, `${fmtBytes(sys.memory?.heap_used_bytes)} / ${fmtBytes(sys.memory?.heap_total_bytes)}`)),
+        h(
+          "div",
+          { class: "sys-kv-row" },
+          h("span", {}, "MQTT-Broker"),
+          h("strong", { class: sys.network?.mqtt_connected ? "meta-ok" : sys.network?.mqtt_enabled ? "meta-warn" : "muted" },
+            svgIcon(sys.network?.mqtt_connected ? "check" : sys.network?.mqtt_enabled ? "warn" : "info", 13),
+            sys.network?.mqtt_connected ? "Verbunden" : sys.network?.mqtt_enabled ? "Getrennt" : "Deaktiviert",
+          ),
+        ),
+        h("div", { class: "sys-kv-row" }, h("span", {}, "WebSocket-Verbindungen"), h("strong", {}, `${sys.network?.ws_ui_clients ?? 0} Browser · ${sys.network?.ws_device_clients ?? 0} Geräte`)),
+        h("div", { class: "sys-kv-row" }, h("span", {}, "Offene Geräteanfragen"), h("strong", {}, String(sys.network?.pending_pairings ?? 0))),
+        h("div", { class: "sys-kv-row" }, h("span", {}, "Auto-Reconnect-Intervall"), h("strong", {}, `${Math.round((sys.network?.reconnect_interval_ms ?? 30000) / 1000)} s`)),
+      ),
+      sys.network?.mqtt_last_error
+        ? h("p", { class: "small meta-warn", style: "margin-top:8px" }, svgIcon("warn", 14), `Letzter MQTT-Fehler: ${sys.network.mqtt_last_error}`)
+        : null,
+    ),
+    h(
+      "section",
+      { class: "panel" },
+      h(
+        "div",
+        { class: "bar", style: "margin-bottom:10px" },
+        h("h2", {}, `Aktive Sitzungen (${sessions.length})`),
+        otherCount > 0
+          ? h(
+              "button",
+              {
+                type: "button",
+                class: "sm danger",
+                onclick: async (e) => {
+                  const ok = await confirmDialog(
+                    "Andere Sitzungen abmelden?",
+                    `${otherCount} weitere aktive Anmeldung${otherCount === 1 ? "" : "en"} deines Kontos wird sofort beendet.`,
+                    "Sitzungen abmelden",
+                    true,
+                  );
+                  if (!ok) return;
+                  await withBusyButton(e.currentTarget, "Wird abgemeldet …", async () => {
+                    const r = await api("/api/auth/sessions/revoke-others", "POST");
+                    const count = r.removed ?? r.revoked ?? 0;
+                    toast(`${count} andere Sitzung${count === 1 ? "" : "en"} abgemeldet.`, "success");
+                    await renderAdminSystem(body);
+                  });
+                },
+              },
+              "Andere Sitzungen abmelden",
+            )
+          : null,
+      ),
+      sessions.length
+        ? h(
+            "div",
+            { class: "table-wrap" },
+            h(
+              "table",
+              {},
+              h("tr", {}, h("th", {}, "Sitzungs-ID"), h("th", {}, "Status"), h("th", {}, "Gültig bis")),
+              sessions.map((s) =>
+                h(
+                  "tr",
+                  {},
+                  h("td", { class: "mono small" }, s.id || "–"),
+                  h("td", {}, s.current ? h("span", { class: "meta-ok" }, svgIcon("check", 13), "Aktuelle Sitzung") : h("span", { class: "muted small" }, "Weitere Anmeldung")),
+                  h("td", { class: "mono small" }, String(s.expires_at || "").slice(0, 19).replace("T", " ")),
+                ),
+              ),
+            ),
+          )
+        : h("p", { class: "muted small" }, "Keine aktiven Sitzungen gefunden."),
+    ),
+  );
+}
 
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && settingsOverlayOpen) {
@@ -3415,6 +3685,10 @@ const loadDevicesView = act(async () => {
   let groups = ov.groups || [];
   let users = ov.users || [];
   let addMenuOpen = false;
+  let devSearch = "";
+  let devFilter = "all"; // all | online | offline | warn | ble | mcu | macropad
+  let devSort = "name";  // name | status | group
+  let refreshPartialInfo = null;
 
   const outerBox = h("section", { class: "devices-outer-box", "aria-label": "Geräteübersicht" });
   const addWrap = h("div", { class: "add-device-wrap" });
@@ -3508,6 +3782,37 @@ const loadDevicesView = act(async () => {
     renderDevicesBox();
   }
 
+  async function refreshDevicesActive(btn) {
+    const runner = async () => {
+      const res = await api("/api/admin/devices/refresh", "POST");
+      devices = res.devices || devices;
+      groups = res.groups || groups;
+      users = res.users || users;
+      if (Array.isArray(res.failed) && res.failed.length > 0) {
+        refreshPartialInfo = {
+          at: res.refreshed_at,
+          ok_count: res.ok_count,
+          failed: res.failed,
+        };
+        toast(
+          `${res.ok_count} von ${res.total} Geräten aktuell – ${res.failed.length} nicht erreichbar.`,
+          "warn",
+        );
+        announce(`${res.failed.length} Geräte konnten nicht aktualisiert werden.`);
+      } else {
+        refreshPartialInfo = null;
+        toast("Geräte erfolgreich aktualisiert.", "success");
+        announce("Geräte erfolgreich aktualisiert.");
+      }
+      renderDevicesBox();
+    };
+    if (btn) {
+      await withBusyButton(btn, "Wird aktualisiert …", runner, { okLabel: "Aktualisiert", errLabel: "Fehler", flashMs: 1400 });
+    } else {
+      await runner();
+    }
+  }
+
   function renderDevicesBox() {
     const buildTile = (d) => {
       const sm = statusMeta(d);
@@ -3563,8 +3868,91 @@ const loadDevicesView = act(async () => {
       );
     };
 
-    const bleDevices = devices.filter((d) => d.kind === "ble");
-    const mcuDevices = devices.filter((d) => d.kind !== "ble");
+    const onlineCount = devices.filter((d) => d.online).length;
+    const offlineCount = devices.length - onlineCount;
+    const warnCount = devices.filter((d) => Boolean(d.warning_active && !d.warning_acknowledged)).length;
+    const macropadCount = devices.filter((d) => d.kind !== "ble" && (d.device_role === "macropad" || d.device_type === "macropad")).length;
+
+    const q = devSearch.trim().toLowerCase();
+    const filtered = devices
+      .filter((d) => {
+        const isMacropad = d.kind !== "ble" && (d.device_role === "macropad" || d.device_type === "macropad");
+        if (devFilter === "online" && !d.online) return false;
+        if (devFilter === "offline" && d.online) return false;
+        if (devFilter === "warn" && !(d.warning_active && !d.warning_acknowledged)) return false;
+        if (devFilter === "ble" && d.kind !== "ble") return false;
+        if (devFilter === "mcu" && d.kind === "ble") return false;
+        if (devFilter === "macropad" && !isMacropad) return false;
+        if (q) {
+          const hay = [d.name, d.group_name, d.secondary_group_name, d.address, d.mac, d.chip, d.macropad_user_name]
+            .filter(Boolean)
+            .join(" ")
+            .toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      })
+      .sort((a, b) => {
+        if (devSort === "status") {
+          const diff = Number(Boolean(b.online)) - Number(Boolean(a.online));
+          if (diff !== 0) return diff;
+        } else if (devSort === "group") {
+          const diff = String(a.group_name || "").localeCompare(String(b.group_name || ""), "de");
+          if (diff !== 0) return diff;
+        }
+        return String(a.name || "").localeCompare(String(b.name || ""), "de");
+      });
+
+    const bleDevices = filtered.filter((d) => d.kind === "ble");
+    const mcuDevices = filtered.filter((d) => d.kind !== "ble");
+    const hasFilter = devFilter !== "all" || Boolean(q);
+
+    const searchInput = h("input", {
+      type: "search",
+      value: devSearch,
+      placeholder: "Gerät, Adresse, Chip oder Gruppe suchen …",
+      "aria-label": "Geräte suchen",
+      oninput: (e) => {
+        devSearch = e.target.value;
+        const pos = e.target.selectionStart;
+        renderDevicesBox();
+        const nextIn = outerBox.querySelector('input[type="search"]');
+        if (nextIn) {
+          nextIn.focus();
+          try {
+            nextIn.setSelectionRange(pos, pos);
+          } catch {
+            // ignore
+          }
+        }
+      },
+    });
+
+    const sortSel = h(
+      "select",
+      {
+        "aria-label": "Geräte sortieren",
+        onchange: (e) => {
+          devSort = e.target.value;
+          renderDevicesBox();
+        },
+      },
+      [
+        ["name", "Sortierung: Name"],
+        ["status", "Sortierung: Status"],
+        ["group", "Sortierung: Gruppe"],
+      ].map(([v, l]) => h("option", { value: v, selected: devSort === v }, l)),
+    );
+
+    const filterDefs = [
+      ["all", "Alle"],
+      ["online", "Online"],
+      ["offline", "Offline"],
+      ["warn", `Warnungen (${warnCount})`],
+      ["ble", "BLE"],
+      ["mcu", "MCU"],
+      ["macropad", "Macropad"],
+    ];
 
     setChildren(
       outerBox,
@@ -3582,21 +3970,83 @@ const loadDevicesView = act(async () => {
                 {
                   type: "button",
                   class: "sm",
-                  onclick: act(async () => {
-                    const res = await api("/api/admin/devices/reconnect", "POST");
-                    await refreshDevices();
-                    toast(
-                      res.reconnected > 0
-                        ? `${res.reconnected} von ${res.checked} getrennten Geräten wiederverbunden.`
-                        : `Verbindungsversuch für ${res.checked} getrennte Geräte abgeschlossen.`,
-                    );
-                  }),
+                  onclick: (e) =>
+                    withBusyButton(
+                      e.currentTarget,
+                      "Verbinde neu …",
+                      async () => {
+                        const res = await api("/api/admin/devices/reconnect", "POST");
+                        await refreshDevices();
+                        toast(
+                          res.reconnected > 0
+                            ? `${res.reconnected} von ${res.checked} getrennten Geräten wiederverbunden.`
+                            : `Verbindungsversuch für ${res.checked} getrennte Geräte abgeschlossen.`,
+                          res.reconnected > 0 ? "success" : "warn",
+                        );
+                      },
+                      { okLabel: "Geprüft", flashMs: 1400 },
+                    ),
                 },
                 "Getrennte neu verbinden",
               )
             : null,
         ),
       ),
+      devices.length
+        ? h(
+            "div",
+            { class: "dev-health-strip", "aria-label": "Gerätegesundheitsübersicht" },
+            h("div", { class: "dev-health-card" }, h("span", { class: "small muted" }, "Gesamt"), h("strong", {}, String(devices.length))),
+            h("div", { class: "dev-health-card is-ok" }, h("span", { class: "small muted" }, "Online"), h("strong", {}, String(onlineCount))),
+            h("div", { class: "dev-health-card" + (offlineCount > 0 ? " is-err" : "") }, h("span", { class: "small muted" }, "Offline"), h("strong", {}, String(offlineCount))),
+            h("div", { class: "dev-health-card" + (warnCount > 0 ? " is-warn" : "") }, h("span", { class: "small muted" }, "Warnungen"), h("strong", {}, String(warnCount))),
+            h("div", { class: "dev-health-card is-info" }, h("span", { class: "small muted" }, "Macropads"), h("strong", {}, String(macropadCount))),
+          )
+        : null,
+      refreshPartialInfo
+        ? h(
+            "div",
+            { class: "refresh-partial-box", role: "alert" },
+            h(
+              "div",
+              { class: "inline", style: "justify-content:space-between;align-items:center" },
+              h("strong", { class: "meta-amber" }, svgIcon("warn", 15), `${refreshPartialInfo.failed.length} Gerät${refreshPartialInfo.failed.length === 1 ? "" : "e"} nicht erreichbar (${refreshPartialInfo.ok_count} erfolgreich aktualisiert)`),
+              h("button", { type: "button", class: "sm", onclick: () => { refreshPartialInfo = null; renderDevicesBox(); } }, "Schließen"),
+            ),
+            h(
+              "ul",
+              { class: "refresh-partial-list" },
+              refreshPartialInfo.failed.map((f) => h("li", {}, h("strong", {}, f.name), ` (${f.protocol}): ${f.reason}`)),
+            ),
+          )
+        : null,
+      devices.length
+        ? h(
+            "div",
+            { class: "dev-filter-bar" },
+            searchInput,
+            h(
+              "div",
+              { class: "seg-group", role: "group", "aria-label": "Geräte filtern" },
+              filterDefs.map(([id, lbl]) =>
+                h(
+                  "button",
+                  {
+                    type: "button",
+                    class: "sm seg-btn" + (devFilter === id ? " is-active" : ""),
+                    "aria-pressed": String(devFilter === id),
+                    onclick: () => {
+                      devFilter = id;
+                      renderDevicesBox();
+                    },
+                  },
+                  lbl,
+                ),
+              ),
+            ),
+            sortSel,
+          )
+        : null,
       pendingPairings.length
         ? h(
             "section",
@@ -3627,7 +4077,7 @@ const loadDevicesView = act(async () => {
               ),
               bleDevices.length
                 ? h("div", { class: "devices-grid" }, bleDevices.map(buildTile))
-                : h("p", { class: "empty" }, "Noch keine BLE-LED-Streifen oder BLE-Sensoren gekoppelt."),
+                : h("p", { class: "empty" }, hasFilter ? "Keine passenden BLE-Geräte für diesen Filter." : "Noch keine BLE-LED-Streifen oder BLE-Sensoren gekoppelt."),
             ),
             h(
               "section",
@@ -3645,13 +4095,13 @@ const loadDevicesView = act(async () => {
               ),
               mcuDevices.length
                 ? h("div", { class: "devices-grid" }, mcuDevices.map(buildTile))
-                : h("p", { class: "empty" }, "Noch keine Mikrocontroller eingerichtet."),
+                : h("p", { class: "empty" }, hasFilter ? "Keine passenden Mikrocontroller für diesen Filter." : "Noch keine Mikrocontroller eingerichtet."),
             ),
           ]
         : h(
             "p",
             { class: "empty" },
-            "Noch keine Geräte eingerichtet. Nutze oben rechts das blaue „+“ mit Pfeil, um ein BLE-Gerät oder einen Mikrocontroller hinzuzufügen.",
+            "Noch keine Geräte eingerichtet. Nutze oben rechts das „+“ mit Pfeil, um ein BLE-Gerät oder einen Mikrocontroller hinzuzufügen.",
           ),
     );
   }
@@ -5633,7 +6083,7 @@ const loadDevicesView = act(async () => {
       h(
         "div",
         { class: "bar-actions" },
-        h("button", { type: "button", onclick: () => refreshDevices() }, svgIcon("refresh", 15), "Aktualisieren"),
+        h("button", { type: "button", onclick: (e) => refreshDevicesActive(e.currentTarget) }, svgIcon("refresh", 15), "Aktualisieren"),
         h("button", { type: "button", onclick: () => extra?.openIntegrationsWizard(groups, refreshDevices) }, svgIcon("globe", 15), "Drittanbieter verbinden"),
         addWrap,
       ),
@@ -5981,7 +6431,24 @@ const loadMacropadPluginView = act(async () => {
       h(
         "div",
         { class: "bar-actions" },
-        h("button", { type: "button", onclick: () => loadMacropadPluginView() }, svgIcon("refresh", 15), "Aktualisieren"),
+        h(
+          "button",
+          {
+            type: "button",
+            onclick: (e) =>
+              withBusyButton(
+                e.currentTarget,
+                "Wird aktualisiert …",
+                async () => {
+                  await loadMacropadPluginView();
+                  toast("Macropad-Status aktualisiert.", "success");
+                },
+                { okLabel: "Aktuell", flashMs: 1200 },
+              ),
+          },
+          svgIcon("refresh", 15),
+          "Aktualisieren",
+        ),
         h(
           "button",
           {

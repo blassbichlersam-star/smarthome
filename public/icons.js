@@ -10,7 +10,10 @@
     return el;
   }
 
-  function logoSvg(size = 24) {
+  let logoUid = 0;
+
+  function logoSvg(size = 26) {
+    const maskId = `sh-logo-m-${++logoUid}`;
     return svgEl(
       "svg",
       {
@@ -22,10 +25,35 @@
         "aria-hidden": "true",
       },
       [
-        svgEl("rect", { x: 3, y: 3, width: 18, height: 18, rx: 4.5, stroke: "currentColor", "stroke-width": 1.9 }),
-        svgEl("circle", { cx: 9, cy: 9.5, r: 1.7, fill: "currentColor" }),
-        svgEl("circle", { cx: 15, cy: 9.5, r: 1.7, fill: "currentColor" }),
-        svgEl("path", { d: "M7.5 15.25h9", stroke: "currentColor", "stroke-width": 1.9, "stroke-linecap": "round" }),
+        svgEl("defs", {}, [
+          svgEl(
+            "mask",
+            { id: maskId, maskUnits: "userSpaceOnUse", x: 0, y: 0, width: 24, height: 24 },
+            [
+              svgEl("rect", { x: 0, y: 0, width: 24, height: 24, fill: "#ffffff" }),
+              svgEl("path", {
+                d: "M12 5.1L4.7 11.15C4.55 11.27 4.64 11.5 4.83 11.5H6.85V17.15C6.85 17.78 7.37 18.3 8 18.3H16C16.63 18.3 17.15 17.78 17.15 17.15V11.5H19.17C19.36 11.5 19.45 11.27 19.3 11.15L12 5.1Z",
+                fill: "#000000",
+                stroke: "#000000",
+                "stroke-width": 0.45,
+                "stroke-linejoin": "round",
+              }),
+              svgEl("rect", { x: 9.25, y: 11.0, width: 2.2, height: 2.2, rx: 0.45, fill: "#ffffff" }),
+              svgEl("rect", { x: 12.55, y: 11.0, width: 2.2, height: 2.2, rx: 0.45, fill: "#7a7a7a" }),
+              svgEl("rect", { x: 9.25, y: 14.3, width: 2.2, height: 2.2, rx: 0.45, fill: "#ffffff" }),
+              svgEl("rect", { x: 12.55, y: 14.3, width: 2.2, height: 2.2, rx: 0.45, fill: "#ffffff" }),
+            ],
+          ),
+        ]),
+        svgEl("rect", {
+          x: 1.5,
+          y: 1.5,
+          width: 21,
+          height: 21,
+          rx: 5.5,
+          fill: "currentColor",
+          mask: `url(#${maskId})`,
+        }),
       ],
     );
   }
@@ -53,6 +81,16 @@
       ["path", { d: "M12 3.5L2.8 19.5h18.4L12 3.5z" }],
       ["path", { d: "M12 9.5v4.5" }],
       ["circle", { cx: 12, cy: 16.8, r: 0.9, fill: "currentColor", stroke: "none" }],
+    ],
+    alert: [
+      ["circle", { cx: 12, cy: 12, r: 9 }],
+      ["path", { d: "M12 7.5v5.5" }],
+      ["circle", { cx: 12, cy: 16.5, r: 0.9, fill: "currentColor", stroke: "none" }],
+    ],
+    info: [
+      ["circle", { cx: 12, cy: 12, r: 9 }],
+      ["circle", { cx: 12, cy: 8.2, r: 0.85, fill: "currentColor", stroke: "none" }],
+      ["path", { d: "M12 11.2v5.3" }],
     ],
     question: [
       ["circle", { cx: 12, cy: 12, r: 9 }],

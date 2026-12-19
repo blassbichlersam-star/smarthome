@@ -7,6 +7,7 @@
       api,
       act,
       toast,
+      withBusyButton = (btn, _lbl, fn) => fn(),
       confirmDialog,
       openDialog,
       svgIcon,
@@ -198,7 +199,28 @@
             h("h1", {}, t("nav_favorites")),
             h("span", { class: "bar-meta" }, `${favBundles.length} Bündel · ${favScenes.length} Szenen`),
           ),
-          h("div", { class: "bar-actions" }, h("button", { type: "button", onclick: () => loadFavoritesView() }, svgIcon("refresh", 15), "Aktualisieren")),
+          h(
+            "div",
+            { class: "bar-actions" },
+            h(
+              "button",
+              {
+                type: "button",
+                onclick: (e) =>
+                  withBusyButton(
+                    e.currentTarget,
+                    "Wird aktualisiert …",
+                    async () => {
+                      await loadFavoritesView();
+                      toast("Favoriten aktualisiert.", "success");
+                    },
+                    { okLabel: "Aktuell", flashMs: 1200 },
+                  ),
+              },
+              svgIcon("refresh", 15),
+              "Aktualisieren",
+            ),
+          ),
         ),
         !favBundles.length && !favScenes.length
           ? h("p", { class: "empty" }, t("favorites_empty"))
@@ -897,7 +919,24 @@
           h(
             "div",
             { class: "bar-actions" },
-            h("button", { type: "button", onclick: () => loadAutomationsView() }, svgIcon("refresh", 15), "Aktualisieren"),
+            h(
+              "button",
+              {
+                type: "button",
+                onclick: (e) =>
+                  withBusyButton(
+                    e.currentTarget,
+                    "Wird aktualisiert …",
+                    async () => {
+                      await loadAutomationsView();
+                      toast("Automationen aktualisiert.", "success");
+                    },
+                    { okLabel: "Aktuell", flashMs: 1200 },
+                  ),
+              },
+              svgIcon("refresh", 15),
+              "Aktualisieren",
+            ),
             isAdmin ? h("button", { type: "button", class: "primary", onclick: () => openAutomationEditor() }, svgIcon("plus", 15), "Neue Regel") : null,
           ),
         ),
@@ -1047,8 +1086,18 @@
       const data = await api("/api/energy/history?limit=180");
       const meters = data.meters || [];
       const readings = (data.readings || []).slice().reverse();
+      const energyCfg = data.energy_config || { price_per_kwh: 0.32, currency: "EUR", co2_g_per_kwh: 380, monthly_goal_kwh: 0 };
+      const pricePerKwh = Number(energyCfg.price_per_kwh ?? 0.32);
+      const co2GPerKwh = Number(energyCfg.co2_g_per_kwh ?? 380);
+      const monthlyGoal = Number(energyCfg.monthly_goal_kwh ?? 0);
+      const currency = String(energyCfg.currency || "EUR").toUpperCase();
+      const isAdmin = getMe()?.role === "admin";
+
       const totalPower = meters.reduce((acc, m) => acc + Number(m.state?.power_w || 0), 0);
       const totalKwh = meters.reduce((acc, m) => acc + Number(m.state?.energy_kwh || 0), 0);
+      const estCost = totalKwh * pricePerKwh;
+      const estCo2Kg = (totalKwh * co2GPerKwh) / 1000;
+      const goalPct = monthlyGoal > 0 ? Math.min(100, Math.round((totalKwh / monthlyGoal) * 100)) : null;
       const avgVolt = meters.length
         ? meters.reduce((acc, m) => acc + Number(m.state?.voltage_v || 230), 0) / meters.length
         : 0;
@@ -1058,22 +1107,66 @@
         label: String(r.recorded_at || "").slice(11, 16),
       }));
 
+      const priceIn = h("input", { type: "number", step: "0.001", min: "0", max: "20", value: String(pricePerKwh) });
+      const curIn = h("input", { maxlength: "6", value: currency, placeholder: "EUR" });
+      const co2In = h("input", { type: "number", step: "1", min: "0", max: "2000", value: String(co2GPerKwh) });
+      const goalIn = h("input", { type: "number", step: "1", min: "0", max: "100000", value: String(monthlyGoal) });
+
       setChildren(
         $("#view"),
         h(
           "div",
           { class: "bar" },
           h("div", { class: "bar-title" }, h("h1", {}, t("energy_title")), h("span", { class: "bar-meta" }, t("energy_sub"))),
-          h("div", { class: "bar-actions" }, h("button", { type: "button", onclick: () => loadEnergyView() }, svgIcon("refresh", 15), "Aktualisieren")),
+          h(
+            "div",
+            { class: "bar-actions" },
+            h(
+              "button",
+              {
+                type: "button",
+                onclick: (e) =>
+                  withBusyButton(
+                    e.currentTarget,
+                    "Wird aktualisiert …",
+                    async () => {
+                      await loadEnergyView();
+                      toast("Energiedaten aktualisiert.", "success");
+                    },
+                    { okLabel: "Aktuell", flashMs: 1200 },
+                  ),
+              },
+              svgIcon("refresh", 15),
+              "Aktualisieren",
+            ),
+          ),
         ),
         h(
           "div",
           { class: "kpi-grid" },
           h("div", { class: "kpi-card" }, h("span", { class: "kpi-label" }, "Aktive Leistung gesamt"), h("span", { class: "kpi-value" }, `${totalPower.toFixed(1)} W`)),
           h("div", { class: "kpi-card" }, h("span", { class: "kpi-label" }, "Gesamtenergie"), h("span", { class: "kpi-value" }, `${totalKwh.toFixed(3)} kWh`)),
+          h("div", { class: "kpi-card" }, h("span", { class: "kpi-label" }, "Geschätzte Kosten"), h("span", { class: "kpi-value" }, `${estCost.toFixed(2)} ${currency}`), h("span", { class: "small muted" }, `${pricePerKwh.toFixed(3)} ${currency}/kWh`)),
+          h("div", { class: "kpi-card" }, h("span", { class: "kpi-label" }, "CO₂-Schätzung"), h("span", { class: "kpi-value" }, `${estCo2Kg.toFixed(2)} kg`), h("span", { class: "small muted" }, `${co2GPerKwh} g/kWh`)),
           h("div", { class: "kpi-card" }, h("span", { class: "kpi-label" }, "Netzspannung"), h("span", { class: "kpi-value" }, meters.length ? `${avgVolt.toFixed(1)} V` : "–")),
           h("div", { class: "kpi-card" }, h("span", { class: "kpi-label" }, "Zähler"), h("span", { class: "kpi-value" }, String(meters.length))),
         ),
+        goalPct !== null
+          ? h(
+              "section",
+              { class: "panel", style: "margin-top:12px" },
+              h("div", { class: "inline", style: "justify-content:space-between;align-items:center" },
+                h("strong", {}, "Monatsziel"),
+                h("span", { class: goalPct >= 95 ? "meta-warn" : goalPct >= 75 ? "meta-amber" : "meta-ok" },
+                  svgIcon(goalPct >= 95 ? "warn" : "check", 14),
+                  `${totalKwh.toFixed(2)} / ${monthlyGoal.toFixed(0)} kWh (${goalPct} %)`,
+                ),
+              ),
+              h("div", { class: `sys-bar ${goalPct >= 95 ? "is-err" : goalPct >= 75 ? "is-warn" : "is-ok"}`, style: "margin-top:8px" },
+                h("span", { style: `width:${goalPct}%` }),
+              ),
+            )
+          : null,
         renderSvgLineChart(pts, { title: "Leistungsverlauf (Watt)", unit: "W", emptyText: "Noch keine Stromzähler-Messdaten aufgezeichnet." }),
         meters.length
           ? h(
@@ -1100,6 +1193,40 @@
                     ),
                   ),
                 ),
+              ),
+            )
+          : null,
+        isAdmin
+          ? h(
+              "section",
+              { class: "panel", style: "margin-top:16px" },
+              h("h2", {}, "Tarif, CO₂-Faktor & Monatsziel"),
+              h(
+                "form",
+                {
+                  style: "display:grid;gap:10px",
+                  onsubmit: async (e) => {
+                    e.preventDefault();
+                    const submitBtn = e.currentTarget.querySelector('button[type="submit"]');
+                    await withBusyButton(submitBtn, "Speichert …", async () => {
+                      await api("/api/admin/energy/config", "PUT", {
+                        price_per_kwh: Number(priceIn.value),
+                        currency: curIn.value.trim().toUpperCase() || "EUR",
+                        co2_g_per_kwh: Number(co2In.value),
+                        monthly_goal_kwh: Number(goalIn.value),
+                      });
+                      toast("Energietarif gespeichert.", "success");
+                      await loadEnergyView();
+                    });
+                  },
+                },
+                h("div", { class: "cfg-grid" },
+                  field("Strompreis pro kWh", priceIn),
+                  field("Währung", curIn),
+                  field("CO₂-Faktor (g/kWh)", co2In),
+                  field("Monatsziel (kWh, 0 = aus)", goalIn),
+                ),
+                h("div", { class: "btns" }, h("button", { type: "submit", class: "primary" }, "Tarif speichern")),
               ),
             )
           : null,
@@ -1134,20 +1261,23 @@
             "form",
             {
               style: "display:grid;gap:12px",
-              onsubmit: act(async (e) => {
+              onsubmit: async (e) => {
                 e.preventDefault();
-                await api("/api/admin/mqtt", "PUT", {
-                  enabled: enabledChk.checked,
-                  broker_url: brokerIn.value.trim(),
-                  username: userIn.value.trim(),
-                  password: passIn.value,
-                  tls_insecure: tlsChk.checked,
-                  discovery_prefix: prefixIn.value.trim() || "homeassistant",
-                  base_topic: baseIn.value.trim() || "smarthome",
+                const submitBtn = e.currentTarget.querySelector('button[type="submit"]');
+                await withBusyButton(submitBtn, "Speichert …", async () => {
+                  await api("/api/admin/mqtt", "PUT", {
+                    enabled: enabledChk.checked,
+                    broker_url: brokerIn.value.trim(),
+                    username: userIn.value.trim(),
+                    password: passIn.value,
+                    tls_insecure: tlsChk.checked,
+                    discovery_prefix: prefixIn.value.trim() || "homeassistant",
+                    base_topic: baseIn.value.trim() || "smarthome",
+                  });
+                  toast("MQTT-Konfiguration gespeichert.", "success");
+                  await renderAdminMqtt(body);
                 });
-                toast("MQTT-Konfiguration gespeichert.");
-                renderAdminMqtt(body);
-              }),
+              },
             },
             h("label", { class: "check" }, enabledChk, "MQTT-Client aktivieren"),
             h("div", { class: "cfg-grid" }, field("Broker-URL", brokerIn), field("Benutzername", userIn), field("Passwort", passIn)),
@@ -1211,26 +1341,29 @@
             "form",
             {
               style: "display:grid;gap:14px",
-              onsubmit: act(async (e) => {
+              onsubmit: async (e) => {
                 e.preventDefault();
-                await api("/api/admin/notifications", "PUT", {
-                  push_enabled: pushChk.checked,
-                  vapid_subject: vapidSubIn.value.trim(),
-                  telegram_enabled: tgChk.checked,
-                  telegram_bot_token: tgTokIn.value,
-                  telegram_chat_id: tgChatIn.value.trim(),
-                  email_enabled: emChk.checked,
-                  smtp_host: smtpHostIn.value.trim(),
-                  smtp_port: Number(smtpPortIn.value || 587),
-                  smtp_secure: smtpTlsChk.checked,
-                  smtp_user: smtpUserIn.value.trim(),
-                  smtp_pass: smtpPassIn.value,
-                  smtp_from: smtpFromIn.value.trim(),
-                  smtp_to: smtpToIn.value.trim(),
+                const submitBtn = e.currentTarget.querySelector('button[type="submit"]');
+                await withBusyButton(submitBtn, "Speichert …", async () => {
+                  await api("/api/admin/notifications", "PUT", {
+                    push_enabled: pushChk.checked,
+                    vapid_subject: vapidSubIn.value.trim(),
+                    telegram_enabled: tgChk.checked,
+                    telegram_bot_token: tgTokIn.value,
+                    telegram_chat_id: tgChatIn.value.trim(),
+                    email_enabled: emChk.checked,
+                    smtp_host: smtpHostIn.value.trim(),
+                    smtp_port: Number(smtpPortIn.value || 587),
+                    smtp_secure: smtpTlsChk.checked,
+                    smtp_user: smtpUserIn.value.trim(),
+                    smtp_pass: smtpPassIn.value,
+                    smtp_from: smtpFromIn.value.trim(),
+                    smtp_to: smtpToIn.value.trim(),
+                  });
+                  toast("Benachrichtigungseinstellungen gespeichert.", "success");
+                  await renderAdminNotifications(body);
                 });
-                toast("Benachrichtigungseinstellungen gespeichert.");
-                renderAdminNotifications(body);
-              }),
+              },
             },
             h("div", { class: "cfg-section" }, h("h3", {}, "Web Push (VAPID)"), h("label", { class: "check" }, pushChk, "Web Push aktivieren"), field("VAPID Subject", vapidSubIn), h("button", { type: "button", class: "sm", onclick: () => ctx.enableWebPushOnThisBrowser() }, svgIcon("bell", 14), "Dieses Gerät für Push-Meldungen registrieren")),
             h("div", { class: "cfg-section" }, h("h3", {}, "Telegram Bot API"), h("label", { class: "check" }, tgChk, "Telegram aktivieren"), h("div", { class: "cfg-grid" }, field("Bot-Token", tgTokIn), field("Chat-ID", tgChatIn))),
@@ -1250,11 +1383,17 @@
                 "button",
                 {
                   type: "button",
-                  onclick: act(async () => {
-                    const r = await api("/api/admin/notifications/test", "POST", { channel: "all" });
-                    toast(r.ok ? "Testbenachrichtigung gesendet." : "Mindestens ein Kanal schlug fehl.");
-                    renderAdminNotifications(body);
-                  }),
+                  onclick: (e) =>
+                    withBusyButton(
+                      e.currentTarget,
+                      "Wird gesendet …",
+                      async () => {
+                        const r = await api("/api/admin/notifications/test", "POST", { channel: "all" });
+                        toast(r.ok ? "Testbenachrichtigung gesendet." : "Mindestens ein Kanal schlug fehl.", r.ok ? "success" : "warn");
+                        await renderAdminNotifications(body);
+                      },
+                      { okLabel: "Gesendet", flashMs: 1400 },
+                    ),
                 },
                 "Testnachricht senden",
               ),
@@ -1300,24 +1439,27 @@
             "form",
             {
               style: "display:grid;gap:12px;margin-bottom:14px",
-              onsubmit: act(async (e) => {
+              onsubmit: async (e) => {
                 e.preventDefault();
                 const file = fileIn.files?.[0];
                 if (!file) return;
-                const buf = await file.arrayBuffer();
-                const bytes = new Uint8Array(buf);
-                let binStr = "";
-                for (let i = 0; i < bytes.length; i++) binStr += String.fromCharCode(bytes[i]);
-                await api("/api/admin/ota/releases", "POST", {
-                  version: verIn.value.trim(),
-                  chip: chipIn.value.trim(),
-                  filename: file.name,
-                  binary_base64: btoa(binStr),
-                  release_notes: notesIn.value.trim() || null,
+                const submitBtn = e.currentTarget.querySelector('button[type="submit"]');
+                await withBusyButton(submitBtn, "Lädt hoch …", async () => {
+                  const buf = await file.arrayBuffer();
+                  const bytes = new Uint8Array(buf);
+                  let binStr = "";
+                  for (let i = 0; i < bytes.length; i++) binStr += String.fromCharCode(bytes[i]);
+                  await api("/api/admin/ota/releases", "POST", {
+                    version: verIn.value.trim(),
+                    chip: chipIn.value.trim(),
+                    filename: file.name,
+                    binary_base64: btoa(binStr),
+                    release_notes: notesIn.value.trim() || null,
+                  });
+                  toast("OTA-Release hochgeladen.", "success");
+                  await renderAdminOta(body);
                 });
-                toast("OTA-Release hochgeladen.");
-                renderAdminOta(body);
-              }),
+              },
             },
             h("div", { class: "cfg-grid" }, field("Version", verIn), field("Ziel-Chip (z. B. ESP32 / ESP8266)", chipIn), field("Release Notes", notesIn), field("Binärdatei (.bin)", fileIn)),
             h("button", { type: "submit", class: "primary" }, svgIcon("upload", 15), "Release hochladen"),
@@ -1346,10 +1488,12 @@
                           {
                             type: "button",
                             class: "sm danger",
-                            onclick: act(async () => {
-                              await api(`/api/admin/ota/releases/${r.id}`, "DELETE");
-                              renderAdminOta(body);
-                            }),
+                            onclick: (e) =>
+                              withBusyButton(e.currentTarget, "Löscht …", async () => {
+                                await api(`/api/admin/ota/releases/${r.id}`, "DELETE");
+                                toast("OTA-Release gelöscht.", "success");
+                                await renderAdminOta(body);
+                              }),
                           },
                           "Löschen",
                         ),
@@ -1401,12 +1545,15 @@
             "form",
             {
               class: "inline",
-              onsubmit: act(async (e) => {
+              onsubmit: async (e) => {
                 e.preventDefault();
-                await api("/api/admin/settings/wifi", "PUT", { ssid: ssidIn.value.trim(), password: wifiPwIn.value });
-                toast("WLAN-Zugangsdaten verschlüsselt gespeichert.");
-                renderAdminSecurity(body);
-              }),
+                const submitBtn = e.currentTarget.querySelector('button[type="submit"]');
+                await withBusyButton(submitBtn, "Speichert …", async () => {
+                  await api("/api/admin/settings/wifi", "PUT", { ssid: ssidIn.value.trim(), password: wifiPwIn.value });
+                  toast("WLAN-Zugangsdaten verschlüsselt gespeichert.", "success");
+                  await renderAdminSecurity(body);
+                });
+              },
             },
             field("SSID", ssidIn),
             field("WLAN-Passwort", wifiPwIn),
@@ -1427,17 +1574,20 @@
             "form",
             {
               class: "inline",
-              onsubmit: act(async (e) => {
+              onsubmit: async (e) => {
                 e.preventDefault();
                 const file = restoreFileIn.files?.[0];
                 if (!file) return;
+                const submitBtn = e.currentTarget.querySelector('button[type="submit"]');
                 const ok = await confirmDialog("Backup wiederherstellen?", "Aktuelle Einstellungen, Geräte und Regeln werden durch das Backup ersetzt.", "Wiederherstellen", true);
                 if (!ok) return;
-                const parsed = JSON.parse(await file.text());
-                await api("/api/admin/restore", "POST", parsed);
-                toast("Backup erfolgreich wiederhergestellt.");
-                renderAdminSecurity(body);
-              }),
+                await withBusyButton(submitBtn, "Stellt wieder her …", async () => {
+                  const parsed = JSON.parse(await file.text());
+                  await api("/api/admin/restore", "POST", parsed);
+                  toast("Backup erfolgreich wiederhergestellt.", "success");
+                  await renderAdminSecurity(body);
+                });
+              },
             },
             field("Backup-Datei (.json)", restoreFileIn),
             h("button", { type: "submit" }, svgIcon("upload", 15), "Backup einspielen"),

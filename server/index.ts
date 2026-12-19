@@ -4,6 +4,7 @@ import fs from "node:fs";
 import http from "node:http";
 import https from "node:https";
 import net from "node:net";
+import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import cookieParser from "cookie-parser";
@@ -292,8 +293,28 @@ function shouldSendHsts(req: Request): boolean {
   return process.env.SMARTHOME_HSTS_ENABLED === "1" && isHttpsRequest(req) && isValidHstsDomain(req);
 }
 
+function isCrossSitePreviewHttpsRequest(req: Request): boolean {
+  if (isHttpsRequest(req)) return true;
+  const origin = typeof req.headers.origin === "string" ? req.headers.origin : "";
+  const referer = typeof req.headers.referer === "string" ? req.headers.referer : "";
+  const candidates = [origin, referer].filter(Boolean);
+  for (const raw of candidates) {
+    try {
+      const u = new URL(raw);
+      if (u.protocol === "https:") {
+        const host = u.hostname.toLowerCase();
+        if (host.endsWith(".run.app")) return true;
+        if (req.headers["sec-fetch-site"] === "cross-site") return true;
+      }
+    } catch {
+      // ignore invalid URL headers
+    }
+  }
+  return false;
+}
+
 function setSessionCookie(req: Request, res: Response, rawToken: string) {
-  if (isHttpsRequest(req)) {
+  if (isCrossSitePreviewHttpsRequest(req)) {
     res.setHeader(
       "Set-Cookie",
       `sid=${encodeURIComponent(rawToken)}; Path=/; Max-Age=${SESSION_TTL_SECONDS}; HttpOnly; SameSite=None; Secure; Partitioned`,
@@ -309,7 +330,7 @@ function setSessionCookie(req: Request, res: Response, rawToken: string) {
 }
 
 function clearSessionCookie(req: Request, res: Response) {
-  if (isHttpsRequest(req)) {
+  if (isCrossSitePreviewHttpsRequest(req)) {
     res.setHeader(
       "Set-Cookie",
       "sid=; Path=/; Max-Age=0; HttpOnly; SameSite=None; Secure; Partitioned",
@@ -1198,11 +1219,15 @@ app.post("/api/setup", (req: Request, res: Response) => {
     ip,
   });
   setSessionCookie(req, res, rawToken);
-  res.status(201).json({
+  const body: Record<string, unknown> = {
     ok: true,
     user: { id: admin.id, name: admin.name, role: admin.role },
     csrf_token: csrfToken,
-  });
+  };
+  if (isCrossSitePreviewHttpsRequest(req)) {
+    body.session_token = rawToken;
+  }
+  res.status(201).json(body);
 });
 
 app.post("/api/login", (req: Request, res: Response) => {
@@ -1243,7 +1268,15 @@ app.post("/api/login", (req: Request, res: Response) => {
     ip,
   });
   setSessionCookie(req, res, rawToken);
-  res.json({ ok: true, user: { id: user.id, name: user.name, role: user.role }, csrf_token: csrfToken });
+  const body: Record<string, unknown> = {
+    ok: true,
+    user: { id: user.id, name: user.name, role: user.role },
+    csrf_token: csrfToken,
+  };
+  if (isCrossSitePreviewHttpsRequest(req)) {
+    body.session_token = rawToken;
+  }
+  res.json(body);
 });
 
 app.post("/api/logout", (req: Request, res: Response) => {
@@ -1316,6 +1349,55 @@ app.post("/api/auth/password", (req: Request, res: Response) => {
   clearSessionCookie(req, res);
   hub.refresh(user.id);
   res.json({ ok: true });
+});
+
+// --- Active Sessions Management (strictly scoped to caller) ---
+app.get("/api/auth/sessions", (req: Request, res: Response) => {
+  const sess = getAuthSession(req);
+  if (!sess) {
+    res.status(401).json({ detail: "Bitte anmelden." });
+    return;
+  }
+  const rawTok = extractSessionToken(req);
+  const currentHash = rawTok ? sha256(rawTok) : "";
+  const nowSec = Math.floor(Date.now() / 1000);
+  store.db.pruneExpiredSessions(nowSec);
+  const rows = store.db
+    .listSessions()
+    .filter((r) => r.user_id === sess.user.id && r.expires_at >= nowSec)
+    .sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)))
+    .map((r) => ({
+      id: sha256(`disp:${r.token_hash}`).slice(0, 12),
+      created_at: r.created_at,
+      expires_at: new Date(r.expires_at * 1000).toISOString(),
+      ip: r.ip || null,
+      user_agent: r.user_agent ? String(r.user_agent).slice(0, 160) : null,
+      current: r.token_hash === currentHash,
+    }));
+  res.json({ sessions: rows });
+});
+
+app.post("/api/auth/sessions/revoke-others", (req: Request, res: Response) => {
+  const sess = getAuthSession(req);
+  if (!sess) {
+    res.status(401).json({ detail: "Bitte anmelden." });
+    return;
+  }
+  const rawTok = extractSessionToken(req);
+  if (!rawTok) {
+    res.status(401).json({ detail: "Sitzung ungültig." });
+    return;
+  }
+  const currentHash = sha256(rawTok);
+  const removed = store.endOtherSessionsForUser(sess.user.id, currentHash);
+  store.db.appendAudit({
+    user_id: sess.user.id,
+    username: sess.user.name,
+    action: "auth.sessions_revoked_others",
+    details: { removed },
+    ip: req.ip || null,
+  });
+  res.json({ ok: true, removed });
 });
 
 // --- Dashboards & Shared Group Layouts ---
@@ -2913,6 +2995,75 @@ app.post("/api/admin/devices/reconnect", async (req: Request, res: Response) => 
   if (!requireAdmin(req, res)) return;
   const summary = await comms.runReconnectSweep({ force: true });
   res.json({ ok: true, ...summary, devices: Array.from(store.devices.values()).map(deviceFullView) });
+});
+
+app.post("/api/admin/devices/refresh", async (req: Request, res: Response) => {
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
+  const list = Array.from(store.devices.values()).sort((a, b) => a.name.localeCompare(b.name));
+  let okCount = 0;
+  let skippedCount = 0;
+  const failed: Array<{ id: number; name: string; protocol: string; reason: string; code: string | null }> = [];
+  for (const dev of list) {
+    const protoLabel = String(dev.connection_type || dev.kind || "mcu").toUpperCase();
+    // Only actively probe devices that aren't currently holding a live push socket; keep WS online status honest
+    if (dev.connection_type === "websocket" && dev.online) {
+      okCount += 1;
+      continue;
+    }
+    if (dev.connection_type === "websocket" && !dev.online) {
+      skippedCount += 1;
+      failed.push({
+        id: dev.id,
+        name: dev.name,
+        protocol: protoLabel,
+        reason: "Wartet auf eingehende WebSocket-Verbindung vom Gerät.",
+        code: "WS_OFFLINE",
+      });
+      continue;
+    }
+    try {
+      const check = await comms.checkDeviceConnection(dev);
+      if (check.reachable) {
+        okCount += 1;
+      } else {
+        failed.push({
+          id: dev.id,
+          name: dev.name,
+          protocol: protoLabel,
+          reason: check.error_details?.cause || "Gerät ist momentan nicht erreichbar.",
+          code: check.error_details?.code || "UNREACHABLE",
+        });
+      }
+    } catch (err) {
+      failed.push({
+        id: dev.id,
+        name: dev.name,
+        protocol: protoLabel,
+        reason: err instanceof Error ? err.message : "Prüfung fehlgeschlagen.",
+        code: "CHECK_ERROR",
+      });
+    }
+  }
+  const views = Array.from(store.devices.values())
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .map(deviceFullView);
+  const ovUsers = Array.from(store.users.values())
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .map((u) => ({ id: u.id, name: u.name, role: u.role, active: u.active ? 1 : 0 }));
+  const ovGroups = Array.from(store.groups.values()).sort((a, b) => a.name.localeCompare(b.name));
+  res.json({
+    ok: failed.length === 0,
+    total: list.length,
+    ok_count: okCount,
+    failed_count: failed.length,
+    skipped_count: skippedCount,
+    failed,
+    refreshed_at: new Date().toISOString(),
+    devices: views,
+    groups: ovGroups,
+    users: ovUsers,
+  });
 });
 
 app.post("/api/admin/devices/:did/health-check", async (req: Request, res: Response) => {
@@ -6834,6 +6985,140 @@ app.get("/api/health", (_req: Request, res: Response) => {
   });
 });
 
+function readEnergyConfig() {
+  const priceRaw = Number(store.settings.get("energy_price_per_kwh"));
+  const co2Raw = Number(store.settings.get("energy_co2_g_per_kwh"));
+  const goalRaw = Number(store.settings.get("energy_monthly_goal_kwh"));
+  const currencyRaw = String(store.settings.get("energy_currency") || "€").trim().slice(0, 6);
+  return {
+    price_per_kwh: Number.isFinite(priceRaw) && priceRaw >= 0 ? priceRaw : 0.32,
+    currency: currencyRaw || "€",
+    co2_g_per_kwh: Number.isFinite(co2Raw) && co2Raw >= 0 ? co2Raw : 380,
+    monthly_goal_kwh: Number.isFinite(goalRaw) && goalRaw >= 0 ? goalRaw : 250,
+  };
+}
+
+app.get("/api/admin/energy/config", (req: Request, res: Response) => {
+  if (!requireAdmin(req, res)) return;
+  res.json(readEnergyConfig());
+});
+
+app.put("/api/admin/energy/config", (req: Request, res: Response) => {
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
+  if (req.body?.price_per_kwh !== undefined) {
+    const v = Number(req.body.price_per_kwh);
+    if (!Number.isFinite(v) || v < 0 || v > 100) {
+      res.status(400).json({ detail: "Ungültiger Strompreis pro kWh (0–100)." });
+      return;
+    }
+    store.settings.set("energy_price_per_kwh", String(Math.round(v * 10000) / 10000));
+  }
+  if (req.body?.co2_g_per_kwh !== undefined) {
+    const v = Number(req.body.co2_g_per_kwh);
+    if (!Number.isFinite(v) || v < 0 || v > 5000) {
+      res.status(400).json({ detail: "Ungültiger CO₂-Emissionsfaktor (0–5000 g/kWh)." });
+      return;
+    }
+    store.settings.set("energy_co2_g_per_kwh", String(Math.round(v)));
+  }
+  if (req.body?.monthly_goal_kwh !== undefined) {
+    const v = Number(req.body.monthly_goal_kwh);
+    if (!Number.isFinite(v) || v < 0 || v > 100000) {
+      res.status(400).json({ detail: "Ungültiges Monatsziel (0–100000 kWh)." });
+      return;
+    }
+    store.settings.set("energy_monthly_goal_kwh", String(Math.round(v * 10) / 10));
+  }
+  if (req.body?.currency !== undefined) {
+    const c = String(req.body.currency || "€").trim().slice(0, 6);
+    if (!c) {
+      res.status(400).json({ detail: "Währungssymbol darf nicht leer sein." });
+      return;
+    }
+    store.settings.set("energy_currency", c);
+  }
+  store.save();
+  store.db.appendAudit({
+    user_id: admin.id,
+    username: admin.name,
+    action: "energy.config_updated",
+    details: readEnergyConfig(),
+    ip: req.ip || null,
+  });
+  res.json({ ok: true, ...readEnergyConfig() });
+});
+
+app.get("/api/admin/system", (req: Request, res: Response) => {
+  if (!requireAdmin(req, res)) return;
+  const mem = process.memoryUsage();
+  const totalMem = os.totalmem();
+  const freeMem = os.freemem();
+  const dbStats = store.db.getTableStats();
+  const allDevs = Array.from(store.devices.values());
+  const onlineDevs = allDevs.filter((d) => d.online).length;
+  const warnDevs = allDevs.filter((d) => {
+    const w = store.evaluateDeviceWarning(d);
+    return w.active && !w.acknowledged;
+  }).length;
+  const macropads = allDevs.filter((d) => d.device_role === "macropad" || d.device_type === "macropad").length;
+  const bleDevs = allDevs.filter((d) => d.kind === "ble").length;
+  const mcuDevs = allDevs.length - bleDevs;
+  const mqttEnabled = store.settings.get("mqtt_enabled") === "1" || Boolean(process.env.SMARTHOME_MQTT_BROKER);
+  const loadAvg = os.loadavg();
+  res.json({
+    ok: true,
+    timestamp: new Date().toISOString(),
+    mode: INSTANCE_MODE,
+    node_version: process.version,
+    platform: `${os.platform()} ${os.arch()}`,
+    hostname: os.hostname(),
+    uptime_s: Math.floor(process.uptime()),
+    os_uptime_s: Math.floor(os.uptime()),
+    cpu_count: os.cpus().length,
+    load_avg: loadAvg.map((v) => Math.round(v * 100) / 100),
+    memory: {
+      rss_bytes: mem.rss,
+      heap_used_bytes: mem.heapUsed,
+      heap_total_bytes: mem.heapTotal,
+      os_total_bytes: totalMem,
+      os_free_bytes: freeMem,
+      os_used_percent: totalMem > 0 ? Math.round(((totalMem - freeMem) / totalMem) * 1000) / 10 : 0,
+    },
+    database: {
+      mode: store.db.sqlitePath === ":memory:" ? "in-memory" : "sqlite-wal",
+      size_bytes: dbStats.size_bytes,
+      tables: dbStats.tables,
+    },
+    devices: {
+      total: allDevs.length,
+      online: onlineDevs,
+      offline: allDevs.length - onlineDevs,
+      warnings: warnDevs,
+      ble: bleDevs,
+      microcontroller: mcuDevs,
+      macropads,
+      bundles: store.bundles.size,
+      groups: store.groups.size,
+      users: store.users.size,
+    },
+    network: {
+      port: PORT,
+      https: shouldSendHsts(req),
+      mqtt_enabled: mqttEnabled,
+      mqtt_connected: comms.mqtt.connected,
+      mqtt_last_error: comms.mqtt.lastError || null,
+      ws_ui_clients: wssUi.clients.size,
+      ws_device_clients: wssDev.clients.size,
+      ble_max_connections: store.bleConfig.max_connections,
+      auto_reconnect_enabled: store.settings.get("auto_reconnect_enabled") !== "0",
+      reconnect_interval_ms: store.getHealthSettings().reconnect_interval_ms,
+      macropad_plugin_enabled: store.isMacropadPluginEnabled(),
+      pending_pairings: pendingDevicePairings.size,
+    },
+  });
+});
+
 app.get("/install.sh", (_req: Request, res: Response) => {
   const installerPath = path.resolve(process.cwd(), "install.sh");
   if (!fs.existsSync(installerPath)) {
@@ -7019,6 +7304,7 @@ app.get("/api/energy/history", (req: Request, res: Response) => {
     limit: paged.limit,
     offset: paged.offset,
     has_more: paged.has_more,
+    energy_config: readEnergyConfig(),
   });
 });
 
