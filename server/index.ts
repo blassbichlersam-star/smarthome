@@ -54,7 +54,20 @@ import {
   toPins,
   validOptions,
 } from "./bundles.js";
-import { DeviceCommsManager } from "./comms.js";
+import { DeviceCommsManager, DomainEvent } from "./comms.js";
+import {
+  executeFlowGraph,
+  FLOW_NODE_CATALOG,
+  type FlowEdge,
+  type FlowNode,
+  validateFlowGraph,
+} from "./flows.js";
+import {
+  getModuleDependenciesInfo,
+  MODULE_CATEGORIES,
+  resolveModuleState,
+  validateModuleUpdates,
+} from "./modules.js";
 import {
   BleDataFormat,
   BleServiceConfig,
@@ -1095,6 +1108,9 @@ const comms = new DeviceCommsManager(store, deviceSockets, IS_TEST_INSTANCE, {
     automations.handleDomainEvent(ev).catch((err) => {
       console.error("[Automation] Fehler bei Ereignisverarbeitung:", err);
     });
+    evaluateFlowsForEvent(ev).catch((err) => {
+      console.error("[Flows] Fehler bei Ereignisverarbeitung:", err);
+    });
     if (
       ev.type === "device.offline" ||
       ev.type === "device.online" ||
@@ -1312,6 +1328,7 @@ app.get("/api/me", (req: Request, res: Response) => {
     features: {
       macropad_plugin: store.isMacropadPluginEnabled(),
     },
+    modules: resolveModuleState(store.db.getModuleSettingsMap()),
   });
 });
 
@@ -7323,7 +7340,11 @@ app.post("/api/devices/:did/telemetry", (req: Request, res: Response) => {
   }
   comms.recordDeviceHeartbeat(dev.id);
   const bundleId = req.body?.bundle_id !== undefined ? Number(req.body.bundle_id) : undefined;
-  comms.ingestDeviceTelemetry(dev, req.body?.data ?? req.body, bundleId);
+  const payloadData = req.body?.data ?? req.body;
+  comms.ingestDeviceTelemetry(dev, payloadData, bundleId);
+  if (payloadData && typeof payloadData === "object") {
+    ingestPinChangesFromObject(dev.id, payloadData as Record<string, unknown>);
+  }
   res.json({ ok: true });
 });
 
@@ -8476,6 +8497,1183 @@ app.post("/api/admin/restore", (req: Request, res: Response) => {
   res.json({ ok: true });
 });
 
+// --- Optional Module Settings (Module und Funktionen) ---
+function getActiveModules() {
+  return resolveModuleState(store.db.getModuleSettingsMap());
+}
+
+app.get("/api/modules", (req: Request, res: Response) => {
+  if (!requireAuth(req, res)) return;
+  const state = getActiveModules();
+  res.json({
+    categories: MODULE_CATEGORIES,
+    modules: getModuleDependenciesInfo(state),
+    state,
+  });
+});
+
+app.get("/api/admin/modules", (req: Request, res: Response) => {
+  if (!requireAdmin(req, res)) return;
+  const state = getActiveModules();
+  res.json({
+    categories: MODULE_CATEGORIES,
+    modules: getModuleDependenciesInfo(state),
+    state,
+  });
+});
+
+app.put("/api/admin/modules", (req: Request, res: Response) => {
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
+  const patch = req.body?.modules && typeof req.body.modules === "object" ? req.body.modules : req.body;
+  if (!patch || typeof patch !== "object" || Array.isArray(patch)) {
+    res.status(400).json({ detail: "Ungültige Moduleinstellungen." });
+    return;
+  }
+  const current = getActiveModules();
+  const check = validateModuleUpdates(current, patch as Record<string, unknown>);
+  if (!check.ok) {
+    res.status(400).json({ detail: check.error });
+    return;
+  }
+  store.db.setModuleSettings(check.next);
+  store.db.appendAudit({
+    user_id: admin.id,
+    username: admin.name,
+    action: "admin.modules_updated",
+    details: { autoEnabled: check.autoEnabled, autoDisabled: check.autoDisabled },
+    ip: req.ip || null,
+  });
+  hub.refresh();
+  res.json({
+    ok: true,
+    categories: MODULE_CATEGORIES,
+    modules: getModuleDependenciesInfo(check.next),
+    state: check.next,
+    auto_enabled: check.autoEnabled,
+    auto_disabled: check.autoDisabled,
+  });
+});
+
+// --- Local Network Info (No domain/cloud required) ---
+function getLocalIpv4Addresses(): Array<{ interface: string; address: string }> {
+  const out: Array<{ interface: string; address: string }> = [];
+  const ifaces = os.networkInterfaces();
+  for (const [name, list] of Object.entries(ifaces)) {
+    if (!list) continue;
+    for (const info of list) {
+      if (info.family === "IPv4" && !info.internal) {
+        out.push({ interface: name, address: info.address });
+      }
+    }
+  }
+  return out;
+}
+
+app.get("/api/network/local-info", (req: Request, res: Response) => {
+  if (!requireAuth(req, res)) return;
+  const addrs = getLocalIpv4Addresses();
+  res.json({
+    hostname: os.hostname(),
+    port: PORT,
+    local_only: true,
+    cloud_required: false,
+    addresses: addrs,
+    suggested_urls: addrs.map((a) => `http://${a.address}:${PORT}`),
+    ws_ui_clients: wssUi.clients.size,
+    ws_device_clients: wssDev.clients.size,
+    mqtt_connected: comms.mqtt.connected,
+  });
+});
+
+// --- Optional Weather Config & Cached Fetch (Open-Meteo allowlist) ---
+let weatherCache: { key: string; fetchedAt: number; data: Record<string, unknown> } | null = null;
+
+function readWeatherConfig() {
+  const enabled = store.settings.get("weather_enabled") === "1";
+  const label = store.settings.get("weather_label") || "";
+  const lat = Number(store.settings.get("weather_lat") || "");
+  const lon = Number(store.settings.get("weather_lon") || "");
+  const greeting = store.settings.get("dashboard_greeting") || "";
+  const statusNote = store.settings.get("dashboard_status_note") || "";
+  return {
+    enabled,
+    label,
+    lat: Number.isFinite(lat) ? lat : null,
+    lon: Number.isFinite(lon) ? lon : null,
+    configured: enabled && Number.isFinite(lat) && Number.isFinite(lon) && Math.abs(lat) <= 90 && Math.abs(lon) <= 180,
+    greeting,
+    status_note: statusNote,
+  };
+}
+
+async function fetchWeatherIfConfigured(): Promise<Record<string, unknown>> {
+  const cfg = readWeatherConfig();
+  if (!cfg.configured || cfg.lat === null || cfg.lon === null) {
+    return { configured: false, cloud_service: true, label: cfg.label || null };
+  }
+  const key = `${cfg.lat.toFixed(2)},${cfg.lon.toFixed(2)}`;
+  if (weatherCache && weatherCache.key === key && Date.now() - weatherCache.fetchedAt < 15 * 60_000) {
+    return { ...weatherCache.data, label: cfg.label, configured: true, cloud_service: true };
+  }
+  try {
+    const url = new URL("https://api.open-meteo.com/v1/forecast");
+    url.searchParams.set("latitude", String(cfg.lat));
+    url.searchParams.set("longitude", String(cfg.lon));
+    url.searchParams.set("current", "temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m");
+    url.searchParams.set("timezone", "auto");
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 3500);
+    const resp = await fetch(url.toString(), { signal: ctrl.signal });
+    clearTimeout(timer);
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const json = (await resp.json()) as {
+      current?: {
+        temperature_2m?: number;
+        relative_humidity_2m?: number;
+        weather_code?: number;
+        wind_speed_10m?: number;
+        time?: string;
+      };
+    };
+    const cur = json.current || {};
+    const data = {
+      temperature_c: typeof cur.temperature_2m === "number" ? cur.temperature_2m : null,
+      humidity_pct: typeof cur.relative_humidity_2m === "number" ? cur.relative_humidity_2m : null,
+      weather_code: typeof cur.weather_code === "number" ? cur.weather_code : null,
+      wind_kmh: typeof cur.wind_speed_10m === "number" ? cur.wind_speed_10m : null,
+      observed_at: cur.time || new Date().toISOString(),
+      offline: false,
+    };
+    weatherCache = { key, fetchedAt: Date.now(), data };
+    return { ...data, label: cfg.label, configured: true, cloud_service: true };
+  } catch (err) {
+    return {
+      configured: true,
+      cloud_service: true,
+      offline: true,
+      label: cfg.label,
+      error: err instanceof Error ? err.message : "Wetterdienst nicht erreichbar",
+    };
+  }
+}
+
+app.get("/api/admin/weather", (req: Request, res: Response) => {
+  if (!requireAdmin(req, res)) return;
+  res.json(readWeatherConfig());
+});
+
+app.put("/api/admin/weather", (req: Request, res: Response) => {
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
+  const enabled = Boolean(req.body?.enabled);
+  const label = String(req.body?.label ?? "").trim().slice(0, 60);
+  const greeting = String(req.body?.greeting ?? "").trim().slice(0, 120);
+  const statusNote = String(req.body?.status_note ?? "").trim().slice(0, 160);
+  const latRaw = req.body?.lat;
+  const lonRaw = req.body?.lon;
+  if (enabled) {
+    const lat = Number(latRaw);
+    const lon = Number(lonRaw);
+    if (!Number.isFinite(lat) || lat < -90 || lat > 90 || !Number.isFinite(lon) || lon < -180 || lon > 180) {
+      res.status(400).json({ detail: "Gültiger Breitengrad (-90..90) und Längengrad (-180..180) erforderlich." });
+      return;
+    }
+    store.settings.set("weather_lat", String(lat));
+    store.settings.set("weather_lon", String(lon));
+  } else if (latRaw !== undefined && lonRaw !== undefined && latRaw !== "" && lonRaw !== "") {
+    const lat = Number(latRaw);
+    const lon = Number(lonRaw);
+    if (Number.isFinite(lat) && Number.isFinite(lon) && Math.abs(lat) <= 90 && Math.abs(lon) <= 180) {
+      store.settings.set("weather_lat", String(lat));
+      store.settings.set("weather_lon", String(lon));
+    }
+  }
+  store.settings.set("weather_enabled", enabled ? "1" : "0");
+  store.settings.set("weather_label", label);
+  store.settings.set("dashboard_greeting", greeting);
+  store.settings.set("dashboard_status_note", statusNote);
+  weatherCache = null;
+  store.save();
+  store.db.appendAudit({ user_id: admin.id, username: admin.name, action: "admin.weather_updated", details: { enabled, label }, ip: req.ip || null });
+  res.json(readWeatherConfig());
+});
+
+// --- Pin Change Tracking, Edge Detection & Anti-Loop Flow Evaluation ---
+const lastKnownPinValues = new Map<string, string>();
+const activeFlowIds = new Set<number>();
+const flowNodeLastRun = new Map<string, number>();
+
+function normalizePinValue(raw: unknown): { text: string; numeric: number | null; isHigh: boolean; isAnalog: boolean } {
+  if (typeof raw === "boolean") {
+    return { text: raw ? "1" : "0", numeric: raw ? 1 : 0, isHigh: raw, isAnalog: false };
+  }
+  if (typeof raw === "number" && Number.isFinite(raw)) {
+    const isAnalog = raw > 1 || raw < 0 || !Number.isInteger(raw);
+    return { text: String(raw), numeric: raw, isHigh: raw > 0, isAnalog };
+  }
+  const s = String(raw ?? "").trim().toUpperCase();
+  if (s === "HIGH" || s === "TRUE" || s === "ON" || s === "1") {
+    return { text: "1", numeric: 1, isHigh: true, isAnalog: false };
+  }
+  if (s === "LOW" || s === "FALSE" || s === "OFF" || s === "0") {
+    return { text: "0", numeric: 0, isHigh: false, isAnalog: false };
+  }
+  const n = Number(s);
+  if (Number.isFinite(n)) {
+    return { text: String(n), numeric: n, isHigh: n > 0, isAnalog: n > 1 || n < 0 || !Number.isInteger(n) };
+  }
+  return { text: s.slice(0, 32), numeric: null, isHigh: Boolean(s), isAnalog: false };
+}
+
+function recordPinStateChange(deviceId: number, pin: number, rawValue: unknown): { changed: boolean; edge: "rising" | "falling" | "change" } {
+  const key = `${deviceId}:${pin}`;
+  const norm = normalizePinValue(rawValue);
+  const prevText = lastKnownPinValues.get(key) ?? null;
+  if (prevText === norm.text) {
+    return { changed: false, edge: "change" };
+  }
+  const prevNorm = prevText !== null ? normalizePinValue(prevText) : null;
+  let edge: "rising" | "falling" | "change" = "change";
+  if (prevNorm !== null && !norm.isAnalog && !prevNorm.isAnalog) {
+    if (!prevNorm.isHigh && norm.isHigh) edge = "rising";
+    else if (prevNorm.isHigh && !norm.isHigh) edge = "falling";
+  } else if (prevNorm === null && !norm.isAnalog) {
+    edge = norm.isHigh ? "rising" : "falling";
+  }
+  lastKnownPinValues.set(key, norm.text);
+
+  // Update live store pinStates map
+  const devPins = store.pinStates.get(deviceId) || {};
+  (devPins as Record<string, unknown>)[String(pin)] = norm.numeric !== null ? norm.numeric : norm.text;
+  store.pinStates.set(deviceId, devPins as never);
+
+  try {
+    store.db.recordPinEvent({
+      device_id: deviceId,
+      pin,
+      prev_value: prevText,
+      new_value: norm.text,
+      edge,
+    });
+  } catch {
+    // ignore db logging error
+  }
+
+  const ev: DomainEvent = {
+    type: "pin.change",
+    device_id: deviceId,
+    pin,
+    value: norm.numeric !== null ? norm.numeric : norm.text,
+    prev_value: prevText,
+    edge,
+    is_analog: norm.isAnalog,
+  };
+  automations.handleDomainEvent(ev).catch((err) => {
+    console.error("[PinTrigger] Automation-Fehler:", err);
+  });
+  evaluateFlowsForEvent(ev).catch((err) => {
+    console.error("[PinTrigger] Flow-Fehler:", err);
+  });
+  return { changed: true, edge };
+}
+
+function ingestPinChangesFromObject(deviceId: number, obj: Record<string, unknown>) {
+  if (obj.pins && typeof obj.pins === "object" && !Array.isArray(obj.pins)) {
+    for (const [pinKey, val] of Object.entries(obj.pins as Record<string, unknown>)) {
+      const pinNum = Number(pinKey);
+      if (Number.isInteger(pinNum) && pinNum >= 0 && pinNum <= 200) {
+        recordPinStateChange(deviceId, pinNum, val);
+      }
+    }
+  }
+  if (obj.pin !== undefined && obj.value !== undefined) {
+    const pinNum = Number(obj.pin);
+    if (Number.isInteger(pinNum) && pinNum >= 0 && pinNum <= 200) {
+      recordPinStateChange(deviceId, pinNum, obj.value);
+    }
+  }
+}
+
+function getEligiblePinsForDevice(dev: Device): Array<{ pin: number; label: string; kind: "digital" | "analog" | "both"; capabilities: string[]; assigned_bundle?: string | null; current_value: unknown }> {
+  const board = boards[dev.board_id];
+  const devBundles = Array.from(store.bundles.values()).filter((b) => b.device_id === dev.id);
+  const pinToBundle = new Map<number, string>();
+  for (const b of devBundles) {
+    for (const p of b.pins || []) pinToBundle.set(Number(p), b.name);
+  }
+  const pinStates = (store.pinStates.get(dev.id) || {}) as Record<string, unknown>;
+  const result: Array<{ pin: number; label: string; kind: "digital" | "analog" | "both"; capabilities: string[]; assigned_bundle?: string | null; current_value: unknown }> = [];
+  const seen = new Set<number>();
+
+  if (board && Array.isArray(board.pins)) {
+    for (const p of board.pins) {
+      const caps = Array.isArray(p.capabilities) ? p.capabilities.map(String) : [];
+      const hasInput = caps.some((c) => /in|adc|analog|digital|gpio|pwm|touch|irq/i.test(c)) || caps.length === 0;
+      const isFlashReserved = Boolean((p as { flash?: boolean }).flash) || /flash|boot_strapping_blocked/i.test(String((p as { note?: string }).note || ""));
+      if (!hasInput || isFlashReserved) continue;
+      const num = Number((p as { gpio?: number; pin?: number }).gpio ?? (p as { pin?: number }).pin);
+      if (!Number.isInteger(num) || num < 0 || seen.has(num)) continue;
+      seen.add(num);
+      const isAnalog = caps.some((c) => /adc|analog/i.test(c));
+      const isDigital = caps.some((c) => /in|out|gpio|digital|pwm/i.test(c)) || !isAnalog;
+      result.push({
+        pin: num,
+        label: String((p as { name?: string; label?: string }).name || (p as { label?: string }).label || `GPIO ${num}`),
+        kind: isAnalog && isDigital ? "both" : isAnalog ? "analog" : "digital",
+        capabilities: caps,
+        assigned_bundle: pinToBundle.get(num) || null,
+        current_value: pinStates[String(num)] ?? null,
+      });
+    }
+  }
+  // Also include explicitly configured MCU sensor/output pins if not listed on board
+  for (const s of dev.mcu?.sensors || []) {
+    const num = Number(s.pin);
+    if (Number.isInteger(num) && num >= 0 && !seen.has(num)) {
+      seen.add(num);
+      result.push({
+        pin: num,
+        label: `${s.name} (Pin ${num})`,
+        kind: "both",
+        capabilities: ["input", "analog"],
+        assigned_bundle: pinToBundle.get(num) || s.name,
+        current_value: pinStates[String(num)] ?? null,
+      });
+    }
+  }
+  for (const o of dev.mcu?.outputs || []) {
+    const num = Number(o.pin);
+    if (Number.isInteger(num) && num >= 0 && !seen.has(num)) {
+      seen.add(num);
+      result.push({
+        pin: num,
+        label: `${o.name} (Pin ${num})`,
+        kind: "digital",
+        capabilities: ["output", "digital"],
+        assigned_bundle: pinToBundle.get(num) || o.name,
+        current_value: pinStates[String(num)] ?? null,
+      });
+    }
+  }
+  for (const b of devBundles) {
+    for (const rawPin of b.pins || []) {
+      const num = Number(rawPin);
+      if (Number.isInteger(num) && num >= 0 && !seen.has(num)) {
+        seen.add(num);
+        result.push({
+          pin: num,
+          label: `Pin ${num} (${b.name})`,
+          kind: "digital",
+          capabilities: ["gpio"],
+          assigned_bundle: b.name,
+          current_value: pinStates[String(num)] ?? null,
+        });
+      }
+    }
+  }
+  return result.sort((a, b) => a.pin - b.pin);
+}
+
+app.get("/api/devices/:did/eligible-pins", (req: Request, res: Response) => {
+  if (!requireAuth(req, res)) return;
+  const did = Number(req.params.did);
+  const dev = store.devices.get(did);
+  if (!dev || dev.kind !== "microcontroller") {
+    res.status(404).json({ detail: "Microcontroller nicht gefunden." });
+    return;
+  }
+  res.json({
+    device_id: dev.id,
+    device_name: dev.name,
+    board_id: dev.board_id,
+    pins: getEligiblePinsForDevice(dev),
+  });
+});
+
+app.post("/api/admin/devices/:did/pin-state", (req: Request, res: Response) => {
+  if (!requireAdmin(req, res)) return;
+  const did = Number(req.params.did);
+  const dev = store.devices.get(did);
+  if (!dev || dev.kind !== "microcontroller") {
+    res.status(404).json({ detail: "Microcontroller nicht gefunden." });
+    return;
+  }
+  const pin = Number(req.body?.pin);
+  if (!Number.isInteger(pin) || pin < 0 || pin > 200) {
+    res.status(400).json({ detail: "Ungültige Pin-Nummer." });
+    return;
+  }
+  const eligible = getEligiblePinsForDevice(dev);
+  if (eligible.length > 0 && !eligible.some((p) => p.pin === pin)) {
+    res.status(400).json({ detail: `Pin ${pin} ist für diesen Microcontroller nicht unterstützt oder nicht freigegeben.` });
+    return;
+  }
+  const change = recordPinStateChange(did, pin, req.body?.value);
+  res.json({ ok: true, device_id: did, pin, ...change });
+});
+
+// --- Microcontroller Saved Bundles (Create, List, Re-Download, Delete) ---
+app.get("/api/admin/devices/:did/bundles", (req: Request, res: Response) => {
+  if (!requireAdmin(req, res)) return;
+  const did = Number(req.params.did);
+  const dev = store.devices.get(did);
+  if (!dev || dev.kind !== "microcontroller") {
+    res.status(404).json({ detail: "Microcontroller nicht gefunden." });
+    return;
+  }
+  const rows = store.db.listMcuBundles(did).map((r) => ({
+    id: r.id,
+    device_id: r.device_id,
+    name: r.name,
+    version: r.version,
+    format: r.format,
+    filename: r.filename,
+    size_bytes: Buffer.byteLength(r.content, "utf8"),
+    status: r.status,
+    created_at: r.created_at,
+    meta: (() => {
+      try {
+        return JSON.parse(r.meta_json || "{}");
+      } catch {
+        return {};
+      }
+    })(),
+  }));
+  res.json({ device_id: did, device_name: dev.name, bundles: rows });
+});
+
+app.post("/api/admin/devices/:did/bundles", (req: Request, res: Response) => {
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
+  const did = Number(req.params.did);
+  const dev = store.devices.get(did);
+  if (!dev || dev.kind !== "microcontroller") {
+    res.status(404).json({ detail: "Microcontroller nicht gefunden." });
+    return;
+  }
+  const board = boards[dev.board_id];
+  const serverWsUrl = resolveFirmwareWsUrl(req);
+  const token = store.issueDeviceToken(dev.id);
+  const devBundles = Array.from(store.bundles.values()).filter((b) => b.device_id === dev.id);
+  const sensorDrivers = devBundles.map((b) => b.options?.sensor_driver).filter(Boolean) as string[];
+  const generated = generateMicrocontrollerFirmware({
+    device: dev,
+    token,
+    serverWsUrl,
+    wifiSsid: store.settings.get("wifi_ssid") || "",
+    wifiPass: store.getSecretSetting("wifi_pass") || "",
+    boardName: board?.name || dev.model,
+    chip: dev.chip || board?.chip || "ESP32",
+    mqttBroker: dev.connection?.mqtt_broker || store.settings.get("mqtt_broker") || undefined,
+    mqttUser: store.settings.get("mqtt_user") || undefined,
+    mqttPass: store.getSecretSetting("mqtt_pass") || undefined,
+    sensorDrivers,
+  });
+  const slug = dev.name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || `mcu-${dev.id}`;
+  const version = String(req.body?.version || dev.fw_version || "2.0.0").trim().slice(0, 32) || "2.0.0";
+  const format = req.body?.format === "json" ? "json" : "ino";
+  const name = String(req.body?.name || `${dev.name} Bundle`).trim().slice(0, 80);
+  const filename = `${slug}-v${version.replace(/[^a-zA-Z0-9._-]/g, "_")}.${format}`;
+  const content =
+    format === "json"
+      ? JSON.stringify(
+          {
+            device: { id: dev.id, name: dev.name, board_id: dev.board_id, chip: dev.chip || board?.chip || "ESP32" },
+            version,
+            generated_at: new Date().toISOString(),
+            bundles: devBundles.map((b) => ({ id: b.id, name: b.name, type: b.type, pins: b.pins })),
+            firmware: generated,
+          },
+          null,
+          2,
+        )
+      : generated.code || JSON.stringify(generated, null, 2);
+
+  const saved = store.db.createMcuBundle({
+    device_id: dev.id,
+    name,
+    version,
+    format,
+    filename,
+    content,
+    meta_json: JSON.stringify({
+      board_id: dev.board_id,
+      chip: dev.chip || board?.chip || "ESP32",
+      bundle_count: devBundles.length,
+      sensor_drivers: sensorDrivers,
+    }),
+    status: "ready",
+  });
+  store.db.appendAudit({
+    user_id: admin.id,
+    username: admin.name,
+    action: "mcu_bundle.created",
+    target_type: "device",
+    target_id: String(dev.id),
+    details: { bundle_id: saved.id, version, format },
+    ip: req.ip || null,
+  });
+  res.status(201).json({
+    bundle: {
+      id: saved.id,
+      device_id: saved.device_id,
+      name: saved.name,
+      version: saved.version,
+      format: saved.format,
+      filename: saved.filename,
+      size_bytes: Buffer.byteLength(saved.content, "utf8"),
+      status: saved.status,
+      created_at: saved.created_at,
+    },
+  });
+});
+
+app.get("/api/admin/devices/:did/bundles/:bid/download", (req: Request, res: Response) => {
+  if (!requireAdmin(req, res)) return;
+  const did = Number(req.params.did);
+  const bid = Number(req.params.bid);
+  const row = store.db.getMcuBundle(bid);
+  if (!row || row.device_id !== did) {
+    res.status(404).json({ detail: "Bundle für diesen Microcontroller nicht gefunden." });
+    return;
+  }
+  const safeFile = path.basename(row.filename).replace(/[^a-zA-Z0-9._-]/g, "_") || `bundle-${row.id}.txt`;
+  res.setHeader("Content-Disposition", `attachment; filename="${safeFile}"`);
+  res.setHeader("Content-Type", row.format === "json" ? "application/json; charset=utf-8" : "text/plain; charset=utf-8");
+  res.send(row.content);
+});
+
+app.delete("/api/admin/devices/:did/bundles/:bid", (req: Request, res: Response) => {
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
+  const did = Number(req.params.did);
+  const bid = Number(req.params.bid);
+  if (!store.db.deleteMcuBundle(bid, did)) {
+    res.status(404).json({ detail: "Bundle nicht gefunden." });
+    return;
+  }
+  store.db.appendAudit({ user_id: admin.id, username: admin.name, action: "mcu_bundle.deleted", target_type: "device", target_id: String(did), details: { bundle_id: bid }, ip: req.ip || null });
+  res.json({ ok: true });
+});
+
+// --- Visual Flow Graphs (Node-RED-style Editor for Automations & Scenes) ---
+function parseFlowRow(row: ReturnType<typeof store.db.getFlowGraph>) {
+  if (!row) return null;
+  let nodes: FlowNode[] = [];
+  let edges: FlowEdge[] = [];
+  let viewport: Record<string, unknown> = {};
+  try {
+    nodes = JSON.parse(row.nodes_json || "[]");
+  } catch {
+    nodes = [];
+  }
+  try {
+    edges = JSON.parse(row.edges_json || "[]");
+  } catch {
+    edges = [];
+  }
+  try {
+    viewport = JSON.parse(row.viewport_json || "{}");
+  } catch {
+    viewport = {};
+  }
+  return {
+    id: row.id,
+    kind: row.kind,
+    target_id: row.target_id,
+    name: row.name,
+    enabled: Boolean(row.enabled),
+    nodes,
+    edges,
+    viewport,
+    last_error: row.last_error,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+  };
+}
+
+function buildFlowExecutionContext(triggerType: "manual" | "pin" | "sensor" | "device" | "mqtt" | "schedule", ev?: DomainEvent, dryRun = false) {
+  return {
+    triggerType,
+    event: ev
+      ? {
+          device_id: ev.device_id,
+          bundle_id: ev.bundle_id,
+          pin: ev.pin,
+          value: ev.value,
+          prev_value: ev.prev_value,
+          edge: ev.edge,
+          metric: ev.metric,
+        }
+      : undefined,
+    dryRun,
+    lastRunByNode: flowNodeLastRun,
+    readBundleValue: (bundleId: number) => {
+      const b = store.bundles.get(bundleId);
+      return b ? (b.state as unknown as Record<string, unknown>) : null;
+    },
+    readDeviceOnline: (deviceId: number) => Boolean(store.devices.get(deviceId)?.online),
+    readPinValue: (deviceId: number, pin: number) => {
+      const ps = (store.pinStates.get(deviceId) || {}) as Record<string, unknown>;
+      return ps[String(pin)] ?? null;
+    },
+    executeBundle: async (bundleId: number, value: Record<string, unknown>) => {
+      const b = store.bundles.get(bundleId);
+      if (!b) return { ok: false, message: `Bundle #${bundleId} nicht gefunden.` };
+      const r = await comms.executeBundleCommand({ bundle: b, value, userId: 0, source: "flow" });
+      return { ok: r.ok, message: r.message || (r.ok ? "OK" : "Fehler") };
+    },
+    setPin: async (deviceId: number, pin: number, value: number | boolean) => {
+      const dev = store.devices.get(deviceId);
+      if (!dev) return { ok: false, message: `Gerät #${deviceId} nicht gefunden.` };
+      recordPinStateChange(deviceId, pin, value);
+      const sock = deviceSockets.get(deviceId);
+      if (sock && sock.readyState === WebSocket.OPEN) {
+        sock.send(JSON.stringify({ t: "pin_set", pin, value: value === true ? 1 : value === false ? 0 : value }));
+      }
+      return { ok: true, message: `Pin ${pin} auf ${String(value)} gesetzt.` };
+    },
+    activateScene: async (sceneId: number) => {
+      const r = await automations.activateScene(sceneId);
+      return { ok: r.ok, message: r.summary.join(" | ") };
+    },
+    triggerAutomation: async (automationId: number) => {
+      const r = await automations.triggerAutomationNow(automationId, "Aus Flow gestartet");
+      return { ok: r.ok, message: r.summary.join(" | ") };
+    },
+    publishMqtt: async (topic: string, payload: unknown) => {
+      const safePayload =
+        payload !== null && typeof payload === "object" && !Array.isArray(payload)
+          ? (payload as Record<string, unknown>)
+          : String(payload ?? "");
+      const pubRes = await comms.mqtt.publish(topic, safePayload);
+      return { ok: pubRes.ok, ...(pubRes.ok ? {} : { error: pubRes.error || "MQTT nicht verbunden" }) };
+    },
+  };
+}
+
+async function evaluateFlowsForEvent(ev: DomainEvent) {
+  const triggerType =
+    ev.type === "pin.change" ? "pin" : ev.type === "sensor.reading" ? "sensor" : "device";
+  const rows = store.db.listFlowGraphs("automation").filter((r) => Boolean(r.enabled));
+  for (const row of rows) {
+    if (activeFlowIds.has(row.id)) continue; // anti-loop protection
+    let nodes: FlowNode[] = [];
+    let edges: FlowEdge[] = [];
+    try {
+      nodes = JSON.parse(row.nodes_json || "[]");
+      edges = JSON.parse(row.edges_json || "[]");
+    } catch {
+      continue;
+    }
+    const relevant = nodes.some((n) => {
+      if (ev.type === "pin.change" && n.type === "in_pin") {
+        return Number(n.config?.device_id) === ev.device_id && Number(n.config?.pin) === ev.pin;
+      }
+      if (ev.type === "sensor.reading" && n.type === "in_sensor") {
+        return Number(n.config?.bundle_id) === ev.bundle_id && (!n.config?.metric || n.config?.metric === ev.metric);
+      }
+      if ((ev.type === "device.online" || ev.type === "device.offline") && n.type === "in_network") {
+        return Number(n.config?.device_id) === ev.device_id;
+      }
+      return false;
+    });
+    if (!relevant) continue;
+
+    activeFlowIds.add(row.id);
+    try {
+      const res = await executeFlowGraph(nodes, edges, buildFlowExecutionContext(triggerType, ev, false));
+      store.db.updateFlowGraph(row.id, { last_error: res.ok ? null : `${res.failed_outputs} Ausgang/Ausgänge fehlgeschlagen` });
+    } catch (err) {
+      store.db.updateFlowGraph(row.id, { last_error: err instanceof Error ? err.message : String(err) });
+    } finally {
+      activeFlowIds.delete(row.id);
+    }
+  }
+}
+
+app.get("/api/flows/catalog", (req: Request, res: Response) => {
+  if (!requireAuth(req, res)) return;
+  res.json({ nodes: FLOW_NODE_CATALOG });
+});
+
+app.get("/api/flows", (req: Request, res: Response) => {
+  if (!requireAuth(req, res)) return;
+  const kind = req.query?.kind === "scene" ? "scene" : req.query?.kind === "automation" ? "automation" : undefined;
+  res.json({ flows: store.db.listFlowGraphs(kind).map((r) => parseFlowRow(r)) });
+});
+
+app.get("/api/flows/:id", (req: Request, res: Response) => {
+  if (!requireAuth(req, res)) return;
+  const id = Number(req.params.id);
+  const row = store.db.getFlowGraph(id);
+  if (!row) {
+    res.status(404).json({ detail: "Flow nicht gefunden." });
+    return;
+  }
+  res.json({ flow: parseFlowRow(row) });
+});
+
+app.post("/api/flows", (req: Request, res: Response) => {
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
+  const kind = req.body?.kind === "scene" ? "scene" : "automation";
+  const name = String(req.body?.name || (kind === "scene" ? "Neuer Szenen-Flow" : "Neuer Automations-Flow")).trim().slice(0, 80);
+  const nodesRaw = req.body?.nodes ?? [];
+  const edgesRaw = req.body?.edges ?? [];
+  const validation = validateFlowGraph(nodesRaw, edgesRaw, {
+    validDeviceIds: new Set(store.devices.keys()),
+    validBundleIds: new Set(store.bundles.keys()),
+    validSceneIds: new Set(store.db.listScenes().map((s) => s.id)),
+    validAutomationIds: new Set(store.db.listAutomations().map((a) => a.id)),
+  });
+  const created = store.db.createFlowGraph({
+    kind,
+    target_id: req.body?.target_id ? Number(req.body.target_id) : null,
+    name,
+    enabled: req.body?.enabled !== false,
+    nodes_json: JSON.stringify(validation.nodes),
+    edges_json: JSON.stringify(validation.edges),
+    viewport_json: JSON.stringify(req.body?.viewport || { x: 0, y: 0, zoom: 1 }),
+    last_error: validation.ok ? null : validation.issues.filter((i) => i.level === "error").map((i) => i.message).join("; "),
+  });
+  store.db.appendAudit({ user_id: admin.id, username: admin.name, action: "flow.created", target_type: "flow", target_id: String(created.id), ip: req.ip || null });
+  res.status(201).json({ flow: parseFlowRow(created), validation: { ok: validation.ok, issues: validation.issues } });
+});
+
+app.put("/api/flows/:id", (req: Request, res: Response) => {
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
+  const id = Number(req.params.id);
+  const cur = store.db.getFlowGraph(id);
+  if (!cur) {
+    res.status(404).json({ detail: "Flow nicht gefunden." });
+    return;
+  }
+  const nodesRaw = req.body?.nodes !== undefined ? req.body.nodes : JSON.parse(cur.nodes_json || "[]");
+  const edgesRaw = req.body?.edges !== undefined ? req.body.edges : JSON.parse(cur.edges_json || "[]");
+  const validation = validateFlowGraph(nodesRaw, edgesRaw, {
+    validDeviceIds: new Set(store.devices.keys()),
+    validBundleIds: new Set(store.bundles.keys()),
+    validSceneIds: new Set(store.db.listScenes().map((s) => s.id)),
+    validAutomationIds: new Set(store.db.listAutomations().map((a) => a.id)),
+  });
+  const updated = store.db.updateFlowGraph(id, {
+    ...(req.body?.name !== undefined ? { name: String(req.body.name).trim().slice(0, 80) || cur.name } : {}),
+    ...(req.body?.enabled !== undefined ? { enabled: Boolean(req.body.enabled) } : {}),
+    ...(req.body?.target_id !== undefined ? { target_id: req.body.target_id ? Number(req.body.target_id) : null } : {}),
+    nodes_json: JSON.stringify(validation.nodes),
+    edges_json: JSON.stringify(validation.edges),
+    ...(req.body?.viewport !== undefined ? { viewport_json: JSON.stringify(req.body.viewport || { x: 0, y: 0, zoom: 1 }) } : {}),
+    last_error: validation.ok ? null : validation.issues.filter((i) => i.level === "error").map((i) => i.message).join("; "),
+  });
+  res.json({ flow: parseFlowRow(updated), validation: { ok: validation.ok, issues: validation.issues } });
+});
+
+app.delete("/api/flows/:id", (req: Request, res: Response) => {
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
+  const id = Number(req.params.id);
+  if (!store.db.deleteFlowGraph(id)) {
+    res.status(404).json({ detail: "Flow nicht gefunden." });
+    return;
+  }
+  res.json({ ok: true });
+});
+
+app.post("/api/flows/:id/validate", (req: Request, res: Response) => {
+  if (!requireAdmin(req, res)) return;
+  const id = Number(req.params.id);
+  const row = store.db.getFlowGraph(id);
+  if (!row) {
+    res.status(404).json({ detail: "Flow nicht gefunden." });
+    return;
+  }
+  const nodesRaw = req.body?.nodes ?? JSON.parse(row.nodes_json || "[]");
+  const edgesRaw = req.body?.edges ?? JSON.parse(row.edges_json || "[]");
+  const validation = validateFlowGraph(nodesRaw, edgesRaw, {
+    validDeviceIds: new Set(store.devices.keys()),
+    validBundleIds: new Set(store.bundles.keys()),
+    validSceneIds: new Set(store.db.listScenes().map((s) => s.id)),
+    validAutomationIds: new Set(store.db.listAutomations().map((a) => a.id)),
+  });
+  res.json({ ok: validation.ok, issues: validation.issues });
+});
+
+app.post("/api/flows/:id/run", async (req: Request, res: Response) => {
+  if (!requireAdmin(req, res)) return;
+  const id = Number(req.params.id);
+  const row = store.db.getFlowGraph(id);
+  if (!row) {
+    res.status(404).json({ detail: "Flow nicht gefunden." });
+    return;
+  }
+  if (activeFlowIds.has(id)) {
+    res.status(409).json({ detail: "Flow läuft bereits." });
+    return;
+  }
+  const nodes = JSON.parse(row.nodes_json || "[]") as FlowNode[];
+  const edges = JSON.parse(row.edges_json || "[]") as FlowEdge[];
+  const dryRun = Boolean(req.body?.dry_run);
+  activeFlowIds.add(id);
+  try {
+    const result = await executeFlowGraph(nodes, edges, buildFlowExecutionContext("manual", undefined, dryRun));
+    res.json({ ...result, dry_run: dryRun });
+  } finally {
+    activeFlowIds.delete(id);
+  }
+});
+
+// --- Customizable Dashboard Layouts & Live Summary ---
+const DEFAULT_DASHBOARD_WIDGETS = [
+  { id: "w_clock", type: "clock_greeting", x: 0, y: 0, w: 6, h: 2, visible: true, config: {} },
+  { id: "w_weather", type: "weather", x: 6, y: 0, w: 6, h: 2, visible: true, config: {} },
+  { id: "w_status", type: "devices_summary", x: 0, y: 2, w: 4, h: 2, visible: true, config: {} },
+  { id: "w_climate", type: "climate_overview", x: 4, y: 2, w: 4, h: 2, visible: true, config: {} },
+  { id: "w_auto", type: "automations_status", x: 8, y: 2, w: 4, h: 2, visible: true, config: {} },
+  { id: "w_rooms", type: "rooms_overview", x: 0, y: 4, w: 6, h: 3, visible: true, config: {} },
+  { id: "w_scenes", type: "quick_scenes", x: 6, y: 4, w: 6, h: 3, visible: true, config: {} },
+  { id: "w_activity", type: "activity_feed", x: 0, y: 7, w: 6, h: 3, visible: true, config: {} },
+  { id: "w_mcus", type: "microcontrollers", x: 6, y: 7, w: 6, h: 3, visible: true, config: {} },
+  { id: "w_network", type: "network_health", x: 0, y: 10, w: 6, h: 2, visible: true, config: {} },
+  { id: "w_system", type: "system_health", x: 6, y: 10, w: 6, h: 2, visible: true, config: {} },
+];
+
+function parseDashboardLayoutRow(r: NonNullable<ReturnType<typeof store.db.getDashboardLayout>>) {
+  let widgets: unknown[] = [];
+  let settings: Record<string, unknown> = {};
+  try {
+    widgets = JSON.parse(r.widgets_json || "[]");
+  } catch {
+    widgets = [];
+  }
+  try {
+    settings = JSON.parse(r.settings_json || "{}");
+  } catch {
+    settings = {};
+  }
+  return {
+    id: r.id,
+    name: r.name,
+    is_default: Boolean(r.is_default),
+    widgets,
+    settings,
+    created_at: r.created_at,
+    updated_at: r.updated_at,
+  };
+}
+
+app.get("/api/dashboard/layouts", (req: Request, res: Response) => {
+  const user = requireAuth(req, res);
+  if (!user) return;
+  let rows = store.db.listDashboardLayouts(user.id);
+  if (rows.length === 0) {
+    const created = store.db.createDashboardLayout({
+      user_id: user.id,
+      name: "Standard-Dashboard",
+      is_default: true,
+      widgets_json: JSON.stringify(DEFAULT_DASHBOARD_WIDGETS),
+      settings_json: JSON.stringify({}),
+    });
+    rows = [created];
+  }
+  res.json({ layouts: rows.map(parseDashboardLayoutRow) });
+});
+
+app.post("/api/dashboard/layouts", (req: Request, res: Response) => {
+  const user = requireAuth(req, res);
+  if (!user) return;
+  const name = String(req.body?.name || "Neues Dashboard").trim().slice(0, 80) || "Neues Dashboard";
+  const widgets = Array.isArray(req.body?.widgets) ? req.body.widgets.slice(0, 40) : DEFAULT_DASHBOARD_WIDGETS;
+  const settings = req.body?.settings && typeof req.body.settings === "object" ? req.body.settings : {};
+  const created = store.db.createDashboardLayout({
+    user_id: user.id,
+    name,
+    is_default: Boolean(req.body?.is_default),
+    widgets_json: JSON.stringify(widgets),
+    settings_json: JSON.stringify(settings),
+  });
+  res.status(201).json({ layout: parseDashboardLayoutRow(created) });
+});
+
+app.put("/api/dashboard/layouts/:id", (req: Request, res: Response) => {
+  const user = requireAuth(req, res);
+  if (!user) return;
+  const id = Number(req.params.id);
+  const cur = store.db.getDashboardLayout(id);
+  if (!cur || cur.user_id !== user.id) {
+    res.status(404).json({ detail: "Dashboard-Layout nicht gefunden." });
+    return;
+  }
+  const updated = store.db.updateDashboardLayout(id, {
+    ...(req.body?.name !== undefined ? { name: String(req.body.name).trim().slice(0, 80) || cur.name } : {}),
+    ...(req.body?.is_default !== undefined ? { is_default: Boolean(req.body.is_default) } : {}),
+    ...(Array.isArray(req.body?.widgets) ? { widgets_json: JSON.stringify(req.body.widgets.slice(0, 40)) } : {}),
+    ...(req.body?.settings && typeof req.body.settings === "object" ? { settings_json: JSON.stringify(req.body.settings) } : {}),
+  });
+  res.json({ layout: updated ? parseDashboardLayoutRow(updated) : null });
+});
+
+app.post("/api/dashboard/layouts/:id/default", (req: Request, res: Response) => {
+  const user = requireAuth(req, res);
+  if (!user) return;
+  const id = Number(req.params.id);
+  const cur = store.db.getDashboardLayout(id);
+  if (!cur || cur.user_id !== user.id) {
+    res.status(404).json({ detail: "Dashboard-Layout nicht gefunden." });
+    return;
+  }
+  const updated = store.db.updateDashboardLayout(id, { is_default: true });
+  res.json({ layout: updated ? parseDashboardLayoutRow(updated) : null });
+});
+
+app.delete("/api/dashboard/layouts/:id", (req: Request, res: Response) => {
+  const user = requireAuth(req, res);
+  if (!user) return;
+  const id = Number(req.params.id);
+  const cur = store.db.getDashboardLayout(id);
+  if (!cur || cur.user_id !== user.id) {
+    res.status(404).json({ detail: "Dashboard-Layout nicht gefunden." });
+    return;
+  }
+  store.db.deleteDashboardLayout(id);
+  const remaining = store.db.listDashboardLayouts(user.id);
+  if (remaining.length > 0 && !remaining.some((r) => r.is_default)) {
+    store.db.updateDashboardLayout(remaining[0].id, { is_default: true });
+  }
+  res.json({ ok: true });
+});
+
+app.get("/api/dashboard/summary", async (req: Request, res: Response) => {
+  const user = requireAuth(req, res);
+  if (!user) return;
+  const modules = getActiveModules();
+  const visibleGroups = store.groupsForUser(user);
+  const visibleGroupIds = new Set(visibleGroups.map((g) => g.id));
+  const allBundles = Array.from(store.bundles.values()).filter((b) => store.getLevelForBundle(user, b) >= 1);
+  const allDevs = Array.from(store.devices.values()).filter((d) => visibleGroupIds.has(d.group_id) || user.role === "admin");
+
+  const onlineDevs = allDevs.filter((d) => d.online);
+  const offlineDevs = allDevs.filter((d) => !d.online);
+  const warningDevs = allDevs
+    .map((d) => ({ d, w: store.evaluateDeviceWarning(d) }))
+    .filter(({ w }) => w.active && !w.acknowledged)
+    .map(({ d, w }) => ({ id: d.id, name: d.name, online: d.online, reason: w.info?.message || d.error_message || "Warnung" }));
+
+  // Auto-detect thermostats & temperature/humidity sensors
+  const thermostats = allBundles
+    .filter((b) => b.type === "thermostat" || (b.state && typeof (b.state as Record<string, unknown>).target_temp === "number"))
+    .map((b) => {
+      const v = (b.state || {}) as Record<string, unknown>;
+      const histRows = store.db.querySensorHistory({ bundle_id: b.id, metric: "temperature", limit: 16 });
+      return {
+        bundle_id: b.id,
+        name: b.name,
+        group_name: store.groups.get(b.group_id)?.name || "",
+        online: Boolean(store.devices.get(b.device_id)?.online),
+        can_control: store.getLevelForBundle(user, b) >= 2,
+        current_temp: typeof v.temperature === "number" ? v.temperature : typeof v.current_temp === "number" ? v.current_temp : null,
+        target_temp: typeof v.target_temp === "number" ? v.target_temp : null,
+        humidity: typeof v.humidity === "number" ? v.humidity : null,
+        mode: typeof v.mode === "string" ? v.mode : null,
+        modes: ["off", "heat", "cool", "auto"],
+        history: histRows.map((h) => ({ ts: h.recorded_at, value: h.value_num })).filter((h) => h.value !== null).reverse(),
+      };
+    });
+
+  const climateSensors = allBundles
+    .filter((b) => b.type === "sensor" && b.state && (typeof (b.state as Record<string, unknown>).temperature === "number" || typeof (b.state as Record<string, unknown>).humidity === "number"))
+    .map((b) => {
+      const v = (b.state || {}) as Record<string, unknown>;
+      const histRows = store.db.querySensorHistory({ bundle_id: b.id, metric: "temperature", limit: 16 });
+      return {
+        bundle_id: b.id,
+        name: b.name,
+        group_name: store.groups.get(b.group_id)?.name || "",
+        online: Boolean(store.devices.get(b.device_id)?.online),
+        temperature: typeof v.temperature === "number" ? v.temperature : null,
+        humidity: typeof v.humidity === "number" ? v.humidity : null,
+        history: histRows.map((h) => ({ ts: h.recorded_at, value: h.value_num })).filter((h) => h.value !== null).reverse(),
+      };
+    });
+
+  // Open windows / doors
+  const openContacts = allBundles
+    .filter((b) => {
+      const lowName = b.name.toLowerCase();
+      const v = (b.state || {}) as Record<string, unknown>;
+      const isContact = (b.type as string) === "contact" || lowName.includes("fenster") || lowName.includes("tür") || lowName.includes("door") || lowName.includes("window") || typeof v.open === "boolean";
+      return isContact;
+    })
+    .map((b) => {
+      const v = (b.state || {}) as Record<string, unknown>;
+      const isOpen = v.open === true || v.contact === false || v.state === "open";
+      return {
+        bundle_id: b.id,
+        name: b.name,
+        group_name: store.groups.get(b.group_id)?.name || "",
+        open: isOpen,
+        online: Boolean(store.devices.get(b.device_id)?.online),
+      };
+    });
+
+  const favIds = store.db.listFavorites(user.id).filter((f) => f.item_type === "bundle").map((f) => f.item_id);
+  const favorites = favIds
+    .map((id) => store.bundles.get(id))
+    .filter((b): b is NonNullable<typeof b> => Boolean(b && store.getLevelForBundle(user, b) >= 1))
+    .map((b) => ({
+      bundle_id: b.id,
+      name: b.name,
+      type: b.type,
+      group_name: store.groups.get(b.group_id)?.name || "",
+      online: Boolean(store.devices.get(b.device_id)?.online),
+      can_control: store.getLevelForBundle(user, b) >= 2,
+      value: b.state || {},
+    }));
+
+  const rooms = visibleGroups.map((g) => {
+    const rb = allBundles.filter((b) => store.getBundleGroupIds(b).includes(g.id));
+    const temps = rb
+      .map((b) => (b.state as unknown as Record<string, unknown> | undefined)?.temperature)
+      .filter((t): t is number => typeof t === "number");
+    const hums = rb
+      .map((b) => (b.state as unknown as Record<string, unknown> | undefined)?.humidity)
+      .filter((h): h is number => typeof h === "number");
+    const onCount = rb.filter((b) => (b.state as unknown as Record<string, unknown> | undefined)?.on === true).length;
+    return {
+      id: g.id,
+      name: g.name,
+      total_bundles: rb.length,
+      online_bundles: rb.filter((b) => store.devices.get(b.device_id)?.online).length,
+      on_count: onCount,
+      avg_temp: temps.length ? Math.round((temps.reduce((a, b) => a + b, 0) / temps.length) * 10) / 10 : null,
+      avg_humidity: hums.length ? Math.round(hums.reduce((a, b) => a + b, 0) / hums.length) : null,
+    };
+  });
+
+  const allAutos = automations.listAutomations();
+  const runningIds = new Set(automations.getRunningAutomationIds());
+  const autoRuns = store.db.listAutomationRuns(15);
+  const failedRuns = autoRuns.filter((r) => r.status === "error").slice(0, 5);
+  const scenes = automations.listScenes().map((s) => ({
+    id: s.id,
+    name: s.name,
+    icon: s.icon,
+    description: s.description,
+    action_count: s.actions.length,
+  }));
+
+  const bundleCounts = store.db.listAllMcuBundleCounts();
+  const microcontrollers = allDevs
+    .filter((d) => d.kind === "microcontroller")
+    .map((d) => {
+      const assignedPins = Object.keys((store.pinStates.get(d.id) || {}) as Record<string, unknown>).length;
+      const lastPin = store.db.listPinEvents({ device_id: d.id, limit: 3 });
+      return {
+        id: d.id,
+        name: d.name,
+        board_id: d.board_id,
+        online: Boolean(d.online),
+        fw_version: d.fw_version || "—",
+        active_pins: assignedPins,
+        bundle_count: bundleCounts[d.id] || 0,
+        last_pin_events: lastPin,
+      };
+    });
+
+  const recentCmds = store.db.queryCommandHistory({ limit: 12 }).rows;
+  const recentPins = store.db.listPinEvents({ limit: 10 });
+  const recentDevices = recentCmds
+    .filter((c) => c.bundle_id)
+    .reduce<Array<{ bundle_id: number; name: string; ts: string; summary: string }>>((acc, c) => {
+      if (!acc.some((x) => x.bundle_id === c.bundle_id)) {
+        acc.push({ bundle_id: c.bundle_id!, name: c.bundle_name || `Bundle #${c.bundle_id}`, ts: c.ts, summary: c.command_summary });
+      }
+      return acc;
+    }, [])
+    .slice(0, 6);
+
+  const activity = [
+    ...recentCmds.slice(0, 8).map((c) => ({
+      ts: c.ts,
+      kind: c.ok ? "command" : "error",
+      title: c.bundle_name || c.device_name || "Befehl",
+      detail: c.command_summary + (c.ok ? "" : ` (${c.error_message || "Fehler"})`),
+    })),
+    ...autoRuns.slice(0, 6).map((r) => ({
+      ts: r.ts,
+      kind: r.status === "ok" ? "automation" : "error",
+      title: allAutos.find((a) => a.id === r.automation_id)?.name || `Automation #${r.automation_id}`,
+      detail: r.summary || r.status,
+    })),
+    ...recentPins.slice(0, 6).map((p) => ({
+      ts: p.ts,
+      kind: "pin",
+      title: `${store.devices.get(p.device_id)?.name || `MCU #${p.device_id}`} · Pin ${p.pin}`,
+      detail: `${p.prev_value ?? "?"} → ${p.new_value} (${p.edge})`,
+    })),
+  ]
+    .sort((a, b) => (a.ts < b.ts ? 1 : -1))
+    .slice(0, 14);
+
+  const scheduleAutos = allAutos
+    .filter((a) => a.enabled && (a.trigger.type === "schedule" || a.trigger.type === "solar"))
+    .map((a) => ({ id: a.id, name: a.name, trigger: a.trigger }));
+
+  const weather = modules.weather_widgets ? await fetchWeatherIfConfigured() : { configured: false, disabled: true };
+  const wCfg = readWeatherConfig();
+  const localAddrs = getLocalIpv4Addresses();
+  const mem = process.memoryUsage();
+
+  res.json({
+    timestamp: new Date().toISOString(),
+    user: { id: user.id, name: user.name, role: user.role },
+    greeting: wCfg.greeting || null,
+    status_note: wCfg.status_note || null,
+    weather,
+    devices: {
+      total: allDevs.length,
+      online: onlineDevs.length,
+      offline: offlineDevs.length,
+      offline_list: offlineDevs.slice(0, 6).map((d) => ({ id: d.id, name: d.name, kind: d.kind })),
+      warnings: warningDevs,
+      nodes: allDevs.slice(0, 16).map((d) => ({ id: d.id, name: d.name, kind: d.kind, online: Boolean(d.online), connection: d.connection_type })),
+    },
+    rooms,
+    thermostats,
+    climate_sensors: climateSensors,
+    open_contacts: openContacts,
+    favorites,
+    recent_devices: recentDevices,
+    scenes,
+    automations: {
+      total: allAutos.length,
+      enabled: allAutos.filter((a) => a.enabled).length,
+      running: allAutos.filter((a) => runningIds.has(a.id)).map((a) => ({ id: a.id, name: a.name })),
+      list: allAutos.slice(0, 12).map((a) => ({ id: a.id, name: a.name, enabled: a.enabled, trigger: a.trigger, last_triggered_at: a.last_triggered_at })),
+      recent_runs: autoRuns.slice(0, 8),
+      failed_runs: failedRuns,
+      schedules: scheduleAutos,
+    },
+    microcontrollers,
+    activity,
+    system: {
+      hostname: os.hostname(),
+      uptime_s: Math.floor(process.uptime()),
+      mem_rss_mb: Math.round(mem.rss / (1024 * 1024)),
+      os_mem_used_pct: os.totalmem() > 0 ? Math.round(((os.totalmem() - os.freemem()) / os.totalmem()) * 100) : 0,
+      db_mode: store.db.sqlitePath === ":memory:" ? "in-memory" : "sqlite-wal",
+      local_only: true,
+      local_urls: localAddrs.map((a) => `http://${a.address}:${PORT}`),
+      mqtt_connected: comms.mqtt.connected,
+      ws_ui_clients: wssUi.clients.size,
+      ws_device_clients: wssDev.clients.size,
+    },
+    modules,
+  });
+});
+
 // --- Static Web UI ---
 const publicDir = path.resolve(process.cwd(), "public");
 const sharedTokensPath = path.resolve(process.cwd(), "shared", "tokens.css");
@@ -8968,10 +10166,12 @@ wssDev.on("connection", (ws: WebSocket, ctxInput: DeviceWsConnectionCtx | number
           }
         }
         comms.ingestDeviceTelemetry(activeDev, msg);
+        if (msg && typeof msg === "object") ingestPinChangesFromObject(activeDev.id, msg as Record<string, unknown>);
       } else if (msg?.t === "telemetry" && activeDev) {
         comms.recordDeviceHeartbeat(activeDeviceId);
         if (msg.fw) activeDev.fw_version = String(msg.fw);
         comms.ingestDeviceTelemetry(activeDev, msg, msg.bundle_id !== undefined ? Number(msg.bundle_id) : undefined);
+        if (msg && typeof msg === "object") ingestPinChangesFromObject(activeDev.id, msg as Record<string, unknown>);
       } else if ((msg?.t === "command" || msg?.t === "macropad_command") && activeDev) {
         comms.recordDeviceHeartbeat(activeDeviceId);
         executeDirectMacropadCommand(activeDev, msg as Record<string, unknown>, "ws", null)

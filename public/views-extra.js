@@ -753,6 +753,7 @@
             "div",
             { class: "bar-actions" },
             h("button", { type: "button", onclick: (e) => ctx.withBusyButton ? ctx.withBusyButton(e.currentTarget, "Lädt …", () => loadScenesView()) : loadScenesView() }, svgIcon("refresh", 15), "Aktualisieren"),
+            isAdmin && getMe()?.modules?.visual_flow_editor !== false ? h("button", { type: "button", onclick: () => ctx.go({ type: "flows", flowKind: "scene" }) }, svgIcon("sliders", 15), "Flow-Editor") : null,
             isAdmin ? h("button", { type: "button", class: "primary", onclick: () => openSceneEditor(null) }, svgIcon("plus", 15), t("scenes_new")) : null,
           ),
         ),
@@ -929,6 +930,11 @@
         }
         if (trig.type === "event") {
           return `Ereignis: ${eventLabels[trig.event_type] || trig.event_type}`;
+        }
+        if (trig.type === "pin_trigger") {
+          const modeMap = { high: "HIGH", low: "LOW", change: "Änderung", rising: "Steigend", falling: "Fallend", analog_threshold: "Analog-Schwelle" };
+          const extra = trig.mode === "analog_threshold" ? ` ${trig.op || "gt"} ${trig.value ?? 500}` : "";
+          return `Mikrocontroller #${trig.device_id} · Pin ${trig.pin} (${modeMap[trig.mode] || trig.mode}${extra})`;
         }
         return "Auslöser";
       }
@@ -1476,6 +1482,7 @@
         const trigTypeSel = sel(
           [
             ["sensor_threshold", "Sensorgrenzwert"],
+            ["pin_trigger", "Mikrocontroller-Pin"],
             ["schedule", "Zeitplan (HH:MM)"],
             ["solar", "Sonnenauf-/untergang"],
             ["event", "Geräte-Ereignis"],
@@ -1520,11 +1527,85 @@
           () => {},
         );
 
+        const pinDeviceSel = sel([["", "Lade Mikrocontroller …"]], existingTrig.device_id ? String(existingTrig.device_id) : "", () => loadEligiblePinsForDevice());
+        const pinSel = sel([[existingTrig.pin || "", existingTrig.pin || "Pin wählen …"]], existingTrig.pin || "", () => {});
+        const pinModeSel = sel(
+          [
+            ["high", "Zustand HIGH (1 / Ein)"],
+            ["low", "Zustand LOW (0 / Aus)"],
+            ["change", "Zustandsänderung"],
+            ["rising", "Steigende Flanke (0 → 1)"],
+            ["falling", "Fallende Flanke (1 → 0)"],
+            ["analog_threshold", "Analoger Schwellwert"],
+          ],
+          existingTrig.mode || "rising",
+          () => syncTrigFields(),
+        );
+        const pinOpSel = sel([["gt", ">"], ["gte", "≥"], ["lt", "<"], ["lte", "≤"]], existingTrig.op || "gt", () => {});
+        const pinValIn = h("input", { type: "number", step: "1", value: String(existingTrig.value ?? 500) });
+        let pinMetaLoaded = false;
+
+        async function loadEligiblePinsForDevice() {
+          const did = Number(pinDeviceSel.value);
+          if (!did) {
+            setChildren(pinSel, h("option", { value: "" }, "Erst Mikrocontroller wählen"));
+            return;
+          }
+          try {
+            const res = await api(`/api/devices/${did}/eligible-pins`);
+            const pins = Array.isArray(res?.pins) ? res.pins : [];
+            if (!pins.length) {
+              setChildren(pinSel, h("option", { value: "" }, "Keine geeigneten Pins verfügbar"));
+              return;
+            }
+            const cur = existingTrig.pin ? String(existingTrig.pin) : "";
+            setChildren(
+              pinSel,
+              pins.map((p) => {
+                const label = `${p.pin}${p.label ? ` – ${p.label}` : ""}${p.analog ? " (analog)" : ""}`;
+                return h("option", { value: String(p.pin), selected: cur === String(p.pin) }, label);
+              }),
+            );
+            if (!cur && pins[0]) pinSel.value = String(pins[0].pin);
+          } catch {
+            setChildren(pinSel, h("option", { value: "" }, "Pins nicht ladbar"));
+          }
+        }
+
+        async function ensurePinDevicesLoaded() {
+          if (pinMetaLoaded) return;
+          pinMetaLoaded = true;
+          try {
+            const list = await api("/api/admin/devices");
+            const mcus = (Array.isArray(list) ? list : list?.devices || []).filter((d) => d.kind === "microcontroller");
+            if (!mcus.length) {
+              setChildren(pinDeviceSel, h("option", { value: "" }, "Kein Mikrocontroller vorhanden"));
+              return;
+            }
+            const targetId = existingTrig.device_id ? String(existingTrig.device_id) : String(mcus[0].id);
+            setChildren(
+              pinDeviceSel,
+              mcus.map((d) => h("option", { value: String(d.id), selected: String(d.id) === targetId }, `${d.name} (${d.chip || d.board_id || "MCU"})`)),
+            );
+            pinDeviceSel.value = targetId;
+            await loadEligiblePinsForDevice();
+          } catch {
+            setChildren(pinDeviceSel, h("option", { value: "" }, "Geräte nicht ladbar"));
+          }
+        }
+
         const trigBox = h("div", { class: "cfg-grid" });
         function syncTrigFields() {
           const tt = trigTypeSel.value;
           if (tt === "sensor_threshold") {
             setChildren(trigBox, field("Sensor-Bündel", sensorBundleSel), field("Messgröße", metricIn), field("Vergleich", opSel), field("Grenzwert", threshIn));
+          } else if (tt === "pin_trigger") {
+            ensurePinDevicesLoaded();
+            const children = [field("Mikrocontroller", pinDeviceSel), field("Pin (nur zulässige Pins)", pinSel), field("Auslöser-Modus", pinModeSel)];
+            if (pinModeSel.value === "analog_threshold") {
+              children.push(field("Vergleich", pinOpSel), field("Schwellwert", pinValIn));
+            }
+            setChildren(trigBox, ...children);
           } else if (tt === "schedule") {
             setChildren(
               trigBox,
@@ -1691,6 +1772,15 @@
             let trigger;
             if (tt === "sensor_threshold") {
               trigger = { type: "sensor_threshold", bundle_id: Number(sensorBundleSel.value), metric: metricIn.value.trim(), op: opSel.value, value: Number(threshIn.value) };
+            } else if (tt === "pin_trigger") {
+              if (!pinDeviceSel.value || !pinSel.value) throw new Error("Bitte Mikrocontroller und Pin auswählen.");
+              trigger = {
+                type: "pin_trigger",
+                device_id: Number(pinDeviceSel.value),
+                pin: pinSel.value,
+                mode: pinModeSel.value,
+                ...(pinModeSel.value === "analog_threshold" ? { op: pinOpSel.value, value: Number(pinValIn.value || 0) } : {}),
+              };
             } else if (tt === "schedule") {
               const days = Array.from(selectedWeekdays).sort((a, b) => a - b);
               trigger = { type: "schedule", time_hhmm: timeIn.value.trim(), weekdays: days.length ? days : [0, 1, 2, 3, 4, 5, 6] };
@@ -1790,6 +1880,7 @@
               svgIcon("refresh", 15),
               "Aktualisieren",
             ),
+            isAdmin && getMe()?.modules?.visual_flow_editor !== false ? h("button", { type: "button", onclick: () => ctx.go({ type: "flows", flowKind: "automation" }) }, svgIcon("sliders", 15), "Visueller Flow-Editor") : null,
             isAdmin ? h("button", { type: "button", class: "primary", onclick: () => openAutomationEditor(null) }, svgIcon("plus", 15), "Neue Regel") : null,
           ),
         ),

@@ -5,6 +5,7 @@ import { Store } from "./store.js";
 export type TriggerType =
   | { type: "sensor_threshold"; bundle_id?: number; device_id?: number; metric?: string; op: "gt" | "gte" | "lt" | "lte" | "eq" | "neq"; value: number | boolean }
   | { type: "event"; event_type: DomainEvent["type"]; device_id?: number; bundle_id?: number }
+  | { type: "pin_trigger"; device_id: number; pin: number; mode: "high" | "low" | "change" | "rising" | "falling" | "analog_threshold"; op?: "gt" | "gte" | "lt" | "lte" | "eq" | "neq"; value?: number }
   | { type: "schedule"; time_hhmm: string; weekdays?: number[] } // weekdays 0=Sun..6=Sat
   | { type: "solar"; solar_event: "sunrise" | "sunset"; offset_min?: number };
 
@@ -386,6 +387,48 @@ export function validateTrigger(raw: unknown): { ok: true; trigger: TriggerType 
     return {
       ok: true,
       trigger: { type: "solar", solar_event: raw.solar_event, ...(offsetMin !== undefined ? { offset_min: offsetMin } : {}) },
+    };
+  }
+  if (t === "pin_trigger") {
+    if (!isPositiveInt(raw.device_id)) {
+      return { ok: false, error: "Pin-Trigger benötigt eine gültige Microcontroller-ID (device_id)." };
+    }
+    const pinNum = Number(raw.pin);
+    if (!Number.isInteger(pinNum) || pinNum < 0 || pinNum > 200) {
+      return { ok: false, error: "Pin-Trigger benötigt eine gültige Pin-Nummer (0–200)." };
+    }
+    const mode = String(raw.mode || "");
+    const validModes = new Set(["high", "low", "change", "rising", "falling", "analog_threshold"]);
+    if (!validModes.has(mode)) {
+      return { ok: false, error: "Ungültiger Pin-Trigger-Modus." };
+    }
+    if (mode === "analog_threshold") {
+      if (typeof raw.op !== "string" || !VALID_THRESHOLD_OPS.has(raw.op)) {
+        return { ok: false, error: "Ungültiger Vergleichsoperator für Analog-Grenzwert." };
+      }
+      if (typeof raw.value !== "number" || !Number.isFinite(raw.value)) {
+        return { ok: false, error: "Analog-Grenzwert muss eine Zahl sein." };
+      }
+      return {
+        ok: true,
+        trigger: {
+          type: "pin_trigger",
+          device_id: raw.device_id,
+          pin: pinNum,
+          mode: "analog_threshold",
+          op: raw.op as "gt" | "gte" | "lt" | "lte" | "eq" | "neq",
+          value: raw.value,
+        },
+      };
+    }
+    return {
+      ok: true,
+      trigger: {
+        type: "pin_trigger",
+        device_id: raw.device_id,
+        pin: pinNum,
+        mode: mode as "high" | "low" | "change" | "rising" | "falling",
+      },
     };
   }
   return { ok: false, error: "Unbekannter Trigger-Typ." };
@@ -1391,6 +1434,10 @@ export class AutomationEngine {
     return Number.isFinite(prevMs) && nowMs - prevMs < auto.cooldown_s * 1000;
   }
 
+  public getRunningAutomationIds(): number[] {
+    return Array.from(this.runningAutomationIds);
+  }
+
   public async handleDomainEvent(event: DomainEvent): Promise<void> {
     const now = new Date();
     const nowMs = now.getTime();
@@ -1425,12 +1472,29 @@ export class AutomationEngine {
           if (bundleOk && devOk && metricOk && compareValue(event.value, trig.op, trig.value)) {
             matched = true;
           }
+        } else if (trig.type === "pin_trigger" && event.type === "pin.change") {
+          if (trig.device_id === event.device_id && trig.pin === event.pin) {
+            const val = event.value;
+            const isHigh = val === true || val === 1 || String(val).toUpperCase() === "HIGH" || (typeof val === "number" && val > 0);
+            if (trig.mode === "high") matched = isHigh;
+            else if (trig.mode === "low") matched = !isHigh;
+            else if (trig.mode === "rising") matched = event.edge === "rising";
+            else if (trig.mode === "falling") matched = event.edge === "falling";
+            else if (trig.mode === "change") matched = true;
+            else if (trig.mode === "analog_threshold" && trig.op && trig.value !== undefined) {
+              matched = compareValue(val, trig.op, trig.value);
+            }
+          }
         }
 
         if (!matched) continue;
         if (!this.checkConditions(auto.conditions, now)) continue;
 
-        await this.triggerAutomationNow(auto.id, `Ereignis ${event.type}`);
+        const reason =
+          event.type === "pin.change"
+            ? `Pin ${event.pin} (${event.edge || "change"})`
+            : `Ereignis ${event.type}`;
+        await this.triggerAutomationNow(auto.id, reason);
       } catch (err) {
         const msg = err instanceof Error ? err.message : "Unbekannter Fehler";
         console.error(`[Automation] Fehler bei Regel #${auto.id} (${auto.name}):`, err);

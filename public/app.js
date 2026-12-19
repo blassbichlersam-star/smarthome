@@ -541,7 +541,9 @@ function initStaticBrandAndTheme() {
     syncLangButton();
     renderNav();
     renderTopbarContext();
-    if (view.type === "favorites") extra?.loadFavoritesView();
+    if (view.type === "dashboard") loadDashboardHubView();
+    else if (view.type === "flows") loadFlowEditorView();
+    else if (view.type === "favorites") extra?.loadFavoritesView();
     else if (view.type === "scenes") extra?.loadScenesView();
     else if (view.type === "automations") extra?.loadAutomationsView();
     else if (view.type === "energy") extra?.loadEnergyView();
@@ -658,20 +660,28 @@ $("#loginForm").addEventListener("submit", async (e) => {
   }
 });
 
+function modOn(id) {
+  if (!me?.modules) return id !== "energy_management";
+  if (id in me.modules) return Boolean(me.modules[id]);
+  return id !== "energy_management";
+}
+
 function initialRouteForUser() {
   const boardMatch = location.hash.match(/^#\/boards(?:\/(\d+))?$/);
   const wantsBoards = location.pathname.startsWith("/boards") || Boolean(boardMatch);
-  if (wantsBoards && me.role === "admin") {
+  if (wantsBoards && me.role === "admin" && modOn("mcu_management")) {
     return { type: "boards", deviceId: boardMatch?.[1] ? Number(boardMatch[1]) : null };
   }
-  if (location.hash === "#/favorites") return { type: "favorites" };
-  if (location.hash === "#/scenes") return { type: "scenes" };
-  if (location.hash === "#/automations") return { type: "automations" };
-  if (location.hash === "#/energy") return { type: "energy" };
-  if (location.hash === "#/messages") return { type: "messages" };
-  if (location.hash === "#/devices" && me.role === "admin") return { type: "devices" };
-  if (location.hash === "#/macropad" && me.role === "admin" && me.features?.macropad_plugin) return { type: "macropad" };
+  if (location.hash === "#/dashboard" && modOn("custom_dashboard")) return { type: "dashboard" };
+  if (location.hash === "#/flows" && modOn("visual_flow_editor")) return { type: "flows" };
+  if (location.hash === "#/favorites" && modOn("favorites")) return { type: "favorites" };
+  if (location.hash === "#/scenes" && modOn("advanced_scenes")) return { type: "scenes" };
+  if (location.hash === "#/automations" && modOn("schedules")) return { type: "automations" };
+  if (location.hash === "#/energy" && modOn("energy_management")) return { type: "energy" };
+  if (location.hash === "#/messages" && modOn("notification_center")) return { type: "messages" };
+  if (location.hash === "#/devices" && me.role === "admin" && modOn("mcu_management")) return { type: "devices" };
   if (location.hash === "#/admin" && me.role === "admin") return { type: "admin" };
+  if (modOn("custom_dashboard")) return { type: "dashboard" };
   return me.groups[0]
     ? { type: "group", gid: me.groups[0].id }
     : me.role === "admin"
@@ -681,11 +691,13 @@ function initialRouteForUser() {
 
 function goHomeDashboard() {
   if (!me) return;
-  const target = me.groups[0]
-    ? { type: "group", gid: me.groups[0].id }
-    : me.role === "admin"
-      ? { type: "admin" }
-      : { type: "none" };
+  const target = modOn("custom_dashboard")
+    ? { type: "dashboard" }
+    : me.groups[0]
+      ? { type: "group", gid: me.groups[0].id }
+      : me.role === "admin"
+        ? { type: "admin" }
+        : { type: "none" };
   go(target);
 }
 
@@ -862,7 +874,6 @@ async function loadPendingPairings() {
     renderPairingBanner(prevSig !== nextSig);
     if (prevSig !== nextSig) {
       if (view.type === "devices") loadDevicesView();
-      else if (view.type === "macropad") loadMacropadPluginView();
     }
   } catch {
     // ignore transient error
@@ -1062,7 +1073,6 @@ function buildPairingCard(req) {
               );
               await ensurePairingAdminMeta(true);
               if (view.type === "devices") loadDevicesView();
-              else if (view.type === "macropad") loadMacropadPluginView();
             } finally {
               pairingBusyIds.delete(req.id);
               renderPairingBanner(true);
@@ -1086,7 +1096,6 @@ function buildPairingCard(req) {
               renderPairingBanner(true);
               toast("Verbindungsanfrage abgelehnt.");
               if (view.type === "devices") loadDevicesView();
-              else if (view.type === "macropad") loadMacropadPluginView();
             } finally {
               pairingBusyIds.delete(req.id);
               renderPairingBanner(true);
@@ -1156,7 +1165,6 @@ async function onMsg(m) {
       durationMs: 8000,
     });
     if (view.type === "devices") loadDevicesView();
-    else if (view.type === "macropad") loadMacropadPluginView();
   } else if (m.type === "device_pairing_resolved") {
     if (!me || me.role !== "admin") return;
     pendingPairings = pendingPairings.filter((x) => x.id !== m.request_id);
@@ -1164,11 +1172,8 @@ async function onMsg(m) {
     if (m.outcome === "approved") {
       await ensurePairingAdminMeta(true);
       if (view.type === "devices") loadDevicesView();
-      else if (view.type === "macropad") loadMacropadPluginView();
     } else if (view.type === "devices") {
       loadDevicesView();
-    } else if (view.type === "macropad") {
-      loadMacropadPluginView();
     }
   } else if (m.type === "command_status") {
     const st = ctlState.get(m.bundle_id);
@@ -1225,20 +1230,22 @@ function syncLocationHash(v) {
       ? v.deviceId
         ? `#/boards/${v.deviceId}`
         : "#/boards"
-      : v.type === "favorites"
-        ? "#/favorites"
-        : v.type === "scenes"
-          ? "#/scenes"
-          : v.type === "automations"
-            ? "#/automations"
-              : v.type === "energy"
-                ? "#/energy"
-                : v.type === "messages"
-                  ? "#/messages"
-                  : v.type === "devices"
-                    ? "#/devices"
-                    : v.type === "macropad"
-                      ? "#/macropad"
+      : v.type === "dashboard"
+        ? "#/dashboard"
+        : v.type === "flows"
+          ? "#/flows"
+          : v.type === "favorites"
+            ? "#/favorites"
+            : v.type === "scenes"
+              ? "#/scenes"
+              : v.type === "automations"
+                ? "#/automations"
+                : v.type === "energy"
+                  ? "#/energy"
+                  : v.type === "messages"
+                    ? "#/messages"
+                    : v.type === "devices"
+                      ? "#/devices"
                       : v.type === "admin"
                         ? "#/admin"
                         : v.type === "group" && v.gid
@@ -1332,13 +1339,14 @@ function go(v) {
   renderOptionsDock();
   if (me?.role === "admin") loadPendingPairings();
   if (v.type === "group") loadGroup();
+  else if (v.type === "dashboard") loadDashboardHubView();
+  else if (v.type === "flows") loadFlowEditorView();
   else if (v.type === "favorites") extra?.loadFavoritesView();
   else if (v.type === "scenes") extra?.loadScenesView();
   else if (v.type === "automations") extra?.loadAutomationsView();
   else if (v.type === "energy") extra?.loadEnergyView();
   else if (v.type === "messages") loadMessagesView();
   else if (v.type === "devices") loadDevicesView();
-  else if (v.type === "macropad") loadMacropadPluginView();
   else if (v.type === "boards") loadBoardEditorView();
   else {
     setChildren(
@@ -1350,27 +1358,29 @@ function go(v) {
 
 function renderTopbarContext() {
   const crumb =
-    view.type === "devices"
-      ? t("nav_devices")
-      : view.type === "favorites"
-        ? t("nav_favorites")
-        : view.type === "scenes"
-          ? t("nav_scenes")
-          : view.type === "automations"
-            ? t("nav_automations")
-            : view.type === "energy"
-              ? t("nav_energy")
-              : view.type === "messages"
-                ? t("nav_messages")
-                : view.type === "macropad"
-                  ? t("nav_macropad")
-                  : view.type === "admin"
-                    ? t("nav_admin")
-                    : view.type === "boards"
-                      ? t("nav_boards")
-                      : view.type === "group" && view.name
-                        ? view.name
-                        : "";
+    view.type === "dashboard"
+      ? t("nav_dashboard")
+      : view.type === "flows"
+        ? t("nav_flows")
+        : view.type === "devices"
+          ? t("nav_devices")
+          : view.type === "favorites"
+            ? t("nav_favorites")
+            : view.type === "scenes"
+              ? t("nav_scenes")
+              : view.type === "automations"
+                ? t("nav_automations")
+                : view.type === "energy"
+                  ? t("nav_energy")
+                  : view.type === "messages"
+                    ? t("nav_messages")
+                    : view.type === "admin"
+                      ? t("nav_admin")
+                      : view.type === "boards"
+                        ? t("nav_boards")
+                        : view.type === "group" && view.name
+                          ? view.name
+                          : "";
   $("#topbarCrumb").textContent = crumb;
   let userLabel = "";
   if (me) {
@@ -1459,21 +1469,20 @@ function renderNav() {
         h("span", { class: "nav-lbl" }, "Einklappen"),
       ),
     ),
-    me.groups.length ? h("div", { class: "nav-sec" }, t("nav_groups")) : null,
-    me.groups.map((g) => navItem("grid" in (window.SHIcons || {}) ? "grid" : "bolt", g.name, !settingsOverlayOpen && view.type === "group" && view.gid === g.id, () => go({ type: "group", gid: g.id }))),
+    modOn("room_management") && me.groups.length ? h("div", { class: "nav-sec" }, t("nav_groups")) : null,
+    modOn("room_management") ? me.groups.map((g) => navItem("bolt", g.name, !settingsOverlayOpen && view.type === "group" && view.gid === g.id, () => go({ type: "group", gid: g.id }))) : null,
     h("div", { class: "nav-sec" }, t("nav_overview")),
-    navItem("star", t("nav_favorites"), !settingsOverlayOpen && view.type === "favorites", () => go({ type: "favorites" })),
-    navItem("play", t("nav_scenes"), !settingsOverlayOpen && view.type === "scenes", () => go({ type: "scenes" })),
-    navItem("flame", t("nav_automations"), !settingsOverlayOpen && view.type === "automations", () => go({ type: "automations" })),
-    navItem("chart", t("nav_energy"), !settingsOverlayOpen && view.type === "energy", () => go({ type: "energy" })),
-    navItem("bell", t("nav_messages"), !settingsOverlayOpen && view.type === "messages", () => go({ type: "messages" }), pendingCount),
+    modOn("custom_dashboard") ? navItem("fit", t("nav_dashboard"), !settingsOverlayOpen && view.type === "dashboard", () => go({ type: "dashboard" })) : null,
+    modOn("favorites") ? navItem("star", t("nav_favorites"), !settingsOverlayOpen && view.type === "favorites", () => go({ type: "favorites" })) : null,
+    modOn("advanced_scenes") ? navItem("play", t("nav_scenes"), !settingsOverlayOpen && view.type === "scenes", () => go({ type: "scenes" })) : null,
+    modOn("schedules") ? navItem("flame", t("nav_automations"), !settingsOverlayOpen && view.type === "automations", () => go({ type: "automations" })) : null,
+    me.role === "admin" && modOn("visual_flow_editor") ? navItem("sliders", t("nav_flows"), !settingsOverlayOpen && view.type === "flows", () => go({ type: "flows" })) : null,
+    me.modules?.energy_management === true ? navItem("chart", t("nav_energy"), !settingsOverlayOpen && view.type === "energy", () => go({ type: "energy" })) : null,
+    modOn("notification_center") ? navItem("bell", t("nav_messages"), !settingsOverlayOpen && view.type === "messages", () => go({ type: "messages" }), pendingCount) : null,
     h("div", { class: "sp" }),
     me.role === "admin" ? h("div", { class: "nav-sec" }, t("nav_admin_sec")) : null,
-    me.role === "admin" ? navItem("cpu", t("nav_devices"), !settingsOverlayOpen && view.type === "devices", () => go({ type: "devices" })) : null,
-    me.role === "admin" ? navItem("fit", t("nav_boards"), !settingsOverlayOpen && view.type === "boards", () => go({ type: "boards" })) : null,
-    me.role === "admin" && me.features?.macropad_plugin
-      ? navItem("keypad", t("nav_macropad"), !settingsOverlayOpen && view.type === "macropad", () => go({ type: "macropad" }))
-      : null,
+    me.role === "admin" && modOn("mcu_management") ? navItem("cpu", t("nav_devices"), !settingsOverlayOpen && view.type === "devices", () => go({ type: "devices" })) : null,
+    me.role === "admin" && modOn("mcu_management") ? navItem("fit", t("nav_boards"), !settingsOverlayOpen && view.type === "boards", () => go({ type: "boards" })) : null,
     me.role === "admin" ? navItem("sliders", t("nav_admin"), settingsOverlayOpen || view.type === "admin", () => go({ type: "admin" })) : null,
   );
 }
@@ -3011,10 +3020,11 @@ async function renderAdminCommandHistory(body) {
 }
 
 const loadAdmin = act(async () => {
-  const allowedTabs = ["appearance", "users", "bundles", "mqtt", "notifications", "ota", "history", "pairings", "system", "security"];
+  const allowedTabs = ["appearance", "modules", "users", "bundles", "mqtt", "notifications", "ota", "history", "pairings", "system", "security"];
   if (!allowedTabs.includes(adminTab)) adminTab = "users";
   const tabs = [
     ["appearance", "Darstellung", "sun"],
+    ["modules", t("nav_modules"), "sliders"],
     ["users", "Benutzer & Gruppen", "shield"],
     ["bundles", "Bündel & Geräte", "cpu"],
     ["mqtt", "MQTT & HA Discovery", "globe"],
@@ -3131,6 +3141,22 @@ const loadAdmin = act(async () => {
       window.SHTheme.renderAppearancePanel(body, { h, setChildren, svgIcon, toast, announce, syncThemeButtons });
     } else {
       setChildren(body, h("p", { class: "muted" }, "Darstellungsmodul konnte nicht geladen werden."));
+    }
+  } else if (adminTab === "modules") {
+    if (window.SHModulesSettings?.renderModulesSettingsPanel) {
+      await window.SHModulesSettings.renderModulesSettingsPanel(body, {
+        h,
+        setChildren,
+        api,
+        svgIcon,
+        toast,
+        onModulesChanged: (state) => {
+          me.modules = state;
+          renderNav();
+        },
+      });
+    } else {
+      setChildren(body, h("p", { class: "muted" }, "Modulverwaltung konnte nicht geladen werden."));
     }
   } else if (adminTab === "users") await renderAdminUsersGroups(body);
   else if (adminTab === "bundles") await renderAdminBundles(body);
@@ -3871,109 +3897,6 @@ async function renderAdminBundles(body) {
           h("button", { class: "primary", type: "submit" }, "Parameter speichern"),
         );
       })(),
-    ),
-    h(
-      "section",
-      { class: "panel" },
-      h("h2", {}, "Optionale Erweiterungen & Plugins"),
-      h(
-        "p",
-        { class: "muted small" },
-        "Erweiterungen sind standardmäßig deaktiviert und werden nur geladen, wenn sie hier ausdrücklich freigeschaltet werden.",
-      ),
-      h(
-        "div",
-        { class: "plugin-box", id: "macropadAppDownloadsBox" },
-        h("div", { class: "small" }, h("strong", {}, "Eigenständige Macropad Studio App (ohne Node / Terminal)")),
-        h(
-          "div",
-          { class: "small muted" },
-          "Direkt per Doppelklick starten – alle Boards & die Programmier-Oberfläche sind bereits eingebaut.",
-        ),
-        renderMacropadDownloadsButtons(d.macropad_app_downloads || [], d.server_dir, () => loadAdmin()),
-      ),
-      h(
-        "label",
-        { class: "check" },
-        h("input", {
-          type: "checkbox",
-          id: "macropadPluginToggle",
-          checked: Boolean(d.settings.macropad_plugin_enabled),
-          onchange: act(async (e) => {
-            const enabled = Boolean(e.target.checked);
-            const updated = await api("/api/admin/settings", "PUT", { macropad_plugin_enabled: enabled });
-            me.features = { ...(me.features || {}), macropad_plugin: Boolean(updated.macropad_plugin_enabled) };
-            renderNav();
-            toast(enabled ? "Macropad-Plugin aktiviert." : "Macropad-Plugin deaktiviert.");
-            await loadAdmin();
-          }),
-        }),
-        "Macropad-Plugin aktivieren (Verbindung mit eigenständiger Macropad-App & ESP32-Direktsteuerung)",
-      ),
-      d.settings.macropad_plugin_enabled
-        ? h(
-            "div",
-            { class: "plugin-box" },
-            h(
-              "div",
-              { class: "plugin-kv" },
-              h("span", { class: "small muted" }, "Server-URL für Macropad-App:"),
-              h("code", { class: "mono" }, location.origin),
-            ),
-            h(
-              "div",
-              { class: "plugin-kv" },
-              h("span", { class: "small muted" }, "Plugin-Verbindungsschlüssel:"),
-              h("code", { class: "mono", id: "macropadPluginKey" }, d.settings.macropad_plugin_key || "–"),
-            ),
-            h(
-              "div",
-              { class: "btns" },
-              h(
-                "button",
-                {
-                  type: "button",
-                  class: "sm",
-                  onclick: async () => {
-                    const key = d.settings.macropad_plugin_key || "";
-                    if (key && navigator.clipboard) {
-                      await navigator.clipboard.writeText(key).catch(() => {});
-                      toast("Plugin-Schlüssel kopiert.");
-                    }
-                  },
-                },
-                svgIcon("copy", 14),
-                "Schlüssel kopieren",
-              ),
-              h(
-                "button",
-                {
-                  type: "button",
-                  class: "sm",
-                  onclick: act(async () => {
-                    const r = await api("/api/admin/plugins/macropad/key", "POST");
-                    if (r.macropad_plugin_key) {
-                      toast("Neuer Plugin-Schlüssel erzeugt.");
-                      await loadAdmin();
-                    }
-                  }),
-                },
-                svgIcon("refresh", 14),
-                "Schlüssel neu erzeugen",
-              ),
-              h(
-                "button",
-                {
-                  type: "button",
-                  class: "sm primary",
-                  onclick: () => go({ type: "macropad" }),
-                },
-                svgIcon("keypad", 14),
-                "Synchronisierte Macropads anzeigen",
-              ),
-            ),
-          )
-        : null,
     ),
   );
 }
@@ -6312,6 +6235,95 @@ const loadDevicesView = act(async () => {
                   "HA MQTT Discovery",
                 ),
               ),
+              (() => {
+                const bundlesHost = h("div", { class: "mcu-bundle-list" }, h("span", { class: "small muted" }, "Bundles werden geladen …"));
+                const fmtSel = sel([["ino", "Arduino Sketch (.ino)"], ["json", "Konfigurations-Bundle (.json)"]], "ino", () => {});
+                const verIn = h("input", { value: dev.firmware_version || "1.0.0", maxlength: 32, placeholder: "1.0.0", style: "width:110px" });
+                const loadSavedBundles = async () => {
+                  try {
+                    const res = await api(`/api/admin/devices/${did}/bundles`);
+                    const list = Array.isArray(res?.bundles) ? res.bundles : [];
+                    if (!list.length) {
+                      setChildren(bundlesHost, h("p", { class: "small muted", style: "margin:4px 0" }, "Noch keine Bundles für diesen Mikrocontroller gespeichert."));
+                      return;
+                    }
+                    setChildren(
+                      bundlesHost,
+                      list.map((b) =>
+                        h(
+                          "div",
+                          { class: "mcu-bundle-row" },
+                          h(
+                            "div",
+                            { class: "mcu-bundle-meta" },
+                            h("strong", { class: "small" }, b.name),
+                            h("span", { class: "small muted tabular" }, `v${b.version || "1.0.0"} · ${String(b.format || "ino").toUpperCase()} · ${String(b.created_at || "").slice(0, 16).replace("T", " ")} · ${b.status || "ready"}`),
+                          ),
+                          h(
+                            "div",
+                            { class: "btns" },
+                            h(
+                              "a",
+                              {
+                                class: "btn-link sm",
+                                href: `/api/admin/devices/${did}/bundles/${encodeURIComponent(b.id)}/download`,
+                                download: b.filename || `bundle.${b.format || "ino"}`,
+                              },
+                              svgIcon("download", 13),
+                              "Download",
+                            ),
+                            h(
+                              "button",
+                              {
+                                type: "button",
+                                class: "sm danger",
+                                onclick: act(async () => {
+                                  await api(`/api/admin/devices/${did}/bundles/${encodeURIComponent(b.id)}`, "DELETE");
+                                  toast("Bundle gelöscht.");
+                                  await loadSavedBundles();
+                                }),
+                              },
+                              "Löschen",
+                            ),
+                          ),
+                        ),
+                      ),
+                    );
+                  } catch {
+                    setChildren(bundlesHost, h("p", { class: "small muted" }, "Bundles konnten nicht geladen werden."));
+                  }
+                };
+                loadSavedBundles();
+                return h(
+                  "div",
+                  { class: "mcu-bundles-section" },
+                  h("h4", { class: "small", style: "margin:10px 0 4px" }, "Gespeicherte Mikrocontroller-Bundles"),
+                  bundlesHost,
+                  h(
+                    "div",
+                    { class: "btns", style: "margin-top:8px;align-items:center;flex-wrap:wrap" },
+                    fmtSel,
+                    verIn,
+                    h(
+                      "button",
+                      {
+                        type: "button",
+                        class: "sm primary",
+                        onclick: act(async () => {
+                          await api(`/api/admin/devices/${did}/bundles`, "POST", {
+                            format: fmtSel.value,
+                            version: verIn.value.trim() || "1.0.0",
+                          });
+                          toast("Neues Bundle gespeichert.", "success");
+                          await loadSavedBundles();
+                        }),
+                      },
+                      svgIcon("plus", 13),
+                      "Bundle erstellen & speichern",
+                    ),
+                  ),
+                );
+              })(),
             ),
         devLogs.length
           ? h(
@@ -6407,466 +6419,57 @@ const loadDevicesView = act(async () => {
   renderOptionsDock();
 });
 
-function renderMacropadDownloadsButtons(downloads, serverDir, onBuilt) {
-  const makeBuildBtn = (label, primary) =>
-    onBuilt
-      ? h(
-          "button",
-          {
-            type: "button",
-            class: primary ? "sm primary" : "sm",
-            onclick: act(async (e) => {
-              const btn = e.currentTarget;
-              const origText = btn.textContent;
-              btn.disabled = true;
-              btn.textContent = "Erstelle App-Dateien (.exe & Linux)...";
-              try {
-                await api("/api/admin/macropad-app/build", "POST");
-                toast("Windows .exe & Linux-App erfolgreich erstellt.");
-                await onBuilt();
-              } finally {
-                btn.disabled = false;
-                btn.textContent = origText;
-              }
-            }),
-          },
-          label,
-        )
-      : null;
-
-  const available = (downloads || []).filter((item) => item.available);
-  if (!available.length) {
-    return h(
-      "div",
-      { class: "dl-missing-box" },
-      h(
-        "div",
-        { class: "small muted" },
-        "Auf diesem Server sind die Desktop-Installationsdateien (.exe & Linux) noch nicht erstellt.",
-      ),
-      makeBuildBtn("Jetzt auf Server erstellen (.exe & Linux)", true),
-    );
+// --- Anpassbares Dashboard-Hub (#/dashboard) ---
+const loadDashboardHubView = act(async () => {
+  if (!modOn("custom_dashboard")) {
+    setChildren($("#view"), h("p", { class: "empty" }, "Das Dashboard-Modul ist deaktiviert. Aktiviere es in den Einstellungen unter „Module und Funktionen“."));
+    return;
   }
-  return h(
-    "div",
-    { class: "btns" },
-    available.map((item) => {
-      const mb = item.size_bytes ? ` (${(item.size_bytes / (1024 * 1024)).toFixed(1)} MB)` : "";
-      return h(
-        "a",
-        {
-          class: item.id === "win" ? "btn-link sm primary" : "btn-link sm",
-          href: item.url,
-          download: item.file,
-        },
-        `${item.label} herunterladen${mb}`,
-      );
-    }),
-    makeBuildBtn("Neu erstellen (.exe & Linux)", false),
-  );
-}
+  if (!window.SHDashboardHub?.renderDashboardHub) {
+    setChildren($("#view"), h("p", { class: "empty" }, "Dashboard-Modul konnte nicht geladen werden."));
+    return;
+  }
+  await window.SHDashboardHub.renderDashboardHub({
+    root: $("#view"),
+    h,
+    setChildren,
+    api,
+    svgIcon,
+    toast,
+    go,
+    openSettingsTab: (tab) => {
+      adminTab = tab;
+      go({ type: "admin" });
+    },
+    isAdmin: me.role === "admin",
+    modules: me.modules || {},
+  });
+  renderOptionsDock();
+});
 
-// --- Optionales Macropad-Plugin Übersicht & Live-Test ---
-let activeMacropadPluginId = "";
-
-const loadMacropadPluginView = act(async () => {
+// --- Visueller Flow-Editor (#/flows) ---
+const loadFlowEditorView = act(async () => {
   if (me.role !== "admin") {
-    setChildren($("#view"), h("p", { class: "empty" }, "Nur für Administratoren verfügbar."));
+    setChildren($("#view"), h("p", { class: "empty" }, "Der visuelle Flow-Editor ist nur für Administratoren verfügbar."));
     return;
   }
-  if (!me.features?.macropad_plugin) {
-    setChildren(
-      $("#view"),
-      h(
-        "section",
-        { class: "panel" },
-        h("h1", {}, "Macropad-Plugin ist deaktiviert"),
-        h(
-          "p",
-          { class: "muted" },
-          "Das Macropad-Plugin ist ein optionales Server-Feature. Aktiviere es in der Verwaltung unter „Bündel & Geräte → Optionale Erweiterungen & Plugins“.",
-        ),
-        h(
-          "div",
-          { class: "btns" },
-          h(
-            "button",
-            {
-              type: "button",
-              class: "primary",
-              onclick: () => {
-                adminTab = "bundles";
-                go({ type: "admin" });
-              },
-            },
-            "In Verwaltung öffnen",
-          ),
-        ),
-      ),
-    );
+  if (!modOn("visual_flow_editor")) {
+    setChildren($("#view"), h("p", { class: "empty" }, "Der visuelle Flow-Editor ist deaktiviert. Aktiviere ihn unter „Einstellungen → Module und Funktionen“."));
     return;
   }
-
-  const [data, targets, dlData] = await Promise.all([
-    api("/api/plugins/macropad/controllers"),
-    api("/api/plugins/macropad/targets"),
-    api("/api/admin/macropad-app/downloads").catch(() => ({ downloads: [] })),
-  ]);
-  const bundleNames = new Map((targets.bundles || []).map((b) => [b.id, `${b.name} (${b.group_name})`]));
-  const groupNames = new Map((targets.groups || []).map((g) => [g.id, g.name]));
-
-  const controllers = data.controllers || [];
-  const logs = data.logs || [];
-
-  if (controllers.length && !controllers.some((c) => c.id === activeMacropadPluginId)) {
-    activeMacropadPluginId = controllers[0].id;
+  if (!window.SHFlowEditor?.renderFlowEditorView) {
+    setChildren($("#view"), h("p", { class: "empty" }, "Flow-Editor-Modul konnte nicht geladen werden."));
+    return;
   }
-  const activeCtrl = controllers.find((c) => c.id === activeMacropadPluginId) || controllers[0] || null;
-
-  const MP_TRIGGER_LABELS = {
-    click: "Einzelklick",
-    double_click: "Doppelklick",
-    triple_click: "Dreifachklick",
-    hold: "Gedrückt halten",
-    release: "Loslassen",
-    rotate_cw: "Drehen +",
-    rotate_ccw: "Drehen −",
-  };
-  const MP_ACTION_LABELS = {
-    toggle: "Umschalten",
-    on: "Einschalten",
-    off: "Ausschalten",
-    dim: "Helligkeit anpassen",
-    color: "Farbe ändern",
-    effect: "Effekt starten",
-    stop_effect: "Effekt stoppen",
-    next_profile: "Nächstes Profil",
-    set_profile: "Profil wechseln",
-  };
-
-  const actionSummary = (ctrl, bind) => {
-    const profTag =
-      bind.profile_index !== null && bind.profile_index !== undefined
-        ? `[${ctrl.profiles?.[bind.profile_index]?.name || `Profil ${Number(bind.profile_index) + 1}`}] `
-        : "";
-    const trigLabel = MP_TRIGGER_LABELS[bind.trigger] || bind.trigger;
-    const actLabel = MP_ACTION_LABELS[bind.action] || bind.action;
-    if (bind.action === "next_profile") {
-      return `${profTag}${trigLabel} → Nächstes Profil`;
-    }
-    if (bind.action === "set_profile") {
-      const tp = ctrl.profiles?.[bind.target_profile_index ?? 0];
-      return `${profTag}${trigLabel} → Profil: ${tp?.name || `#${Number(bind.target_profile_index ?? 0) + 1}`}`;
-    }
-    if (bind.target_kind === "direct_led" && bind.direct_target_id) {
-      const dt = (ctrl.direct_targets || []).find((t) => t.id === bind.direct_target_id);
-      return `${profTag}${trigLabel} → Direkt-LED: ${dt?.name || bind.direct_target_id} (${actLabel})`;
-    }
-    const target =
-      bind.bundle_id != null
-        ? bundleNames.get(bind.bundle_id) || `Bündel #${bind.bundle_id}`
-        : bind.group_id != null
-          ? groupNames.get(bind.group_id) || `Gruppe #${bind.group_id}`
-          : "–";
-    return `${profTag}${trigLabel} → ${actLabel} (${target})`;
-  };
-
-  const renderControllerPanel = (ctrl) => {
-    const activeProf = ctrl.profiles?.[ctrl.active_profile ?? 0];
-    const sledMode =
-      ctrl.status_leds?.mode === "triple_ws2812"
-        ? `3× WS2812 (GPIO ${ctrl.status_leds.ws2812_pin ?? 4})`
-        : ctrl.status_leds?.mode === "triple_gpio"
-          ? `3× Status-LED (${(ctrl.status_leds.pins || []).join("/")})`
-          : ctrl.status_leds?.mode || "Standard";
-    const directTargets = ctrl.direct_targets || [];
-    const profiles = ctrl.profiles || [];
-    const ctrlOnline = Boolean(ctrl.device_online);
-
-    return h(
-      "section",
-      {
-        class: "panel",
-        id: `mp-panel-${ctrl.id}`,
-        role: "tabpanel",
-        "aria-labelledby": `mp-tab-${ctrl.id}`,
-        tabindex: "0",
-      },
-      h(
-        "div",
-        { class: "devices-outer-head" },
-        h(
-          "div",
-          {},
-          h(
-            "div",
-            { style: "display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:4px" },
-            h("h2", {}, ctrl.name),
-            h(
-              "span",
-              { class: `dt-status-pill ${ctrlOnline ? "online" : "offline"}` },
-              svgIcon(ctrlOnline ? "check" : "offline", 13),
-              ctrlOnline ? "Online" : "Offline",
-            ),
-          ),
-          h(
-            "div",
-            { class: "small muted" },
-            `${ctrl.board_id} · ${ctrl.cols}×${ctrl.rows} · ${ctrl.wiring_mode === "matrix" ? "Matrix" : "Direkte GPIOs"} · Profil: ${activeProf?.name || `#${(ctrl.active_profile ?? 0) + 1}`} (${profiles.length || 1} Profile) · LEDs: ${sledMode}`,
-          ),
-        ),
-        h(
-          "div",
-          { class: "btns" },
-          ctrl.smarthome_device_id
-            ? h(
-                "button",
-                {
-                  type: "button",
-                  class: "sm",
-                  onclick: () => go({ type: "boards", deviceId: ctrl.smarthome_device_id }),
-                },
-                "Platinen-Editor",
-              )
-            : null,
-          h(
-            "button",
-            {
-              type: "button",
-              class: "sm danger",
-              onclick: act(async () => {
-                const ok = await confirmDialog(
-                  `Macropad „${ctrl.name}“ vom Server entfernen?`,
-                  "Die gespeicherte Synchronisation dieses Macropads wird vom Server entfernt. Das lokale Projekt in Macropad Studio bleibt davon unberührt.",
-                  "Macropad entfernen",
-                  true,
-                );
-                if (!ok) return;
-                await api(`/api/plugins/macropad/controllers/${encodeURIComponent(ctrl.id)}`, "DELETE");
-                if (activeMacropadPluginId === ctrl.id) activeMacropadPluginId = "";
-                toast("Macropad entfernt.");
-                loadMacropadPluginView();
-              }),
-            },
-            "Entfernen",
-          ),
-        ),
-      ),
-      profiles.length || directTargets.length
-        ? h(
-            "div",
-            { class: "mp-summary-row" },
-            profiles.map((p, idx) =>
-              h(
-                "span",
-                {
-                  class: `mp-summary-tag${idx === (ctrl.active_profile ?? 0) ? " is-active" : ""}`,
-                },
-                `${p.name} (${p.mode === "macro" ? "Makro/HID" : "LED & Geräte"})`,
-              ),
-            ),
-            directTargets.map((dt) =>
-              h(
-                "span",
-                { class: "mp-summary-tag" },
-                `Direkt-LED: ${dt.name} (${dt.ble_protocol || dt.transport})`,
-              ),
-            ),
-          )
-        : null,
-      h(
-        "div",
-        { class: "mp-controls-grid" },
-        (ctrl.controls || []).map((c) =>
-          h(
-            "div",
-            { class: "mp-ctrl-card" },
-            h(
-              "div",
-              { class: "mp-ctrl-head" },
-              h("strong", {}, c.label),
-              h("span", { class: "small muted" }, c.kind === "encoder" ? "Drehgeber" : "Taste"),
-            ),
-            h(
-              "div",
-              { class: "mp-ctrl-binds" },
-              (c.bindings || []).length
-                ? c.bindings.map((b) => h("div", { class: "small" }, actionSummary(ctrl, b)))
-                : h("span", { class: "small muted" }, "Nur lokal / keine SmartHome-Aktion"),
-            ),
-            (c.bindings || []).length
-              ? h(
-                  "div",
-                  { class: "btns" },
-                  c.bindings.map((b) =>
-                    h(
-                      "button",
-                      {
-                        type: "button",
-                        class: "sm",
-                        onclick: act(async () => {
-                          const res = await api(
-                            `/api/plugins/macropad/controllers/${encodeURIComponent(ctrl.id)}/trigger`,
-                            "POST",
-                            { control_id: c.id, trigger: b.trigger, steps: 1 },
-                          );
-                          toast(res.message || "Ausgeführt.");
-                          loadMacropadPluginView();
-                        }),
-                      },
-                      `Test: ${MP_TRIGGER_LABELS[b.trigger] || b.trigger}`,
-                    ),
-                  ),
-                )
-              : null,
-          ),
-        ),
-      ),
-    );
-  };
-
-  setChildren(
-    $("#view"),
-    h(
-      "div",
-      { class: "bar" },
-      h(
-        "div",
-        { class: "bar-title" },
-        h("h1", {}, "Macropad-Plugin"),
-        h("span", { class: "bar-meta" }, "Synchronisierte Macropads aus Macropad Studio & ESP32-Steuerung"),
-      ),
-      h(
-        "div",
-        { class: "bar-actions" },
-        h(
-          "button",
-          {
-            type: "button",
-            onclick: (e) =>
-              withBusyButton(
-                e.currentTarget,
-                "Wird aktualisiert …",
-                async () => {
-                  await loadMacropadPluginView();
-                  toast("Macropad-Status aktualisiert.", "success");
-                },
-                { okLabel: "Aktuell", flashMs: 1200 },
-              ),
-          },
-          svgIcon("refresh", 15),
-          "Aktualisieren",
-        ),
-        h(
-          "button",
-          {
-            type: "button",
-            onclick: () => {
-              adminTab = "bundles";
-              go({ type: "admin" });
-            },
-          },
-          "Plugin-Schlüssel & Einstellungen",
-        ),
-      ),
-    ),
-    pendingPairings.length
-      ? h(
-          "section",
-          { class: "panel", "aria-label": "Offene Verbindungsanfragen" },
-          h("h2", {}, `Offene Verbindungsanfragen (${pendingPairings.length})`),
-          h("div", { style: "display:grid;gap:8px" }, pendingPairings.map((req) => buildPairingCard(req))),
-        )
-      : null,
-    activeCtrl
-      ? h(
-          "div",
-          { class: "mp-list" },
-          h(
-            "nav",
-            { class: "mp-tabs", role: "tablist", "aria-label": "Synchronisierte Macropads" },
-            controllers.map((ctrl, idx) => {
-              const isSel = ctrl.id === activeCtrl.id;
-              const ctrlOnline = Boolean(ctrl.device_online);
-              return h(
-                "button",
-                {
-                  type: "button",
-                  id: `mp-tab-${ctrl.id}`,
-                  role: "tab",
-                  "aria-selected": isSel ? "true" : "false",
-                  "aria-controls": `mp-panel-${ctrl.id}`,
-                  tabindex: isSel ? "0" : "-1",
-                  class: `mp-tab${isSel ? " active" : ""}`,
-                  onclick: () => {
-                    activeMacropadPluginId = ctrl.id;
-                    loadMacropadPluginView();
-                  },
-                  onkeydown: (e) => {
-                    let next = null;
-                    if (e.key === "ArrowRight") next = (idx + 1) % controllers.length;
-                    else if (e.key === "ArrowLeft") next = (idx - 1 + controllers.length) % controllers.length;
-                    else if (e.key === "Home") next = 0;
-                    else if (e.key === "End") next = controllers.length - 1;
-                    if (next === null) return;
-                    e.preventDefault();
-                    activeMacropadPluginId = controllers[next].id;
-                    loadMacropadPluginView().then(() => {
-                      $(`#mp-tab-${activeMacropadPluginId}`)?.focus();
-                    });
-                  },
-                },
-                svgIcon(ctrlOnline ? "check" : "offline", 14),
-                h("span", {}, ctrl.name),
-                h("span", { class: "small muted" }, `${ctrl.cols}×${ctrl.rows}`),
-              );
-            }),
-          ),
-          renderControllerPanel(activeCtrl),
-        )
-      : h(
-          "section",
-          { class: "panel" },
-          h(
-            "p",
-            { class: "empty" },
-            "Noch kein Macropad synchronisiert. Verbinde Macropad Studio unter „Pins & LEDs → 3. SmartHome“ mit diesem Server.",
-          ),
-        ),
-    logs.length
-      ? h(
-          "section",
-          { class: "panel" },
-          h("h2", {}, "Letzte Macropad-Ereignisse"),
-          h(
-            "div",
-            { class: "table-wrap" },
-            h(
-              "table",
-              {},
-              h("tr", {}, h("th", {}, "Zeit"), h("th", {}, "Quelle"), h("th", {}, "Steuerelement"), h("th", {}, "Ergebnis")),
-              logs.slice(0, 15).map((l) =>
-                h(
-                  "tr",
-                  {},
-                  h("td", { class: "mono small" }, String(l.at || "").slice(11, 19)),
-                  h("td", { class: "mono small" }, String(l.source || "").toUpperCase()),
-                  h("td", { class: "mono small" }, `${l.control_id} (${l.trigger})`),
-                  h("td", {}, l.summary),
-                ),
-              ),
-            ),
-          ),
-        )
-      : null,
-    h(
-      "section",
-      { class: "panel" },
-      h("h2", {}, "Macropad Studio Desktop-App"),
-      h("p", { class: "muted small" }, "Eigenständige Anwendung zum Programmieren und Flashen ohne Browser-Einschränkungen."),
-      renderMacropadDownloadsButtons(dlData?.downloads || [], dlData?.server_dir, () => loadMacropadPluginView()),
-    ),
-  );
+  await window.SHFlowEditor.renderFlowEditorView({
+    root: $("#view"),
+    h,
+    setChildren,
+    api,
+    svgIcon,
+    toast,
+    kindDefault: view.flowKind || "automation",
+  });
   renderOptionsDock();
 });
 

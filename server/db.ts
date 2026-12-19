@@ -148,6 +148,60 @@ export interface CommandHistoryRow {
   duration_ms: number | null;
 }
 
+export interface ModuleSettingRow {
+  id: string;
+  enabled: number;
+  updated_at: string;
+}
+
+export interface DashboardLayoutRow {
+  id: number;
+  user_id: number;
+  name: string;
+  is_default: number;
+  widgets_json: string;
+  settings_json: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface FlowGraphRow {
+  id: number;
+  kind: "automation" | "scene";
+  target_id: number | null;
+  name: string;
+  enabled: number;
+  nodes_json: string;
+  edges_json: string;
+  viewport_json: string;
+  last_error: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface McuBundleRow {
+  id: number;
+  device_id: number;
+  name: string;
+  version: string;
+  format: string;
+  filename: string;
+  content: string;
+  meta_json: string;
+  status: string;
+  created_at: string;
+}
+
+export interface PinEventRow {
+  id: number;
+  device_id: number;
+  pin: number;
+  prev_value: string | null;
+  new_value: string;
+  edge: string;
+  ts: string;
+}
+
 export class SmarthomeDatabase {
   readonly db: DatabaseSync;
   readonly sqlitePath: string;
@@ -328,6 +382,64 @@ export class SmarthomeDatabase {
       CREATE INDEX IF NOT EXISTS idx_cmd_hist_ts ON command_history(ts);
       CREATE INDEX IF NOT EXISTS idx_cmd_hist_bundle ON command_history(bundle_id, ts);
       CREATE INDEX IF NOT EXISTS idx_cmd_hist_device ON command_history(device_id, ts);
+
+      CREATE TABLE IF NOT EXISTS module_settings (
+        id TEXT PRIMARY KEY,
+        enabled INTEGER NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS dashboard_layouts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL,
+        name TEXT NOT NULL,
+        is_default INTEGER NOT NULL DEFAULT 0,
+        widgets_json TEXT NOT NULL,
+        settings_json TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_dash_layouts_user ON dashboard_layouts(user_id);
+
+      CREATE TABLE IF NOT EXISTS flow_graphs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        kind TEXT NOT NULL DEFAULT 'automation',
+        target_id INTEGER,
+        name TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        nodes_json TEXT NOT NULL,
+        edges_json TEXT NOT NULL,
+        viewport_json TEXT NOT NULL DEFAULT '{}',
+        last_error TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_flows_kind ON flow_graphs(kind, enabled);
+
+      CREATE TABLE IF NOT EXISTS mcu_bundles (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        device_id INTEGER NOT NULL,
+        name TEXT NOT NULL,
+        version TEXT NOT NULL,
+        format TEXT NOT NULL,
+        filename TEXT NOT NULL,
+        content TEXT NOT NULL,
+        meta_json TEXT NOT NULL DEFAULT '{}',
+        status TEXT NOT NULL DEFAULT 'ready',
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_mcu_bundles_dev ON mcu_bundles(device_id, created_at);
+
+      CREATE TABLE IF NOT EXISTS pin_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        device_id INTEGER NOT NULL,
+        pin INTEGER NOT NULL,
+        prev_value TEXT,
+        new_value TEXT NOT NULL,
+        edge TEXT NOT NULL,
+        ts TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_pin_events_dev ON pin_events(device_id, pin, ts);
     `);
 
     // Idempotent additive migrations for existing SQLite databases
@@ -1017,6 +1129,17 @@ export class SmarthomeDatabase {
       command_history: this.db
         .prepare(`SELECT id, ts, user_id, username, device_id, device_name, bundle_id, bundle_name, group_id, source, command_summary, payload_json, status, ok, error_message, duration_ms FROM command_history ORDER BY id ASC`)
         .all() as unknown as CommandHistoryRow[],
+      module_settings: this.listModuleSettings(),
+      dashboard_layouts: this.db
+        .prepare(`SELECT id, user_id, name, is_default, widgets_json, settings_json, created_at, updated_at FROM dashboard_layouts ORDER BY id ASC`)
+        .all() as unknown as DashboardLayoutRow[],
+      flow_graphs: this.listFlowGraphs(),
+      mcu_bundles: this.db
+        .prepare(`SELECT id, device_id, name, version, format, filename, content, meta_json, status, created_at FROM mcu_bundles ORDER BY id ASC`)
+        .all() as unknown as McuBundleRow[],
+      pin_events: this.db
+        .prepare(`SELECT id, device_id, pin, prev_value, new_value, edge, ts FROM pin_events ORDER BY id ASC LIMIT 1000`)
+        .all() as unknown as PinEventRow[],
     };
   }
 
@@ -1174,6 +1297,11 @@ export class SmarthomeDatabase {
     energy_readings?: EnergyReadingRow[];
     audit_logs?: AuditLogRow[];
     command_history?: CommandHistoryRow[];
+    module_settings?: ModuleSettingRow[];
+    dashboard_layouts?: DashboardLayoutRow[];
+    flow_graphs?: FlowGraphRow[];
+    mcu_bundles?: McuBundleRow[];
+    pin_events?: PinEventRow[];
   }) {
     if (!data || typeof data !== "object") {
       throw new Error("Ungültige SQLite-Backupdaten.");
@@ -1327,6 +1455,53 @@ export class SmarthomeDatabase {
         }
       }
 
+      if (Array.isArray(data.module_settings)) {
+        this.db.exec("DELETE FROM module_settings;");
+        const stmt = this.db.prepare(`INSERT INTO module_settings (id, enabled, updated_at) VALUES (?, ?, ?)`);
+        for (const m of data.module_settings) {
+          stmt.run(m.id, m.enabled ? 1 : 0, m.updated_at || new Date().toISOString());
+        }
+      }
+      if (Array.isArray(data.dashboard_layouts)) {
+        this.db.exec("DELETE FROM dashboard_layouts;");
+        const stmt = this.db.prepare(
+          `INSERT INTO dashboard_layouts (id, user_id, name, is_default, widgets_json, settings_json, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        );
+        for (const dl of data.dashboard_layouts) {
+          stmt.run(dl.id, dl.user_id, dl.name, dl.is_default ? 1 : 0, dl.widgets_json, dl.settings_json || "{}", dl.created_at, dl.updated_at);
+        }
+      }
+      if (Array.isArray(data.flow_graphs)) {
+        this.db.exec("DELETE FROM flow_graphs;");
+        const stmt = this.db.prepare(
+          `INSERT INTO flow_graphs (id, kind, target_id, name, enabled, nodes_json, edges_json, viewport_json, last_error, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        );
+        for (const fg of data.flow_graphs) {
+          stmt.run(fg.id, fg.kind || "automation", fg.target_id ?? null, fg.name, fg.enabled ? 1 : 0, fg.nodes_json, fg.edges_json, fg.viewport_json || "{}", fg.last_error ?? null, fg.created_at, fg.updated_at);
+        }
+      }
+      if (Array.isArray(data.mcu_bundles)) {
+        this.db.exec("DELETE FROM mcu_bundles;");
+        const stmt = this.db.prepare(
+          `INSERT INTO mcu_bundles (id, device_id, name, version, format, filename, content, meta_json, status, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        );
+        for (const mb of data.mcu_bundles) {
+          stmt.run(mb.id, mb.device_id, mb.name, mb.version, mb.format, mb.filename, mb.content, mb.meta_json || "{}", mb.status || "ready", mb.created_at);
+        }
+      }
+      if (Array.isArray(data.pin_events)) {
+        this.db.exec("DELETE FROM pin_events;");
+        const stmt = this.db.prepare(
+          `INSERT INTO pin_events (id, device_id, pin, prev_value, new_value, edge, ts) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        );
+        for (const pe of data.pin_events) {
+          stmt.run(pe.id, pe.device_id, pe.pin, pe.prev_value ?? null, pe.new_value, pe.edge, pe.ts);
+        }
+      }
+
       const integrityRow = this.db.prepare("PRAGMA integrity_check;").get() as { integrity_check?: string } | undefined;
       if (integrityRow?.integrity_check !== "ok") {
         throw new Error(`SQLite Integritätsprüfung fehlgeschlagen: ${integrityRow?.integrity_check || "unbekannt"}`);
@@ -1340,6 +1515,285 @@ export class SmarthomeDatabase {
       }
       throw err;
     }
+  }
+
+  // --- Optional Module Settings ---
+  listModuleSettings(): ModuleSettingRow[] {
+    return this.db
+      .prepare(`SELECT id, enabled, updated_at FROM module_settings ORDER BY id ASC`)
+      .all() as unknown as ModuleSettingRow[];
+  }
+
+  getModuleSettingsMap(): Record<string, boolean> {
+    const out: Record<string, boolean> = {};
+    for (const r of this.listModuleSettings()) {
+      out[r.id] = Boolean(r.enabled);
+    }
+    return out;
+  }
+
+  setModuleSettings(updates: Record<string, boolean>) {
+    const now = new Date().toISOString();
+    const stmt = this.db.prepare(
+      `INSERT INTO module_settings (id, enabled, updated_at) VALUES (?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET enabled = excluded.enabled, updated_at = excluded.updated_at`,
+    );
+    this.db.exec("BEGIN IMMEDIATE;");
+    try {
+      for (const [id, enabled] of Object.entries(updates)) {
+        stmt.run(id, enabled ? 1 : 0, now);
+      }
+      this.db.exec("COMMIT;");
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK;");
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
+  }
+
+  // --- Customizable Dashboard Layouts ---
+  listDashboardLayouts(userId: number): DashboardLayoutRow[] {
+    return this.db
+      .prepare(`SELECT id, user_id, name, is_default, widgets_json, settings_json, created_at, updated_at FROM dashboard_layouts WHERE user_id = ? ORDER BY is_default DESC, id ASC`)
+      .all(userId) as unknown as DashboardLayoutRow[];
+  }
+
+  getDashboardLayout(id: number): DashboardLayoutRow | null {
+    const row = this.db
+      .prepare(`SELECT id, user_id, name, is_default, widgets_json, settings_json, created_at, updated_at FROM dashboard_layouts WHERE id = ?`)
+      .get(id) as unknown as DashboardLayoutRow | undefined;
+    return row || null;
+  }
+
+  createDashboardLayout(input: {
+    user_id: number;
+    name: string;
+    is_default?: boolean;
+    widgets_json: string;
+    settings_json?: string;
+  }): DashboardLayoutRow {
+    const now = new Date().toISOString();
+    if (input.is_default) {
+      this.db.prepare(`UPDATE dashboard_layouts SET is_default = 0 WHERE user_id = ?`).run(input.user_id);
+    }
+    const res = this.db
+      .prepare(
+        `INSERT INTO dashboard_layouts (user_id, name, is_default, widgets_json, settings_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        input.user_id,
+        input.name.slice(0, 80),
+        input.is_default ? 1 : 0,
+        input.widgets_json,
+        input.settings_json || "{}",
+        now,
+        now,
+      );
+    return this.getDashboardLayout(Number(res.lastInsertRowid))!;
+  }
+
+  updateDashboardLayout(
+    id: number,
+    patch: { name?: string; is_default?: boolean; widgets_json?: string; settings_json?: string },
+  ): DashboardLayoutRow | null {
+    const cur = this.getDashboardLayout(id);
+    if (!cur) return null;
+    if (patch.is_default) {
+      this.db.prepare(`UPDATE dashboard_layouts SET is_default = 0 WHERE user_id = ?`).run(cur.user_id);
+    }
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE dashboard_layouts SET name = ?, is_default = ?, widgets_json = ?, settings_json = ?, updated_at = ? WHERE id = ?`,
+      )
+      .run(
+        patch.name !== undefined ? patch.name.slice(0, 80) : cur.name,
+        patch.is_default !== undefined ? (patch.is_default ? 1 : 0) : cur.is_default,
+        patch.widgets_json !== undefined ? patch.widgets_json : cur.widgets_json,
+        patch.settings_json !== undefined ? patch.settings_json : cur.settings_json,
+        now,
+        id,
+      );
+    return this.getDashboardLayout(id);
+  }
+
+  deleteDashboardLayout(id: number): boolean {
+    const res = this.db.prepare(`DELETE FROM dashboard_layouts WHERE id = ?`).run(id);
+    return Number(res.changes || 0) > 0;
+  }
+
+  // --- Visual Flow Graphs ---
+  listFlowGraphs(kind?: "automation" | "scene"): FlowGraphRow[] {
+    if (kind) {
+      return this.db
+        .prepare(`SELECT id, kind, target_id, name, enabled, nodes_json, edges_json, viewport_json, last_error, created_at, updated_at FROM flow_graphs WHERE kind = ? ORDER BY id DESC`)
+        .all(kind) as unknown as FlowGraphRow[];
+    }
+    return this.db
+      .prepare(`SELECT id, kind, target_id, name, enabled, nodes_json, edges_json, viewport_json, last_error, created_at, updated_at FROM flow_graphs ORDER BY id DESC`)
+      .all() as unknown as FlowGraphRow[];
+  }
+
+  getFlowGraph(id: number): FlowGraphRow | null {
+    const row = this.db
+      .prepare(`SELECT id, kind, target_id, name, enabled, nodes_json, edges_json, viewport_json, last_error, created_at, updated_at FROM flow_graphs WHERE id = ?`)
+      .get(id) as unknown as FlowGraphRow | undefined;
+    return row || null;
+  }
+
+  createFlowGraph(input: {
+    kind: "automation" | "scene";
+    target_id?: number | null;
+    name: string;
+    enabled?: boolean;
+    nodes_json: string;
+    edges_json: string;
+    viewport_json?: string;
+    last_error?: string | null;
+  }): FlowGraphRow {
+    const now = new Date().toISOString();
+    const res = this.db
+      .prepare(
+        `INSERT INTO flow_graphs (kind, target_id, name, enabled, nodes_json, edges_json, viewport_json, last_error, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        input.kind,
+        input.target_id ?? null,
+        input.name.slice(0, 80),
+        input.enabled === false ? 0 : 1,
+        input.nodes_json,
+        input.edges_json,
+        input.viewport_json || "{}",
+        input.last_error ?? null,
+        now,
+        now,
+      );
+    return this.getFlowGraph(Number(res.lastInsertRowid))!;
+  }
+
+  updateFlowGraph(
+    id: number,
+    patch: {
+      name?: string;
+      enabled?: boolean;
+      target_id?: number | null;
+      nodes_json?: string;
+      edges_json?: string;
+      viewport_json?: string;
+      last_error?: string | null;
+    },
+  ): FlowGraphRow | null {
+    const cur = this.getFlowGraph(id);
+    if (!cur) return null;
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE flow_graphs SET name = ?, enabled = ?, target_id = ?, nodes_json = ?, edges_json = ?, viewport_json = ?, last_error = ?, updated_at = ? WHERE id = ?`,
+      )
+      .run(
+        patch.name !== undefined ? patch.name.slice(0, 80) : cur.name,
+        patch.enabled !== undefined ? (patch.enabled ? 1 : 0) : cur.enabled,
+        patch.target_id !== undefined ? patch.target_id : cur.target_id,
+        patch.nodes_json !== undefined ? patch.nodes_json : cur.nodes_json,
+        patch.edges_json !== undefined ? patch.edges_json : cur.edges_json,
+        patch.viewport_json !== undefined ? patch.viewport_json : cur.viewport_json,
+        patch.last_error !== undefined ? patch.last_error : cur.last_error,
+        now,
+        id,
+      );
+    return this.getFlowGraph(id);
+  }
+
+  deleteFlowGraph(id: number): boolean {
+    const res = this.db.prepare(`DELETE FROM flow_graphs WHERE id = ?`).run(id);
+    return Number(res.changes || 0) > 0;
+  }
+
+  // --- Microcontroller Saved Bundles ---
+  listMcuBundles(deviceId: number): McuBundleRow[] {
+    return this.db
+      .prepare(`SELECT id, device_id, name, version, format, filename, content, meta_json, status, created_at FROM mcu_bundles WHERE device_id = ? ORDER BY id DESC`)
+      .all(deviceId) as unknown as McuBundleRow[];
+  }
+
+  listAllMcuBundleCounts(): Record<number, number> {
+    const rows = this.db
+      .prepare(`SELECT device_id, COUNT(*) AS cnt FROM mcu_bundles GROUP BY device_id`)
+      .all() as Array<{ device_id: number; cnt: number }>;
+    const out: Record<number, number> = {};
+    for (const r of rows) out[r.device_id] = Number(r.cnt || 0);
+    return out;
+  }
+
+  getMcuBundle(id: number): McuBundleRow | null {
+    const row = this.db
+      .prepare(`SELECT id, device_id, name, version, format, filename, content, meta_json, status, created_at FROM mcu_bundles WHERE id = ?`)
+      .get(id) as unknown as McuBundleRow | undefined;
+    return row || null;
+  }
+
+  createMcuBundle(input: {
+    device_id: number;
+    name: string;
+    version: string;
+    format: string;
+    filename: string;
+    content: string;
+    meta_json?: string;
+    status?: string;
+  }): McuBundleRow {
+    const now = new Date().toISOString();
+    const res = this.db
+      .prepare(
+        `INSERT INTO mcu_bundles (device_id, name, version, format, filename, content, meta_json, status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        input.device_id,
+        input.name.slice(0, 80),
+        input.version.slice(0, 32),
+        input.format.slice(0, 24),
+        input.filename.slice(0, 120),
+        input.content,
+        input.meta_json || "{}",
+        input.status || "ready",
+        now,
+      );
+    return this.getMcuBundle(Number(res.lastInsertRowid))!;
+  }
+
+  deleteMcuBundle(id: number, deviceId: number): boolean {
+    const res = this.db.prepare(`DELETE FROM mcu_bundles WHERE id = ? AND device_id = ?`).run(id, deviceId);
+    return Number(res.changes || 0) > 0;
+  }
+
+  // --- Pin Events ---
+  recordPinEvent(input: { device_id: number; pin: number; prev_value: string | null; new_value: string; edge: string }) {
+    const ts = new Date().toISOString();
+    this.db
+      .prepare(`INSERT INTO pin_events (device_id, pin, prev_value, new_value, edge, ts) VALUES (?, ?, ?, ?, ?, ?)`)
+      .run(input.device_id, input.pin, input.prev_value, input.new_value.slice(0, 64), input.edge.slice(0, 16), ts);
+    // Keep last 2000 pin events
+    this.db
+      .prepare(`DELETE FROM pin_events WHERE id NOT IN (SELECT id FROM pin_events ORDER BY id DESC LIMIT 2000)`)
+      .run();
+  }
+
+  listPinEvents(opts: { device_id?: number; limit?: number } = {}): PinEventRow[] {
+    const limit = Math.max(1, Math.min(200, opts.limit || 50));
+    if (opts.device_id !== undefined) {
+      return this.db
+        .prepare(`SELECT id, device_id, pin, prev_value, new_value, edge, ts FROM pin_events WHERE device_id = ? ORDER BY id DESC LIMIT ?`)
+        .all(opts.device_id, limit) as unknown as PinEventRow[];
+    }
+    return this.db
+      .prepare(`SELECT id, device_id, pin, prev_value, new_value, edge, ts FROM pin_events ORDER BY id DESC LIMIT ?`)
+      .all(limit) as unknown as PinEventRow[];
   }
 
   public close() {

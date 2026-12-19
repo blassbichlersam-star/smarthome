@@ -74,11 +74,15 @@ export interface CommsLogEntry {
 }
 
 export interface DomainEvent {
-  type: "device.online" | "device.offline" | "sensor.reading" | "water_leak" | "alarm" | "ota.error" | "button.pressed";
+  type: "device.online" | "device.offline" | "sensor.reading" | "water_leak" | "alarm" | "ota.error" | "button.pressed" | "pin.change";
   device_id?: number;
   bundle_id?: number;
+  pin?: number;
   metric?: string;
   value?: number | string | boolean | null;
+  prev_value?: number | string | boolean | null;
+  edge?: "rising" | "falling" | "change";
+  is_analog?: boolean;
   unit?: string;
   message?: string;
   data?: Record<string, unknown>;

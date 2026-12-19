@@ -1,4 +1,4 @@
-const CACHE_NAME = "smarthome-shell-v8";
+const CACHE_NAME = "smarthome-shell-v9";
 const SHELL_ASSETS = [
   "/",
   "/index.html",
@@ -6,6 +6,9 @@ const SHELL_ASSETS = [
   "/tokens.css",
   "/theme-manager.js",
   "/dashboard-layout.js",
+  "/dashboard-hub.js",
+  "/modules-settings.js",
+  "/flow-editor.js",
   "/icons.js",
   "/i18n.js",
   "/board-editor.js",
