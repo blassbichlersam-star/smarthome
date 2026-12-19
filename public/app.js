@@ -28,13 +28,80 @@ function announce(msg) {
 }
 
 let toastT;
-function toast(msg) {
+let toastClickHandler = null;
+function toast(msg, kind = "info", opts = null) {
   const tEl = $("#toast");
-  tEl.textContent = msg;
-  tEl.classList.add("show");
+  if (!tEl) return;
+  const resolvedKind =
+    kind === "success" || kind === "warn" || kind === "error" || kind === "info"
+      ? kind
+      : /fehler|fehlgeschlagen|nicht erreichbar|abgelehnt|ungültig|keine berechtigung/i.test(String(msg || ""))
+        ? "error"
+        : /gespeichert|ausgeführt|erstellt|angenommen|dupliziert|gelöscht|aktualisiert|eingeschaltet|ausgeschaltet|gebunden|ok\b/i.test(String(msg || ""))
+          ? "success"
+          : /hinweis|achtung|offline|kein |keine /i.test(String(msg || ""))
+            ? "warn"
+            : "info";
+  tEl.className = `show toast-${resolvedKind}${opts?.onClick ? " toast-clickable" : ""}`;
+  tEl.textContent = "";
+  const txt = h("span", { class: "toast-text" }, String(msg || ""));
+  tEl.append(txt);
+  if (opts?.actionLabel) {
+    tEl.append(h("span", { class: "toast-action" }, opts.actionLabel));
+  }
+  if (toastClickHandler) {
+    tEl.removeEventListener("click", toastClickHandler);
+    toastClickHandler = null;
+  }
+  if (typeof opts?.onClick === "function") {
+    toastClickHandler = () => {
+      tEl.classList.remove("show");
+      clearTimeout(toastT);
+      opts.onClick();
+    };
+    tEl.addEventListener("click", toastClickHandler);
+  }
   clearTimeout(toastT);
-  toastT = setTimeout(() => tEl.classList.remove("show"), 3200);
+  toastT = setTimeout(() => {
+    tEl.classList.remove("show");
+    if (toastClickHandler) {
+      tEl.removeEventListener("click", toastClickHandler);
+      toastClickHandler = null;
+    }
+  }, opts?.durationMs || (opts?.onClick ? 7000 : 3400));
 }
+
+async function withBusyButton(btn, busyLabel, fn) {
+  if (!btn || btn.dataset.busy === "1") return;
+  btn.dataset.busy = "1";
+  const prevDisabled = btn.disabled;
+  const prevNodes = Array.from(btn.childNodes);
+  btn.disabled = true;
+  btn.classList.add("is-busy");
+  btn.setAttribute("aria-busy", "true");
+  btn.replaceChildren(h("span", { class: "btn-spin", "aria-hidden": "true" }), busyLabel || "Wird ausgeführt …");
+  try {
+    return await fn();
+  } catch (err) {
+    toast(err?.message || "Aktion fehlgeschlagen.", "error");
+    return undefined;
+  } finally {
+    btn.dataset.busy = "0";
+    btn.disabled = prevDisabled;
+    btn.classList.remove("is-busy");
+    btn.removeAttribute("aria-busy");
+    btn.replaceChildren(...prevNodes);
+  }
+}
+
+let navCollapsed = false;
+try {
+  navCollapsed = localStorage.getItem("sh_nav_collapsed") === "1";
+} catch {
+  navCollapsed = false;
+}
+let settingsOverlayOpen = false;
+let prevNonAdminView = null;
 
 let csrfToken = "";
 
@@ -544,6 +611,7 @@ function initialRouteForUser() {
   if (location.hash === "#/scenes") return { type: "scenes" };
   if (location.hash === "#/automations") return { type: "automations" };
   if (location.hash === "#/energy") return { type: "energy" };
+  if (location.hash === "#/messages") return { type: "messages" };
   if (location.hash === "#/devices" && me.role === "admin") return { type: "devices" };
   if (location.hash === "#/macropad" && me.role === "admin" && me.features?.macropad_plugin) return { type: "macropad" };
   if (location.hash === "#/admin" && me.role === "admin") return { type: "admin" };
@@ -684,13 +752,7 @@ document.addEventListener("visibilitychange", () => {
 });
 
 $("#pairingTopbarBtn")?.addEventListener("click", () => {
-  const host = $("#pairingBannerHost");
-  if (host && !host.hidden) {
-    window.scrollTo({ top: 0, behavior: "smooth" });
-    host.querySelector("button.primary")?.focus?.({ preventScroll: true });
-  } else if (me?.role === "admin") {
-    loadPendingPairings();
-  }
+  go({ type: "messages" });
 });
 
 function pairingSignature(list) {
@@ -979,33 +1041,28 @@ function buildPairingCard(req) {
 }
 
 function renderPairingBanner(force = false) {
-  const host = $("#pairingBannerHost");
   const topBtn = $("#pairingTopbarBtn");
   const isAdminWithPending = Boolean(me && me.role === "admin" && pendingPairings.length);
   if (topBtn) {
     if (isAdminWithPending) {
       topBtn.hidden = false;
-      topBtn.textContent = `Anfragen (${pendingPairings.length})`;
-      topBtn.setAttribute("aria-label", `${pendingPairings.length} offene Verbindungsanfrage${pendingPairings.length === 1 ? "" : "n"} anzeigen`);
+      topBtn.textContent = `Nachrichten (${pendingPairings.length})`;
+      topBtn.setAttribute("aria-label", `${pendingPairings.length} offene Geräteanfrage${pendingPairings.length === 1 ? "" : "n"} im Nachrichten-Tab öffnen`);
     } else {
       topBtn.hidden = true;
       topBtn.textContent = "";
     }
   }
-  if (!host) return;
-  if (!isAdminWithPending) {
-    lastPairingRenderSig = "";
-    host.hidden = true;
-    host.replaceChildren();
-    return;
-  }
   const sig = pairingSignature(pendingPairings);
-  if (!force && sig === lastPairingRenderSig && !host.hidden) {
-    return;
+  if (force || sig !== lastPairingRenderSig) {
+    lastPairingRenderSig = sig;
+    if (me && !$("#app").hidden) renderNav();
+    if (view.type === "messages") loadMessagesView();
+    if (settingsOverlayOpen && adminTab === "pairings") {
+      const panelEl = $("#settingsOverlay #panel-pairings");
+      if (panelEl) renderAdminPairings(panelEl);
+    }
   }
-  lastPairingRenderSig = sig;
-  host.hidden = false;
-  setChildren(host, pendingPairings.map((req) => buildPairingCard(req)));
 }
 
 async function onMsg(m) {
@@ -1032,7 +1089,13 @@ async function onMsg(m) {
     if (idx >= 0) pendingPairings[idx] = m.request;
     else pendingPairings.unshift(m.request);
     renderPairingBanner(true);
-    announce(`Verbindungsanfrage von ${m.request.name || m.request.chip || "Gerät"}.`);
+    const reqName = m.request.name || m.request.chip || "Gerät";
+    announce(`Neue Geräteanfrage von ${reqName}.`);
+    toast(`Neue Geräteanfrage: ${reqName}`, "warn", {
+      actionLabel: "Öffnen →",
+      onClick: () => go({ type: "messages" }),
+      durationMs: 8000,
+    });
     if (view.type === "devices") loadDevicesView();
     else if (view.type === "macropad") loadMacropadPluginView();
   } else if (m.type === "device_pairing_resolved") {
@@ -1109,17 +1172,19 @@ function syncLocationHash(v) {
           ? "#/scenes"
           : v.type === "automations"
             ? "#/automations"
-            : v.type === "energy"
-              ? "#/energy"
-              : v.type === "devices"
-                ? "#/devices"
-                : v.type === "macropad"
-                  ? "#/macropad"
-                  : v.type === "admin"
-                    ? "#/admin"
-                    : v.type === "group" && v.gid
-                      ? `#/group/${v.gid}`
-                      : "#/";
+              : v.type === "energy"
+                ? "#/energy"
+                : v.type === "messages"
+                  ? "#/messages"
+                  : v.type === "devices"
+                    ? "#/devices"
+                    : v.type === "macropad"
+                      ? "#/macropad"
+                      : v.type === "admin"
+                        ? "#/admin"
+                        : v.type === "group" && v.gid
+                          ? `#/group/${v.gid}`
+                          : "#/";
   if (location.pathname.startsWith("/boards") && v.type !== "boards") {
     history.replaceState(null, "", "/" + nextHash);
   } else if (location.hash !== nextHash) {
@@ -1127,7 +1192,64 @@ function syncLocationHash(v) {
   }
 }
 
+window.addEventListener("hashchange", () => {
+  if (!me) return;
+  const target = initialRouteForUser();
+  if (target.type === "admin") {
+    if (!settingsOverlayOpen) go(target);
+    return;
+  }
+  if (
+    target.type !== view.type ||
+    (target.type === "group" && target.gid !== view.gid) ||
+    (target.type === "boards" && target.deviceId !== view.deviceId)
+  ) {
+    go(target);
+  }
+});
+
+function closeSettingsOverlay() {
+  settingsOverlayOpen = false;
+  const ov = $("#settingsOverlay");
+  if (ov) {
+    ov.hidden = true;
+    ov.replaceChildren();
+  }
+  document.body.classList.remove("has-settings-overlay");
+  if (view.type === "admin") {
+    const fallback = prevNonAdminView || (me?.groups?.[0] ? { type: "group", gid: me.groups[0].id } : { type: "favorites" });
+    Object.assign(view, fallback);
+    syncLocationHash(view);
+    renderNav();
+    renderTopbarContext();
+    if (!$("#view").children.length) go(fallback);
+  }
+}
+
 function go(v) {
+  document.querySelectorAll("dialog[open]").forEach((d) => {
+    try {
+      d.close();
+    } catch {
+      // ignore
+    }
+  });
+  if (v.type === "admin") {
+    if (!prevNonAdminView && view.type !== "admin") {
+      prevNonAdminView = { type: view.type, gid: view.gid, deviceId: view.deviceId };
+    }
+    if (!prevNonAdminView && me?.groups?.[0]) {
+      prevNonAdminView = { type: "group", gid: me.groups[0].id };
+    }
+    settingsOverlayOpen = true;
+    syncLocationHash({ type: "admin" });
+    renderNav();
+    renderTopbarContext();
+    loadAdmin();
+    return;
+  }
+  closeSettingsOverlay();
+  prevNonAdminView = { type: v.type, gid: v.gid ?? null, deviceId: v.deviceId ?? null };
   Object.assign(view, { type: "group", gid: null, deviceId: null, editing: false }, v);
   if (v.type !== "devices" && sse) {
     sse.close();
@@ -1145,9 +1267,9 @@ function go(v) {
   else if (v.type === "scenes") extra?.loadScenesView();
   else if (v.type === "automations") extra?.loadAutomationsView();
   else if (v.type === "energy") extra?.loadEnergyView();
+  else if (v.type === "messages") loadMessagesView();
   else if (v.type === "devices") loadDevicesView();
   else if (v.type === "macropad") loadMacropadPluginView();
-  else if (v.type === "admin") loadAdmin();
   else if (v.type === "boards") loadBoardEditorView();
   else {
     setChildren(
@@ -1169,15 +1291,17 @@ function renderTopbarContext() {
             ? t("nav_automations")
             : view.type === "energy"
               ? t("nav_energy")
-              : view.type === "macropad"
-                ? t("nav_macropad")
-                : view.type === "admin"
-                  ? t("nav_admin")
-                  : view.type === "boards"
-                    ? t("nav_boards")
-                    : view.type === "group" && view.name
-                      ? view.name
-                      : "";
+              : view.type === "messages"
+                ? t("nav_messages")
+                : view.type === "macropad"
+                  ? t("nav_macropad")
+                  : view.type === "admin"
+                    ? t("nav_admin")
+                    : view.type === "boards"
+                      ? t("nav_boards")
+                      : view.type === "group" && view.name
+                        ? view.name
+                        : "";
   $("#topbarCrumb").textContent = crumb;
   let userLabel = "";
   if (me) {
@@ -1215,72 +1339,73 @@ function passwordDialog() {
   );
 }
 
+function navItem(iconName, label, isActive, onClick, badgeCount = 0) {
+  return h(
+    "button",
+    {
+      type: "button",
+      class: "nav-btn" + (badgeCount > 0 ? " has-badge" : ""),
+      title: label,
+      "aria-label": badgeCount > 0 ? `${label} (${badgeCount})` : label,
+      "aria-current": isActive ? "page" : null,
+      onclick: onClick,
+    },
+    h("span", { class: "nav-ico", "aria-hidden": "true" }, svgIcon(iconName, 17)),
+    h("span", { class: "nav-lbl" }, label),
+    badgeCount > 0 ? h("span", { class: "nav-badge" }, String(badgeCount)) : null,
+  );
+}
+
+function toggleNavCollapse() {
+  navCollapsed = !navCollapsed;
+  try {
+    localStorage.setItem("sh_nav_collapsed", navCollapsed ? "1" : "0");
+  } catch {
+    // ignore storage errors
+  }
+  renderNav();
+}
+
 function renderNav() {
+  const shell = $(".shell-body");
+  if (shell) shell.classList.toggle("nav-collapsed", navCollapsed);
+  const pendingCount = me?.role === "admin" ? pendingPairings.length : 0;
+
   setChildren(
     $("#nav"),
-    me.groups.length ? h("div", { class: "nav-sec" }, t("nav_groups")) : null,
-    me.groups.map((g) =>
+    h(
+      "div",
+      { class: "nav-collapse-row" },
       h(
         "button",
         {
           type: "button",
-          "aria-current": view.type === "group" && view.gid === g.id ? "page" : null,
-          onclick: () => go({ type: "group", gid: g.id }),
+          class: "nav-collapse-btn ghost sm",
+          title: navCollapsed ? "Seitenleiste ausklappen" : "Seitenleiste einklappen",
+          "aria-label": navCollapsed ? "Seitenleiste ausklappen" : "Seitenleiste einklappen",
+          "aria-expanded": String(!navCollapsed),
+          onclick: toggleNavCollapse,
         },
-        g.name,
+        svgIcon(navCollapsed ? "plus" : "minus", 14),
+        h("span", { class: "nav-lbl" }, "Einklappen"),
       ),
     ),
+    me.groups.length ? h("div", { class: "nav-sec" }, t("nav_groups")) : null,
+    me.groups.map((g) => navItem("grid" in (window.SHIcons || {}) ? "grid" : "bolt", g.name, view.type === "group" && view.gid === g.id, () => go({ type: "group", gid: g.id }))),
     h("div", { class: "nav-sec" }, t("nav_overview")),
-    h("button", { type: "button", "aria-current": view.type === "favorites" ? "page" : null, onclick: () => go({ type: "favorites" }) }, t("nav_favorites")),
-    h("button", { type: "button", "aria-current": view.type === "scenes" ? "page" : null, onclick: () => go({ type: "scenes" }) }, t("nav_scenes")),
-    h("button", { type: "button", "aria-current": view.type === "automations" ? "page" : null, onclick: () => go({ type: "automations" }) }, t("nav_automations")),
-    h("button", { type: "button", "aria-current": view.type === "energy" ? "page" : null, onclick: () => go({ type: "energy" }) }, t("nav_energy")),
+    navItem("star", t("nav_favorites"), view.type === "favorites", () => go({ type: "favorites" })),
+    navItem("play", t("nav_scenes"), view.type === "scenes", () => go({ type: "scenes" })),
+    navItem("flame", t("nav_automations"), view.type === "automations", () => go({ type: "automations" })),
+    navItem("chart", t("nav_energy"), view.type === "energy", () => go({ type: "energy" })),
+    navItem("bell", t("nav_messages"), view.type === "messages", () => go({ type: "messages" }), pendingCount),
     h("div", { class: "sp" }),
     me.role === "admin" ? h("div", { class: "nav-sec" }, t("nav_admin_sec")) : null,
-    me.role === "admin"
-      ? h(
-          "button",
-          {
-            type: "button",
-            "aria-current": view.type === "devices" ? "page" : null,
-            onclick: () => go({ type: "devices" }),
-          },
-          t("nav_devices"),
-        )
-      : null,
-    me.role === "admin"
-      ? h(
-          "button",
-          {
-            type: "button",
-            "aria-current": view.type === "boards" ? "page" : null,
-            onclick: () => go({ type: "boards" }),
-          },
-          t("nav_boards"),
-        )
-      : null,
+    me.role === "admin" ? navItem("cpu", t("nav_devices"), view.type === "devices", () => go({ type: "devices" })) : null,
+    me.role === "admin" ? navItem("fit", t("nav_boards"), view.type === "boards", () => go({ type: "boards" })) : null,
     me.role === "admin" && me.features?.macropad_plugin
-      ? h(
-          "button",
-          {
-            type: "button",
-            "aria-current": view.type === "macropad" ? "page" : null,
-            onclick: () => go({ type: "macropad" }),
-          },
-          t("nav_macropad"),
-        )
+      ? navItem("keypad", t("nav_macropad"), view.type === "macropad", () => go({ type: "macropad" }))
       : null,
-    me.role === "admin"
-      ? h(
-          "button",
-          {
-            type: "button",
-            "aria-current": view.type === "admin" ? "page" : null,
-            onclick: () => go({ type: "admin" }),
-          },
-          t("nav_admin"),
-        )
-      : null,
+    me.role === "admin" ? navItem("sliders", t("nav_admin"), settingsOverlayOpen || view.type === "admin", () => go({ type: "admin" })) : null,
   );
 }
 
@@ -1390,16 +1515,92 @@ const loadGroup = act(async () => {
   view.layout = d.layout;
   view.level = d.group.level;
   view.name = d.group.name;
+  view.capabilities = d.capabilities || null;
+  view.availableEffects = d.available_effects || ["none", "pulse", "rainbow", "candle", "wave", "strobe", "fade", "warm_glow"];
+  view.onlineCount = d.online_count ?? 0;
+  view.totalCount = d.total_count ?? d.bundles?.length ?? 0;
   view.items = items();
   renderTopbarContext();
   draw();
 });
+
+function buildGroupCapabilityBar(caps, effects) {
+  if (!caps || !caps.power) return null;
+  const sendBulk = async (btn, label, payload, okMsg) => {
+    await withBusyButton(btn, label, async () => {
+      const r = await api(`/api/groups/${view.gid}/bulk`, "POST", payload);
+      const msg = r.skipped_count > 0
+        ? `${okMsg} (${r.count} gesendet, ${r.skipped_count} nicht unterstützt übersprungen)`
+        : okMsg;
+      toast(msg, r.ok ? "success" : "warn");
+      await loadGroup();
+    });
+  };
+  const controls = [];
+  if (caps.brightness) {
+    const briSlider = h("input", { type: "range", min: 0, max: 100, value: 80, "aria-label": "Gruppenhelligkeit" });
+    const briLbl = h("span", { class: "small mono" }, "80%");
+    briSlider.addEventListener("input", () => { briLbl.textContent = `${briSlider.value}%`; });
+    const applyBri = h("button", { type: "button", class: "sm", onclick: () => sendBulk(applyBri, "Setze …", { on: Number(briSlider.value) > 0, brightness: Number(briSlider.value) }, `Helligkeit ${briSlider.value}% angewendet`) }, "Anwenden");
+    controls.push(h("div", { class: "grp-cap-item" }, h("span", { class: "small muted" }, "Helligkeit"), briSlider, briLbl, applyBri));
+  }
+  if (caps.color) {
+    const colIn = h("input", { type: "color", value: "#ffaa44", style: "width:42px;height:34px;padding:2px;cursor:pointer", "aria-label": "Gruppenfarbe" });
+    const applyCol = h("button", { type: "button", class: "sm", onclick: () => sendBulk(applyCol, "Sende …", { on: true, color: colIn.value }, `Farbe ${colIn.value} angewendet`) }, "Farbe senden");
+    controls.push(h("div", { class: "grp-cap-item" }, h("span", { class: "small muted" }, "Farbe"), colIn, applyCol));
+  }
+  if (caps.white) {
+    const whSlider = h("input", { type: "range", min: 0, max: 100, value: 50, "aria-label": "Gruppenweiß" });
+    const applyWh = h("button", { type: "button", class: "sm", onclick: () => sendBulk(applyWh, "Sende …", { on: true, white: Number(whSlider.value) }, `Weiß ${whSlider.value}% angewendet`) }, "Weiß setzen");
+    controls.push(h("div", { class: "grp-cap-item" }, h("span", { class: "small muted" }, "Weiß"), whSlider, applyWh));
+  }
+  if (caps.effect) {
+    const effSel = sel((effects || ["none", "pulse", "rainbow", "candle"]).map((e) => [e, e]), "none", () => {});
+    const applyEff = h("button", { type: "button", class: "sm", onclick: () => sendBulk(applyEff, "Starte …", { on: true, effect: effSel.value }, `Effekt „${effSel.value}“ gestartet`) }, "Effekt");
+    controls.push(h("div", { class: "grp-cap-item" }, effSel, applyEff));
+  }
+  if (!controls.length) return null;
+  return h("section", { class: "grp-cap-bar", "aria-label": "Gruppensteuerung nach Fähigkeiten" }, controls);
+}
 
 function draw() {
   const canEdit = me.role === "admin";
   const canBulk = !view.editing && countControlBundles(view.items) > 0 && (me.role === "admin" || view.level === "steuern");
   const ed = view.editing;
   const count = view.items.length;
+  const allOnBtn = canBulk
+    ? h(
+        "button",
+        {
+          type: "button",
+          class: "sm",
+          onclick: () =>
+            withBusyButton(allOnBtn, "Schaltet …", async () => {
+              await api(`/api/groups/${view.gid}/bulk`, "POST", { on: true });
+              toast("Gruppe eingeschaltet.", "success");
+              await loadGroup();
+            }),
+        },
+        t("all_on"),
+      )
+    : null;
+  const allOffBtn = canBulk
+    ? h(
+        "button",
+        {
+          type: "button",
+          class: "sm",
+          onclick: () =>
+            withBusyButton(allOffBtn, "Schaltet …", async () => {
+              await api(`/api/groups/${view.gid}/bulk`, "POST", { on: false });
+              toast("Gruppe ausgeschaltet.", "success");
+              await loadGroup();
+            }),
+        },
+        t("all_off"),
+      )
+    : null;
+  const onlineMeta = typeof view.totalCount === "number" && view.totalCount > 0 ? ` · ${view.onlineCount ?? 0}/${view.totalCount} online` : "";
   setChildren(
     $("#view"),
     h(
@@ -1409,41 +1610,13 @@ function draw() {
         "div",
         { class: "bar-title" },
         h("h1", {}, view.name || ""),
-        h("span", { class: "bar-meta" }, `${count} Bündel · ${view.level === "steuern" ? "Steuern" : "Ansehen"}`),
+        h("span", { class: "bar-meta" }, `${count} Bündel${onlineMeta} · ${view.level === "steuern" ? "Steuern" : "Ansehen"}`),
       ),
       h(
         "div",
         { class: "bar-actions" },
-        canBulk
-          ? h(
-              "button",
-              {
-                type: "button",
-                class: "sm",
-                onclick: act(async () => {
-                  await api(`/api/groups/${view.gid}/bulk`, "POST", { on: true });
-                  toast("Gruppe eingeschaltet.");
-                  await loadGroup();
-                }),
-              },
-              t("all_on"),
-            )
-          : null,
-        canBulk
-          ? h(
-              "button",
-              {
-                type: "button",
-                class: "sm",
-                onclick: act(async () => {
-                  await api(`/api/groups/${view.gid}/bulk`, "POST", { on: false });
-                  toast("Gruppe ausgeschaltet.");
-                  await loadGroup();
-                }),
-              },
-              t("all_off"),
-            )
-          : null,
+        allOnBtn,
+        allOffBtn,
         canEdit
           ? ed
             ? [
@@ -1476,6 +1649,7 @@ function draw() {
           : null,
       ),
     ),
+    canBulk ? buildGroupCapabilityBar(view.capabilities, view.availableEffects) : null,
     count
       ? h("div", { class: "grid" + (ed ? " edit" : "") }, view.items.map(widget))
       : h("p", { class: "empty" }, "In dieser Gruppe gibt es noch keine Bündel."),
@@ -1806,8 +1980,8 @@ function widget(it) {
       )
     : null;
 
+  if (warnBtn) el.append(warnBtn);
   el.append(
-    warnBtn,
     h(
       "header",
       {},
@@ -2270,52 +2444,23 @@ const sel = (opts, cur, on) =>
   );
 const field = (label, el) => h("label", {}, label, el);
 
-const loadAdmin = act(async () => {
-  const allowedTabs = ["users", "bundles", "mqtt", "notifications", "ota", "security"];
-  if (!allowedTabs.includes(adminTab)) adminTab = "users";
-  const tabs = [
-    ["users", "Benutzer & Gruppen"],
-    ["bundles", "Bündel & Geräte"],
-    ["mqtt", "MQTT & HA Discovery"],
-    ["notifications", "Benachrichtigungen"],
-    ["ota", "Firmware & OTA"],
-    ["security", "Sicherheit & Backup"],
-  ];
+const loadMessagesView = act(async () => {
+  const isAdmin = me?.role === "admin";
+  if (isAdmin) {
+    await ensurePairingAdminMeta(false);
+    await loadPendingPairings().catch(() => {});
+  }
+  const notifRes = isAdmin ? await api("/api/admin/notifications/logs?limit=40").catch(() => ({ logs: [] })) : { logs: [] };
+  const logs = notifRes.logs || notifRes.log || [];
 
-  const panelId = `panel-${adminTab}`;
-  const tabId = `tab-${adminTab}`;
-  const body = h("div", { id: panelId, role: "tabpanel", "aria-labelledby": tabId, tabindex: "0" });
-
-  const tabBtns = tabs.map(([id, label], idx) =>
-    h(
-      "button",
-      {
-        type: "button",
-        id: `tab-${id}`,
-        role: "tab",
-        "aria-selected": String(adminTab === id),
-        "aria-controls": `panel-${id}`,
-        tabindex: adminTab === id ? "0" : "-1",
-        onclick: () => {
-          adminTab = id;
-          loadAdmin();
-        },
-        onkeydown: (e) => {
-          let next = null;
-          if (e.key === "ArrowRight") next = (idx + 1) % tabs.length;
-          else if (e.key === "ArrowLeft") next = (idx - 1 + tabs.length) % tabs.length;
-          else if (e.key === "Home") next = 0;
-          else if (e.key === "End") next = tabs.length - 1;
-          if (next === null) return;
-          e.preventDefault();
-          adminTab = tabs[next][0];
-          loadAdmin().then(() => {
-            $(`#tab-${adminTab}`)?.focus();
-          });
-        },
-      },
-      label,
-    ),
+  const refreshBtn = h(
+    "button",
+    {
+      type: "button",
+      onclick: () => withBusyButton(refreshBtn, "Lädt …", () => loadMessagesView()),
+    },
+    svgIcon("refresh", 15),
+    "Aktualisieren",
   );
 
   setChildren(
@@ -2326,17 +2471,261 @@ const loadAdmin = act(async () => {
       h(
         "div",
         { class: "bar-title" },
-        h("h1", {}, t("nav_admin")),
-        h("span", { class: "bar-meta" }, t("admin_sub")),
+        h("h1", {}, "Nachrichten & Geräteanfragen"),
+        h("span", { class: "bar-meta" }, isAdmin ? `${pendingPairings.length} offene Geräteanfrage${pendingPairings.length === 1 ? "" : "n"}` : "Systemmeldungen und Hinweise"),
       ),
+      h("div", { class: "bar-actions" }, refreshBtn),
+    ),
+    isAdmin
+      ? h(
+          "section",
+          { class: "panel" },
+          h("h2", {}, "Offene Geräteanfragen"),
+          pendingPairings.length
+            ? h("div", { class: "pairing-list" }, pendingPairings.map((req) => buildPairingCard(req)))
+            : h("p", { class: "empty" }, "Keine offenen Geräteanfragen. Neue Verbindungsanfragen von ESP/Makropad-Geräten erscheinen hier und als kompakter Hinweis."),
+        )
+      : null,
+    h(
+      "section",
+      { class: "panel" },
+      h("h2", {}, "Letzte Nachrichten & Benachrichtigungen"),
+      logs.length
+        ? h(
+            "div",
+            { class: "table-wrap" },
+            h(
+              "table",
+              {},
+              h("tr", {}, h("th", {}, "Zeitpunkt"), h("th", {}, "Kanal"), h("th", {}, "Titel"), h("th", {}, "Nachricht"), h("th", {}, "Status")),
+              logs.slice(0, 40).map((n) =>
+                h(
+                  "tr",
+                  {},
+                  h("td", { class: "mono small" }, n.ts ? new Date(n.ts).toLocaleString("de-DE") : "—"),
+                  h("td", { class: "small" }, n.channel || "system"),
+                  h("td", { class: "small" }, n.title || "—"),
+                  h("td", { class: "small" }, n.message || "—"),
+                  h("td", {}, n.ok ? h("span", { class: "meta-ok" }, "OK") : h("span", { class: "meta-warn" }, n.error || "Fehler")),
+                ),
+              ),
+            ),
+          )
+        : h("p", { class: "empty" }, "Noch keine Benachrichtigungen protokolliert."),
+    ),
+  );
+  renderOptionsDock();
+});
+
+async function renderAdminPairings(body) {
+  await ensurePairingAdminMeta(false);
+  await loadPendingPairings().catch(() => {});
+  setChildren(
+    body,
+    h(
+      "section",
+      { class: "panel" },
+      h("h2", {}, "Offene Geräteanfragen"),
+      pendingPairings.length
+        ? h("div", { class: "pairing-list" }, pendingPairings.map((req) => buildPairingCard(req)))
+        : h("p", { class: "empty" }, "Momentan liegen keine offenen Geräteanfragen vor."),
+    ),
+  );
+}
+
+async function renderAdminCommandHistory(body) {
+  let filterOk = "";
+  let filterSrc = "";
+  const listHost = h("div", { class: "panel" });
+  const okSel = sel(
+    [
+      ["", "Alle Status"],
+      ["1", "Erfolgreich"],
+      ["0", "Fehlerhaft"],
+    ],
+    filterOk,
+    (v) => {
+      filterOk = v;
+      paint();
+    },
+  );
+  const srcSel = sel(
+    [
+      ["", "Alle Quellen"],
+      ["api", "Weboberfläche / API"],
+      ["group_bulk", "Gruppensteuerung"],
+      ["scene", "Szene"],
+      ["automation", "Automation"],
+      ["macropad", "Makropad"],
+    ],
+    filterSrc,
+    (v) => {
+      filterSrc = v;
+      paint();
+    },
+  );
+
+  async function paint() {
+    const qs = new URLSearchParams({ limit: "80" });
+    if (filterOk !== "") qs.set("ok", filterOk);
+    if (filterSrc) qs.set("source", filterSrc);
+    const data = await api(`/api/command-history?${qs.toString()}`);
+    const rows = data.rows || [];
+    setChildren(
+      listHost,
+      h("div", { class: "small muted", style: "margin-bottom:8px" }, `${data.total ?? rows.length} Einträge (max. 2.000 / 30 Tage Aufbewahrung)`),
+      rows.length
+        ? h(
+            "div",
+            { class: "table-wrap" },
+            h(
+              "table",
+              {},
+              h("tr", {}, h("th", {}, "Zeit"), h("th", {}, "Ziel"), h("th", {}, "Befehl"), h("th", {}, "Quelle"), h("th", {}, "Dauer"), h("th", {}, "Status"), h("th", {}, "Benutzer / Fehler")),
+              rows.map((r) =>
+                h(
+                  "tr",
+                  {},
+                  h("td", { class: "mono small" }, r.ts ? new Date(r.ts).toLocaleString("de-DE") : "—"),
+                  h("td", { class: "small" }, `${r.bundle_name || (r.bundle_id ? `#${r.bundle_id}` : "—")}${r.device_name ? ` (${r.device_name})` : ""}`),
+                  h("td", { class: "small" }, r.command_summary || "—"),
+                  h("td", { class: "small" }, r.source || "api"),
+                  h("td", { class: "mono small" }, r.duration_ms != null ? `${r.duration_ms} ms` : "—"),
+                  h("td", {}, r.ok ? h("span", { class: "meta-ok" }, r.status || "OK") : h("span", { class: "meta-warn" }, r.status || "Fehler")),
+                  h("td", { class: "small" }, r.ok ? (r.username || "—") : (r.error_message || "Unbekannter Fehler")),
+                ),
+              ),
+            ),
+          )
+        : h("p", { class: "empty" }, "Keine Befehle für die gewählten Filter gefunden."),
+    );
+  }
+
+  const refreshBtn = h("button", { type: "button", class: "sm", onclick: () => withBusyButton(refreshBtn, "Lädt …", paint) }, svgIcon("refresh", 14), "Aktualisieren");
+  const clearBtn = h(
+    "button",
+    {
+      type: "button",
+      class: "sm danger",
+      onclick: async () => {
+        const ok = await confirmDialog("Befehlsverlauf leeren?", "Alle gespeicherten Befehleinträge werden dauerhaft entfernt.", "Verlauf leeren", true);
+        if (!ok) return;
+        await withBusyButton(clearBtn, "Lösche …", async () => {
+          const res = await api("/api/admin/command-history", "DELETE");
+          toast(`${res.deleted ?? 0} Einträge gelöscht.`, "success");
+          await paint();
+        });
+      },
+    },
+    "Verlauf leeren",
+  );
+
+  setChildren(
+    body,
+    h(
+      "div",
+      { class: "bar", style: "margin-bottom:12px" },
+      h("div", { class: "bar-actions", style: "flex-wrap:wrap" }, okSel, srcSel, refreshBtn, clearBtn),
+    ),
+    listHost,
+  );
+  await paint();
+}
+
+const loadAdmin = act(async () => {
+  const allowedTabs = ["users", "bundles", "mqtt", "notifications", "ota", "history", "pairings", "security"];
+  if (!allowedTabs.includes(adminTab)) adminTab = "users";
+  const tabs = [
+    ["users", "Benutzer & Gruppen", "shield"],
+    ["bundles", "Bündel & Geräte", "cpu"],
+    ["mqtt", "MQTT & HA Discovery", "globe"],
+    ["notifications", "Benachrichtigungen", "bell"],
+    ["ota", "Firmware & OTA", "upload"],
+    ["history", "Befehlsverlauf", "chart"],
+    ["pairings", `Geräteanfragen${pendingPairings.length ? ` (${pendingPairings.length})` : ""}`, "wifi"],
+    ["security", "Sicherheit & Backup", "lock"],
+  ];
+
+  const panelId = `panel-${adminTab}`;
+  const tabId = `tab-${adminTab}`;
+  const body = h("div", { id: panelId, class: "settings-panel-body", role: "tabpanel", "aria-labelledby": tabId, tabindex: "0" });
+
+  const railBtns = tabs.map(([id, label, icon], idx) =>
+    h(
+      "button",
+      {
+        type: "button",
+        id: `tab-${id}`,
+        class: "settings-rail-btn" + (adminTab === id ? " is-active" : ""),
+        role: "tab",
+        "aria-selected": String(adminTab === id),
+        "aria-controls": `panel-${id}`,
+        tabindex: adminTab === id ? "0" : "-1",
+        onclick: () => {
+          adminTab = id;
+          loadAdmin();
+        },
+        onkeydown: (e) => {
+          let next = null;
+          if (e.key === "ArrowDown" || e.key === "ArrowRight") next = (idx + 1) % tabs.length;
+          else if (e.key === "ArrowUp" || e.key === "ArrowLeft") next = (idx - 1 + tabs.length) % tabs.length;
+          else if (e.key === "Home") next = 0;
+          else if (e.key === "End") next = tabs.length - 1;
+          if (next === null) return;
+          e.preventDefault();
+          adminTab = tabs[next][0];
+          loadAdmin().then(() => {
+            $(`#settingsOverlay #tab-${adminTab}`)?.focus();
+          });
+        },
+      },
+      svgIcon(icon, 16),
+      h("span", {}, label),
+    ),
+  );
+
+  const ov = $("#settingsOverlay");
+  if (!ov) return;
+  settingsOverlayOpen = true;
+  ov.hidden = false;
+  document.body.classList.add("has-settings-overlay");
+  setChildren(
+    ov,
+    h(
+      "div",
+      {
+        class: "settings-backdrop",
+        onclick: (e) => {
+          if (e.target === e.currentTarget) closeSettingsOverlay();
+        },
+      },
       h(
         "div",
-        { class: "bar-actions" },
-        h("button", { type: "button", onclick: () => loadAdmin() }, svgIcon("refresh", 15), "Aktualisieren"),
+        { class: "settings-modal" },
+        h(
+          "header",
+          { class: "settings-header" },
+          h(
+            "div",
+            {},
+            h("h1", { id: "settingsOverlayTitle" }, t("nav_admin")),
+            h("p", { class: "small muted", style: "margin:2px 0 0" }, t("admin_sub")),
+          ),
+          h(
+            "div",
+            { class: "bar-actions" },
+            h("button", { type: "button", class: "sm", onclick: () => loadAdmin() }, svgIcon("refresh", 14), "Aktualisieren"),
+            h("button", { type: "button", class: "sm", "aria-label": "Einstellungen schließen", onclick: closeSettingsOverlay }, svgIcon("close", 15), "Schließen"),
+          ),
+        ),
+        h(
+          "div",
+          { class: "settings-layout" },
+          h("nav", { class: "settings-rail", role: "tablist", "aria-orientation": "vertical", "aria-label": "Einstellungsbereiche" }, railBtns),
+          body,
+        ),
       ),
     ),
-    h("div", { class: "tabs", role: "tablist", "aria-label": "Verwaltungsbereiche" }, tabBtns),
-    body,
   );
 
   if (adminTab === "users") await renderAdminUsersGroups(body);
@@ -2344,8 +2733,16 @@ const loadAdmin = act(async () => {
   else if (adminTab === "mqtt") await extra?.renderAdminMqtt(body);
   else if (adminTab === "notifications") await extra?.renderAdminNotifications(body);
   else if (adminTab === "ota") await extra?.renderAdminOta(body);
+  else if (adminTab === "history") await renderAdminCommandHistory(body);
+  else if (adminTab === "pairings") await renderAdminPairings(body);
   else if (adminTab === "security") await extra?.renderAdminSecurity(body);
   renderOptionsDock();
+});
+
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && settingsOverlayOpen) {
+    closeSettingsOverlay();
+  }
 });
 
 async function renderAdminUsersGroups(body) {
@@ -5753,6 +6150,7 @@ const extra = window.SHExtra
       api,
       act,
       toast,
+      withBusyButton,
       confirmDialog,
       openDialog,
       svgIcon,

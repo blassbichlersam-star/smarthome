@@ -601,7 +601,7 @@ export function buildModularMacropadFirmware(
           : t.transport === "neopixel"
             ? "DTRANS_NEOPIXEL"
             : "DTRANS_BLE";
-    return `{ "${cEscape(t.id)}", "${cEscape(t.name)}", ${transportCode}, "${cEscape(t.ble_mac || "")}", ${bleDef.protoCode}, "${cEscape(bleDef.svc)}", "${cEscape(bleDef.chr)}", "${cEscape(t.http_url || "")}", ${t.gpio_r ?? -1}, ${t.gpio_g ?? -1}, ${t.gpio_b ?? -1}, ${t.gpio_w ?? -1}, ${t.neopixel_pin ?? -1}, ${t.neopixel_count ?? 12}, false, 100, 255, 180, 90, 30, 0 }`;
+    return `{ "${cEscape(t.id)}", "${cEscape(t.name)}", ${transportCode}, "${cEscape(t.ble_mac || "")}", ${bleDef.protoCode}, "${cEscape(bleDef.svc)}", "${cEscape(bleDef.chr)}", "${cEscape(t.http_url || "")}", ${t.gpio_r ?? -1}, ${t.gpio_g ?? -1}, ${t.gpio_b ?? -1}, ${t.gpio_w ?? -1}, ${t.neopixel_pin ?? -1}, ${t.neopixel_count ?? 12}, false, 100, 255, 180, 90, 30, 0, true }`;
   });
 
   const supportsPrefs = chip.startsWith("esp32") || !chip.includes("8266");
@@ -630,7 +630,8 @@ export function buildModularMacropadFirmware(
 #define STATUS_WS2812_PIN ${sled.ws2812_pin ?? -1}
 #define STATUS_ERROR_BEHAVIOR_${sled.error_behavior.toUpperCase()} 1
 #define DOUBLE_CLICK_MS ${Math.max(120, Math.min(1000, Math.round(globalTiming.double_click_ms || 400)))}
-#define LONG_PRESS_MS ${Math.max(150, Math.min(5000, Math.round(globalTiming.long_press_ms || 650)))}`;
+#define LONG_PRESS_MS ${Math.max(150, Math.min(5000, Math.round(globalTiming.long_press_ms || 650)))}
+#define ALL_TARGETS_ONLY_CONNECTED ${controller.all_targets_mode === "connected" ? "1" : "0"}`;
 
   const bleHidModule = wantsBleHid ? generateBleHidSupportCpp() : "";
   const bleClientModule = generateBleClientConnectHelperCpp({
@@ -1009,6 +1010,7 @@ struct DirectLedTargetCfg {
   uint8_t g;
   uint8_t b;
   uint8_t white;
+  bool connected;
 };
 
 ${
@@ -1438,11 +1440,17 @@ ${useUsbConsumer ? "      triggerHidMedia(st.payload);" : wantsBleHid ? "      t
     if (st.action == DACT_TOGGLE) {
       bool anyOn = false;
       for (size_t k = 0; k < DIRECT_TARGET_COUNT; k++) {
+#if ALL_TARGETS_ONLY_CONNECTED
+        if (!directTargets[k].connected) continue;
+#endif
         if (directTargets[k].on) { anyOn = true; break; }
       }
       effAct = anyOn ? DACT_OFF : DACT_ON;
     }
     for (size_t k = 0; k < DIRECT_TARGET_COUNT; k++) {
+#if ALL_TARGETS_ONLY_CONNECTED
+      if (!directTargets[k].connected) continue;
+#endif
       applyDirectStepToIndex(k, effAct, steps, st.step, st.r, st.g, st.b, st.brightness);
     }
     return;

@@ -294,15 +294,121 @@
     });
 
     // --- Global Scenes View ---
+    const SCENE_EFFECTS = [
+      ["", "Kein Effekt / unverändert"],
+      ["none", "Aus (statisch)"],
+      ["pulse", "Pulsieren"],
+      ["rainbow", "Regenbogen"],
+      ["candle", "Kerzenlicht"],
+      ["wave", "Welle"],
+      ["strobe", "Stroboskop"],
+      ["fade", "Sanfter Wechsel"],
+      ["warm_glow", "Warmes Glühen"],
+    ];
+
+    function hexToRgbObj(hex) {
+      const m = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(String(hex || "#ffffff").trim());
+      if (!m) return { r: 255, g: 255, b: 255 };
+      return { r: parseInt(m[1], 16), g: parseInt(m[2], 16), b: parseInt(m[3], 16) };
+    }
+
+    function rgbToHexStr(r, g, b) {
+      const p = (n) => Math.max(0, Math.min(255, Math.round(Number(n) || 0))).toString(16).padStart(2, "0");
+      return `#${p(r)}${p(g)}${p(b)}`;
+    }
+
     const loadScenesView = act(async () => {
       const me = getMe();
       const isAdmin = me?.role === "admin";
-      const [scRes, ov] = await Promise.all([
+      const [scRes, ov, mpRes] = await Promise.all([
         api("/api/scenes"),
-        isAdmin ? api("/api/admin/overview").catch(() => ({ bundles: [] })) : Promise.resolve({ bundles: Array.from(ctx.store.values()) }),
+        isAdmin ? api("/api/admin/overview").catch(() => ({ bundles: [], groups: [] })) : Promise.resolve({ bundles: Array.from(ctx.store.values()), groups: [] }),
+        api("/api/macropad-controllers").catch(() => ({ controllers: [], groups: [] })),
       ]);
       const scenes = scRes.scenes || [];
       const allBundles = ov.bundles || Array.from(ctx.store.values());
+      const allGroups = (mpRes.groups && mpRes.groups.length ? mpRes.groups : ov.groups) || [];
+      const controllers = mpRes.controllers || [];
+
+      function summarizeSceneAction(a) {
+        if (a.type === "group_bulk") {
+          const gName = allGroups.find((g) => g.id === a.group_id)?.name || `Gruppe #${a.group_id}`;
+          const v = a.value || (typeof a.on === "boolean" ? { on: a.on } : {});
+          return `Gruppe „${gName}“ → ${summarizeValue(v)}`;
+        }
+        if (a.type === "bundle_control") {
+          const bName = allBundles.find((x) => x.id === a.bundle_id)?.name || `Bündel #${a.bundle_id}`;
+          return `${bName} → ${summarizeValue(a.value || {})}`;
+        }
+        return `${a.type}: ${JSON.stringify(a)}`;
+      }
+
+      function summarizeValue(v) {
+        const parts = [];
+        if (typeof v.on === "boolean") parts.push(v.on ? "Ein" : "Aus");
+        if (v.brightness !== undefined) parts.push(`${v.brightness}% Helligkeit`);
+        if (v.color) parts.push(`Farbe ${v.color}`);
+        if (v.white !== undefined) parts.push(`${v.white}% Weiß`);
+        if (v.effect) parts.push(`Effekt: ${v.effect}`);
+        if (v.transition_ms) parts.push(`${v.transition_ms} ms`);
+        if (v.mode) parts.push(`Modus: ${v.mode}`);
+        return parts.length ? parts.join(" · ") : JSON.stringify(v);
+      }
+
+      function openBindMacropadDialog(scene) {
+        if (!controllers.length) {
+          toast("Kein Makropad-Controller verbunden oder eingerichtet.", "warn");
+          return;
+        }
+        const ctrlSel = sel(controllers.map((c) => [c.id, c.name]), controllers[0].id, () => refreshControls());
+        const profSel = h("select", {});
+        const keySel = h("select", {});
+        const trigSel = sel(
+          [
+            ["click", "Einfachklick"],
+            ["double_click", "Doppelklick"],
+            ["long_press", "Langer Druck"],
+            ["press", "Beim Drücken"],
+            ["enc_press", "Drehgeber drücken"],
+          ],
+          "click",
+          () => {},
+        );
+        function refreshControls() {
+          const c = controllers.find((x) => x.id === ctrlSel.value) || controllers[0];
+          setChildren(
+            profSel,
+            h("option", { value: "" }, "Alle Profile"),
+            ...(c?.profiles || []).map((p) => h("option", { value: p.id }, `${p.name} (${p.mode})`)),
+          );
+          setChildren(
+            keySel,
+            ...(c?.controls || []).map((k) => h("option", { value: k.id }, `${k.label} (${k.type})`)),
+          );
+        }
+        refreshControls();
+        openDialog(
+          `Szene „${scene.name}“ auf Makropad legen`,
+          [
+            h("p", { class: "small muted" }, "Bindet die Szene direkt über das bestehende Makropad-Profil- und Tastensystem."),
+            field("Makropad-Controller", ctrlSel),
+            field("Profil", profSel),
+            field("Taste / Element", keySel),
+            field("Auslöser", trigSel),
+          ],
+          "Auf Taste binden",
+          async () => {
+            if (!keySel.value) throw new Error("Bitte eine Taste auswählen.");
+            await api(`/api/scenes/${scene.id}/bind-macropad`, "POST", {
+              controller_id: ctrlSel.value,
+              profile_id: profSel.value || null,
+              control_id: keySel.value,
+              trigger: trigSel.value,
+            });
+            toast(`Szene „${scene.name}“ erfolgreich auf Makropad gebunden.`, "success");
+          },
+        );
+      }
 
       function openSceneEditor(existing) {
         const nameIn = h("input", { value: existing?.name || "", placeholder: "z. B. Kinoabend oder Nachtmodus", maxlength: 60, required: true });
@@ -310,34 +416,87 @@
         const actions = JSON.parse(JSON.stringify(existing?.actions || []));
         const listHost = h("div", { style: "display:grid;gap:8px" });
 
-        const targetSel = sel(
+        const targetKindSel = sel(
+          [
+            ["bundle", "Einzelne LED / Bündel"],
+            ["group", "Gruppe (fähigkeitsbasiert)"],
+          ],
+          "bundle",
+          () => syncTargetVisibility(),
+        );
+        const targetBundleSel = sel(
           allBundles.map((b) => [b.id, `${b.name} (${b.type})`]),
           allBundles[0]?.id || "",
           () => {},
         );
-        const actionStateSel = sel(
+        const targetGroupSel = sel(
+          allGroups.map((g) => [g.id, g.name]),
+          allGroups[0]?.id || "",
+          () => {},
+        );
+        const bundleField = field("Ziel-LED / Bündel", targetBundleSel);
+        const groupField = field("Ziel-Gruppe", targetGroupSel);
+        function syncTargetVisibility() {
+          const isGrp = targetKindSel.value === "group";
+          bundleField.style.display = isGrp ? "none" : "";
+          groupField.style.display = isGrp ? "" : "none";
+        }
+        syncTargetVisibility();
+
+        const powerSel = sel(
           [
-            ["on", "Einschalten (on: true)"],
-            ["off", "Ausschalten (on: false)"],
-            ["dim50", "Helligkeit 50 %"],
-            ["dim100", "Helligkeit 100 %"],
-            ["arm_away", "Alarm Abwesend"],
-            ["disarm", "Alarm Deaktiviert"],
+            ["on", "Einschalten"],
+            ["off", "Ausschalten"],
+            ["keep", "Power unverändert"],
           ],
           "on",
           () => {},
         );
+        const useBriChk = h("input", { type: "checkbox", checked: true });
+        const briRange = h("input", { type: "range", min: 0, max: 100, value: 80 });
+        const briValLbl = h("span", { class: "small muted" }, "80 %");
+        briRange.addEventListener("input", () => { briValLbl.textContent = `${briRange.value} %`; });
+
+        const useColorChk = h("input", { type: "checkbox", checked: false });
+        const colorPicker = h("input", { type: "color", value: "#ff9b42", style: "width:48px;height:38px;padding:2px;cursor:pointer" });
+        const colorHexIn = h("input", { value: "#ff9b42", placeholder: "#rrggbb", maxlength: 7, style: "width:100px" });
+        const rgbR = h("input", { type: "number", min: 0, max: 255, value: 255, style: "width:68px", "aria-label": "Rot (R)" });
+        const rgbG = h("input", { type: "number", min: 0, max: 255, value: 155, style: "width:68px", "aria-label": "Grün (G)" });
+        const rgbB = h("input", { type: "number", min: 0, max: 255, value: 66, style: "width:68px", "aria-label": "Blau (B)" });
+        function syncFromHex(hex) {
+          if (!/^#[0-9a-f]{6}$/i.test(hex)) return;
+          colorPicker.value = hex.toLowerCase();
+          colorHexIn.value = hex.toLowerCase();
+          const { r, g, b } = hexToRgbObj(hex);
+          rgbR.value = r; rgbG.value = g; rgbB.value = b;
+          useColorChk.checked = true;
+        }
+        function syncFromRgb() {
+          const hex = rgbToHexStr(rgbR.value, rgbG.value, rgbB.value);
+          colorPicker.value = hex;
+          colorHexIn.value = hex;
+          useColorChk.checked = true;
+        }
+        colorPicker.addEventListener("input", () => syncFromHex(colorPicker.value));
+        colorHexIn.addEventListener("change", () => syncFromHex(colorHexIn.value.trim()));
+        rgbR.addEventListener("input", syncFromRgb);
+        rgbG.addEventListener("input", syncFromRgb);
+        rgbB.addEventListener("input", syncFromRgb);
+
+        const useWhiteChk = h("input", { type: "checkbox", checked: false });
+        const whiteIn = h("input", { type: "number", min: 0, max: 100, value: 0, style: "width:84px" });
+        const effectSel = sel(SCENE_EFFECTS, "", () => {});
+        const transIn = h("input", { type: "number", min: 0, max: 30000, step: 100, value: 500, placeholder: "ms" });
 
         function paintActions() {
           setChildren(
             listHost,
             actions.length
-              ? actions.map((a, idx) => {
-                  const bName = allBundles.find((x) => x.id === a.bundle_id)?.name || `Bündel #${a.bundle_id}`;
-                  return h(
+              ? actions.map((a, idx) =>
+                  h(
                     "div",
-                    { class: "scan-item" },
-                    h("span", { class: "small" }, `${bName} → ${JSON.stringify(a.value || {})}`),
+                    { class: "scan-item", style: "flex-wrap:wrap;gap:8px" },
+                    h("span", { class: "small" }, summarizeSceneAction(a)),
                     h(
                       "button",
                       {
@@ -350,53 +509,106 @@
                       },
                       "Entfernen",
                     ),
-                  );
-                })
+                  ),
+                )
               : h("p", { class: "small muted" }, "Noch keine Aktionen in dieser Szene."),
           );
         }
         paintActions();
+
+        const previewBtn = h(
+          "button",
+          {
+            type: "button",
+            class: "sm",
+            onclick: async () => {
+              if (!actions.length) {
+                toast("Bitte zuerst mindestens eine Aktion hinzufügen.", "warn");
+                return;
+              }
+              await (ctx.withBusyButton
+                ? ctx.withBusyButton(previewBtn, "Teste …", async () => {
+                    const r = await api("/api/scenes/preview", "POST", { actions });
+                    toast(r.ok ? "Szenen-Vorschau ausgeführt." : `Vorschau mit Hinweisen: ${(r.summary || []).join(", ")}`, r.ok ? "success" : "warn");
+                  })
+                : api("/api/scenes/preview", "POST", { actions }).then(() => toast("Szenen-Vorschau ausgeführt.", "success")));
+            },
+          },
+          svgIcon("play", 14),
+          "Testen (vor dem Speichern)",
+        );
+
+        const addActionBtn = h(
+          "button",
+          {
+            type: "button",
+            class: "sm primary",
+            onclick: () => {
+              const value = {};
+              if (powerSel.value === "on") value.on = true;
+              else if (powerSel.value === "off") value.on = false;
+              if (powerSel.value !== "off") {
+                if (useBriChk.checked) value.brightness = Math.max(0, Math.min(100, Number(briRange.value) || 0));
+                if (useColorChk.checked && /^#[0-9a-f]{6}$/i.test(colorHexIn.value.trim())) value.color = colorHexIn.value.trim().toLowerCase();
+                if (useWhiteChk.checked) value.white = Math.max(0, Math.min(100, Number(whiteIn.value) || 0));
+                if (effectSel.value) value.effect = effectSel.value;
+              }
+              const tr = Number(transIn.value);
+              if (Number.isFinite(tr) && tr > 0) value.transition_ms = Math.min(30000, Math.round(tr));
+              if (Object.keys(value).length === 0) {
+                toast("Bitte mindestens einen Parameter (z. B. Power, Helligkeit oder Farbe) aktivieren.", "warn");
+                return;
+              }
+              if (targetKindSel.value === "group") {
+                const gid = Number(targetGroupSel.value);
+                if (!gid) return;
+                actions.push({ type: "group_bulk", group_id: gid, ...(typeof value.on === "boolean" ? { on: value.on } : {}), value });
+              } else {
+                const bid = Number(targetBundleSel.value);
+                if (!bid) return;
+                actions.push({ type: "bundle_control", bundle_id: bid, value });
+              }
+              paintActions();
+            },
+          },
+          "+ Aktion hinzufügen",
+        );
 
         openDialog(
           existing ? `Szene „${existing.name}“ bearbeiten` : "Neue Szene anlegen",
           [
             field("Szenenname", nameIn),
             field("Beschreibung", descIn),
-            h("strong", { class: "small" }, "Aktionen"),
+            h("div", { class: "row-between", style: "display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap" }, h("strong", { class: "small" }, "Aktionen (pro LED individuell einstellbar)"), previewBtn),
             listHost,
-            allBundles.length
+            allBundles.length || allGroups.length
               ? h(
                   "div",
-                  { class: "cfg-grid" },
-                  field("Ziel-Bündel", targetSel),
-                  field("Zielzustand", actionStateSel),
+                  { class: "scene-editor-box" },
+                  h("div", { class: "cfg-grid" }, field("Zielart", targetKindSel), bundleField, groupField, field("Power", powerSel)),
                   h(
-                    "button",
-                    {
-                      type: "button",
-                      class: "sm",
-                      onclick: () => {
-                        const bid = Number(targetSel.value);
-                        if (!bid) return;
-                        const preset = actionStateSel.value;
-                        const val =
-                          preset === "on"
-                            ? { on: true }
-                            : preset === "off"
-                              ? { on: false }
-                              : preset === "dim50"
-                                ? { on: true, brightness: 50 }
-                                : preset === "dim100"
-                                  ? { on: true, brightness: 100 }
-                                  : preset === "arm_away"
-                                    ? { mode: "armed_away" }
-                                    : { mode: "disarmed" };
-                        actions.push({ type: "bundle_control", bundle_id: bid, value: val });
-                        paintActions();
-                      },
-                    },
-                    "+ Aktion hinzufügen",
+                    "div",
+                    { class: "cfg-grid", style: "margin-top:8px" },
+                    h("div", { class: "field" }, h("label", { style: "display:flex;align-items:center;gap:6px" }, useBriChk, "Helligkeit ", briValLbl), briRange),
+                    h("div", { class: "field" }, h("label", { style: "display:flex;align-items:center;gap:6px" }, useWhiteChk, "Weiß (%)"), whiteIn),
+                    field("Effekt / Animation", effectSel),
+                    field("Übergangszeit (ms)", transIn),
                   ),
+                  h(
+                    "div",
+                    { class: "field", style: "margin-top:8px" },
+                    h("label", { style: "display:flex;align-items:center;gap:6px" }, useColorChk, "Farbe (Picker / HEX / RGB)"),
+                    h(
+                      "div",
+                      { style: "display:flex;align-items:center;gap:8px;flex-wrap:wrap" },
+                      colorPicker,
+                      colorHexIn,
+                      h("span", { class: "small muted" }, "R"), rgbR,
+                      h("span", { class: "small muted" }, "G"), rgbG,
+                      h("span", { class: "small muted" }, "B"), rgbB,
+                    ),
+                  ),
+                  h("div", { style: "margin-top:10px" }, addActionBtn),
                 )
               : null,
           ],
@@ -415,7 +627,7 @@
                 actions,
               });
             }
-            toast("Szene gespeichert.");
+            toast("Szene gespeichert.", "success");
             loadScenesView();
           },
         );
@@ -430,7 +642,7 @@
           h(
             "div",
             { class: "bar-actions" },
-            h("button", { type: "button", onclick: () => loadScenesView() }, svgIcon("refresh", 15), "Aktualisieren"),
+            h("button", { type: "button", onclick: (e) => ctx.withBusyButton ? ctx.withBusyButton(e.currentTarget, "Lädt …", () => loadScenesView()) : loadScenesView() }, svgIcon("refresh", 15), "Aktualisieren"),
             isAdmin ? h("button", { type: "button", class: "primary", onclick: () => openSceneEditor(null) }, svgIcon("plus", 15), t("scenes_new")) : null,
           ),
         ),
@@ -440,6 +652,25 @@
               { class: "scene-grid" },
               scenes.map((sc) => {
                 const isFav = ctx.isFavorite("scene", sc.id);
+                const runBtn = h(
+                  "button",
+                  {
+                    type: "button",
+                    class: "primary sm",
+                    onclick: async () => {
+                      const exec = async () => {
+                        const r = await api(`/api/scenes/${sc.id}/activate`, "POST");
+                        toast(
+                          r.ok ? `Szene „${sc.name}“ ausgeführt.` : `Szene „${sc.name}“ mit Fehlern: ${(r.summary || []).join(", ")}`,
+                          r.ok ? "success" : "warn",
+                        );
+                      };
+                      await (ctx.withBusyButton ? ctx.withBusyButton(runBtn, "Läuft …", exec) : exec());
+                    },
+                  },
+                  svgIcon("play", 14),
+                  t("scenes_activate"),
+                );
                 return h(
                   "article",
                   { class: "scene-card" },
@@ -463,24 +694,37 @@
                       svgIcon(isFav ? "starFilled" : "star", 16),
                     ),
                   ),
-                  h("div", { class: "card-meta-line" }, h("span", {}, `${(sc.actions || []).length} Aktion(en)`)),
                   h(
                     "div",
-                    { class: "btns" },
-                    h(
-                      "button",
-                      {
-                        type: "button",
-                        class: "primary sm",
-                        onclick: act(async () => {
-                          const r = await api(`/api/scenes/${sc.id}/activate`, "POST");
-                          toast(`Szene „${sc.name}“ ausgeführt (${r.executed ?? 0} Aktionen).`);
-                        }),
-                      },
-                      svgIcon("play", 14),
-                      t("scenes_activate"),
-                    ),
+                    { class: "card-meta-line", style: "display:flex;flex-direction:column;align-items:flex-start;gap:2px" },
+                    h("span", {}, `${(sc.actions || []).length} Aktion(en)`),
+                    ...(sc.actions || []).slice(0, 3).map((a) => h("span", { class: "small muted" }, summarizeSceneAction(a))),
+                  ),
+                  h(
+                    "div",
+                    { class: "btns", style: "flex-wrap:wrap" },
+                    runBtn,
                     isAdmin ? h("button", { type: "button", class: "sm", onclick: () => openSceneEditor(sc) }, "Bearbeiten") : null,
+                    isAdmin
+                      ? h(
+                          "button",
+                          {
+                            type: "button",
+                            class: "sm",
+                            onclick: async (e) => {
+                              const btn = e.currentTarget;
+                              const run = async () => {
+                                await api(`/api/scenes/${sc.id}/duplicate`, "POST", {});
+                                toast(`Szene „${sc.name}“ dupliziert.`, "success");
+                                await loadScenesView();
+                              };
+                              await (ctx.withBusyButton ? ctx.withBusyButton(btn, "Kopiere …", run) : run());
+                            },
+                          },
+                          "Duplizieren",
+                        )
+                      : null,
+                    isAdmin ? h("button", { type: "button", class: "sm", onclick: () => openBindMacropadDialog(sc) }, "Auf Makropad") : null,
                     isAdmin
                       ? h(
                           "button",
@@ -491,7 +735,7 @@
                               const ok = await confirmDialog(`Szene „${sc.name}“ löschen?`, "Die Szene wird dauerhaft entfernt.", "Szene löschen", true);
                               if (!ok) return;
                               await api(`/api/scenes/${sc.id}`, "DELETE");
-                              toast("Szene gelöscht.");
+                              toast("Szene gelöscht.", "success");
                               loadScenesView();
                             }),
                           },
@@ -502,7 +746,7 @@
                 );
               }),
             )
-          : h("p", { class: "empty" }, "Noch keine globalen Szenen angelegt."),
+          : h("p", { class: "empty" }, "Noch keine globalen Szenen angelegt. Klicke auf „Neue Szene“, um Farben, Helligkeiten, Effekte oder Gruppen zu kombinieren."),
       );
       ctx.renderOptionsDock();
     });

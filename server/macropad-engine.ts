@@ -148,8 +148,13 @@ export interface RuntimeDispatchHooks {
     action: "toggle" | "brightness";
     delta?: number;
   }) => Promise<{ ok: boolean; message: string }>;
+  executeScene?: (params: {
+    controller: MacropadController;
+    sceneId: number;
+  }) => Promise<{ ok: boolean; message: string }>;
   getSmartHomeBundleState?: (bundleId: number) => VirtualTargetState | undefined;
   listSmartHomeBundleIds?: () => number[];
+  listSmartHomeConnectedBundleIds?: () => number[];
   launchProgram?: (params: {
     preset: string;
     args?: string[];
@@ -801,6 +806,8 @@ export class MacroRuntimeCoordinator {
     }
   >();
   private multiToggleCursors = new Map<string, number>();
+  private selectionRevisions = new Map<string, number>();
+  private activeTargetTransport = new Map<string, "direct" | "smarthome">();
   private healthState = new Map<string, { state: MacropadLedHealthState; reason: string }>();
   private commandLifecycle: CommandLifecycleRecord[] = [];
   private seenCmdIds = new Set<string>();
@@ -829,6 +836,95 @@ export class MacroRuntimeCoordinator {
 
   setHooks(hooks: RuntimeDispatchHooks) {
     this.hooks = hooks;
+  }
+
+  public getSelectionRevision(controllerId: string): number {
+    return this.selectionRevisions.get(controllerId) || 0;
+  }
+
+  private bumpSelectionRevision(controllerId: string): number {
+    const next = (this.selectionRevisions.get(controllerId) || 0) + 1;
+    this.selectionRevisions.set(controllerId, next);
+    return next;
+  }
+
+  public resolveAllDirectTargetIds(ctrl: MacropadController): string[] {
+    const mode = ctrl.all_targets_mode === "connected" ? "connected" : "all";
+    const list = Array.isArray(ctrl.direct_targets) ? ctrl.direct_targets : [];
+    return list
+      .filter((t) => {
+        if (!t || !t.id) return false;
+        if (mode === "connected") {
+          const rec = t as unknown as { connected?: boolean; online?: boolean };
+          if (rec.connected === false || rec.online === false) return false;
+        }
+        return true;
+      })
+      .map((t) => t.id);
+  }
+
+  public resolveAllSmartHomeBundleIds(ctrl: MacropadController): number[] {
+    const mode = ctrl.all_targets_mode === "connected" ? "connected" : "all";
+    if (mode === "connected" && this.hooks.listSmartHomeConnectedBundleIds) {
+      return this.hooks.listSmartHomeConnectedBundleIds();
+    }
+    return this.hooks.listSmartHomeBundleIds ? this.hooks.listSmartHomeBundleIds() : [];
+  }
+
+  public selectActiveTarget(
+    ctrl: MacropadController,
+    opts: { kind: "direct" | "smarthome"; directId?: string | null; bundleId?: number | null },
+    dryRun = false,
+  ): { ok: boolean; label: string; revision: number } {
+    const revision = this.bumpSelectionRevision(ctrl.id);
+    if (opts.kind === "direct") {
+      ctrl.active_direct_target_id = opts.directId || null;
+      this.activeTargetTransport.set(ctrl.id, "direct");
+      if (!dryRun) {
+        ctrl.updated_at = new Date().toISOString();
+        this.persistenceCallback?.(ctrl);
+      }
+      const label =
+        opts.directId === "__all__"
+          ? ctrl.all_targets_mode === "connected"
+            ? "Alle verbundenen LEDs"
+            : "Alle LEDs"
+          : ctrl.direct_targets?.find((t) => t.id === opts.directId)?.name || String(opts.directId || "—");
+      return { ok: true, label, revision };
+    }
+    ctrl.active_smarthome_bundle_id = opts.bundleId ?? null;
+    this.activeTargetTransport.set(ctrl.id, "smarthome");
+    if (!dryRun) {
+      ctrl.updated_at = new Date().toISOString();
+      this.persistenceCallback?.(ctrl);
+    }
+    const label =
+      opts.bundleId === -1
+        ? ctrl.all_targets_mode === "connected"
+          ? "Alle verbundenen SmartHome-LEDs"
+          : "Alle SmartHome-LEDs"
+        : `SmartHome #${opts.bundleId}`;
+    return { ok: true, label, revision };
+  }
+
+  private getUnifiedTargetList(ctrl: MacropadController, includeAll: boolean): Array<{ kind: "direct" | "smarthome"; id: string | number; label: string }> {
+    const out: Array<{ kind: "direct" | "smarthome"; id: string | number; label: string }> = [];
+    for (const dt of ctrl.direct_targets || []) {
+      out.push({ kind: "direct", id: dt.id, label: dt.name || dt.id });
+    }
+    const shIds = this.hooks.listSmartHomeBundleIds ? this.hooks.listSmartHomeBundleIds() : [];
+    for (const bid of shIds) {
+      out.push({ kind: "smarthome", id: bid, label: `SmartHome #${bid}` });
+    }
+    if (includeAll && out.length > 1) {
+      const modeLabel = ctrl.all_targets_mode === "connected" ? "Alle verbundenen LEDs" : "Alle LEDs";
+      if ((ctrl.direct_targets || []).length > 0 && shIds.length === 0) {
+        out.push({ kind: "direct", id: "__all__", label: modeLabel });
+      } else {
+        out.push({ kind: "smarthome", id: -1, label: modeLabel });
+      }
+    }
+    return out;
   }
 
   syncControllers(list: MacropadController[]) {
@@ -1315,39 +1411,51 @@ export class MacroRuntimeCoordinator {
             eventsToFire: [{ event: "variable_change", meta: { variable: updated.name, value: updated.value } }],
           };
         }
-        if (isDirectLed) {
+        const activeTransport = this.activeTargetTransport.get(effCtrl.id);
+        const explicitDirect = Boolean(cfg.direct_target_id);
+        const explicitSmart = cfg.bundle_id !== undefined && cfg.bundle_id !== null && Number(cfg.bundle_id) > 0;
+        const resolvedIsDirect =
+          explicitDirect ? true : explicitSmart ? false : activeTransport ? activeTransport === "direct" : isDirectLed;
+        if (resolvedIsDirect) {
           const tid = cfg.direct_target_id || effCtrl.active_direct_target_id || effCtrl.direct_targets?.[0]?.id;
           if (!tid) return { ok: false, message: "Kein Direkt-LED-Ziel konfiguriert." };
-          const state = this.readTargetState(`direct:${tid}`, dryRun);
-          if (pa === "reset") {
-            const rv = cfg.reset_value ?? resolveEncoderConfigDefaults(cfg.fn).reset_value ?? 80;
-            if (cfg.fn === "direct_led_hue") state.color = hslToHex(rv, 90, 50);
-            else if (cfg.fn === "direct_led_white") state.white = Math.round(rv);
-            else state.brightness = Math.round(rv);
-            state.on = rv > 0 || cfg.fn === "direct_led_hue";
-          } else {
-            state.on = !state.on;
+          const targetIds = tid === "__all__" ? this.resolveAllDirectTargetIds(effCtrl) : [tid];
+          if (targetIds.length === 0) {
+            return { ok: false, message: effCtrl.all_targets_mode === "connected" ? "Keine verbundenen Direkt-LEDs verfügbar." : "Kein Direkt-LED-Ziel konfiguriert." };
+          }
+          const anyOn = targetIds.some((id) => this.readTargetState(`direct:${id}`, dryRun).on);
+          const msgs: string[] = [];
+          for (const targetId of targetIds) {
+            const state = this.readTargetState(`direct:${targetId}`, dryRun);
+            if (pa === "reset") {
+              const rv = cfg.reset_value ?? resolveEncoderConfigDefaults(cfg.fn).reset_value ?? 80;
+              if (cfg.fn === "direct_led_hue" || cfg.fn === "smarthome_hue") state.color = hslToHex(rv, 90, 50);
+              else if (cfg.fn === "direct_led_white" || cfg.fn === "smarthome_white") state.white = Math.round(rv);
+              else state.brightness = Math.round(rv);
+              state.on = rv > 0 || cfg.fn === "direct_led_hue" || cfg.fn === "smarthome_hue";
+            } else {
+              state.on = tid === "__all__" ? !anyOn : !state.on;
+            }
+            msgs.push(`${targetId}: ${state.on ? "EIN" : "AUS"}`);
           }
           return {
             ok: true,
-            message: `${dryRun ? "[SIM] " : ""}Direkt-LED „${tid}“ (${pa}: ${state.on ? "EIN" : "AUS"})`,
+            message: `${dryRun ? "[SIM] " : ""}Direkt-LED (${targetIds.length} Ziel${targetIds.length === 1 ? "" : "e"}): ${msgs.join(", ")}`,
           };
         }
         // SmartHome press action
         let bid = Number(cfg.bundle_id ?? st.bundle_id ?? effCtrl.active_smarthome_bundle_id ?? 0);
-        if (bid === -2) {
+        if (bid === -2 || bid === 0) {
           bid = Number(effCtrl.active_smarthome_bundle_id ?? this.hooks.listSmartHomeBundleIds?.()[0] ?? 0);
         }
         const ids =
           bid === -1
-            ? this.hooks.listSmartHomeBundleIds
-              ? this.hooks.listSmartHomeBundleIds()
-              : []
+            ? this.resolveAllSmartHomeBundleIds(effCtrl)
             : Number.isInteger(bid) && bid > 0
               ? [bid]
               : [];
         if (ids.length === 0) {
-          return { ok: false, message: "Kein SmartHome-Zielgerät für Drehgeber ausgewählt." };
+          return { ok: false, message: effCtrl.all_targets_mode === "connected" ? "Keine verbundenen SmartHome-LEDs verfügbar." : "Kein SmartHome-Zielgerät für Drehgeber ausgewählt." };
         }
         const msgs: string[] = [];
         for (const targetBid of ids) {
@@ -1439,53 +1547,58 @@ export class MacroRuntimeCoordinator {
         };
       }
 
-      if (isDirectLed) {
+      const activeTurnTransport = this.activeTargetTransport.get(effCtrl.id);
+      const explicitTurnDirect = Boolean(cfg.direct_target_id);
+      const explicitTurnSmart = cfg.bundle_id !== undefined && cfg.bundle_id !== null && Number(cfg.bundle_id) > 0;
+      const turnIsDirect =
+        explicitTurnDirect ? true : explicitTurnSmart ? false : activeTurnTransport ? activeTurnTransport === "direct" : isDirectLed;
+      if (turnIsDirect) {
         const tid = cfg.direct_target_id || effCtrl.active_direct_target_id || effCtrl.direct_targets?.[0]?.id;
         if (!tid) return { ok: false, message: "Kein Direkt-LED-Ziel konfiguriert." };
-        const state = this.readTargetState(`direct:${tid}`, dryRun);
-        if (cfg.fn === "direct_led_hue") {
-          const curH = hexToHsl(state.color).h;
-          const res = computeValueStep(curH, stepCfg, mult);
-          state.color = hslToHex(res.value, 90, 50);
-          state.on = true;
-          return {
-            ok: true,
-            message: `${dryRun ? "[SIM] " : ""}Direkt-LED „${tid}“ Farbton → ${Math.round(res.value)}° (${state.color})`,
-          };
+        const targetIds = tid === "__all__" ? this.resolveAllDirectTargetIds(effCtrl) : [tid];
+        if (targetIds.length === 0) {
+          return { ok: false, message: effCtrl.all_targets_mode === "connected" ? "Keine verbundenen Direkt-LEDs verfügbar." : "Kein Direkt-LED-Ziel konfiguriert." };
         }
-        if (cfg.fn === "direct_led_white") {
-          const res = computeValueStep(state.white ?? 0, stepCfg, mult);
-          state.white = Math.round(res.value);
-          state.on = true;
-          return {
-            ok: true,
-            message: `${dryRun ? "[SIM] " : ""}Direkt-LED „${tid}“ Weiß → ${state.white}%`,
-          };
+        const msgs: string[] = [];
+        for (const targetId of targetIds) {
+          const state = this.readTargetState(`direct:${targetId}`, dryRun);
+          if (cfg.fn === "direct_led_hue" || cfg.fn === "smarthome_hue") {
+            const curH = hexToHsl(state.color).h;
+            const res = computeValueStep(curH, stepCfg, mult);
+            state.color = hslToHex(res.value, 90, 50);
+            state.on = true;
+            msgs.push(`${targetId}: Farbton ${Math.round(res.value)}° (${state.color})`);
+          } else if (cfg.fn === "direct_led_white" || cfg.fn === "smarthome_white") {
+            const res = computeValueStep(state.white ?? 0, stepCfg, mult);
+            state.white = Math.round(res.value);
+            state.on = true;
+            msgs.push(`${targetId}: Weiß ${state.white}%`);
+          } else {
+            const res = computeValueStep(state.brightness ?? 80, stepCfg, mult);
+            state.brightness = Math.round(res.value);
+            state.on = state.brightness > 0;
+            msgs.push(`${targetId}: Helligkeit ${state.brightness}%`);
+          }
         }
-        const res = computeValueStep(state.brightness ?? 80, stepCfg, mult);
-        state.brightness = Math.round(res.value);
-        state.on = state.brightness > 0;
         return {
           ok: true,
-          message: `${dryRun ? "[SIM] " : ""}Direkt-LED „${tid}“ Helligkeit → ${state.brightness}%`,
+          message: `${dryRun ? "[SIM] " : ""}Direkt-LED (${msgs.join(" | ")})`,
         };
       }
 
-      // SmartHome turn
+      // SmartHome turn (unified with active target)
       let bid = Number(cfg.bundle_id ?? st.bundle_id ?? effCtrl.active_smarthome_bundle_id ?? 0);
-      if (bid === -2) {
+      if (bid === -2 || bid === 0) {
         bid = Number(effCtrl.active_smarthome_bundle_id ?? this.hooks.listSmartHomeBundleIds?.()[0] ?? 0);
       }
       const ids =
         bid === -1
-          ? this.hooks.listSmartHomeBundleIds
-            ? this.hooks.listSmartHomeBundleIds()
-            : []
+          ? this.resolveAllSmartHomeBundleIds(effCtrl)
           : Number.isInteger(bid) && bid > 0
             ? [bid]
             : [];
       if (ids.length === 0) {
-        return { ok: false, message: "Kein SmartHome-Zielgerät für Drehgeber ausgewählt." };
+        return { ok: false, message: effCtrl.all_targets_mode === "connected" ? "Keine verbundenen SmartHome-LEDs verfügbar." : "Kein SmartHome-Zielgerät für Drehgeber ausgewählt." };
       }
       const msgs: string[] = [];
       for (const targetBid of ids) {
@@ -1859,6 +1972,53 @@ export class MacroRuntimeCoordinator {
       };
     }
 
+    if (eff === "scene" || String(eff) === "scene_activate") {
+      const sceneId = Number((st as unknown as Record<string, unknown>).scene_id ?? 0);
+      if (!Number.isInteger(sceneId) || sceneId <= 0) {
+        return { ok: false, message: "Keine gültige Szenen-ID zugewiesen." };
+      }
+      if (dryRun || !this.hooks.executeScene) {
+        return { ok: true, message: `${dryRun ? "[SIM] " : ""}Szene #${sceneId} ausgelöst.` };
+      }
+      const res = await this.hooks.executeScene({ controller: effCtrl, sceneId });
+      return { ok: res.ok, message: res.message };
+    }
+
+    if (eff === "select_target") {
+      if (st.bundle_id !== undefined && st.bundle_id !== null && Number(st.bundle_id) !== 0) {
+        const res = this.selectActiveTarget(effCtrl, { kind: "smarthome", bundleId: Number(st.bundle_id) }, dryRun);
+        return { ok: res.ok, message: `${dryRun ? "[SIM] " : ""}Ziel gewählt: ${res.label} (Rev. ${res.revision})` };
+      }
+      const tid = st.direct_target_id || effCtrl.direct_targets?.[0]?.id;
+      if (!tid) return { ok: false, message: "Kein Ziel zum Auswählen angegeben." };
+      const res = this.selectActiveTarget(effCtrl, { kind: "direct", directId: tid }, dryRun);
+      return { ok: res.ok, message: `${dryRun ? "[SIM] " : ""}Ziel gewählt: ${res.label} (Rev. ${res.revision})` };
+    }
+
+    if (eff === "cycle_target") {
+      const includeAll = (st as unknown as Record<string, unknown>).include_all !== false;
+      const list = this.getUnifiedTargetList(effCtrl, includeAll);
+      if (list.length === 0) return { ok: false, message: "Keine LED-Ziele zum Durchschalten vorhanden." };
+      const curTransport = this.activeTargetTransport.get(effCtrl.id);
+      const curIdx = list.findIndex((item) => {
+        if (curTransport === "smarthome" && item.kind === "smarthome") return item.id === effCtrl.active_smarthome_bundle_id;
+        if (curTransport === "direct" && item.kind === "direct") return item.id === effCtrl.active_direct_target_id;
+        return (item.kind === "direct" && item.id === effCtrl.active_direct_target_id) ||
+          (item.kind === "smarthome" && item.id === effCtrl.active_smarthome_bundle_id);
+      });
+      const dir = Number(st.step ?? 1) < 0 ? -1 : 1;
+      const nextIdx = curIdx < 0 ? 0 : (curIdx + dir + list.length) % list.length;
+      const picked = list[nextIdx];
+      const res = this.selectActiveTarget(
+        effCtrl,
+        picked.kind === "direct"
+          ? { kind: "direct", directId: String(picked.id) }
+          : { kind: "smarthome", bundleId: Number(picked.id) },
+        dryRun,
+      );
+      return { ok: true, message: `${dryRun ? "[SIM] " : ""}Aktives Ziel: ${res.label} (Rev. ${res.revision})` };
+    }
+
     if (eff === "hotkey" || eff === "text" || eff === "media" || eff === "ble_command" || eff === "stop_repeat" || eff === "led_feedback" || eff === "esp_restart") {
       return {
         ok: true,
@@ -1866,37 +2026,52 @@ export class MacroRuntimeCoordinator {
       };
     }
 
-    // Direct LED / SmartHome target operations
+    // Direct LED / SmartHome target operations (supports "__all__" and all_targets_mode)
     if (st.target_kind === "direct_led" || (st.direct_target_id && !st.bundle_id)) {
       const tid = st.direct_target_id || effCtrl.active_direct_target_id || effCtrl.direct_targets?.[0]?.id;
       if (!tid) return { ok: false, message: "Kein Direkt-LED-Ziel konfiguriert." };
-      const state = this.readTargetState(`direct:${tid}`, dryRun);
-      if (eff === "toggle") state.on = !state.on;
-      else if (eff === "turn_on") {
-        state.on = true;
-        if (st.brightness !== undefined) state.brightness = st.brightness;
-      } else if (eff === "turn_off") {
-        state.on = false;
-      } else if (eff === "step_brightness") {
-        state.brightness = stepBrightness(state.brightness, Number(st.step ?? 10) * stepCount);
-        state.on = state.brightness > 0;
-      } else if (eff === "step_hue") {
-        state.color = stepHueHex(state.color, Number(st.step ?? 24) * stepCount);
-        state.on = true;
-      } else if (eff === "step_white") {
-        state.white = stepBrightness(state.white, Number(st.step ?? 10) * stepCount);
-        state.on = true;
-      } else if (eff === "set_color") {
-        state.color = st.color || "#ffffff";
-        state.on = true;
+      const targetIds = tid === "__all__" ? this.resolveAllDirectTargetIds(effCtrl) : [tid];
+      if (targetIds.length === 0) {
+        return {
+          ok: false,
+          message:
+            effCtrl.all_targets_mode === "connected"
+              ? "Keine verbundenen Direkt-LEDs für „Alle“ verfügbar."
+              : "Kein Direkt-LED-Ziel konfiguriert.",
+        };
+      }
+      const anyOn = targetIds.some((id) => this.readTargetState(`direct:${id}`, dryRun).on);
+      const msgs: string[] = [];
+      for (const targetId of targetIds) {
+        const state = this.readTargetState(`direct:${targetId}`, dryRun);
+        if (eff === "toggle") state.on = tid === "__all__" ? !anyOn : !state.on;
+        else if (eff === "turn_on") {
+          state.on = true;
+          if (st.brightness !== undefined) state.brightness = st.brightness;
+        } else if (eff === "turn_off") {
+          state.on = false;
+        } else if (eff === "step_brightness") {
+          state.brightness = stepBrightness(state.brightness, Number(st.step ?? 10) * stepCount);
+          state.on = state.brightness > 0;
+        } else if (eff === "step_hue") {
+          state.color = stepHueHex(state.color, Number(st.step ?? 24) * stepCount);
+          state.on = true;
+        } else if (eff === "step_white") {
+          state.white = stepBrightness(state.white, Number(st.step ?? 10) * stepCount);
+          state.on = true;
+        } else if (eff === "set_color") {
+          state.color = st.color || "#ffffff";
+          state.on = true;
+        }
+        msgs.push(`${targetId}: ${state.on ? "EIN" : "AUS"}, ${state.brightness}%`);
       }
       return {
         ok: true,
-        message: `${dryRun ? "[SIM] " : ""}Direkt-LED „${tid}“ (${eff}: ${state.on ? "EIN" : "AUS"}, ${state.brightness}%)`,
+        message: `${dryRun ? "[SIM] " : ""}Direkt-LED (${targetIds.length} Ziel${targetIds.length === 1 ? "" : "e"}): ${msgs.join(" | ")}`,
       };
     }
 
-    // SmartHome target
+    // SmartHome target (honors all_targets_mode for -1 / __all__)
     let bid = Number(st.bundle_id);
     if (bid === -2) {
       bid = Number(effCtrl.active_smarthome_bundle_id ?? this.hooks.listSmartHomeBundleIds?.()[0] ?? 0);
@@ -1907,12 +2082,16 @@ export class MacroRuntimeCoordinator {
 
     const ids =
       bid === -1
-        ? this.hooks.listSmartHomeBundleIds
-          ? this.hooks.listSmartHomeBundleIds()
-          : []
+        ? this.resolveAllSmartHomeBundleIds(effCtrl)
         : [bid];
     if (ids.length === 0) {
-      return { ok: false, message: "Kein steuerbares SmartHome-Bündel verfügbar." };
+      return {
+        ok: false,
+        message:
+          effCtrl.all_targets_mode === "connected"
+            ? "Keine verbundenen SmartHome-LEDs für „Alle“ verfügbar."
+            : "Kein steuerbares SmartHome-Bündel verfügbar.",
+      };
     }
 
     const msgs: string[] = [];

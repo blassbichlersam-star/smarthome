@@ -2880,6 +2880,26 @@ function renderDynamicStepFields(stepObj, onMutate, isSubStep = false) {
           }),
           "„Alle LEDs“ im Wechsel einschließen",
         ),
+        h(
+          "div",
+          { class: "field", style: "grid-column:1 / -1" },
+          h("label", {}, "Bedeutung von „Alle auswählen“"),
+          h(
+            "select",
+            {
+              onchange: (e) => {
+                if (state?.active) {
+                  state.active.all_targets_mode = e.target.value === "connected" ? "connected" : "all";
+                }
+                onMutate();
+              },
+            },
+            [
+              h("option", { value: "all", selected: state?.active?.all_targets_mode !== "connected" }, "Option B: Alle konfigurierten LEDs (auch offline)"),
+              h("option", { value: "connected", selected: state?.active?.all_targets_mode === "connected" }, "Option A: Nur aktuell verbundene LEDs"),
+            ],
+          ),
+        ),
       ),
       h(
         "div",

@@ -126,6 +126,25 @@ export interface OtaJobRow {
   finished_at: string | null;
 }
 
+export interface CommandHistoryRow {
+  id: number;
+  ts: string;
+  user_id: number | null;
+  username: string | null;
+  device_id: number | null;
+  device_name: string | null;
+  bundle_id: number | null;
+  bundle_name: string | null;
+  group_id: number | null;
+  source: string;
+  command_summary: string;
+  payload_json: string | null;
+  status: string;
+  ok: number;
+  error_message: string | null;
+  duration_ms: number | null;
+}
+
 export class SmarthomeDatabase {
   readonly db: DatabaseSync;
   readonly sqlitePath: string;
@@ -281,6 +300,28 @@ export class SmarthomeDatabase {
         finished_at TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_ota_jobs_dev ON ota_jobs(device_id, started_at);
+
+      CREATE TABLE IF NOT EXISTS command_history (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts TEXT NOT NULL,
+        user_id INTEGER,
+        username TEXT,
+        device_id INTEGER,
+        device_name TEXT,
+        bundle_id INTEGER,
+        bundle_name TEXT,
+        group_id INTEGER,
+        source TEXT NOT NULL,
+        command_summary TEXT NOT NULL,
+        payload_json TEXT,
+        status TEXT NOT NULL,
+        ok INTEGER NOT NULL,
+        error_message TEXT,
+        duration_ms INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS idx_cmd_hist_ts ON command_history(ts);
+      CREATE INDEX IF NOT EXISTS idx_cmd_hist_bundle ON command_history(bundle_id, ts);
+      CREATE INDEX IF NOT EXISTS idx_cmd_hist_device ON command_history(device_id, ts);
     `);
   }
 
@@ -895,7 +936,151 @@ export class SmarthomeDatabase {
       audit_logs: this.db
         .prepare(`SELECT id, ts, user_id, username, action, target_type, target_id, ip, details_json FROM audit_logs ORDER BY id ASC`)
         .all() as unknown as AuditLogRow[],
+      command_history: this.db
+        .prepare(`SELECT id, ts, user_id, username, device_id, device_name, bundle_id, bundle_name, group_id, source, command_summary, payload_json, status, ok, error_message, duration_ms FROM command_history ORDER BY id ASC`)
+        .all() as unknown as CommandHistoryRow[],
     };
+  }
+
+  // --- Command History ---
+  appendCommandHistory(entry: {
+    ts?: string;
+    user_id?: number | null;
+    username?: string | null;
+    device_id?: number | null;
+    device_name?: string | null;
+    bundle_id?: number | null;
+    bundle_name?: string | null;
+    group_id?: number | null;
+    source: string;
+    command_summary: string;
+    payload?: unknown;
+    status: string;
+    ok: boolean;
+    error_message?: string | null;
+    duration_ms?: number | null;
+  }) {
+    const ts = entry.ts || new Date().toISOString();
+    const payloadJson = entry.payload !== undefined ? JSON.stringify(entry.payload).slice(0, 1000) : null;
+    this.db
+      .prepare(
+        `INSERT INTO command_history (ts, user_id, username, device_id, device_name, bundle_id, bundle_name, group_id, source, command_summary, payload_json, status, ok, error_message, duration_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        ts,
+        entry.user_id ?? null,
+        entry.username ? String(entry.username).slice(0, 80) : null,
+        entry.device_id ?? null,
+        entry.device_name ? String(entry.device_name).slice(0, 80) : null,
+        entry.bundle_id ?? null,
+        entry.bundle_name ? String(entry.bundle_name).slice(0, 80) : null,
+        entry.group_id ?? null,
+        String(entry.source || "api").slice(0, 40),
+        String(entry.command_summary || "").slice(0, 200),
+        payloadJson,
+        String(entry.status || (entry.ok ? "ok" : "failed")).slice(0, 32),
+        entry.ok ? 1 : 0,
+        entry.error_message ? String(entry.error_message).slice(0, 400) : null,
+        entry.duration_ms !== undefined && entry.duration_ms !== null && Number.isFinite(entry.duration_ms)
+          ? Math.max(0, Math.round(entry.duration_ms))
+          : null,
+      );
+    this.pruneCommandHistory(2000, 30);
+  }
+
+  pruneCommandHistory(maxRows = 2000, maxAgeDays = 30) {
+    const cutoff = new Date(Date.now() - Math.max(1, maxAgeDays) * 86_400_000).toISOString();
+    this.db.prepare(`DELETE FROM command_history WHERE ts < ?`).run(cutoff);
+    const keep = Math.max(1, Math.min(10000, Math.trunc(maxRows)));
+    this.db
+      .prepare(
+        `DELETE FROM command_history WHERE id NOT IN (SELECT id FROM command_history ORDER BY id DESC LIMIT ?)`,
+      )
+      .run(keep);
+  }
+
+  queryCommandHistory(opts?: {
+    limit?: number;
+    offset?: number;
+    ok?: boolean;
+    device_id?: number;
+    bundle_id?: number;
+    group_id?: number;
+    source?: string;
+    restrict_to_allowed?: boolean;
+    allowed_bundle_ids?: number[];
+    allowed_device_ids?: number[];
+    allowed_group_ids?: number[];
+  }): { rows: CommandHistoryRow[]; total: number; limit: number; offset: number } {
+    const where: string[] = [];
+    const params: (string | number)[] = [];
+    if (opts?.ok !== undefined) {
+      where.push("ok = ?");
+      params.push(opts.ok ? 1 : 0);
+    }
+    if (opts?.device_id !== undefined && Number.isInteger(opts.device_id)) {
+      where.push("device_id = ?");
+      params.push(opts.device_id);
+    }
+    if (opts?.bundle_id !== undefined && Number.isInteger(opts.bundle_id)) {
+      where.push("bundle_id = ?");
+      params.push(opts.bundle_id);
+    }
+    if (opts?.group_id !== undefined && Number.isInteger(opts.group_id)) {
+      where.push("group_id = ?");
+      params.push(opts.group_id);
+    }
+    if (opts?.source) {
+      where.push("source = ?");
+      params.push(String(opts.source).slice(0, 40));
+    }
+    if (opts?.restrict_to_allowed) {
+      const clauses: string[] = [];
+      const bIds = (opts.allowed_bundle_ids || []).filter((n) => Number.isInteger(n));
+      const dIds = (opts.allowed_device_ids || []).filter((n) => Number.isInteger(n));
+      const gIds = (opts.allowed_group_ids || []).filter((n) => Number.isInteger(n));
+      if (bIds.length > 0) {
+        clauses.push(`bundle_id IN (${bIds.map(() => "?").join(",")})`);
+        params.push(...bIds);
+      }
+      if (dIds.length > 0) {
+        clauses.push(`device_id IN (${dIds.map(() => "?").join(",")})`);
+        params.push(...dIds);
+      }
+      if (gIds.length > 0) {
+        clauses.push(`group_id IN (${gIds.map(() => "?").join(",")})`);
+        params.push(...gIds);
+      }
+      if (clauses.length === 0) {
+        return { rows: [], total: 0, limit: Math.max(1, Math.min(200, opts?.limit ?? 50)), offset: Math.max(0, opts?.offset ?? 0) };
+      }
+      where.push(`(${clauses.join(" OR ")})`);
+    }
+    const whereSql = where.length ? `WHERE ${where.join(" AND ")}` : "";
+    const limit = Math.max(1, Math.min(200, Math.trunc(opts?.limit ?? 50)));
+    const offset = Math.max(0, Math.trunc(opts?.offset ?? 0));
+    const countRow = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM command_history ${whereSql}`)
+      .get(...params) as { cnt?: number } | undefined;
+    const total = Number(countRow?.cnt ?? 0);
+    const rows = this.db
+      .prepare(
+        `SELECT id, ts, user_id, username, device_id, device_name, bundle_id, bundle_name, group_id, source, command_summary, payload_json, status, ok, error_message, duration_ms
+         FROM command_history ${whereSql} ORDER BY id DESC LIMIT ? OFFSET ?`,
+      )
+      .all(...params, limit, offset) as unknown as CommandHistoryRow[];
+    return { rows, total, limit, offset };
+  }
+
+  clearCommandHistory(olderThanDays?: number): number {
+    if (olderThanDays !== undefined && Number.isFinite(olderThanDays) && olderThanDays > 0) {
+      const cutoff = new Date(Date.now() - olderThanDays * 86_400_000).toISOString();
+      const res = this.db.prepare(`DELETE FROM command_history WHERE ts < ?`).run(cutoff);
+      return Number(res.changes ?? 0);
+    }
+    const res = this.db.prepare(`DELETE FROM command_history`).run();
+    return Number(res.changes ?? 0);
   }
 
   importSqliteTables(data: {
@@ -910,6 +1095,7 @@ export class SmarthomeDatabase {
     sensor_history?: SensorHistoryRow[];
     energy_readings?: EnergyReadingRow[];
     audit_logs?: AuditLogRow[];
+    command_history?: CommandHistoryRow[];
   }) {
     if (!data || typeof data !== "object") {
       throw new Error("Ungültige SQLite-Backupdaten.");
@@ -1020,6 +1206,33 @@ export class SmarthomeDatabase {
         );
         for (const a of data.audit_logs) {
           stmt.run(a.id, a.ts, a.user_id ?? null, a.username ?? null, a.action, a.target_type ?? null, a.target_id ?? null, a.ip ?? null, a.details_json ?? null);
+        }
+      }
+      if (Array.isArray(data.command_history)) {
+        this.db.exec("DELETE FROM command_history;");
+        const stmt = this.db.prepare(
+          `INSERT INTO command_history (id, ts, user_id, username, device_id, device_name, bundle_id, bundle_name, group_id, source, command_summary, payload_json, status, ok, error_message, duration_ms)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        );
+        for (const c of data.command_history) {
+          stmt.run(
+            c.id,
+            c.ts,
+            c.user_id ?? null,
+            c.username ?? null,
+            c.device_id ?? null,
+            c.device_name ?? null,
+            c.bundle_id ?? null,
+            c.bundle_name ?? null,
+            c.group_id ?? null,
+            c.source,
+            c.command_summary,
+            c.payload_json ?? null,
+            c.status,
+            c.ok ? 1 : 0,
+            c.error_message ?? null,
+            c.duration_ms ?? null,
+          );
         }
       }
 

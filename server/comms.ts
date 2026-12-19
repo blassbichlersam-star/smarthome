@@ -1385,14 +1385,73 @@ export class DeviceCommsManager {
     }
   }
 
+  private summarizeCommandValue(value: unknown): string {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return String(value ?? "");
+    const obj = value as Record<string, unknown>;
+    const parts: string[] = [];
+    if (typeof obj.on === "boolean") parts.push(obj.on ? "Ein" : "Aus");
+    if (obj.brightness !== undefined) parts.push(`Helligkeit ${obj.brightness}%`);
+    if (obj.color !== undefined) parts.push(`Farbe ${typeof obj.color === "string" ? obj.color : JSON.stringify(obj.color)}`);
+    if (obj.white !== undefined) parts.push(`Weiß ${obj.white}%`);
+    if (obj.effect !== undefined) parts.push(`Effekt ${obj.effect}`);
+    if (obj.transition_ms !== undefined) parts.push(`Übergang ${obj.transition_ms} ms`);
+    if (obj.speed !== undefined) parts.push(`Stufe ${obj.speed}%`);
+    if (obj.position !== undefined) parts.push(`Position ${obj.position}%`);
+    if (obj.target_temp !== undefined) parts.push(`${obj.target_temp} °C`);
+    if (obj.mode !== undefined) parts.push(`Modus ${obj.mode}`);
+    if (typeof obj.locked === "boolean") parts.push(obj.locked ? "Verriegelt" : "Entriegelt");
+    if (typeof obj.armed === "boolean") parts.push(obj.armed ? "Scharf" : "Unscharf");
+    if (obj.volume !== undefined) parts.push(`Lautstärke ${obj.volume}%`);
+    return parts.length > 0 ? parts.join(", ") : JSON.stringify(obj).slice(0, 120);
+  }
+
+  private recordCommandHistory(params: {
+    startedAt: number;
+    bundle: Bundle | null;
+    dev: Device | null;
+    value: unknown;
+    userId: number | null;
+    source: string;
+    groupId: number | null;
+    res: CommandExecutionResult;
+  }) {
+    try {
+      const userObj = params.userId ? this.store.users.get(params.userId) : undefined;
+      const errMsg = params.res.ok ? null : (params.res.error_details?.cause || params.res.message || "Fehler");
+      this.store.db.appendCommandHistory({
+        user_id: params.userId && params.userId > 0 ? params.userId : null,
+        username: userObj?.name ?? (params.source === "automation" ? "Automation" : params.source === "macropad" ? "Makropad" : params.source === "scene" ? "Szene" : null),
+        device_id: params.dev?.id ?? params.res.device_id ?? null,
+        device_name: params.dev?.name ?? null,
+        bundle_id: params.bundle?.id ?? params.res.bundle_id ?? null,
+        bundle_name: params.bundle?.name ?? null,
+        group_id: params.groupId ?? params.bundle?.group_id ?? null,
+        source: params.source,
+        command_summary: this.summarizeCommandValue(params.value),
+        payload: params.value,
+        status: params.res.stage,
+        ok: params.res.ok,
+        error_message: errMsg,
+        duration_ms: Date.now() - params.startedAt,
+      });
+    } catch {
+      // Never break command execution if history persistence fails
+    }
+  }
+
   public async executeBundleCommand(params: {
     bundle: Bundle;
     value: unknown;
     userId?: number | null;
     reqId?: string | number | null;
     idempotencyKey?: string;
+    source?: string;
+    groupId?: number | null;
   }): Promise<CommandExecutionResult> {
+    const startedAt = Date.now();
     const { bundle, value, userId = 0, reqId = null } = params;
+    const source = String(params.source || "api").slice(0, 40);
+    const groupId = params.groupId ?? bundle.group_id ?? null;
     const dedupKey = params.idempotencyKey
       ? `${userId}:${bundle.id}:${params.idempotencyKey}`
       : reqId !== null && reqId !== undefined
@@ -1407,7 +1466,7 @@ export class DeviceCommsManager {
     }
 
     const commandId = `cmd_${crypto.randomBytes(8).toString("hex")}`;
-    const dev = this.store.devices.get(bundle.device_id);
+    const dev = this.store.devices.get(bundle.device_id) || null;
     if (!dev) {
       const failRes: CommandExecutionResult = {
         ok: false,
@@ -1420,6 +1479,7 @@ export class DeviceCommsManager {
         feedback_confirmed: false,
         message: "Zugehöriges Gerät nicht gefunden.",
       };
+      this.recordCommandHistory({ startedAt, bundle, dev: null, value, userId, source, groupId, res: failRes });
       return failRes;
     }
 
@@ -1427,7 +1487,7 @@ export class DeviceCommsManager {
     try {
       nextState = clean(bundle.type, value, bundle.state);
     } catch (err) {
-      return {
+      const invalidRes: CommandExecutionResult = {
         ok: false,
         command_id: commandId,
         stage: "failed",
@@ -1446,6 +1506,8 @@ export class DeviceCommsManager {
           address: dev.address,
         },
       };
+      this.recordCommandHistory({ startedAt, bundle, dev, value, userId, source, groupId, res: invalidRes });
+      return invalidRes;
     }
     const cfg = this.store.getHealthSettings();
 
@@ -1465,6 +1527,7 @@ export class DeviceCommsManager {
         feedback_confirmed: false,
         message: "Befehl für Offline-Gerät vorgemerkt.",
       };
+      this.recordCommandHistory({ startedAt, bundle, dev, value, userId, source, groupId, res: buffered });
       return buffered;
     }
 
@@ -1493,6 +1556,7 @@ export class DeviceCommsManager {
           error_details: errDetails,
         };
         this.callbacks.publishBundle(bundle.id);
+        this.recordCommandHistory({ startedAt, bundle, dev, value, userId, source, groupId, res: offlineRes });
         return offlineRes;
       }
     }
@@ -1502,6 +1566,7 @@ export class DeviceCommsManager {
         if (this.processedClientKeys.size > 2000) this.processedClientKeys.clear();
         this.processedClientKeys.set(dedupKey, { at: Date.now(), result: res });
       }
+      this.recordCommandHistory({ startedAt, bundle, dev, value, userId, source, groupId, res });
       return res;
     };
 

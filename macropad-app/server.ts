@@ -632,6 +632,25 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
           return { ok: false, message: err instanceof Error ? err.message : "SmartHome nicht erreichbar." };
         }
       },
+      executeScene: async ({ controller, sceneId }) => {
+        if (!controller.smarthome_url) {
+          return { ok: true, message: `Lokal simuliert für SmartHome-Szene #${sceneId}` };
+        }
+        try {
+          const resp = await fetch(
+            `${controller.smarthome_url.replace(/\/+$/, "")}/api/plugins/macropad/controllers/${encodeURIComponent(controller.id)}/trigger`,
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ control_id: "__direct__", trigger: "scene_activate", scene_id: sceneId }),
+            },
+          );
+          const json = (await resp.json().catch(() => ({}))) as { message?: string; ok?: boolean };
+          return { ok: resp.ok && json.ok !== false, message: json.message || `HTTP ${resp.status}` };
+        } catch (err) {
+          return { ok: false, message: err instanceof Error ? err.message : "SmartHome nicht erreichbar." };
+        }
+      },
     },
     (ctrl) => {
       projects.set(ctrl.id, ctrl);

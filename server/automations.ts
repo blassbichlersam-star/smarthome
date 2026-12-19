@@ -1,5 +1,5 @@
 import { DomainEvent } from "./comms.js";
-import { CONTROL } from "./bundles.js";
+import { CONTROL, filterPayloadForBundle, normalizeColorHex } from "./bundles.js";
 import { Store } from "./store.js";
 
 export type TriggerType =
@@ -21,7 +21,7 @@ export interface AutomationCondition {
 export type AutomationAction =
   | { type: "bundle_control"; bundle_id: number; value: Record<string, unknown> }
   | { type: "scene_activate"; scene_id: number }
-  | { type: "group_bulk"; group_id: number; on: boolean }
+  | { type: "group_bulk"; group_id: number; on?: boolean; value?: Record<string, unknown> }
   | { type: "notify"; title: string; message: string; channel?: "all" | "push" | "telegram" | "email" }
   | { type: "mqtt_publish"; topic: string; payload: unknown };
 
@@ -417,20 +417,73 @@ export function validateActions(raw: unknown): { ok: true; actions: AutomationAc
       if (!isPositiveInt(act.bundle_id)) {
         return { ok: false, error: "bundle_control benötigt eine gültige bundle_id." };
       }
-      if (!isPlainObject(act.value)) {
-        return { ok: false, error: "bundle_control benötigt ein value-Objekt." };
+      if (!isPlainObject(act.value) || Object.keys(act.value).length === 0) {
+        return { ok: false, error: "bundle_control benötigt ein nicht-leeres value-Objekt." };
       }
-      out.push({ type: "bundle_control", bundle_id: act.bundle_id, value: act.value });
+      const normalizedVal: Record<string, unknown> = { ...act.value };
+      if (normalizedVal.color !== undefined) {
+        const hex = normalizeColorHex(normalizedVal.color);
+        if (!hex) {
+          return { ok: false, error: "Ungültige Farbe in bundle_control (erwartet #rrggbb oder { r, g, b })." };
+        }
+        normalizedVal.color = hex;
+      }
+      if (normalizedVal.transition_ms !== undefined) {
+        const tr = Number(normalizedVal.transition_ms);
+        if (!Number.isFinite(tr) || tr < 0 || tr > 30000) {
+          return { ok: false, error: "transition_ms muss zwischen 0 und 30000 ms liegen." };
+        }
+        normalizedVal.transition_ms = Math.round(tr);
+      }
+      if (normalizedVal.effect !== undefined) {
+        if (typeof normalizedVal.effect !== "string" || !/^[a-z0-9_-]{1,32}$/i.test(normalizedVal.effect.trim())) {
+          return { ok: false, error: "Ungültiger Effektname in bundle_control." };
+        }
+        normalizedVal.effect = normalizedVal.effect.trim().toLowerCase();
+      }
+      out.push({ type: "bundle_control", bundle_id: act.bundle_id, value: normalizedVal });
     } else if (act.type === "scene_activate") {
       if (!isPositiveInt(act.scene_id)) {
         return { ok: false, error: "scene_activate benötigt eine gültige scene_id." };
       }
       out.push({ type: "scene_activate", scene_id: act.scene_id });
     } else if (act.type === "group_bulk") {
-      if (!isPositiveInt(act.group_id) || typeof act.on !== "boolean") {
-        return { ok: false, error: "group_bulk benötigt eine gültige group_id und boolean 'on'." };
+      if (!isPositiveInt(act.group_id)) {
+        return { ok: false, error: "group_bulk benötigt eine gültige group_id." };
       }
-      out.push({ type: "group_bulk", group_id: act.group_id, on: act.on });
+      const hasOn = typeof act.on === "boolean";
+      const hasValue = isPlainObject(act.value) && Object.keys(act.value).length > 0;
+      if (!hasOn && !hasValue) {
+        return { ok: false, error: "group_bulk benötigt boolean 'on' oder ein value-Objekt." };
+      }
+      const mergedVal: Record<string, unknown> = hasValue ? { ...(act.value as Record<string, unknown>) } : {};
+      if (hasOn && mergedVal.on === undefined) mergedVal.on = act.on;
+      if (mergedVal.color !== undefined) {
+        const hex = normalizeColorHex(mergedVal.color);
+        if (!hex) {
+          return { ok: false, error: "Ungültige Farbe in group_bulk (erwartet #rrggbb oder { r, g, b })." };
+        }
+        mergedVal.color = hex;
+      }
+      if (mergedVal.transition_ms !== undefined) {
+        const tr = Number(mergedVal.transition_ms);
+        if (!Number.isFinite(tr) || tr < 0 || tr > 30000) {
+          return { ok: false, error: "transition_ms muss zwischen 0 und 30000 ms liegen." };
+        }
+        mergedVal.transition_ms = Math.round(tr);
+      }
+      if (mergedVal.effect !== undefined) {
+        if (typeof mergedVal.effect !== "string" || !/^[a-z0-9_-]{1,32}$/i.test(mergedVal.effect.trim())) {
+          return { ok: false, error: "Ungültiger Effektname in group_bulk." };
+        }
+        mergedVal.effect = mergedVal.effect.trim().toLowerCase();
+      }
+      out.push({
+        type: "group_bulk",
+        group_id: act.group_id,
+        ...(typeof mergedVal.on === "boolean" ? { on: mergedVal.on } : {}),
+        value: mergedVal,
+      });
     } else if (act.type === "notify") {
       const title = typeof act.title === "string" ? act.title.trim().slice(0, 120) : "";
       const message = typeof act.message === "string" ? act.message.trim().slice(0, 1000) : "";
@@ -801,12 +854,44 @@ export class AutomationEngine {
           if (!res.ok) allOk = false;
           summary.push(`Szene #${act.scene_id}: ${res.ok ? "aktiviert" : res.summary.join(", ")}`);
         } else if (act.type === "group_bulk") {
+          const rawVal: Record<string, unknown> = {
+            ...(act.value && typeof act.value === "object" ? act.value : {}),
+          };
+          if (typeof act.on === "boolean" && rawVal.on === undefined) rawVal.on = act.on;
           const bundles = this.deps.store.bundlesForGroup(act.group_id).filter((b) => CONTROL.has(b.type));
+          // Group by device_id so independent devices run in parallel while same-device commands stay serialized
+          const byDevice = new Map<number, typeof bundles>();
+          let skipped = 0;
           for (const b of bundles) {
-            const r = await this.deps.executeBundle(b.id, { on: act.on });
-            if (!r.ok) allOk = false;
+            const filtered = filterPayloadForBundle(b.type, rawVal);
+            if (Object.keys(filtered).length === 0) {
+              skipped += 1;
+              continue;
+            }
+            const arr = byDevice.get(b.device_id) || [];
+            arr.push(b);
+            byDevice.set(b.device_id, arr);
           }
-          summary.push(`Gruppe #${act.group_id} -> ${act.on ? "Ein" : "Aus"} (${bundles.length} Ziele)`);
+          let executed = 0;
+          await Promise.all(
+            Array.from(byDevice.values()).map(async (devBundles) => {
+              for (const b of devBundles) {
+                const filtered = filterPayloadForBundle(b.type, rawVal);
+                const r = await this.deps.executeBundle(b.id, filtered);
+                executed += 1;
+                if (!r.ok) allOk = false;
+              }
+            }),
+          );
+          const desc =
+            typeof rawVal.on === "boolean" && Object.keys(rawVal).length === 1
+              ? rawVal.on ? "Ein" : "Aus"
+              : Object.entries(rawVal)
+                  .map(([k, v]) => `${k}=${String(v)}`)
+                  .join(", ");
+          summary.push(
+            `Gruppe #${act.group_id} -> ${desc} (${executed} Ziele${skipped > 0 ? `, ${skipped} übersprungen` : ""})`,
+          );
         } else if (act.type === "notify") {
           await this.deps.sendNotification({
             eventType: "automation",

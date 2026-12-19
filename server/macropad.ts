@@ -91,6 +91,8 @@ export interface MacropadDirectLedTarget {
   neopixel_pin?: number | null;
   neopixel_count?: number;
   source_bundle_id?: number | null;
+  connected?: boolean;
+  online?: boolean;
 }
 
 export type MacropadActionType =
@@ -623,6 +625,7 @@ export interface MacropadController {
   active_encoder_mode: MacropadEncoderMode;
   active_direct_target_id?: string | null;
   active_smarthome_bundle_id?: number | null;
+  all_targets_mode?: "connected" | "all";
   runtime_flags?: boolean[];
   saved_macros?: MacropadSavedMacro[];
   controls: MacropadControl[];
@@ -1657,6 +1660,8 @@ export function normalizeMacropadController(input: Partial<MacropadController>, 
           t.source_bundle_id !== null && t.source_bundle_id !== undefined && Number.isFinite(Number(t.source_bundle_id))
             ? Number(t.source_bundle_id)
             : null,
+        ...(typeof t.connected === "boolean" ? { connected: t.connected } : {}),
+        ...(typeof t.online === "boolean" ? { online: t.online } : {}),
       }))
     : [];
 
@@ -2034,6 +2039,7 @@ export function normalizeMacropadController(input: Partial<MacropadController>, 
       Number.isFinite(Number(input.active_smarthome_bundle_id))
         ? Math.trunc(Number(input.active_smarthome_bundle_id))
         : null,
+    all_targets_mode: input.all_targets_mode === "connected" ? "connected" : "all",
     runtime_flags: runtimeFlags,
     saved_macros: savedMacros,
     controls,

@@ -42,7 +42,17 @@ import {
   STANDARD_GATT_PROFILES,
 } from "./ble.js";
 import { FUNCTIONS, HardwareProtocol, loadBoards, PinAssignment, validatePins } from "./boards.js";
-import { BundleType, clean, CONTROL, NEED, toPins, validOptions } from "./bundles.js";
+import {
+  AVAILABLE_EFFECTS,
+  BundleType,
+  clean,
+  computeGroupCapabilities,
+  CONTROL,
+  filterPayloadForBundle,
+  NEED,
+  toPins,
+  validOptions,
+} from "./bundles.js";
 import { DeviceCommsManager } from "./comms.js";
 import {
   BleDataFormat,
@@ -1319,11 +1329,18 @@ app.get("/api/groups/:gid/dashboard", (req: Request, res: Response) => {
     res.status(403).json({ detail: "Kein Zugriff auf diese Gruppe." });
     return;
   }
-  const bundles = store.bundlesForGroup(gid).map((b) => bundleView(b, store.getLevelForBundle(user, b)));
+  const rawBundles = store.bundlesForGroup(gid);
+  const bundles = rawBundles.map((b) => bundleView(b, store.getLevelForBundle(user, b)));
+  const capabilities = computeGroupCapabilities(rawBundles);
+  const onlineCount = rawBundles.filter((b) => store.devices.get(b.device_id)?.online).length;
   const layout = store.layouts.get(gid) ?? [];
   res.json({
     group: { id: g.id, name: g.name, level: lv },
     bundles,
+    capabilities,
+    available_effects: AVAILABLE_EFFECTS,
+    online_count: onlineCount,
+    total_count: rawBundles.length,
     layout,
   });
 });
@@ -7024,7 +7041,7 @@ app.post("/api/devices/:did/telemetry", (req: Request, res: Response) => {
   res.json({ ok: true });
 });
 
-// --- Group Bulk Control ---
+// --- Group Bulk Control (capability-filtered, parallel per device) ---
 app.post("/api/groups/:gid/bulk", async (req: Request, res: Response) => {
   const user = requireAuth(req, res);
   if (!user) return;
@@ -7034,14 +7051,114 @@ app.post("/api/groups/:gid/bulk", async (req: Request, res: Response) => {
     res.status(403).json({ detail: "Keine Steuerungsberechtigung für diese Gruppe." });
     return;
   }
-  const on = Boolean(req.body?.on);
-  const targets = store.bundlesForGroup(gid).filter((b) => CONTROL.has(b.type) && store.getLevelForBundle(user, b) >= 2);
-  const results = [];
-  for (const b of targets) {
-    const r = await comms.executeBundleCommand({ bundle: b, value: { on }, userId: user.id });
-    results.push({ bundle_id: b.id, ok: r.ok, message: r.message });
+  const rawPayload: Record<string, unknown> =
+    req.body?.value && typeof req.body.value === "object" && !Array.isArray(req.body.value)
+      ? { ...(req.body.value as Record<string, unknown>) }
+      : {};
+  for (const key of ["on", "brightness", "color", "white", "effect", "transition_ms", "speed", "position", "target_temp", "locked", "armed", "mode"]) {
+    if (req.body?.[key] !== undefined && rawPayload[key] === undefined) {
+      rawPayload[key] = req.body[key];
+    }
   }
-  res.json({ ok: results.every((r) => r.ok), count: results.length, results });
+  if (Object.keys(rawPayload).length === 0) {
+    res.status(400).json({ detail: "Keine gültigen Steuerwerte übergeben." });
+    return;
+  }
+
+  const allInGroup = store.bundlesForGroup(gid);
+  const eligible = allInGroup.filter((b) => CONTROL.has(b.type) && store.getLevelForBundle(user, b) >= 2);
+  const skipped: Array<{ bundle_id: number; reason: string }> = [];
+  const byDevice = new Map<number, Array<{ bundle: (typeof eligible)[number]; payload: Record<string, unknown> }>>();
+
+  for (const b of eligible) {
+    const filtered = filterPayloadForBundle(b.type, rawPayload);
+    if (Object.keys(filtered).length === 0) {
+      skipped.push({ bundle_id: b.id, reason: `Funktion wird von Typ '${b.type}' nicht unterstützt.` });
+      continue;
+    }
+    const list = byDevice.get(b.device_id) || [];
+    list.push({ bundle: b, payload: filtered });
+    byDevice.set(b.device_id, list);
+  }
+
+  const results: Array<{ bundle_id: number; ok: boolean; message: string; payload: Record<string, unknown> }> = [];
+  await Promise.all(
+    Array.from(byDevice.values()).map(async (entries) => {
+      for (const entry of entries) {
+        const r = await comms.executeBundleCommand({
+          bundle: entry.bundle,
+          value: entry.payload,
+          userId: user.id,
+          source: "group_bulk",
+          groupId: gid,
+        });
+        results.push({ bundle_id: entry.bundle.id, ok: r.ok, message: r.message, payload: entry.payload });
+      }
+    }),
+  );
+
+  res.json({
+    ok: results.length > 0 && results.every((r) => r.ok),
+    count: results.length,
+    skipped_count: skipped.length,
+    skipped,
+    results,
+  });
+});
+
+// --- Command History (RBAC-filtered) ---
+app.get("/api/command-history", (req: Request, res: Response) => {
+  const user = requireAuth(req, res);
+  if (!user) return;
+  const limit = Number(req.query.limit ?? 50);
+  const offset = Number(req.query.offset ?? 0);
+  const deviceId = req.query.device_id !== undefined && req.query.device_id !== "" ? Number(req.query.device_id) : undefined;
+  const bundleId = req.query.bundle_id !== undefined && req.query.bundle_id !== "" ? Number(req.query.bundle_id) : undefined;
+  const groupId = req.query.group_id !== undefined && req.query.group_id !== "" ? Number(req.query.group_id) : undefined;
+  const source = typeof req.query.source === "string" && req.query.source.trim() ? req.query.source.trim() : undefined;
+  const okParam = typeof req.query.ok === "string" ? req.query.ok.toLowerCase() : "";
+  const okFilter = okParam === "1" || okParam === "true" ? true : okParam === "0" || okParam === "false" ? false : undefined;
+
+  const isAdmin = user.role === "admin";
+  const allowedBundleIds = isAdmin
+    ? undefined
+    : Array.from(store.bundles.values()).filter((b) => store.getLevelForBundle(user, b) >= 1).map((b) => b.id);
+  const allowedDeviceIds = isAdmin
+    ? undefined
+    : Array.from(store.devices.values()).filter((d) => store.getDeviceGroupIds(d).some((gid) => store.getLevel(user, gid) >= 1)).map((d) => d.id);
+  const allowedGroupIds = isAdmin
+    ? undefined
+    : Array.from(store.groups.values()).filter((g) => store.getLevel(user, g.id) >= 1).map((g) => g.id);
+
+  const data = store.db.queryCommandHistory({
+    limit: Number.isFinite(limit) ? limit : 50,
+    offset: Number.isFinite(offset) ? offset : 0,
+    device_id: deviceId !== undefined && Number.isInteger(deviceId) ? deviceId : undefined,
+    bundle_id: bundleId !== undefined && Number.isInteger(bundleId) ? bundleId : undefined,
+    group_id: groupId !== undefined && Number.isInteger(groupId) ? groupId : undefined,
+    source,
+    ok: okFilter,
+    restrict_to_allowed: !isAdmin,
+    allowed_bundle_ids: allowedBundleIds,
+    allowed_device_ids: allowedDeviceIds,
+    allowed_group_ids: allowedGroupIds,
+  });
+  res.json(data);
+});
+
+app.delete("/api/admin/command-history", (req: Request, res: Response) => {
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
+  const olderThanDays = req.query.older_than_days !== undefined ? Number(req.query.older_than_days) : undefined;
+  const deleted = store.db.clearCommandHistory(olderThanDays);
+  store.db.appendAudit({
+    user_id: admin.id,
+    username: admin.name,
+    action: "command_history.cleared",
+    details: { deleted, older_than_days: olderThanDays ?? null },
+    ip: req.ip || null,
+  });
+  res.json({ ok: true, deleted });
 });
 
 // --- Favorites ---
@@ -7206,6 +7323,142 @@ app.post("/api/scenes/:id/activate", async (req: Request, res: Response) => {
   const result = await automations.activateScene(id);
   store.db.appendAudit({ user_id: user.id, username: user.name, action: "scene.activated", target_type: "scene", target_id: String(id), ip: req.ip || null });
   res.json(result);
+});
+
+app.post("/api/scenes/:id/duplicate", (req: Request, res: Response) => {
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ detail: "Ungültige Szenen-ID." });
+    return;
+  }
+  const row = store.db.getScene(id);
+  if (!row) {
+    res.status(404).json({ detail: "Szene nicht gefunden." });
+    return;
+  }
+  const baseName = `${row.name} (Kopie)`.slice(0, 60);
+  const created = store.db.createScene({
+    name: typeof req.body?.name === "string" && req.body.name.trim() ? req.body.name.trim().slice(0, 60) : baseName,
+    icon: row.icon,
+    description: row.description,
+    actions_json: row.actions_json,
+  });
+  store.db.appendAudit({ user_id: admin.id, username: admin.name, action: "scene.duplicated", target_type: "scene", target_id: String(created.id), details: { source_id: id }, ip: req.ip || null });
+  res.status(201).json({ scene: automations.parseSceneRow(created) });
+});
+
+app.post("/api/scenes/preview", async (req: Request, res: Response) => {
+  const user = requireAuth(req, res);
+  if (!user) return;
+  const rawActions = req.body?.actions;
+  const actionsCheck = validateActions(rawActions);
+  if (!actionsCheck.ok) {
+    res.status(400).json({ detail: actionsCheck.error });
+    return;
+  }
+  if (automations.wouldCreateSceneCycle(null, actionsCheck.actions)) {
+    res.status(400).json({ detail: "Zyklische Szenenreferenz erkannt." });
+    return;
+  }
+  const perm = automations.canUserExecuteActions(user, actionsCheck.actions, new Set());
+  if (!perm.ok) {
+    res.status(403).json({ detail: perm.error });
+    return;
+  }
+  const result = await automations.runActions(actionsCheck.actions);
+  store.db.appendAudit({ user_id: user.id, username: user.name, action: "scene.previewed", target_type: "scene", target_id: "preview", ip: req.ip || null });
+  res.json(result);
+});
+
+app.get("/api/macropad-controllers", (req: Request, res: Response) => {
+  const user = requireAuth(req, res);
+  if (!user) return;
+  const controllers = Array.from(store.macropads.values()).map((c) => ({
+    id: c.id,
+    name: c.name,
+    all_targets_mode: c.all_targets_mode === "connected" ? "connected" : "all",
+    profiles: (c.profiles || []).map((p) => ({ id: p.id, index: p.index, name: p.name, mode: p.mode })),
+    controls: (c.controls || []).map((ctrl) => ({ id: ctrl.id, label: ctrl.label, type: ctrl.kind })),
+  }));
+  const groups = Array.from(store.groups.values())
+    .filter((g) => store.getLevel(user, g.id) >= 1)
+    .map((g) => ({ id: g.id, name: g.name }));
+  res.json({ controllers, groups });
+});
+
+app.post("/api/scenes/:id/bind-macropad", (req: Request, res: Response) => {
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
+  const sceneId = Number(req.params.id);
+  const sceneRow = store.db.getScene(sceneId);
+  if (!sceneRow) {
+    res.status(404).json({ detail: "Szene nicht gefunden." });
+    return;
+  }
+  const controllerId = String(req.body?.controller_id || "").trim();
+  const controlId = String(req.body?.control_id || "").trim();
+  const trigger = String(req.body?.trigger || "click").trim();
+  const profileId = req.body?.profile_id ? String(req.body.profile_id).trim() : null;
+  const allowedTriggers = new Set(["click", "double_click", "long_press", "press", "enc_press"]);
+  if (!allowedTriggers.has(trigger)) {
+    res.status(400).json({ detail: "Ungültiger Auslöser (Trigger)." });
+    return;
+  }
+  const ctrl = store.macropads.get(controllerId);
+  if (!ctrl) {
+    res.status(404).json({ detail: "Makropad-Controller nicht gefunden." });
+    return;
+  }
+  const control = (ctrl.controls || []).find((c) => c.id === controlId);
+  if (!control) {
+    res.status(404).json({ detail: "Taste/Element auf diesem Makropad nicht gefunden." });
+    return;
+  }
+  let profileIndex: number | null = null;
+  if (profileId) {
+    const matchedProf = (ctrl.profiles || []).find((p) => p.id === profileId || String(p.index) === profileId);
+    if (matchedProf && Number.isFinite(matchedProf.index)) {
+      profileIndex = Math.max(0, Math.trunc(matchedProf.index));
+    }
+  }
+  if (!Array.isArray(control.bindings)) control.bindings = [];
+  const bindingId = `scene_${sceneId}_${controlId}_${trigger}${profileIndex !== null ? `_p${profileIndex}` : ""}`;
+  const existingIdx = control.bindings.findIndex(
+    (b) => b.id === bindingId || (b.trigger === trigger && (b.profile_index ?? null) === profileIndex),
+  );
+  const nextBinding = {
+    id: bindingId,
+    label: `Szene: ${sceneRow.name}`,
+    profile_index: profileIndex,
+    trigger: trigger as "click",
+    mode: "single" as const,
+    steps: [
+      {
+        action: "scene_activate" as unknown as "toggle",
+        scene_id: sceneId,
+      } as Record<string, unknown>,
+    ],
+  };
+  if (existingIdx >= 0) {
+    control.bindings[existingIdx] = nextBinding as unknown as (typeof control.bindings)[number];
+  } else {
+    control.bindings.push(nextBinding as unknown as (typeof control.bindings)[number]);
+  }
+  ctrl.updated_at = new Date().toISOString();
+  store.macropads.set(ctrl.id, ctrl);
+  store.save();
+  store.db.appendAudit({
+    user_id: admin.id,
+    username: admin.name,
+    action: "scene.bound_macropad",
+    target_type: "scene",
+    target_id: String(sceneId),
+    details: { controller_id: ctrl.id, control_id: controlId, trigger, profile_id: profileId, profile_index: profileIndex },
+    ip: req.ip || null,
+  });
+  res.json({ ok: true, controller_id: ctrl.id, control_id: controlId, trigger, profile_index: profileIndex, binding: nextBinding });
 });
 
 // --- Automations & Solar ---

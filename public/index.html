@@ -91,8 +91,6 @@
     <button id="themeToggle" type="button" class="ghost sm theme-btn" aria-pressed="false"></button>
   </header>
 
-  <div id="pairingBannerHost" class="pairing-banner-host" role="region" aria-live="polite" aria-label="Offene Geräte-Verbindungsanfragen" hidden></div>
-
   <div class="shell-body">
     <nav id="nav" aria-label="Hauptnavigation"></nav>
     <main id="view" tabindex="-1"></main>
@@ -102,6 +100,7 @@
 </div>
 
 <div id="a11yLive" class="sr-only" aria-live="polite" aria-atomic="true"></div>
+<div id="settingsOverlay" class="settings-overlay" role="dialog" aria-modal="true" aria-labelledby="settingsOverlayTitle" hidden></div>
 <dialog id="dlg"></dialog>
 <div id="toast" role="status" aria-live="polite"></div>
 <script src="/icons.js"></script>
