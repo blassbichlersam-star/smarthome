@@ -47,6 +47,10 @@ import {
   listActiveAudioApps,
 } from "./laptop-service.js";
 import {
+  ENCODER_PRESETS,
+  resolveEffectiveProfileExecutionMode,
+} from "./service-policy.js";
+import {
   BleScanAdvertisement,
   buildPairedDeviceKey,
   classifyBleRssi,
@@ -366,6 +370,11 @@ syncPairedBleRegistry();
 export interface CreateMacropadAppOptions {
   desktop?: boolean;
   onShutdown?: () => void;
+  onServiceControllerReady?: (ctrl: {
+    start: () => unknown;
+    stop: () => unknown;
+    isRunning: () => boolean;
+  }) => void;
 }
 
 export const SAFE_SYSTEM_PRESETS = [
@@ -555,6 +564,10 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
       if (evt.profile_index !== null && evt.profile_index !== undefined && evt.profile_index >= 0 && evt.profile_index < (ctrl.profiles?.length || 1)) {
         ctrl.active_profile = evt.profile_index;
       }
+      const effMode = resolveEffectiveProfileExecutionMode(ctrl, ctrl.active_profile ?? 0);
+      if (effMode === "mcu_local" && evt.mode === "raw") {
+        // Still allow explicit raw events routed via /api/service/event while exposing mode context
+      }
     }
     const res = await runtime.dispatchControlTrigger({
       controllerId: targetCtrlId,
@@ -568,6 +581,36 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
       summary: res.message || `${evt.control_id} · ${evt.trigger}`,
     };
   }, true);
+
+  let serviceRevision = 1;
+  const serviceSseSenders = new Set<(payload: unknown) => void>();
+  const broadcastServiceEvent = (payload: Record<string, unknown>) => {
+    serviceRevision += 1;
+    const msg = { ...payload, revision: serviceRevision, at: new Date().toISOString() };
+    for (const send of serviceSseSenders) {
+      try {
+        send(msg);
+      } catch {
+        // ignore broken client
+      }
+    }
+  };
+
+  if (typeof options.onServiceControllerReady === "function") {
+    options.onServiceControllerReady({
+      start: () => {
+        const st = laptopService.start();
+        broadcastServiceEvent({ type: "service_status", running: st.running });
+        return st;
+      },
+      stop: () => {
+        const st = laptopService.stop();
+        broadcastServiceEvent({ type: "service_status", running: st.running });
+        return st;
+      },
+      isRunning: () => laptopService.getStatus().running,
+    });
+  }
 
   app.get("/api/health", (_req: Request, res: Response) => {
     res.json({
@@ -851,6 +894,11 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
     runtime.registerController(updated);
     saveProjects();
     syncPairedBleRegistry();
+    broadcastServiceEvent({
+      type: "config_updated",
+      controller_id: id,
+      updated_at: updated.updated_at,
+    });
     res.json(updated);
   });
 
@@ -3043,7 +3091,14 @@ try {
       }
     };
 
-    send({ type: "connected", at: new Date().toISOString(), running: runtime.getRunningMacroCount() });
+    send({
+      type: "connected",
+      at: new Date().toISOString(),
+      running: runtime.getRunningMacroCount(),
+      service_running: laptopService.getStatus().running,
+      revision: serviceRevision,
+    });
+    serviceSseSenders.add(send);
     const unsubscribe = runtime.subscribeEvents((ev) => send(ev));
     const keepAlive = setInterval(() => {
       try {
@@ -3055,6 +3110,7 @@ try {
 
     req.on("close", () => {
       clearInterval(keepAlive);
+      serviceSseSenders.delete(send);
       unsubscribe();
       res.end();
     });
@@ -3304,20 +3360,46 @@ try {
 
   // --- Laptop Background Service (raw event -> local & SmartHome commands, per-app volume) ---
   app.get("/api/service/status", (_req: Request, res: Response) => {
+    const firstId = Array.from(projects.keys())[0] || null;
     res.json({
       ...laptopService.getStatus(),
       desktop: isDesktop,
       bridge_running: serialBridgeState.running,
       known_apps: KNOWN_AUDIO_APP_SUGGESTIONS,
+      active_controller_id: firstId,
+      revision: serviceRevision,
+    });
+  });
+
+  app.get("/api/service/presets", (_req: Request, res: Response) => {
+    res.json({
+      encoder_presets: ENCODER_PRESETS,
+      known_apps: KNOWN_AUDIO_APP_SUGGESTIONS,
+    });
+  });
+
+  app.post("/api/service/sync", (_req: Request, res: Response) => {
+    runtime.syncControllers(Array.from(projects.values()));
+    broadcastServiceEvent({ type: "service_synced" });
+    res.json({
+      ok: true,
+      revision: serviceRevision,
+      running: laptopService.getStatus().running,
+      projects: projects.size,
+      updated_at: new Date().toISOString(),
     });
   });
 
   app.post("/api/service/start", (_req: Request, res: Response) => {
-    res.json(laptopService.start());
+    const st = laptopService.start();
+    broadcastServiceEvent({ type: "service_status", running: st.running });
+    res.json(st);
   });
 
   app.post("/api/service/stop", (_req: Request, res: Response) => {
-    res.json(laptopService.stop());
+    const st = laptopService.stop();
+    broadcastServiceEvent({ type: "service_status", running: st.running });
+    res.json(st);
   });
 
   app.post("/api/service/event", async (req: Request, res: Response) => {
@@ -3347,6 +3429,10 @@ try {
       { allowSystemExec: isDesktop },
     );
     res.status(result.ok ? 200 : 400).json(result);
+  });
+
+  app.get("/service", (_req: Request, res: Response) => {
+    res.sendFile(path.join(APP_PATHS.publicDir, "service.html"));
   });
 
   app.get("/tokens.css", (_req: Request, res: Response) => {

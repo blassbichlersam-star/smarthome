@@ -105,9 +105,20 @@ export function isForbiddenIp(rawIp: string, allowLan: boolean): { forbidden: bo
     // IPv4-mapped IPv6 (::ffff:a.b.c.d) or IPv4-compatible (::a.b.c.d)
     const isIpv4Mapped = words.slice(0, 5).every((w) => w === 0) && words[5] === 0xffff;
     const isIpv4Compatible = words.slice(0, 6).every((w) => w === 0) && !(words[6] === 0 && words[7] <= 1);
-    if (isIpv4Mapped || isIpv4Compatible) {
+    // NAT64 well-known prefix (64:ff9b::/96)
+    const isNat64 =
+      words[0] === 0x0064 &&
+      words[1] === 0xff9b &&
+      words.slice(2, 6).every((w) => w === 0);
+    if (isIpv4Mapped || isIpv4Compatible || isNat64) {
       const v4 = [(words[6] >> 8) & 0xff, words[6] & 0xff, (words[7] >> 8) & 0xff, words[7] & 0xff];
       return isForbiddenIpv4Parts(v4, allowLan);
+    }
+    // 6to4 (2002::/16) embeds IPv4 in words[1]..words[2]
+    if (words[0] === 0x2002) {
+      const v4 = [(words[1] >> 8) & 0xff, words[1] & 0xff, (words[2] >> 8) & 0xff, words[2] & 0xff];
+      const v4Check = isForbiddenIpv4Parts(v4, allowLan);
+      if (v4Check.forbidden) return v4Check;
     }
 
     // IPv6 Link-Local fe80::/10 -> always blocked
@@ -246,6 +257,7 @@ export interface SafeOutboundFetchInit {
   timeoutMs?: number;
   signal?: AbortSignal;
   maxRedirects?: number;
+  maxResponseBytes?: number;
 }
 
 export interface SafeOutboundResponse {
@@ -256,6 +268,29 @@ export interface SafeOutboundResponse {
   url: string;
   text: () => Promise<string>;
   json: () => Promise<unknown>;
+}
+
+const DEFAULT_MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
+const SENSITIVE_REDIRECT_HEADERS = new Set([
+  "authorization",
+  "proxy-authorization",
+  "cookie",
+  "x-api-key",
+  "x-auth-token",
+]);
+
+function stripHeaders(
+  headers: Record<string, string> | undefined,
+  names: Set<string>,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!headers) return out;
+  for (const [k, v] of Object.entries(headers)) {
+    if (!names.has(k.toLowerCase())) {
+      out[k] = v;
+    }
+  }
+  return out;
 }
 
 function sendPinnedRequest(
@@ -269,12 +304,27 @@ function sendPinnedRequest(
     const mod = isHttps ? https : http;
     const port = url.port ? Number(url.port) : isHttps ? 443 : 80;
     const timeoutMs = init.timeoutMs ?? 5000;
+    const maxResponseBytes = Math.max(1024, init.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES);
     const headers: Record<string, string> = { ...(init.headers || {}) };
     if (init.body !== undefined && !Object.keys(headers).some((k) => k.toLowerCase() === "content-length")) {
       const byteLen =
         typeof init.body === "string" ? Buffer.byteLength(init.body, "utf8") : init.body.byteLength;
       headers["Content-Length"] = String(byteLen);
     }
+
+    let settled = false;
+    const settleResolve = (val: { status: number; statusText: string; headers: http.IncomingHttpHeaders; bodyBuf: Buffer }) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(val);
+    };
+    const settleReject = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
 
     const req = mod.request(
       {
@@ -290,20 +340,46 @@ function sendPinnedRequest(
         },
       },
       (res) => {
+        const clHeader = res.headers["content-length"];
+        if (clHeader !== undefined) {
+          const declaredLen = Number(Array.isArray(clHeader) ? clHeader[0] : clHeader);
+          if (Number.isFinite(declaredLen) && declaredLen > maxResponseBytes) {
+            const err = new Error(`HTTP-Antwort überschreitet Größenlimit (${declaredLen} > ${maxResponseBytes} Bytes).`);
+            (err as Error & { code?: string }).code = "RESPONSE_TOO_LARGE";
+            settleReject(err);
+            res.destroy();
+            req.destroy(err);
+            return;
+          }
+        }
+
         const chunks: Buffer[] = [];
-        res.on("data", (chunk: Buffer) => chunks.push(chunk));
+        let totalBytes = 0;
+        res.on("data", (chunk: Buffer) => {
+          totalBytes += chunk.length;
+          if (totalBytes > maxResponseBytes) {
+            const err = new Error(`HTTP-Antwort überschreitet Größenlimit (> ${maxResponseBytes} Bytes).`);
+            (err as Error & { code?: string }).code = "RESPONSE_TOO_LARGE";
+            settleReject(err);
+            res.destroy();
+            req.destroy(err);
+            return;
+          }
+          chunks.push(chunk);
+        });
         res.on("end", () => {
-          cleanup();
-          resolve({
+          settleResolve({
             status: res.statusCode || 0,
             statusText: res.statusMessage || "",
             headers: res.headers,
             bodyBuf: Buffer.concat(chunks),
           });
         });
+        res.on("aborted", () => {
+          settleReject(new Error("HTTP-Antwort wurde vorzeitig abgebrochen."));
+        });
         res.on("error", (err) => {
-          cleanup();
-          reject(err);
+          settleReject(err);
         });
       },
     );
@@ -312,12 +388,14 @@ function sendPinnedRequest(
       const err = new Error("Zeitüberschreitung oder Abbruch");
       err.name = "AbortError";
       req.destroy(err);
+      settleReject(err);
     };
 
     const timer = setTimeout(() => {
       const err = new Error(`Zeitüberschreitung nach ${timeoutMs} ms`);
       err.name = "TimeoutError";
       req.destroy(err);
+      settleReject(err);
     }, timeoutMs);
 
     const cleanup = () => {
@@ -336,8 +414,7 @@ function sendPinnedRequest(
     }
 
     req.on("error", (err) => {
-      cleanup();
-      reject(err);
+      settleReject(err);
     });
 
     if (init.body !== undefined) {
@@ -356,6 +433,7 @@ export async function safeOutboundFetch(
   let currentUrl = rawUrl;
   let method = init.method || "GET";
   let body = init.body;
+  let currentHeaders: Record<string, string> = { ...(init.headers || {}) };
 
   for (let hop = 0; hop <= maxRedirects; hop++) {
     const resolved = await resolveAndValidateOutboundUrl(currentUrl, guardOpts);
@@ -367,6 +445,7 @@ export async function safeOutboundFetch(
 
     const res = await sendPinnedRequest(resolved.url, resolved.resolvedIp, resolved.family, {
       ...init,
+      headers: currentHeaders,
       method,
       body,
     });
@@ -375,17 +454,30 @@ export async function safeOutboundFetch(
       if (hop >= maxRedirects) {
         throw new Error("Zu viele HTTP-Weiterleitungen.");
       }
-      const nextUrl = new URL(String(res.headers.location), resolved.url).toString();
+      let nextParsed: URL;
+      try {
+        nextParsed = new URL(String(res.headers.location), resolved.url);
+      } catch {
+        throw new Error("Ungültiger Weiterleitungs-Header (Location).");
+      }
+      const nextUrl = nextParsed.toString();
       const nextGuard = await resolveAndValidateOutboundUrl(nextUrl, guardOpts);
       if (!nextGuard.ok) {
         const err = new Error(`Weiterleitung blockiert: ${nextGuard.error}`);
         (err as Error & { code?: string }).code = "SSRF_REDIRECT_BLOCKED";
         throw err;
       }
+      // Never forward credentials or API keys across origin boundaries on redirect
+      if (resolved.url.origin !== nextGuard.url.origin) {
+        currentHeaders = stripHeaders(currentHeaders, SENSITIVE_REDIRECT_HEADERS);
+      }
+      // Always strip host header so Node sets the target host accurately
+      currentHeaders = stripHeaders(currentHeaders, new Set(["host"]));
       currentUrl = nextUrl;
-      if (res.status === 303 || ((res.status === 301 || res.status === 302) && method === "POST")) {
+      if (res.status === 303 || ((res.status === 301 || res.status === 302) && method.toUpperCase() === "POST")) {
         method = "GET";
         body = undefined;
+        currentHeaders = stripHeaders(currentHeaders, new Set(["content-length", "content-type"]));
       }
       continue;
     }

@@ -145,8 +145,9 @@ export async function probeThirdPartyHttpDevice(
 
   for (const suffix of pathsByEcosystem[ecosystem] || ["/"]) {
     try {
+      const probeUrl = new URL(suffix, check.url.origin).toString();
       const resp = await safeOutboundFetch(
-        `${baseUrl}${suffix}`,
+        probeUrl,
         { method: "GET", timeoutMs, maxRedirects: 2 },
         { allowLan: true, allowedProtocols: ["http:", "https:"] },
       );

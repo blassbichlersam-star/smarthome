@@ -82,7 +82,7 @@ import {
 } from "./devices.js";
 import { generateMicrocontrollerFirmware, listFirmwareBins, resolveFirmwareBinPath } from "./firmware.js";
 import { inferControllerFamily } from "./firmware-modules/hal.js";
-import { activeFlashControls, activePortJobs, bus, FIRMWARE_VARIANTS, flashJobs, normalizePortKey } from "./flasher.js";
+import { activeFlashControls, activePortJobs, bus, FIRMWARE_VARIANTS, flashJobs, normalizePortKey, pruneCompletedFlashJobs } from "./flasher.js";
 import {
   detectFlashToolchainsAsync,
   discoverSerialPorts,
@@ -3704,6 +3704,15 @@ app.get("/api/admin/devices/:did/firmware", (req: Request, res: Response) => {
     .filter((b) => b.device_id === dev.id && b.options?.sensor_driver)
     .map((b) => b.options.sensor_driver!)
     .filter(Boolean);
+  let rootCaPem: string | undefined;
+  const tlsCertEnv = (process.env.SMARTHOME_TLS_CERT || "").trim();
+  if (serverWsUrl.startsWith("wss://") && tlsCertEnv && fs.existsSync(tlsCertEnv)) {
+    try {
+      rootCaPem = fs.readFileSync(tlsCertEnv, "utf8");
+    } catch {
+      rootCaPem = undefined;
+    }
+  }
   const bundle = generateMicrocontrollerFirmware({
     device: dev,
     token,
@@ -3718,6 +3727,7 @@ app.get("/api/admin/devices/:did/firmware", (req: Request, res: Response) => {
     sensorDrivers,
     deepSleepSec: Number(req.query?.deep_sleep_s || 0),
     batteryAdcPin: req.query?.battery_adc_pin !== undefined ? Number(req.query.battery_adc_pin) : -1,
+    rootCaPem,
   });
   res.json({ ...bundle, token });
 });
@@ -3841,6 +3851,7 @@ app.post("/api/admin/flash", async (req: Request, res: Response) => {
       msg: "Flash-Job gestartet (Vorbereitung & Kompilierung)…",
       device: null as number | null,
     };
+    pruneCompletedFlashJobs();
     flashJobs.set(jobId, job);
     activePortJobs.set(portKey, jobId);
 
@@ -3966,6 +3977,7 @@ app.post("/api/admin/flash", async (req: Request, res: Response) => {
     msg: "Test-Firmware wird auf virtuellen Port geflasht...",
     device: null as number | null,
   };
+  pruneCompletedFlashJobs();
   flashJobs.set(jobId, job);
   activePortJobs.set(portKey, jobId);
   bus.publish("flash", job);
@@ -10475,6 +10487,11 @@ function shutdownServices() {
   comms.stopHealthMonitor();
   automations.stop();
   comms.mqtt.disconnect();
+  try {
+    store.db.close();
+  } catch {
+    // ignore if already closed
+  }
 }
 
 server.on("close", () => {
@@ -10487,12 +10504,12 @@ function handleFatalProcessError(kind: string, err: unknown) {
   if (fatalShuttingDown) return;
   fatalShuttingDown = true;
   try {
-    shutdownServices();
+    store.save();
   } catch {
     // ignore
   }
   try {
-    store.save();
+    shutdownServices();
   } catch {
     // ignore
   }

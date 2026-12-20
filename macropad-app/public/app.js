@@ -9686,29 +9686,6 @@ $("#themeToggleBtn").addEventListener("click", () => {
   applyTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark");
 });
 syncThemeToggleUi();
-$("#exitAppBtn").addEventListener("click", () => {
-  const performExit = async () => {
-    dirty = false;
-    try {
-      await api("/api/app/shutdown", "POST");
-    } catch {
-      // closing
-    }
-    setChildren(
-      document.body,
-      h(
-        "main",
-        { class: "app-closed-screen" },
-        h("div", {}, h("h2", {}, "Macropad Studio beendet"), h("p", {}, "Du kannst dieses Fenster jetzt schließen.")),
-      ),
-    );
-  };
-  confirmUnsavedGuard(
-    "Macropad Studio beenden",
-    "Es gibt noch ungespeicherte Änderungen. Möchtest du sie vor dem Beenden speichern?",
-    performExit,
-  );
-});
 
 async function init() {
   const [health, boards, list, presetsRes, onboardingRes] = await Promise.all([
@@ -9731,7 +9708,6 @@ async function init() {
       port: appCapabilities.usb_serial.bridge_port || null,
     };
   }
-  $("#exitAppBtn").hidden = !isDesktopMode;
 
   allBoards = boards;
   espBoards = boards.filter((b) => String(b.chip || "").toLowerCase().startsWith("esp32"));

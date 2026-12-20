@@ -1151,8 +1151,17 @@ ${directBleWriteBlock}
       setLedHealth(LED_ERROR, "WLAN getrennt für Direkt-HTTP");
       return false;
     }
+    if (strncmp(t.httpUrl, "http://", 7) != 0 && strncmp(t.httpUrl, "https://", 8) != 0) {
+      setLedHealth(LED_ERROR, "Ungültiges HTTP-URL-Schema");
+      return false;
+    }
     HTTPClient http;
-    http.begin(t.httpUrl);
+    if (!http.begin(t.httpUrl)) {
+      setLedHealth(LED_ERROR, "HTTP Direkt-LED Verbindung fehlgeschlagen");
+      return false;
+    }
+    http.setTimeout(4000);
+    http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);
     http.addHeader("Content-Type", "application/json");
     char jsonBody[160];
     snprintf(jsonBody, sizeof(jsonBody), "{\\"on\\":%s,\\"bri\\":%u,\\"seg\\":[{\\"col\\":[[%u,%u,%u]]}]}",
@@ -1829,6 +1838,7 @@ ${
     Serial.printf("[SmartHome-WS] Verbinde mit %s://%s:%u/ws/device ...\\n",
                   SH_USE_TLS ? "wss" : "ws", SH_HOST, SH_PORT);
     if (SH_USE_TLS) {
+      // Standard-TLS-Verifikation aktiv (ohne setInsecure)
       ws.beginSSL(SH_HOST, SH_PORT, "/ws/device");
     } else {
       ws.begin(SH_HOST, SH_PORT, "/ws/device");

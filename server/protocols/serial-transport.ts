@@ -49,6 +49,13 @@ export async function sendSerialDeviceCommand(params: {
       error: "Kein serieller Port bzw. USB-Gerätepfad konfiguriert.",
     };
   }
+  if (!isValidSerialPortPath(port)) {
+    return {
+      ok: false,
+      code: "SERIAL_PORT_INVALID",
+      error: `Ungültiger serieller Portpfad '${port}'.`,
+    };
+  }
 
   const frameObj = {
     t: "set",

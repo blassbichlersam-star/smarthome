@@ -132,14 +132,19 @@ test("production startup rejects short or default admin passwords and allows fir
 });
 
 test("server process aborts cleanly in production with unsafe SMARTHOME_ADMIN_PASSWORD and starts cleanly when unset", async () => {
-  const res = spawnSync("npx", ["tsx", "server/index.ts"], {
-    cwd: process.cwd(),
-    env: { ...process.env, NODE_ENV: "production", SMARTHOME_ADMIN_PASSWORD: "admin123456", PORT: "0" },
-    encoding: "utf8",
-    timeout: 8000,
-  });
-  assert.notEqual(res.status, 0);
-  assert.match(res.stderr + res.stdout, /SICHERHEITSFEHLER/);
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "sh-unsafe-pw-"));
+  try {
+    const res = spawnSync("npx", ["tsx", "server/index.ts"], {
+      cwd: process.cwd(),
+      env: { ...process.env, NODE_ENV: "production", SMARTHOME_DATA_DIR: tmpDir, SMARTHOME_ADMIN_PASSWORD: "admin123456", PORT: "0" },
+      encoding: "utf8",
+      timeout: 8000,
+    });
+    assert.notEqual(res.status, 0);
+    assert.match(res.stderr + res.stdout, /SICHERHEITSFEHLER/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 
   const prod = await startEphemeralServer({
     NODE_ENV: "production",
@@ -573,13 +578,18 @@ test("Govee H617A/H167 plugin matching and persisted devices initialize as unkno
       missed_heartbeats: 0,
     });
     s1.save();
+    s1.db.close();
 
     const s2 = new InMemoryStore({ SMARTHOME_DATA_DIR: tmpDir, SMARTHOME_ADMIN_PASSWORD: "RestartPass!2026" });
-    const loaded = s2.devices.get(dev.id);
-    assert.ok(loaded);
-    assert.equal(loaded.online, false);
-    assert.equal(loaded.status, "unknown");
-    assert.equal(loaded.connectivity_status, "unknown");
+    try {
+      const loaded = s2.devices.get(dev.id);
+      assert.ok(loaded);
+      assert.equal(loaded.online, false);
+      assert.equal(loaded.status, "unknown");
+      assert.equal(loaded.connectivity_status, "unknown");
+    } finally {
+      s2.db.close();
+    }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

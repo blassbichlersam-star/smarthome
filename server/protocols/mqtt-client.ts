@@ -1,6 +1,11 @@
+import crypto from "node:crypto";
 import { EventEmitter } from "node:events";
 import net from "node:net";
 import tls from "node:tls";
+
+const MAX_MQTT_PACKET_BYTES = 1 * 1024 * 1024;
+const MAX_MQTT_RX_BUFFER_BYTES = 2 * 1024 * 1024;
+const MAX_DISCOVERED_ENTRIES = 500;
 
 export interface MqttConfig {
   enabled: boolean;
@@ -84,6 +89,8 @@ export class MqttClient extends EventEmitter {
   private closing = false;
   private fatalConfigError = false;
   private reconnectAttempts = 0;
+  private lastPingRespAt = 0;
+  private awaitingPingResp = false;
 
   public connected = false;
   public connecting = false;
@@ -217,7 +224,7 @@ export class MqttClient extends EventEmitter {
     }
 
     const useTls = url.protocol === "mqtts:" || url.protocol === "ssl:" || url.protocol === "tls:";
-    const host = url.hostname.trim();
+    const host = url.hostname.trim().replace(/^\[|\]$/g, "");
     const port = url.port ? Number(url.port) : useTls ? 8883 : 1883;
     if (!host || !Number.isInteger(port) || port < 1 || port > 65535) {
       this.fatalConfigError = true;
@@ -227,7 +234,7 @@ export class MqttClient extends EventEmitter {
       return Promise.resolve(false);
     }
 
-    const clientId = this.config.clientId || `smarthome-hub-${process.pid}`;
+    const clientId = this.config.clientId || `smarthome-hub-${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
     const baseTopic = (this.config.baseTopic || "smarthome").replace(/\/+$/, "");
 
     this.connecting = true;
@@ -336,6 +343,18 @@ export class MqttClient extends EventEmitter {
 
       sock.on("data", (chunk: Buffer) => {
         if (this.socket !== sock) return;
+        if (this.rxBuf.length + chunk.length > MAX_MQTT_RX_BUFFER_BYTES) {
+          const err = new Error("MQTT-Empfangspuffer überschritten (Paket zu groß).");
+          this.safeEmitError(err);
+          this.rxBuf = Buffer.alloc(0);
+          try {
+            sock.destroy();
+          } catch {
+            // ignore
+          }
+          finish(false);
+          return;
+        }
         this.rxBuf = Buffer.concat([this.rxBuf, chunk]);
         this.drainPackets((connOk, errMsg) => {
           clearTimeout(timeoutTimer);
@@ -344,20 +363,27 @@ export class MqttClient extends EventEmitter {
             this.connecting = false;
             this.lastError = null;
             this.lastConnectedAt = new Date().toISOString();
+            this.lastPingRespAt = Date.now();
+            this.awaitingPingResp = false;
             this.reconnectAttempts = 0;
             this.startKeepAlive();
-            // Publish online state + default subscriptions
+            // Publish online state + default subscriptions (deduplicated via Set)
             void this.publish(`${baseTopic}/bridge/state`, "online", { retain: true, qos: 0 });
             const discPrefix = (this.config.discoveryPrefix || "homeassistant").replace(/\/+$/, "");
-            this.subscribe(`${discPrefix}/+/+/config`);
-            this.subscribe(`${discPrefix}/+/+/+/config`);
-            this.subscribe(`${baseTopic}/+/state`);
-            this.subscribe(`${baseTopic}/+/telemetry`);
-            this.subscribe(`${baseTopic}/+/availability`);
-            this.subscribe("stat/+/+");
-            this.subscribe("tele/+/+");
-            this.subscribe("zigbee2mqtt/bridge/devices");
-            this.subscribe("zigbee2mqtt/+");
+            const defaultSubs = [
+              `${discPrefix}/+/+/config`,
+              `${discPrefix}/+/+/+/config`,
+              `${baseTopic}/+/state`,
+              `${baseTopic}/+/telemetry`,
+              `${baseTopic}/+/availability`,
+              "stat/+/+",
+              "tele/+/+",
+              "zigbee2mqtt/bridge/devices",
+              "zigbee2mqtt/+",
+            ];
+            for (const sub of defaultSubs) {
+              this.subscriptions.add(sub);
+            }
             for (const sub of this.subscriptions) {
               this.sendSubscribe(sub);
             }
@@ -417,13 +443,24 @@ export class MqttClient extends EventEmitter {
 
   private startKeepAlive() {
     if (this.keepAliveTimer) clearInterval(this.keepAliveTimer);
+    this.awaitingPingResp = false;
+    this.lastPingRespAt = Date.now();
     this.keepAliveTimer = setInterval(() => {
-      if (this.socket && this.connected) {
+      if (!this.socket || !this.connected || this.socket.destroyed) return;
+      if (this.awaitingPingResp && Date.now() - this.lastPingRespAt > 45_000) {
+        this.safeEmitError(new Error("MQTT-Keepalive-Zeitüberschreitung (kein PINGRESP)."));
         try {
-          this.socket.write(Buffer.from([0xc0, 0x00])); // PINGREQ
+          this.socket.destroy();
         } catch {
           // ignore
         }
+        return;
+      }
+      try {
+        this.awaitingPingResp = true;
+        this.socket.write(Buffer.from([0xc0, 0x00])); // PINGREQ
+      } catch {
+        // ignore
       }
     }, 20_000);
     this.keepAliveTimer.unref?.();
@@ -445,9 +482,21 @@ export class MqttClient extends EventEmitter {
         encodedByte = this.rxBuf[idx++];
         value += (encodedByte & 127) * multiplier;
         multiplier *= 128;
-      } while ((encodedByte & 128) !== 0 && idx <= 4);
+        if (idx > 5) {
+          this.failProtocol("Ungültige MQTT-Paketgröße (Remaining Length > 4 Bytes).", onConnack);
+          return;
+        }
+      } while ((encodedByte & 128) !== 0);
 
       if (incomplete) return;
+      if ((encodedByte & 128) !== 0) {
+        this.failProtocol("Ungültige MQTT-Paketgröße (Remaining Length nicht terminiert).", onConnack);
+        return;
+      }
+      if (value > MAX_MQTT_PACKET_BYTES) {
+        this.failProtocol(`MQTT-Paket überschreitet Größenlimit (${value} > ${MAX_MQTT_PACKET_BYTES} Bytes).`, onConnack);
+        return;
+      }
       const totalLen = idx + value;
       if (this.rxBuf.length < totalLen) return;
 
@@ -488,7 +537,7 @@ export class MqttClient extends EventEmitter {
             pos += 2;
           }
           const msgStr = payload.subarray(pos).toString("utf8");
-          if (qos === 1 && pid > 0 && this.socket) {
+          if (qos === 1 && pid > 0 && this.socket && !this.socket.destroyed) {
             const ack = Buffer.alloc(4);
             ack[0] = 0x40;
             ack[1] = 0x02;
@@ -510,6 +559,27 @@ export class MqttClient extends EventEmitter {
           this.pendingPubacks.delete(pid);
           waiter.resolve();
         }
+      } else if (pktType === 13) {
+        // PINGRESP
+        this.awaitingPingResp = false;
+        this.lastPingRespAt = Date.now();
+      }
+    }
+  }
+
+  private failProtocol(msg: string, onConnack?: (ok: boolean, error?: string) => void) {
+    this.rxBuf = Buffer.alloc(0);
+    const sock = this.socket;
+    if (onConnack && !this.connected) {
+      onConnack(false, msg);
+    } else {
+      this.safeEmitError(new Error(msg));
+    }
+    if (sock && !sock.destroyed) {
+      try {
+        sock.destroy();
+      } catch {
+        // ignore
       }
     }
   }
@@ -523,6 +593,11 @@ export class MqttClient extends EventEmitter {
         const nodeId = parts.length === 4 ? parts[1] : "default";
         const objectId = parts.length === 4 ? parts[2] : parts[1];
         if (!message.trim()) {
+          for (const [key, entry] of this.discovered.entries()) {
+            if (entry.node_id === nodeId && entry.object_id === objectId && entry.component === component) {
+              this.discovered.delete(key);
+            }
+          }
           this.discovered.delete(`${nodeId}:${objectId}`);
           return;
         }
@@ -542,6 +617,10 @@ export class MqttClient extends EventEmitter {
             raw_config: cfg,
             discovered_at: new Date().toISOString(),
           };
+          if (!this.discovered.has(entry.unique_id) && this.discovered.size >= MAX_DISCOVERED_ENTRIES) {
+            const oldestKey = this.discovered.keys().next().value;
+            if (oldestKey !== undefined) this.discovered.delete(oldestKey);
+          }
           this.discovered.set(entry.unique_id, entry);
           this.emit("discovery", entry);
         } catch {

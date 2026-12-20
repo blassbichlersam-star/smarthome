@@ -201,7 +201,11 @@ void pollMacropadSerial() {
       }
       mpSerialLine = "";
     } else if (c != '\\r') {
-      mpSerialLine += c;
+      if (mpSerialLine.length() < 1024) {
+        mpSerialLine += c;
+      } else {
+        mpSerialLine = "";
+      }
     }
   }
 }`;

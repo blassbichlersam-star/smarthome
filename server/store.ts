@@ -1167,4 +1167,32 @@ export class Store {
 }
 
 export const InMemoryStore = Store;
-export const store = new Store();
+
+let _defaultStore: Store | null = null;
+function getDefaultStore(): Store {
+  if (!_defaultStore) {
+    _defaultStore = new Store();
+  }
+  return _defaultStore;
+}
+
+export const store: Store = new Proxy({} as Store, {
+  get(_target, prop) {
+    const instance = getDefaultStore();
+    const val = Reflect.get(instance, prop, instance);
+    return typeof val === "function" ? val.bind(instance) : val;
+  },
+  set(_target, prop, value) {
+    const instance = getDefaultStore();
+    return Reflect.set(instance, prop, value, instance);
+  },
+  has(_target, prop) {
+    return prop in getDefaultStore();
+  },
+  ownKeys() {
+    return Reflect.ownKeys(getDefaultStore());
+  },
+  getOwnPropertyDescriptor(_target, prop) {
+    return Reflect.getOwnPropertyDescriptor(getDefaultStore(), prop);
+  },
+});

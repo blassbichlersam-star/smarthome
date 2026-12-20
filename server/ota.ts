@@ -67,7 +67,9 @@ export class OtaManager {
       if (!/^[a-f0-9]{64}$/.test(exp)) {
         throw new Error("expected_sha256 muss eine 64-stellige SHA-256-Hex-Zeichenkette sein.");
       }
-      if (exp !== digest) {
+      const expBuf = Buffer.from(exp, "hex");
+      const digBuf = Buffer.from(digest, "hex");
+      if (expBuf.length !== digBuf.length || !crypto.timingSafeEqual(expBuf, digBuf)) {
         throw new Error(`SHA-256-Prüfsumme stimmt nicht überein (erwartet ${exp.slice(0, 12)}…, berechnet ${digest.slice(0, 12)}…).`);
       }
     }
@@ -118,7 +120,11 @@ export class OtaManager {
       return { ok: false, error: `Dateigröße weicht ab (${buf.length} statt ${rel.size_bytes} Bytes).` };
     }
     const actualSha = crypto.createHash("sha256").update(buf).digest("hex");
-    if (actualSha !== rel.sha256.toLowerCase()) {
+    const expectedSha = rel.sha256.trim().toLowerCase();
+    if (!/^[a-f0-9]{64}$/.test(expectedSha)) {
+      return { ok: false, error: "Ungültige gespeicherte SHA-256-Prüfsumme." };
+    }
+    if (!crypto.timingSafeEqual(Buffer.from(actualSha, "hex"), Buffer.from(expectedSha, "hex"))) {
       return { ok: false, error: "Firmware-Integritätsprüfung fehlgeschlagen (SHA-256 stimmt nicht überein)." };
     }
     return { ok: true, filePath, sha256: actualSha };
@@ -133,8 +139,11 @@ export class OtaManager {
     if (devChip && relChip && devChip !== relChip) {
       return { ok: false, error: `Chip-Inkompatibilität: Gerät nutzt ${dev.chip}, Release ist für ${rel.chip}.` };
     }
-    if (rel.board_id && dev.board_id && rel.board_id !== dev.board_id) {
-      return { ok: false, error: `Board-Inkompatibilität: Gerät ist ${dev.board_id}, Release ist für ${rel.board_id}.` };
+    if (rel.board_id && (!dev.board_id || rel.board_id !== dev.board_id)) {
+      return {
+        ok: false,
+        error: `Board-Inkompatibilität: Gerät ist ${dev.board_id || "unbekannt"}, Release ist für ${rel.board_id}.`,
+      };
     }
     return { ok: true };
   }

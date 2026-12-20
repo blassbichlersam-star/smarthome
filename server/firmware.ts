@@ -29,14 +29,32 @@ function parseWsUrl(wsUrl: string): { host: string; port: number; path: string; 
     const u = new URL(wsUrl);
     const ssl = u.protocol === "wss:";
     const port = u.port ? Number(u.port) : ssl ? 443 : 80;
+    const rawPath = u.pathname || "";
+    const cleanPath = !rawPath || rawPath === "/" ? "/ws/device" : rawPath;
     return {
-      host: u.hostname || "192.168.1.100",
+      host: u.hostname.replace(/^\[|\]$/g, "") || "192.168.1.100",
       port: Number.isFinite(port) && port > 0 ? port : 3000,
-      path: `${u.pathname || "/ws/device"}${u.search || ""}`,
+      path: `${cleanPath}${u.search || ""}`,
       ssl,
     };
   } catch {
     return { host: "192.168.1.100", port: 3000, path: "/ws/device", ssl: false };
+  }
+}
+
+export function parseMqttBrokerUrl(rawBroker: string): { host: string; port: number; useTls: boolean } {
+  const trimmed = String(rawBroker || "").trim();
+  if (!trimmed) return { host: "", port: 1883, useTls: false };
+  try {
+    const withScheme = trimmed.includes("://") ? trimmed : `mqtt://${trimmed}`;
+    const u = new URL(withScheme);
+    const useTls = u.protocol === "mqtts:" || u.protocol === "tls:" || u.protocol === "ssl:";
+    const parsedPort = u.port ? Number(u.port) : useTls ? 8883 : 1883;
+    const host = u.hostname.replace(/^\[|\]$/g, "").trim();
+    const port = Number.isInteger(parsedPort) && parsedPort > 0 && parsedPort <= 65535 ? parsedPort : useTls ? 8883 : 1883;
+    return { host, port, useTls };
+  } catch {
+    return { host: "", port: 1883, useTls: false };
   }
 }
 
@@ -54,6 +72,7 @@ export function generateMicrocontrollerFirmware(opts: {
   sensorDrivers?: string[];
   deepSleepSec?: number;
   batteryAdcPin?: number;
+  rootCaPem?: string;
 }): GeneratedFirmwareBundle {
   const { device, token, serverWsUrl, wifiSsid, wifiPass, boardName, chip } = opts;
   const parsed = parseWsUrl(serverWsUrl);
@@ -62,6 +81,9 @@ export function generateMicrocontrollerFirmware(opts: {
   const mqttEnabled = Boolean(opts.mqttBroker || device.connection_type === "mqtt");
   const deepSleepSec = Math.max(0, Math.min(86400, Number(opts.deepSleepSec || 0)));
   const batteryAdcPin = opts.batteryAdcPin !== undefined ? Number(opts.batteryAdcPin) : -1;
+  const rootCaPemClean = typeof opts.rootCaPem === "string" && opts.rootCaPem.includes("BEGIN CERTIFICATE")
+    ? opts.rootCaPem.trim()
+    : "";
 
   const resolvedDrivers = (opts.sensorDrivers || [])
     .map((id) => getSensorDriver(id))
@@ -82,9 +104,14 @@ export function generateMicrocontrollerFirmware(opts: {
     .map((p: PinAssignment) => `// Pin ${p.gpio}: ${p.function} (${p.label || ""})`)
     .join("\n");
 
-  const mqttHostClean = (opts.mqttBroker || device.connection.mqtt_broker || "").replace(/^mqtts?:\/\//, "").split(":")[0] || "";
-  const mqttPort = Number((opts.mqttBroker || "").split(":").pop()) || 1883;
+  const mqttParsed = parseMqttBrokerUrl(opts.mqttBroker || device.connection.mqtt_broker || "");
+  const mqttHostClean = mqttParsed.host;
+  const mqttPort = mqttParsed.port;
+  const mqttUseTls = mqttParsed.useTls;
   const mqttTopicBase = device.connection.mqtt_topic || `smarthome/${device.id}`;
+  const caCertLiteral = rootCaPemClean
+    ? `const char* SERVER_ROOT_CA_PEM = R"SMARTHOME_CA(\n${rootCaPemClean.replace(/\)SMARTHOME_CA"/g, "")}\n)SMARTHOME_CA";\nconst bool HAS_SERVER_ROOT_CA = true;`
+    : `const char* SERVER_ROOT_CA_PEM = "";\nconst bool HAS_SERVER_ROOT_CA = false;`;
 
   const code = `/*
  * SmartHome Firmware für ${device.name} (${boardName} / ${chip})
@@ -96,7 +123,11 @@ ${sensorComments ? `\n * Sensor-Module:\n${sensorComments}` : ""}
  */
 
 #include <Arduino.h>
-${isEsp8266 ? "#include <ESP8266WiFi.h>\n#include <ESP8266mDNS.h>\n#include <ESP8266HTTPClient.h>\n#include <ESP8266httpUpdate.h>" : "#include <WiFi.h>\n#include <ESPmDNS.h>\n#include <HTTPClient.h>\n#include <Update.h>\n#if defined(ESP32)\n#include <Preferences.h>\n#include <WiFiClientSecure.h>\n#endif"}
+${
+  isEsp8266
+    ? "#include <ESP8266WiFi.h>\n#include <ESP8266mDNS.h>\n#include <ESP8266HTTPClient.h>\n#include <Updater.h>\n#include <WiFiClientSecureBearSSL.h>\n#include <bearssl/bearssl_hash.h>"
+    : "#include <WiFi.h>\n#include <ESPmDNS.h>\n#include <HTTPClient.h>\n#include <Update.h>\n#if defined(ESP32)\n#include <Preferences.h>\n#include <WiFiClientSecure.h>\n#include <mbedtls/sha256.h>\n#endif"
+}
 #include <WebSocketsClient.h>
 #include <ArduinoJson.h>
 ${mqttEnabled ? "#include <PubSubClient.h>" : ""}
@@ -115,8 +146,19 @@ const char* DEVICE_CHIP = "${escapeCString(chip)}";
 const char* FW_VERSION  = "2.0.0";
 const int BATTERY_ADC_PIN = ${batteryAdcPin};
 const uint32_t DEEP_SLEEP_SEC = ${deepSleepSec};
+const size_t MAX_OTA_BYTES = ${isEsp8266 ? "1048576" : "4194304"};
+const size_t MAX_SERIAL_LINE_LEN = 1024;
+${caCertLiteral}
 
-${mqttEnabled ? `String mqttHost = "${escapeCString(mqttHostClean)}";\nuint16_t mqttPort = ${mqttPort};\nString mqttTopicBase = "${escapeCString(mqttTopicBase)}";\nWiFiClient mqttNetClient;\nPubSubClient mqttClient(mqttNetClient);` : ""}
+${
+  mqttEnabled
+    ? `String mqttHost = "${escapeCString(mqttHostClean)}";\nuint16_t mqttPort = ${mqttPort};\nbool mqttUseTls = ${mqttUseTls ? "true" : "false"};\nString mqttTopicBase = "${escapeCString(mqttTopicBase)}";\nunsigned long lastMqttRetryMs = 0;\n${
+        isEsp8266
+          ? `WiFiClient mqttPlainClient;\nBearSSL::WiFiClientSecure mqttTlsClient;\nPubSubClient mqttClient(${mqttUseTls ? "mqttTlsClient" : "mqttPlainClient"});`
+          : `WiFiClient mqttPlainClient;\n#if defined(ESP32)\nWiFiClientSecure mqttTlsClient;\nPubSubClient mqttClient(${mqttUseTls ? "mqttTlsClient" : "mqttPlainClient"});\n#else\nPubSubClient mqttClient(mqttPlainClient);\n#endif`
+      }`
+    : ""
+}
 
 WebSocketsClient webSocket;
 bool wsConnected = false;
@@ -268,11 +310,69 @@ void sendDiagnostics() {
 ${mqttEnabled ? `  if (mqttClient.connected()) {\n    mqttClient.publish((mqttTopicBase + "/telemetry").c_str(), out.c_str());\n  }` : ""}
 }
 
+bool isValidSha256Hex(const String& s) {
+  if (s.length() != 64) return false;
+  for (int i = 0; i < 64; i++) {
+    char c = s.charAt(i);
+    bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+    if (!hex) return false;
+  }
+  return true;
+}
+
+String bytesToLowerHex(const uint8_t* data, size_t len) {
+  static const char hexChars[] = "0123456789abcdef";
+  String out;
+  out.reserve(len * 2);
+  for (size_t i = 0; i < len; i++) {
+    out += hexChars[(data[i] >> 4) & 0x0f];
+    out += hexChars[data[i] & 0x0f];
+  }
+  return out;
+}
+
+bool ensureTlsClockSynced() {
+  if (time(nullptr) > 1700000000) return true;
+  configTime(0, 0, "pool.ntp.org", "time.cloudflare.com");
+  unsigned long start = millis();
+  while (time(nullptr) <= 1700000000 && millis() - start < 8000) {
+    delay(200);
+  }
+  return time(nullptr) > 1700000000;
+}
+
+bool beginServerHttpClient(
+  HTTPClient& http,
+  const String& url,
+  WiFiClient& plainClient,
+${isEsp8266 ? "  BearSSL::WiFiClientSecure& tlsClient,\n  BearSSL::X509List& trustAnchors" : "  WiFiClientSecure& tlsClient"}
+) {
+  if (wsSsl) {
+    if (!HAS_SERVER_ROOT_CA) {
+      Serial.println("[TLS] Abbruch: HTTPS angefordert, aber kein Root-CA-Zertifikat eingebettet.");
+      return false;
+    }
+    ensureTlsClockSynced();
+${
+  isEsp8266
+    ? "    trustAnchors = BearSSL::X509List(SERVER_ROOT_CA_PEM);\n    tlsClient.setTrustAnchors(&trustAnchors);"
+    : "    tlsClient.setCACert(SERVER_ROOT_CA_PEM);"
+}
+    if (!http.begin(tlsClient, url)) return false;
+  } else {
+    if (!http.begin(plainClient, url)) return false;
+  }
+  http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);
+  http.setTimeout(15000);
+  return true;
+}
+
 void reportOtaStatus(int jobId, const char* status, int progress, const char* errMsg, const char* version) {
   if (WiFi.status() != WL_CONNECTED || wsHost.length() == 0 || !isValidWsTokenStr(devToken)) return;
   HTTPClient http;
   String statusUrl = buildHttpBaseUrl() + "/api/ota/status";
-${isEsp8266 ? "  WiFiClient client;\n  if (!http.begin(client, statusUrl)) return;" : "  WiFiClient plainClient;\n#if defined(ESP32)\n  WiFiClientSecure tlsClient;\n  if (wsSsl) tlsClient.setInsecure();\n  bool begun = wsSsl ? http.begin(tlsClient, statusUrl) : http.begin(plainClient, statusUrl);\n#else\n  bool begun = http.begin(plainClient, statusUrl);\n#endif\n  if (!begun) return;"}
+  WiFiClient plainClient;
+${isEsp8266 ? "  BearSSL::WiFiClientSecure tlsClient;\n  BearSSL::X509List trustAnchors;\n  if (!beginServerHttpClient(http, statusUrl, plainClient, tlsClient, trustAnchors)) return;" : "  WiFiClientSecure tlsClient;\n  if (!beginServerHttpClient(http, statusUrl, plainClient, tlsClient)) return;"}
   http.addHeader("Authorization", "Bearer " + devToken);
   http.addHeader("Content-Type", "application/json");
   StaticJsonDocument<256> doc;
@@ -291,7 +391,8 @@ void checkForOtaUpdate() {
   if (WiFi.status() != WL_CONNECTED || wsHost.length() == 0 || !isValidWsTokenStr(devToken)) return;
   HTTPClient http;
   String checkUrl = buildHttpBaseUrl() + "/api/ota/check?fw=" + FW_VERSION;
-${isEsp8266 ? "  WiFiClient client;\n  if (!http.begin(client, checkUrl)) return;" : "  WiFiClient plainClient;\n#if defined(ESP32)\n  WiFiClientSecure tlsClient;\n  if (wsSsl) tlsClient.setInsecure();\n  bool begun = wsSsl ? http.begin(tlsClient, checkUrl) : http.begin(plainClient, checkUrl);\n#else\n  bool begun = http.begin(plainClient, checkUrl);\n#endif\n  if (!begun) return;"}
+  WiFiClient plainClient;
+${isEsp8266 ? "  BearSSL::WiFiClientSecure tlsClient;\n  BearSSL::X509List trustAnchors;\n  if (!beginServerHttpClient(http, checkUrl, plainClient, tlsClient, trustAnchors)) return;" : "  WiFiClientSecure tlsClient;\n  if (!beginServerHttpClient(http, checkUrl, plainClient, tlsClient)) return;"}
   http.addHeader("Authorization", "Bearer " + devToken);
   int code = http.GET();
   if (code == 200) {
@@ -301,12 +402,169 @@ ${isEsp8266 ? "  WiFiClient client;\n  if (!http.begin(client, checkUrl)) return
       String dlPath = String((const char*)(doc["download_path"] | ""));
       String nextVersion = String((const char*)(doc["version"] | ""));
       String expectedSha = String((const char*)(doc["sha256"] | ""));
-      if (dlPath.length() > 0) {
-        String dlUrl = buildHttpBaseUrl() + dlPath;
-        Serial.println("[OTA] Starte Firmware-Update: " + dlUrl);
-        reportOtaStatus(jobId, "downloading", 25, "", "");
-        ${isEsp8266 ? "// ESP8266httpUpdate.update(client, dlUrl);" : "HTTPClient dlHttp;\n        bool dlBegun = false;\n#if defined(ESP32)\n        dlBegun = wsSsl ? dlHttp.begin(tlsClient, dlUrl) : dlHttp.begin(plainClient, dlUrl);\n#else\n        dlBegun = dlHttp.begin(plainClient, dlUrl);\n#endif\n        if (dlBegun) {\n          dlHttp.addHeader(\"Authorization\", \"Bearer \" + devToken);\n          int dlCode = dlHttp.GET();\n          if (dlCode == 200 && Update.begin(dlHttp.getSize())) {\n            reportOtaStatus(jobId, \"flashing\", 65, \"\", \"\");\n            size_t written = Update.writeStream(dlHttp.getStream());\n            if (written == (size_t)dlHttp.getSize() && Update.end(true)) {\n              reportOtaStatus(jobId, \"done\", 100, \"\", nextVersion.c_str());\n              Serial.println(\"[OTA] Erfolgreich, SHA-256 erwartet: \" + expectedSha + \", starte neu...\");\n              ESP.restart();\n            } else {\n              reportOtaStatus(jobId, \"error\", 0, \"OTA Schreiben/Prüfung fehlgeschlagen\", \"\");\n            }\n          } else {\n            reportOtaStatus(jobId, \"error\", 0, \"OTA Download fehlgeschlagen\", \"\");\n          }\n          dlHttp.end();\n        }"}
+      expectedSha.toLowerCase();
+      if (!dlPath.startsWith("/api/ota/")) {
+        reportOtaStatus(jobId, "error", 0, "Ungültiger OTA-Downloadpfad", "");
+        http.end();
+        return;
       }
+      if (!isValidSha256Hex(expectedSha)) {
+        reportOtaStatus(jobId, "error", 0, "Fehlende oder ungültige SHA-256-Prüfsumme", "");
+        http.end();
+        return;
+      }
+      String dlUrl = buildHttpBaseUrl() + dlPath;
+      Serial.println("[OTA] Starte Firmware-Update: " + dlUrl);
+      reportOtaStatus(jobId, "downloading", 25, "", "");
+      HTTPClient dlHttp;
+      WiFiClient dlPlainClient;
+${
+  isEsp8266
+    ? `      BearSSL::WiFiClientSecure dlTlsClient;
+      BearSSL::X509List dlTrustAnchors;
+      if (beginServerHttpClient(dlHttp, dlUrl, dlPlainClient, dlTlsClient, dlTrustAnchors)) {
+        dlHttp.addHeader("Authorization", "Bearer " + devToken);
+        int dlCode = dlHttp.GET();
+        int contentLen = dlHttp.getSize();
+        if (dlCode == 200 && contentLen > 0 && (size_t)contentLen <= MAX_OTA_BYTES) {
+          if (Update.begin((size_t)contentLen)) {
+            reportOtaStatus(jobId, "flashing", 65, "", "");
+            WiFiClient* stream = dlHttp.getStreamPtr();
+            br_sha256_context shaCtx;
+            br_sha256_init(&shaCtx);
+            uint8_t buf[512];
+            size_t totalWritten = 0;
+            unsigned long lastDataMs = millis();
+            bool streamError = false;
+            while (totalWritten < (size_t)contentLen) {
+              int avail = stream->available();
+              if (avail > 0) {
+                size_t toRead = (size_t)avail > sizeof(buf) ? sizeof(buf) : (size_t)avail;
+                size_t remaining = (size_t)contentLen - totalWritten;
+                if (toRead > remaining) toRead = remaining;
+                int rd = stream->readBytes(buf, toRead);
+                if (rd > 0) {
+                  br_sha256_update(&shaCtx, buf, (size_t)rd);
+                  size_t wr = Update.write(buf, (size_t)rd);
+                  if (wr != (size_t)rd) {
+                    streamError = true;
+                    break;
+                  }
+                  totalWritten += wr;
+                  lastDataMs = millis();
+                }
+              } else if (!dlHttp.connected() || millis() - lastDataMs > 15000UL) {
+                streamError = true;
+                break;
+              } else {
+                delay(10);
+              }
+            }
+            uint8_t digest[32];
+            br_sha256_out(&shaCtx, digest);
+            String actualSha = bytesToLowerHex(digest, sizeof(digest));
+            if (!streamError && totalWritten == (size_t)contentLen && actualSha == expectedSha) {
+              if (Update.end(false)) {
+                reportOtaStatus(jobId, "done", 100, "", nextVersion.c_str());
+                Serial.println("[OTA] SHA-256 verifiziert (" + actualSha + "), starte neu...");
+                dlHttp.end();
+                http.end();
+                delay(200);
+                ESP.restart();
+                return;
+              } else {
+                reportOtaStatus(jobId, "error", 0, "OTA Abschluss fehlgeschlagen", "");
+              }
+            } else {
+              Update.end(false);
+              if (actualSha != expectedSha) {
+                reportOtaStatus(jobId, "error", 0, "SHA-256-Prüfsumme stimmt nicht überein", "");
+              } else {
+                reportOtaStatus(jobId, "error", 0, "OTA Download unvollständig", "");
+              }
+            }
+          } else {
+            reportOtaStatus(jobId, "error", 0, "Nicht genug Flash-Speicher für OTA", "");
+          }
+        } else {
+          reportOtaStatus(jobId, "error", 0, "OTA Download fehlgeschlagen oder ungültige Größe", "");
+        }
+        dlHttp.end();
+      }`
+    : `      WiFiClientSecure dlTlsClient;
+      if (beginServerHttpClient(dlHttp, dlUrl, dlPlainClient, dlTlsClient)) {
+        dlHttp.addHeader("Authorization", "Bearer " + devToken);
+        int dlCode = dlHttp.GET();
+        int contentLen = dlHttp.getSize();
+        if (dlCode == 200 && contentLen > 0 && (size_t)contentLen <= MAX_OTA_BYTES) {
+          if (Update.begin((size_t)contentLen)) {
+            reportOtaStatus(jobId, "flashing", 65, "", "");
+            WiFiClient* stream = dlHttp.getStreamPtr();
+            mbedtls_sha256_context shaCtx;
+            mbedtls_sha256_init(&shaCtx);
+            mbedtls_sha256_starts(&shaCtx, 0);
+            uint8_t buf[1024];
+            size_t totalWritten = 0;
+            unsigned long lastDataMs = millis();
+            bool streamError = false;
+            while (totalWritten < (size_t)contentLen) {
+              int avail = stream->available();
+              if (avail > 0) {
+                size_t toRead = (size_t)avail > sizeof(buf) ? sizeof(buf) : (size_t)avail;
+                size_t remaining = (size_t)contentLen - totalWritten;
+                if (toRead > remaining) toRead = remaining;
+                int rd = stream->readBytes(buf, toRead);
+                if (rd > 0) {
+                  mbedtls_sha256_update(&shaCtx, buf, (size_t)rd);
+                  size_t wr = Update.write(buf, (size_t)rd);
+                  if (wr != (size_t)rd) {
+                    streamError = true;
+                    break;
+                  }
+                  totalWritten += wr;
+                  lastDataMs = millis();
+                }
+              } else if (!dlHttp.connected() || millis() - lastDataMs > 15000UL) {
+                streamError = true;
+                break;
+              } else {
+                delay(10);
+              }
+            }
+            uint8_t digest[32];
+            mbedtls_sha256_finish(&shaCtx, digest);
+            mbedtls_sha256_free(&shaCtx);
+            String actualSha = bytesToLowerHex(digest, sizeof(digest));
+            if (!streamError && totalWritten == (size_t)contentLen && actualSha == expectedSha) {
+              if (Update.end(true)) {
+                reportOtaStatus(jobId, "done", 100, "", nextVersion.c_str());
+                Serial.println("[OTA] SHA-256 verifiziert (" + actualSha + "), starte neu...");
+                dlHttp.end();
+                http.end();
+                delay(200);
+                ESP.restart();
+                return;
+              } else {
+                Update.abort();
+                reportOtaStatus(jobId, "error", 0, "OTA Abschluss fehlgeschlagen", "");
+              }
+            } else {
+              Update.abort();
+              if (actualSha != expectedSha) {
+                reportOtaStatus(jobId, "error", 0, "SHA-256-Prüfsumme stimmt nicht überein", "");
+              } else {
+                reportOtaStatus(jobId, "error", 0, "OTA Download unvollständig", "");
+              }
+            }
+          } else {
+            reportOtaStatus(jobId, "error", 0, "Nicht genug Flash-Speicher für OTA", "");
+          }
+        } else {
+          reportOtaStatus(jobId, "error", 0, "OTA Download fehlgeschlagen oder ungültige Größe", "");
+        }
+        dlHttp.end();
+      }`
+}
     }
   }
   http.end();
@@ -467,7 +725,11 @@ void connectWifiAndWs() {
       MDNS.addService("smarthome", "tcp", 80);
     }
     startWebSocketClient();
-${mqttEnabled ? `    if (mqttHost.length() > 0) {\n      mqttClient.setServer(mqttHost.c_str(), mqttPort);\n    }` : ""}
+${
+  mqttEnabled
+    ? `    if (mqttHost.length() > 0) {\n      if (mqttUseTls) {\n        if (HAS_SERVER_ROOT_CA) {\n          ensureTlsClockSynced();\n${isEsp8266 ? "          static BearSSL::X509List mqttAnchors(SERVER_ROOT_CA_PEM);\n          mqttTlsClient.setTrustAnchors(&mqttAnchors);" : "#if defined(ESP32)\n          mqttTlsClient.setCACert(SERVER_ROOT_CA_PEM);\n#endif"}\n        } else {\n          Serial.println("[MQTT] Warnung: mqtts:// ohne eingebettetes Root-CA-Zertifikat wird abgelehnt.");\n        }\n      }\n      mqttClient.setServer(mqttHost.c_str(), mqttPort);\n    }`
+    : ""
+}
   } else {
     Serial.println("[SmartHome] WLAN-Verbindung fehlgeschlagen, versuche später erneut...");
   }
@@ -495,7 +757,11 @@ void handleSerialLine(const String& line) {
   if (cfg["token"].is<const char*>()) devToken = String((const char*)cfg["token"]);
   if (cfg["host"].is<const char*>()) wsHost = String((const char*)cfg["host"]);
   if (cfg["port"].is<int>()) wsPort = (uint16_t)(cfg["port"] | 3000);
-  if (cfg["path"].is<const char*>()) wsPath = String((const char*)cfg["path"]);
+  if (cfg["path"].is<const char*>()) {
+    String p = String((const char*)cfg["path"]);
+    p.trim();
+    wsPath = (p.length() == 0 || p == "/") ? "/ws/device" : p;
+  }
   if (cfg["ssl"].is<bool>()) wsSsl = cfg["ssl"].as<bool>();
   Serial.println("SMARTHOME_CFG_OK");
   connectWifiAndWs();
@@ -515,7 +781,11 @@ void loop() {
       if (serialLine.length() > 0) handleSerialLine(serialLine);
       serialLine = "";
     } else if (c != '\\r') {
-      serialLine += c;
+      if (serialLine.length() < MAX_SERIAL_LINE_LEN) {
+        serialLine += c;
+      } else {
+        serialLine = "";
+      }
     }
   }
   if (WiFi.status() != WL_CONNECTED && wifiSsid.length() > 0 && millis() - lastWifiRetryMs > 10000) {
@@ -530,7 +800,11 @@ void loop() {
     webSocket.loop();
   }
   ${isEsp8266 ? "MDNS.update();" : ""}
-${mqttEnabled ? `  if (mqttHost.length() > 0 && WiFi.status() == WL_CONNECTED) {\n    if (!mqttClient.connected()) {\n      mqttClient.connect(DEVICE_CHIP, "${escapeCString(opts.mqttUser || "")}", "${escapeCString(opts.mqttPass || "")}", (mqttTopicBase + "/availability").c_str(), 1, true, "offline");\n      if (mqttClient.connected()) mqttClient.publish((mqttTopicBase + "/availability").c_str(), "online", true);\n    }\n    mqttClient.loop();\n  }` : ""}
+${
+  mqttEnabled
+    ? `  if (mqttHost.length() > 0 && WiFi.status() == WL_CONNECTED) {\n    if (!mqttClient.connected() && (!mqttUseTls || HAS_SERVER_ROOT_CA) && (unsigned long)(millis() - lastMqttRetryMs) >= 10000UL) {\n      lastMqttRetryMs = millis();\n      String macClean = WiFi.macAddress();\n      macClean.replace(":", "");\n      String mqttCid = String(DEVICE_CHIP) + "-" + macClean;\n      if (mqttClient.connect(mqttCid.c_str(), "${escapeCString(opts.mqttUser || "")}", "${escapeCString(opts.mqttPass || "")}", (mqttTopicBase + "/availability").c_str(), 1, true, "offline")) {\n        mqttClient.publish((mqttTopicBase + "/availability").c_str(), "online", true);\n      }\n    }\n    mqttClient.loop();\n  }`
+    : ""
+}
   if (millis() - lastTelemetryMs > 5000) {
     lastTelemetryMs = millis();
     if (wsConnected && !wsPendingApproval && !wsRejectedByAdmin) {

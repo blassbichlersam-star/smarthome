@@ -97,8 +97,13 @@ if ! [[ "$HTTPS_PORT" =~ ^[0-9]+$ ]] || [ "$HTTPS_PORT" -lt 0 ] || [ "$HTTPS_POR
   fail "Ungültiger HTTPS-Port: $HTTPS_PORT"
 fi
 
-if [ -n "$ADMIN_PASSWORD" ] && [ "${#ADMIN_PASSWORD}" -lt 10 ]; then
-  fail "SMARTHOME_ADMIN_PASSWORD muss mindestens 10 Zeichen lang sein."
+if [ -n "$ADMIN_PASSWORD" ]; then
+  if [ "${#ADMIN_PASSWORD}" -lt 10 ]; then
+    fail "SMARTHOME_ADMIN_PASSWORD muss mindestens 10 Zeichen lang sein."
+  fi
+  if printf '%s' "$ADMIN_PASSWORD" | LC_ALL=C grep -q '[[:cntrl:]]'; then
+    fail "SMARTHOME_ADMIN_PASSWORD darf keine Zeilenumbrüche oder Steuerzeichen enthalten."
+  fi
 fi
 
 run_root() {
@@ -120,7 +125,10 @@ create_backup() {
     warn "Keine Daten unter $DATA_DIR oder $ENV_FILE für Backup gefunden."
     return 0
   fi
-  db_file="${DATA_DIR}/smarthome.db"
+  db_file="${DATA_DIR}/smarthome-production.sqlite"
+  if [ ! -f "$db_file" ] && [ -f "${DATA_DIR}/smarthome.db" ]; then
+    db_file="${DATA_DIR}/smarthome.db"
+  fi
   if [ -f "$db_file" ] && node_version_ok; then
     run_root node -e "const { DatabaseSync } = require('node:sqlite'); const db = new DatabaseSync(process.argv[1]); db.exec('PRAGMA wal_checkpoint(TRUNCATE);'); db.close();" "$db_file" >/dev/null 2>&1 || true
   fi
@@ -366,10 +374,23 @@ fi
 log "Installiere Programmdateien nach $INSTALL_DIR ..."
 run_root mkdir -p "$INSTALL_DIR" "$DATA_DIR" "$(dirname "$ENV_FILE")"
 
-for item in boards public server shared deploy docs macropad-app dist-macropad package.json package-lock.json tsconfig.json .env.example metadata.json install.sh; do
+for item in boards public server shared deploy docs macropad-app dist-macropad package.json bun.lock package-lock.json tsconfig.json .env.example metadata.json install.sh; do
   if [ -e "$SRC_DIR/$item" ]; then
-    run_root rm -rf "${INSTALL_DIR:?}/$item"
-    run_root cp -R "$SRC_DIR/$item" "$INSTALL_DIR/$item"
+    stage_path="${INSTALL_DIR}/.${item}.new.$$"
+    backup_path="${INSTALL_DIR}/.${item}.old.$$"
+    run_root rm -rf "$stage_path" "$backup_path"
+    run_root cp -R "$SRC_DIR/$item" "$stage_path"
+    if [ -e "${INSTALL_DIR}/${item}" ]; then
+      run_root mv "${INSTALL_DIR}/${item}" "$backup_path"
+    fi
+    if run_root mv "$stage_path" "${INSTALL_DIR}/${item}"; then
+      run_root rm -rf "$backup_path"
+    else
+      if [ -e "$backup_path" ]; then
+        run_root mv "$backup_path" "${INSTALL_DIR}/${item}"
+      fi
+      fail "Atomares Aktualisieren von '$item' fehlgeschlagen."
+    fi
   fi
 done
 run_root chmod +x "$INSTALL_DIR/install.sh" 2>/dev/null || true
@@ -404,7 +425,8 @@ if ! run_root test -f "$ENV_FILE"; then
     printf 'SMARTHOME_DATA_DIR=%s\n' "$DATA_DIR"
     printf 'SMARTHOME_TRUST_PROXY=0\n'
     if [ -n "$ADMIN_PASSWORD" ]; then
-      printf 'SMARTHOME_ADMIN_PASSWORD=%s\n' "$ADMIN_PASSWORD"
+      SAFE_ADMIN_PW="$(printf '%s' "$ADMIN_PASSWORD" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/\$/\\$/g')"
+      printf 'SMARTHOME_ADMIN_PASSWORD="%s"\n' "$SAFE_ADMIN_PW"
     fi
   } | run_root tee "$ENV_FILE" >/dev/null
   run_root chmod 600 "$ENV_FILE"
@@ -477,8 +499,12 @@ if [ "$SKIP_APP_BUILD" -eq 0 ] && run_root test -f "$INSTALL_DIR/macropad-app/bu
 fi
 
 if [ "$HAS_SYSTEMD" -eq 1 ]; then
-  run_root chown -R "${SERVICE_USER}:${SERVICE_USER}" "$INSTALL_DIR" "$DATA_DIR"
-  run_root chown "${SERVICE_USER}:${SERVICE_USER}" "$ENV_FILE"
+  run_root chown -R "root:${SERVICE_USER}" "$INSTALL_DIR"
+  run_root chmod -R g+rX,o-w "$INSTALL_DIR"
+  run_root chown -R "${SERVICE_USER}:${SERVICE_USER}" "$DATA_DIR"
+  run_root chmod 750 "$DATA_DIR"
+  run_root chown "root:${SERVICE_USER}" "$ENV_FILE"
+  run_root chmod 640 "$ENV_FILE"
   NODE_BIN="$(command -v node)"
   UNIT_PATH="/etc/systemd/system/${SERVICE_NAME}.service"
   log "Richte systemd-Dienst unter $UNIT_PATH ein..."
@@ -500,6 +526,13 @@ EnvironmentFile=-${ENV_FILE}
 ExecStart=${NODE_BIN} ${INSTALL_DIR}/node_modules/.bin/tsx ${INSTALL_DIR}/server/index.ts
 Restart=on-failure
 RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=${DATA_DIR}
+RestrictSUIDSGID=true
+LockPersonality=true
 
 [Install]
 WantedBy=multi-user.target

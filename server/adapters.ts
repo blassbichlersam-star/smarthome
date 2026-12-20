@@ -552,12 +552,17 @@ async function runBluetoothctlScript(
       resolve({ stdout: stripAnsi(stdout), stderr: stripAnsi(stderr), timedOut });
     };
 
+    const MAX_BT_OUTPUT_BYTES = 4 * 1024 * 1024;
     const timer = setTimeout(() => done(true), timeoutMs);
     child.stdout.on("data", (d) => {
-      stdout += d.toString();
+      if (stdout.length < MAX_BT_OUTPUT_BYTES) {
+        stdout += d.toString().slice(0, MAX_BT_OUTPUT_BYTES - stdout.length);
+      }
     });
     child.stderr.on("data", (d) => {
-      stderr += d.toString();
+      if (stderr.length < MAX_BT_OUTPUT_BYTES) {
+        stderr += d.toString().slice(0, MAX_BT_OUTPUT_BYTES - stderr.length);
+      }
     });
     child.on("error", (err) => {
       stderr += err.message || "bluetoothctl spawn error";
@@ -895,8 +900,11 @@ async function runActiveBleScanSession(durationSec: number): Promise<string> {
       resolve(stripAnsi(stdout));
     };
 
+    const MAX_BT_OUTPUT_BYTES = 4 * 1024 * 1024;
     child.stdout.on("data", (d) => {
-      stdout += d.toString();
+      if (stdout.length < MAX_BT_OUTPUT_BYTES) {
+        stdout += d.toString().slice(0, MAX_BT_OUTPUT_BYTES - stdout.length);
+      }
     });
     child.on("error", () => finish());
     child.on("close", () => finish());
@@ -1096,10 +1104,13 @@ async function discoverSingleBleDeviceLe(btAddr: string, durationSec = 3): Promi
       resolve(stripAnsi(stdout));
     };
 
+    const MAX_BT_OUTPUT_BYTES = 4 * 1024 * 1024;
     let sawTarget = false;
     child.stdout.on("data", (d) => {
       const chunk = d.toString();
-      stdout += chunk;
+      if (stdout.length < MAX_BT_OUTPUT_BYTES) {
+        stdout += chunk.slice(0, MAX_BT_OUTPUT_BYTES - stdout.length);
+      }
       if (!sawTarget && stripAnsi(chunk).toUpperCase().includes(targetNorm)) {
         sawTarget = true;
       }

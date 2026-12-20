@@ -4,8 +4,8 @@ RUN apk add --no-cache openssl tzdata bluez dbus
 
 WORKDIR /app
 
-COPY package.json package-lock.json ./
-RUN if [ "$(uname -m)" = "x86_64" ]; then \
+COPY package.json bun.lock* package-lock.json* ./
+RUN if [ -f package-lock.json ] && [ "$(uname -m)" = "x86_64" ]; then \
       npm ci --omit=dev --no-audit --no-fund; \
     else \
       rm -f package-lock.json && npm install --omit=dev --no-package-lock --no-audit --no-fund; \
@@ -20,7 +20,7 @@ COPY deploy ./deploy
 COPY docs ./docs
 COPY tsconfig.json install.sh metadata.json .env.example ./
 
-RUN mkdir -p /data/tls && chown -R node:node /app /data
+RUN mkdir -p /data/tls && chown -R node:node /data && chmod -R a+rX,go-w /app
 
 ENV NODE_ENV=production \
     HOST=0.0.0.0 \

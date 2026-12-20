@@ -2,7 +2,7 @@
 
 ## 1. Datenhaltung & Verschlüsselung
 
-- **SQLite (`server/db.ts`, `node:sqlite`)**: Persistiert Konfiguration, Sessions, Benutzer, Gruppen, Geräte, Sensor-Messwerte (`sensor_readings`), Automationsregeln, globale Szenen, Benachrichtigungs-Logs, Audit-Logs und OTA-Artefakte im Datenverzeichnis (`SMARTHOME_DATA_DIR/smarthome.db`).
+- **SQLite (`server/db.ts`, `node:sqlite`)**: Persistiert Konfiguration, Sessions, Benutzer, Gruppen, Geräte, Sensor-Messwerte (`sensor_readings`), Automationsregeln, globale Szenen, Benachrichtigungs-Logs, Audit-Logs und OTA-Artefakte im Datenverzeichnis (`SMARTHOME_DATA_DIR/smarthome-production.sqlite`).
 - **SecretVault (`server/crypto.ts`)**: Sensible Zugangsdaten (WLAN-Passwörter, MQTT-Passwörter, SMTP-Passwörter, Telegram-Bot-Tokens, Geräte-Secrets, VAPID-Private-Keys) werden mit **AES-256-GCM** verschlüsselt gespeichert (`SMARTHOME_SECRET_KEY` oder generierter Schlüssel unter `<DATA_DIR>/.secret.key` mit Modus `0600`). Bestehende Klartext-WLAN-Passwörter werden beim Laden automatisch migriert; bei falschem/fehlendem Schlüssel wird beim Start eine explizite `[VAULT-FEHLER]`-Diagnose ausgegeben statt Geheimnisse still zu ignorieren. Für Umzug und Key-Management muss `<DATA_DIR>/.secret.key` (bzw. `SMARTHOME_SECRET_KEY`) zusammen mit Backups gesichert werden.
 - **Backup & Restore (v3)**: Über `/api/admin/backup` wird ein versionierter JSON-Export (`version: 3`) aller Einstellungen sowie aller 11 SQLite-Tabellen (`automations`, `automation_runs`, `scenes`, `favorites`, `push_subscriptions`, `notifications_log`, `firmware_releases`, `ota_jobs`, `sensor_history`, `energy_readings`, `audit_logs`) inklusive verpflichtender `checksum_sha256`, `vault_key_fingerprint` und verschlüsseltem `vault_canary` erstellt. `/api/admin/restore` verifiziert Prüfsumme und SecretVault-Canary vorab und importiert alle Tabellen atomar in einer SQLite-Transaktion (`BEGIN IMMEDIATE ... PRAGMA integrity_check ... COMMIT`) mit vollständigem Rollback bei Fehlern.
 
@@ -32,5 +32,5 @@
 
 ## 5. PWA & Mehrsprachigkeit
 
-- **PWA**: `public/manifest.webmanifest`, `public/sw.js` (`smarthome-shell-v3`, Network-First mit Offline-Fallback für HTML/JS/CSS, Network-Only für `/api/*` und `/ws/*`, Web-Push-Listener), generierte PNG/ICO/SVG-Icons, Offline-Banner und Install-Button (`beforeinstallprompt` + iOS-Anleitung).
+- **PWA**: `public/manifest.webmanifest`, `public/sw.js` (`smarthome-shell-v8`, Network-First mit Offline-Fallback für HTML/JS/CSS, Network-Only für `/api/*` und `/ws/*`, Web-Push-Listener mit Same-Origin-Zielnavigation), generierte PNG/ICO/SVG-Icons, Offline-Banner und Install-Button (`beforeinstallprompt` + iOS-Anleitung).
 - **i18n (`public/i18n.js`)**: Umschaltung zwischen Deutsch (`de`) und Englisch (`en`), lokal gespeichert unter `localStorage["sh_lang"]`.

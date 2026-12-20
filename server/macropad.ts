@@ -60,6 +60,8 @@ export interface EncoderSettings {
   modes?: MacropadEncoderMode[];
 }
 
+export type MacropadProfileExecutionMode = "mcu_local" | "server_direct" | "raw_events";
+
 export interface MacropadProfile {
   id: string;
   index: number;
@@ -68,6 +70,8 @@ export interface MacropadProfile {
   color: string;
   led_slot: number;
   description?: string;
+  execution_mode?: MacropadProfileExecutionMode;
+  hardcoded?: boolean;
 }
 
 export interface MacropadStatusLedConfig {
@@ -693,8 +697,26 @@ export interface StatusLedPreviewItem {
 
 export function defaultProfiles(): MacropadProfile[] {
   return [
-    { id: "prof_led", index: 0, name: "Profil 1 · LED & Geräte", mode: "led", color: "#0284c7", led_slot: 0 },
-    { id: "prof_macro", index: 1, name: "Profil 2 · Normales Macropad", mode: "macro", color: "#10b981", led_slot: 1 },
+    {
+      id: "prof_led",
+      index: 0,
+      name: "Profil 1 · LED & Geräte",
+      mode: "led",
+      color: "#0284c7",
+      led_slot: 0,
+      execution_mode: "mcu_local",
+      hardcoded: true,
+    },
+    {
+      id: "prof_macro",
+      index: 1,
+      name: "Profil 2 · Normales Macropad",
+      mode: "macro",
+      color: "#10b981",
+      led_slot: 1,
+      execution_mode: "raw_events",
+      hardcoded: false,
+    },
   ];
 }
 
@@ -2058,14 +2080,34 @@ export function normalizeMacropadController(input: Partial<MacropadController>, 
   const palette = ["#0284c7", "#10b981", "#7c3aed", "#f59e0b", "#ec4899", "#06b6d4"];
   const profiles: MacropadProfile[] =
     Array.isArray(input.profiles) && input.profiles.length > 0
-      ? input.profiles.slice(0, 6).map((p, idx) => ({
-          id: String(p.id || `prof_${idx + 1}`),
-          index: idx,
-          name: String(p.name || `Profil ${idx + 1}`).trim().slice(0, 48) || `Profil ${idx + 1}`,
-          mode: p.mode === "macro" || p.mode === "mixed" ? p.mode : "led",
-          color: String(p.color || palette[idx % palette.length]),
-          led_slot: Math.max(0, Math.min(2, Math.trunc(Number(p.led_slot ?? idx) || 0))),
-        }))
+      ? input.profiles.slice(0, 6).map((p, idx) => {
+          const profMode: MacropadProfileMode =
+            p.mode === "macro" || p.mode === "mixed" ? p.mode : "led";
+          const rawExec = (p as MacropadProfile).execution_mode;
+          const execution_mode: MacropadProfileExecutionMode =
+            rawExec === "raw_events" || rawExec === "server_direct" || rawExec === "mcu_local"
+              ? rawExec
+              : input.execution_mode === "raw_events"
+                ? "raw_events"
+                : profMode === "macro"
+                  ? "raw_events"
+                  : "mcu_local";
+          const hardcoded =
+            typeof (p as MacropadProfile).hardcoded === "boolean"
+              ? Boolean((p as MacropadProfile).hardcoded)
+              : execution_mode === "mcu_local";
+          return {
+            id: String(p.id || `prof_${idx + 1}`),
+            index: idx,
+            name: String(p.name || `Profil ${idx + 1}`).trim().slice(0, 48) || `Profil ${idx + 1}`,
+            mode: profMode,
+            color: String(p.color || palette[idx % palette.length]),
+            led_slot: Math.max(0, Math.min(2, Math.trunc(Number(p.led_slot ?? idx) || 0))),
+            ...(p.description ? { description: String(p.description).slice(0, 140) } : {}),
+            execution_mode,
+            hardcoded,
+          };
+        })
       : defaultProfiles();
 
   const status_leds = normalizeStatusLeds(input);

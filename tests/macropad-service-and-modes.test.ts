@@ -13,9 +13,19 @@ import {
 import {
   buildMacropadFirmwareFiles,
   createStandard8KeyEncoderPreset,
+  defaultProfiles,
   normalizeMacropadController,
 } from "../server/macropad.js";
 import { MacroRuntimeCoordinator } from "../server/macropad-engine.js";
+import {
+  applyEncoderPresetToControl,
+  buildWindowsTrayScript,
+  detectEncoderPreset,
+  ENCODER_PRESETS,
+  needsServicePromptForProfile,
+  requiresBackgroundServiceForAction,
+  resolveEffectiveProfileExecutionMode,
+} from "../macropad-app/service-policy.js";
 
 test("laptop-service: sanitizeAppName strips shell metacharacters and keeps safe names", () => {
   assert.equal(sanitizeAppName("Spotify"), "Spotify");
@@ -240,4 +250,86 @@ test("UI checks: Flow Delete key, server scene selector, Funktion hinzufügen & 
   assert.ok(enhJs.includes("Nur kompatible Funktionen anzeigen"), "Picker must include compatible-only checkbox");
   assert.ok(enhJs.includes('data-exec-mode="1"'), "Inspector must expose Option 1 / Option 2 execution mode");
   assert.ok(enhJs.includes("/api/service/status"), "Inspector must display laptop background service status");
+  assert.ok(enhJs.includes('data-profile-exec-mode="1"'), "Inspector must expose per-profile execution mode");
+  assert.ok(enhJs.includes('data-encoder-preset="1"'), "Inspector must expose encoder presets");
+  assert.ok(enhJs.includes("promptEnableBackgroundService"), "Studio must prompt before enabling background service");
+
+  const idxHtml = fs.readFileSync(path.join(process.cwd(), "macropad-app/public/index.html"), "utf8");
+  assert.equal(idxHtml.includes("exitAppBtn"), false, "Studio header must not contain visible Beenden button");
+  assert.equal(mpAppJs.includes("exitAppBtn"), false, "app.js must not reference removed exitAppBtn");
+
+  const svcJsPath = path.join(process.cwd(), "macropad-app/public/service.js");
+  execFileSync(process.execPath, ["--check", svcJsPath], { stdio: "pipe" });
+  const svcJs = fs.readFileSync(svcJsPath, "utf8");
+  assert.ok(svcJs.includes("/api/service/sync"), "Quick menu must sync changes directly to running service");
+  assert.ok(svcJs.includes("askEnableService"), "Quick menu must prompt to enable background service when needed");
+  assert.ok(svcJs.includes("server_direct"), "Quick menu must expose direct-to-server profile mode");
 });
+
+test("per-profile execution modes: Profile 1 hardcoded/MCU, Profile 2 background service, server_direct preserved", () => {
+  const defs = defaultProfiles();
+  assert.equal(defs[0].execution_mode, "mcu_local");
+  assert.equal(defs[0].hardcoded, true);
+  assert.equal(defs[1].execution_mode, "raw_events");
+  assert.equal(defs[1].hardcoded, false);
+
+  const ctrl = normalizeMacropadController({
+    ...createStandard8KeyEncoderPreset("esp32-devkit-30"),
+    profiles: [
+      { ...defs[0], execution_mode: "server_direct", hardcoded: false },
+      { ...defs[1], execution_mode: "raw_events", hardcoded: false },
+    ],
+  });
+  assert.equal(ctrl.profiles[0].execution_mode, "server_direct");
+  assert.equal(ctrl.profiles[1].execution_mode, "raw_events");
+  assert.equal(resolveEffectiveProfileExecutionMode(ctrl, 0), "server_direct");
+  assert.equal(resolveEffectiveProfileExecutionMode(ctrl, 1), "raw_events");
+});
+
+test("service-policy: prompts only when action needs background service and profile/service isn't ready", () => {
+  assert.equal(requiresBackgroundServiceForAction("hotkey").required, false);
+  assert.equal(requiresBackgroundServiceForAction("toggle").required, false);
+  assert.equal(requiresBackgroundServiceForAction("app_volume").required, true);
+  assert.equal(requiresBackgroundServiceForAction("program").required, true);
+  assert.equal(requiresBackgroundServiceForAction("encoder_function", "app_volume").required, true);
+
+  const ctrl = normalizeMacropadController(createStandard8KeyEncoderPreset("esp32-devkit-30"));
+  // Profile 1 is mcu_local -> hotkey does NOT prompt; app_volume DOES prompt
+  assert.equal(needsServicePromptForProfile(ctrl, 0, "hotkey", null, false).showPrompt, false);
+  const p0 = needsServicePromptForProfile(ctrl, 0, "app_volume", null, true);
+  assert.equal(p0.showPrompt, true);
+  assert.equal(p0.targetMode, "raw_events");
+
+  // Profile 2 is raw_events -> app_volume does NOT prompt if running, DOES prompt if paused
+  assert.equal(needsServicePromptForProfile(ctrl, 1, "app_volume", null, true).showPrompt, false);
+  assert.equal(needsServicePromptForProfile(ctrl, 1, "app_volume", null, false).showPrompt, true);
+});
+
+test("service-policy: encoder presets apply cleanly and round-trip detectEncoderPreset", () => {
+  const starter = normalizeMacropadController(createStandard8KeyEncoderPreset("esp32-devkit-30"));
+  const enc = starter.controls.find((c) => c.kind === "encoder")!;
+  assert.ok(enc);
+
+  for (const preset of ENCODER_PRESETS) {
+    enc.bindings = applyEncoderPresetToControl(enc, 0, preset.id, { appName: "Discord", step: 8 });
+    assert.equal(detectEncoderPreset(enc, 0), preset.id);
+  }
+  const appBinding = enc.bindings.find((b) => (b.profile_index ?? 0) === 0 && b.action === "encoder_function");
+  assert.equal(appBinding?.encoder_config?.fn, "pc_scroll");
+});
+
+test("service-policy: buildWindowsTrayScript produces safe PowerShell NotifyIcon script", () => {
+  const ps = buildWindowsTrayScript({
+    tooltip: "Macropad 'Test'\nWrite-Host BAD",
+    openServiceLabel: "Quick'Menu",
+    exitLabel: "Beenden",
+  });
+  assert.ok(ps.includes("System.Windows.Forms.NotifyIcon"));
+  assert.ok(ps.includes("OPEN_SERVICE"));
+  assert.ok(ps.includes("OPEN_STUDIO"));
+  assert.ok(ps.includes("TOGGLE_SERVICE"));
+  assert.ok(ps.includes("EXIT_APP"));
+  assert.ok(ps.includes("Macropad ''Test'' Write-Host BAD"));
+  assert.equal(ps.includes("Macropad 'Test'\nWrite-Host"), false);
+});
+

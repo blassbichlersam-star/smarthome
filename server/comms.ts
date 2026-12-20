@@ -184,40 +184,49 @@ export class DeviceCommsManager {
     });
 
     this.mqtt.on("message", ({ topic, payload }: { topic: string; payload: string }) => {
-      let parsed: unknown = payload;
       try {
-        parsed = JSON.parse(payload);
-      } catch {
-        // plain scalar
-      }
+        let parsed: unknown = payload;
+        try {
+          parsed = JSON.parse(payload);
+        } catch {
+          // plain scalar
+        }
 
-      for (const dev of this.store.devices.values()) {
-        if (dev.connection_type !== "mqtt") continue;
-        const baseTopic = (dev.connection.mqtt_topic || `smarthome/${dev.id}`).replace(/\/+$/, "");
-        if (topic === `${baseTopic}/availability` || topic === `${baseTopic}/LWT`) {
-          const online = /^(online|1|true)$/i.test(payload.trim());
-          if (online) {
-            this.applyHealthSuccess(dev, 5);
-          } else {
-            this.applyHealthMiss(
-              dev,
-              {
-                cause: "MQTT-Verfügbarkeit meldet offline (LWT).",
-                code: "MQTT_LWT_OFFLINE",
-                timestamp: new Date().toISOString(),
-                protocol: "mqtt",
-                device_id: dev.id,
-                address: baseTopic,
-              },
-              true,
-            );
+        for (const dev of this.store.devices.values()) {
+          if (dev.connection_type !== "mqtt") continue;
+          const baseTopic = (dev.connection.mqtt_topic || `smarthome/${dev.id}`).replace(/\/+$/, "");
+          if (topic === `${baseTopic}/availability` || topic === `${baseTopic}/LWT`) {
+            const online = /^(online|1|true)$/i.test(String(payload ?? "").trim());
+            if (online) {
+              this.applyHealthSuccess(dev, 5);
+            } else {
+              this.applyHealthMiss(
+                dev,
+                {
+                  cause: "MQTT-Verfügbarkeit meldet offline (LWT).",
+                  code: "MQTT_LWT_OFFLINE",
+                  timestamp: new Date().toISOString(),
+                  protocol: "mqtt",
+                  device_id: dev.id,
+                  address: baseTopic,
+                },
+                true,
+              );
+            }
+            continue;
           }
-          continue;
+          if (topic === `${baseTopic}/state` || topic === `${baseTopic}/telemetry` || topic === baseTopic) {
+            this.applyHealthSuccess(dev, 5);
+            this.ingestDeviceTelemetry(dev, parsed);
+          }
         }
-        if (topic === `${baseTopic}/state` || topic === `${baseTopic}/telemetry` || topic === baseTopic) {
-          this.applyHealthSuccess(dev, 5);
-          this.ingestDeviceTelemetry(dev, parsed);
-        }
+      } catch (err) {
+        this.logEvent({
+          device_id: 0,
+          level: "error",
+          protocol: "mqtt",
+          message: `Fehler beim Verarbeiten von MQTT-Nachricht (${topic}): ${err instanceof Error ? err.message : "unbekannt"}`,
+        });
       }
     });
   }
@@ -249,9 +258,11 @@ export class DeviceCommsManager {
     const prefix = (this.store.settings.get("mqtt_discovery_prefix") || "homeassistant").replace(/\/+$/, "");
     const baseTopic = (dev.connection.mqtt_topic || `${this.store.settings.get("mqtt_base_topic") || "smarthome"}/${dev.id}`).replace(/\/+$/, "");
     let published = 0;
+    let total = 0;
 
     for (const b of this.store.bundles.values()) {
       if (b.device_id !== dev.id) continue;
+      total++;
       const compMap: Record<string, string> = {
         switch: "switch",
         dimmer: "light",
@@ -287,7 +298,12 @@ export class DeviceCommsManager {
       const res = await this.mqtt.publish(topic, payload, { retain: true, qos: 1 });
       if (res.ok) published++;
     }
-    return { ok: true, published };
+    const ok = total === 0 || published > 0;
+    return {
+      ok,
+      published,
+      ...(ok ? {} : { error: "Kein Discovery-Eintrag konnte an den MQTT-Broker veröffentlicht werden." }),
+    };
   }
 
   public ingestDeviceTelemetry(dev: Device, payload: unknown, bundleId?: number) {
@@ -1321,8 +1337,12 @@ export class DeviceCommsManager {
         if (brokerStr) {
           try {
             const parsed = new URL(brokerStr.includes("://") ? brokerStr : `mqtt://${brokerStr}`);
-            host = parsed.hostname;
-            port = parsed.port ? Number(parsed.port) : parsed.protocol === "mqtts:" ? 8883 : 1883;
+            host = parsed.hostname.replace(/^\[|\]$/g, "");
+            port = parsed.port
+              ? Number(parsed.port)
+              : parsed.protocol === "mqtts:" || parsed.protocol === "tls:" || parsed.protocol === "ssl:"
+                ? 8883
+                : 1883;
           } catch {
             // ignore unparseable broker URL
           }

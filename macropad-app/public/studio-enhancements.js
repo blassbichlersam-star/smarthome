@@ -583,7 +583,32 @@
           </span>
           <span class="mp-picker-cat">${currentLocale === "en" ? cat.en : cat.de}</span>
         `;
-        btn.addEventListener("click", () => {
+        btn.addEventListener("click", async () => {
+          const needsService =
+            fn.action === "app_volume" ||
+            fn.action === "program" ||
+            fn.action === "open_app" ||
+            fn.action === "system_action" ||
+            fn.id === "app_volume" ||
+            fn.encoder_fn === "app_volume";
+          if (needsService) {
+            const profIdx = project?.active_profile ?? 0;
+            const prof = (project?.profiles || [])[profIdx];
+            const effMode = getEffectiveProfileMode(prof);
+            let svcRunning = true;
+            try {
+              const st = await fetch("/api/service/status").then((r) => (r.ok ? r.json() : null));
+              if (st) svcRunning = Boolean(st.running);
+            } catch {}
+            if (effMode !== "raw_events" || !svcRunning) {
+              const reason =
+                effMode !== "raw_events"
+                  ? `„${currentLocale === "en" ? fn.label_en : fn.label}“ benötigt den Laptop-Hintergrundservice. Dieses Profil nutzt aktuell „${effMode === "server_direct" ? "Direkt zum Server" : "Code auf Microcontroller (Option 1)"}“.`
+                  : `„${currentLocale === "en" ? fn.label_en : fn.label}“ benötigt den Laptop-Hintergrundservice, der aktuell pausiert ist.`;
+              const allowed = await promptEnableBackgroundService(reason);
+              if (!allowed) return;
+            }
+          }
           recordRecentFn(fn.id);
           const cb = pickerState?.onSelect;
           closeOverlays();
@@ -1170,6 +1195,60 @@
     panel.appendChild(list);
   }
 
+  function getEffectiveProfileMode(prof) {
+    if (prof?.execution_mode === "mcu_local" || prof?.execution_mode === "server_direct" || prof?.execution_mode === "raw_events") {
+      return prof.execution_mode;
+    }
+    if (project?.execution_mode === "raw_events") return "raw_events";
+    return prof?.mode === "macro" ? "raw_events" : "mcu_local";
+  }
+
+  function promptEnableBackgroundService(reasonText) {
+    return new Promise((resolve) => {
+      const existing = document.getElementById("mpSvcPromptRoot");
+      if (existing) existing.remove();
+      const root = document.createElement("div");
+      root.id = "mpSvcPromptRoot";
+      root.className = "mp-overlay-backdrop";
+      const dialog = document.createElement("div");
+      dialog.className = "mp-picker-dialog mp-confirm-dialog";
+      dialog.setAttribute("role", "alertdialog");
+      dialog.setAttribute("aria-modal", "true");
+      dialog.innerHTML = `
+        <div class="mp-picker-head"><h3>${currentLocale === "en" ? "Background service required" : "Hintergrundservice benötigt"}</h3></div>
+        <p class="meta-line" style="margin:8px 0 16px;line-height:1.5;">${reasonText || "Diese Funktion benötigt den Laptop-Hintergrundservice."}</p>
+        <div class="row-inline" style="justify-content:flex-end; gap:8px;">
+          <button type="button" class="ghost" data-svc-decline="1">${currentLocale === "en" ? "Decline" : "Ablehnen"}</button>
+          <button type="button" class="primary" data-svc-accept="1">${currentLocale === "en" ? "Enable service" : "Hintergrundservice aktivieren"}</button>
+        </div>
+      `;
+      const cleanup = (ok) => {
+        root.remove();
+        resolve(ok);
+      };
+      dialog.querySelector("[data-svc-decline]").addEventListener("click", () => cleanup(false));
+      dialog.querySelector("[data-svc-accept]").addEventListener("click", async () => {
+        try {
+          await fetch("/api/service/start", { method: "POST" });
+          const prof = (project?.profiles || [])[project?.active_profile ?? 0];
+          if (prof) {
+            prof.execution_mode = "raw_events";
+            prof.hardcoded = false;
+          }
+          markDirty();
+          toast("Hintergrundservice aktiviert.");
+          cleanup(true);
+        } catch {
+          toast("Hintergrundservice konnte nicht gestartet werden.");
+          cleanup(false);
+        }
+      });
+      root.appendChild(dialog);
+      document.body.appendChild(root);
+      trapFocus(dialog);
+    });
+  }
+
   // --- Inspector Enhancement: Function Picker Button + Flow/Scene/Color Controls ---
   function enhanceInspector() {
     const pane = document.getElementById("inspectorPane");
@@ -1197,10 +1276,33 @@
     const execMode = project.execution_mode === "raw_events" ? "raw_events" : "mcu_local";
     const isEn = currentLocale === "en";
 
+    const profExecMode = getEffectiveProfileMode(activeProf);
+    const isEncoderCtrl = ctrl.kind === "encoder";
+    const encPresetOptions = [
+      ["bright_color_toggle", "Helligkeit ↔ Farbe wechseln"],
+      ["bright_toggle", "Helligkeit & An/Aus"],
+      ["volume", "PC-Lautstärke (+ / − / Stumm)"],
+      ["media", "Mediensteuerung"],
+      ["app_volume", "App-Lautstärke (Hintergrundservice)"],
+      ["scroll", "Scrollen (Hoch / Runter)"],
+    ];
+    const detectCurEncPreset = () => {
+      const list = (ctrl.bindings || []).filter((b) => (b.profile_index ?? 0) === activeProfIdx);
+      const efn = list.find((b) => b.action === "encoder_function")?.encoder_config?.fn;
+      if (efn === "pc_volume") return "volume";
+      if (efn === "pc_media") return "media";
+      if (efn === "app_volume") return "app_volume";
+      if (efn === "pc_scroll") return "scroll";
+      if (list.some((b) => b.action === "mode_step") && list.some((b) => b.action === "cycle_mode")) return "bright_color_toggle";
+      if (list.some((b) => b.action === "step_brightness") && list.some((b) => b.action === "toggle")) return "bright_toggle";
+      return "";
+    };
+    const curEncPreset = isEncoderCtrl ? detectCurEncPreset() : "";
+
     enhBox.innerHTML = `
       <div class="mp-enh-section">
         <label class="mp-enh-field">
-          <span>${isEn ? "Execution mode (Firmware)" : "Ausführungsmodus (Firmware)"}</span>
+          <span>${isEn ? "Execution mode (Project default)" : "Ausführungsmodus (Firmware)"}</span>
           <select data-exec-mode="1">
             <option value="mcu_local"${execMode === "mcu_local" ? " selected" : ""}>${isEn ? "Option 1: Run on microcontroller" : "Option 1: Code läuft auf dem Microcontroller"}</option>
             <option value="raw_events"${execMode === "raw_events" ? " selected" : ""}>${isEn ? "Option 2: Send raw clicks/duration, process on laptop/server" : "Option 2: Nur Klicks & Dauer senden (Verarbeitung auf Gerät)"}</option>
@@ -1212,14 +1314,38 @@
                 : "Der Microcontroller meldet nur Taste, Klickanzahl, Haltedauer und Drehschritte. Der Laptop-Hintergrundservice wandelt sie in Befehle um (z. B. App-Lautstärke, Server-Szenen).")
               : (isEn
                 ? "Rules run directly on the microcontroller and report changes to the system."
-                : "Regeln laufen direkt auf dem Microcontroller und melden Änderungen an das System.")
+                : "Regeln laufen direkt auf dem Microcontroller und melden Änderungen an das System. Bei PC-/App-Funktionen wird vorher gefragt, ob der Hintergrundservice gestartet werden soll.")
           }</small>
         </label>
       </div>
+      ${activeProf ? `
+      <div class="mp-enh-section">
+        <label class="mp-enh-field">
+          <span>${isEn ? `Mode for ${activeProf.name}` : `Profil-Modus (${activeProf.name || `Profil ${activeProfIdx + 1}`})`}</span>
+          <select data-profile-exec-mode="1">
+            <option value="mcu_local"${profExecMode === "mcu_local" ? " selected" : ""}>${isEn ? "Hardcoded on MCU (no service required)" : "Fest auf Microcontroller / Hardcoded (kein Service nötig)"}</option>
+            <option value="server_direct"${profExecMode === "server_direct" ? " selected" : ""}>${isEn ? "Direct to SmartHome server (no laptop service)" : "Direkt zum SmartHome-Server (kein Laptop-Service)"}</option>
+            <option value="raw_events"${profExecMode === "raw_events" ? " selected" : ""}>${isEn ? "Background service (live updates & PC actions)" : "Hintergrundservice (live änderbar & PC-/App-Aktionen)"}</option>
+          </select>
+        </label>
+      </div>` : ""}
+      ${isEncoderCtrl ? `
+      <div class="mp-enh-section">
+        <label class="mp-enh-field">
+          <span>${isEn ? "Encoder preset" : "Drehgeber-Preset"}</span>
+          <select data-encoder-preset="1">
+            <option value=""${curEncPreset === "" ? " selected" : ""}>${isEn ? "Custom" : "Benutzerdefiniert"}</option>
+            ${encPresetOptions.map(([val, lbl]) => `<option value="${val}"${curEncPreset === val ? " selected" : ""}>${lbl}</option>`).join("")}
+          </select>
+        </label>
+      </div>` : ""}
       <div class="mp-enh-section" data-laptop-svc-box="1">
         <div class="mp-color-row">
           <span data-svc-label="1">${isEn ? "Laptop background service: checking…" : "Laptop-Hintergrundservice: prüft …"}</span>
-          <button type="button" class="sm" data-svc-toggle="1">${isEn ? "Pause" : "Pausieren"}</button>
+          <div style="display:flex;gap:6px;align-items:center;">
+            <a href="/service" class="sm" style="text-decoration:none;padding:4px 8px;border:1px solid var(--line);border-radius:6px;color:var(--ink);font-size:12px;">${isEn ? "Quick menu" : "Schnellmenü"}</a>
+            <button type="button" class="sm" data-svc-toggle="1">${isEn ? "Pause" : "Pausieren"}</button>
+          </div>
         </div>
       </div>
       <div class="mp-enh-grid">
@@ -1298,6 +1424,91 @@
       refreshValidation();
       enhanceInspector();
     });
+
+    const profModeSel = enhBox.querySelector("[data-profile-exec-mode]");
+    if (profModeSel && activeProf) {
+      profModeSel.addEventListener("change", async (e) => {
+        const nextVal = e.target.value;
+        const prevVal = getEffectiveProfileMode(activeProf);
+        if (nextVal === "raw_events" && !svcRunning) {
+          const ok = await promptEnableBackgroundService(
+            "Dieses Profil soll über den Laptop-Hintergrundservice laufen. Möchtest du ihn jetzt aktivieren?",
+          );
+          if (!ok) {
+            e.target.value = prevVal;
+            return;
+          }
+        }
+        window.StudioModules?.pushUndoSnapshot?.();
+        activeProf.execution_mode = nextVal;
+        activeProf.hardcoded = nextVal === "mcu_local";
+        markDirty();
+        refreshValidation();
+        enhanceInspector();
+      });
+    }
+
+    const encPresetSel = enhBox.querySelector("[data-encoder-preset]");
+    if (encPresetSel && isEncoderCtrl) {
+      encPresetSel.addEventListener("change", async (e) => {
+        const pid = e.target.value;
+        if (!pid) return;
+        if (pid === "app_volume" && (getEffectiveProfileMode(activeProf) !== "raw_events" || !svcRunning)) {
+          const ok = await promptEnableBackgroundService(
+            "Das Drehgeber-Preset „App-Lautstärke“ benötigt den Laptop-Hintergrundservice. Möchtest du ihn aktivieren und dieses Profil umstellen?",
+          );
+          if (!ok) {
+            e.target.value = curEncPreset;
+            return;
+          }
+        }
+        window.StudioModules?.pushUndoSnapshot?.();
+        const others = (ctrl.bindings || []).filter((b) => (b.profile_index ?? 0) !== activeProfIdx);
+        const tgt = project.direct_targets?.[0]?.id || null;
+        const pfx = `b_${ctrl.id}_p${activeProfIdx}`;
+        let next = [];
+        if (pid === "bright_color_toggle") {
+          next = [
+            { id: `${pfx}_cw`, trigger: "cw", action: "mode_step", target_kind: "direct_led", direct_target_id: tgt, step: 5, profile_index: activeProfIdx },
+            { id: `${pfx}_ccw`, trigger: "ccw", action: "mode_step", target_kind: "direct_led", direct_target_id: tgt, step: -5, profile_index: activeProfIdx },
+            { id: `${pfx}_pr`, trigger: "enc_press", action: "cycle_mode", modes: ["brightness", "hue"], target_kind: "direct_led", direct_target_id: tgt, profile_index: activeProfIdx },
+          ];
+        } else if (pid === "bright_toggle") {
+          next = [
+            { id: `${pfx}_cw`, trigger: "cw", action: "step_brightness", target_kind: "direct_led", direct_target_id: tgt, step: 5, profile_index: activeProfIdx },
+            { id: `${pfx}_ccw`, trigger: "ccw", action: "step_brightness", target_kind: "direct_led", direct_target_id: tgt, step: -5, profile_index: activeProfIdx },
+            { id: `${pfx}_pr`, trigger: "enc_press", action: "toggle", target_kind: "direct_led", direct_target_id: tgt, profile_index: activeProfIdx },
+          ];
+        } else {
+          const fnMap = {
+            volume: { fn: "pc_volume", press: "mute" },
+            media: { fn: "pc_media", press: "play_pause" },
+            app_volume: { fn: "app_volume", press: "mute" },
+            scroll: { fn: "pc_scroll", press: "none" },
+          };
+          const spec = fnMap[pid] || fnMap.volume;
+          next = [{
+            id: `${pfx}_cw`,
+            trigger: "cw",
+            action: "encoder_function",
+            target_kind: "hid",
+            profile_index: activeProfIdx,
+            encoder_config: {
+              fn: spec.fn,
+              step: 5,
+              press_action: spec.press,
+              ...(spec.fn === "app_volume" ? { app_name: "Spotify" } : {}),
+              ...(spec.fn === "pc_scroll" ? { scroll_mode: "arrows_ud" } : {}),
+            },
+          }];
+        }
+        ctrl.bindings = [...others, ...next];
+        markDirty();
+        refreshValidation();
+        renderAll();
+        toast("Drehgeber-Preset übernommen.");
+      });
+    }
 
     const svcLbl = enhBox.querySelector("[data-svc-label]");
     const svcBtn = enhBox.querySelector("[data-svc-toggle]");

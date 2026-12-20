@@ -66,6 +66,22 @@ export const flashJobs = new Map<string, FlashJob>();
 export const activePortJobs = new Map<string, string>();
 export const activeFlashControls = new Map<string, ActiveFlashControl>();
 
+const MAX_COMPLETED_FLASH_JOBS = 100;
+
+export function pruneCompletedFlashJobs(): void {
+  const completedKeys: string[] = [];
+  for (const [id, job] of flashJobs.entries()) {
+    if (job.state !== "running") {
+      completedKeys.push(id);
+    }
+  }
+  if (completedKeys.length <= MAX_COMPLETED_FLASH_JOBS) return;
+  const excess = completedKeys.length - MAX_COMPLETED_FLASH_JOBS;
+  for (let i = 0; i < excess; i++) {
+    flashJobs.delete(completedKeys[i]);
+  }
+}
+
 export function normalizePortKey(port: string): string {
   const clean = String(port || "").trim();
   return process.platform === "win32" ? clean.toUpperCase() : clean;
