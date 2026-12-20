@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import {
   buildModularMacropadFirmware,
   FIRMWARE_BUILD_CONTEXT_SYMBOL,
@@ -285,3 +287,39 @@ export function formatStudioFlashError(rawInput: string): string {
   }
   return raw;
 }
+
+/**
+ * Writes companion firmware files (headers/sources) safely into a target build directory.
+ * Blocks absolute paths, path traversal (`..`), and skips overwriting the main sketch entry.
+ */
+export function writeFirmwareCompanionFiles(
+  targetDir: string,
+  extraFiles?: Record<string, string>,
+  skipBasenames: string[] = ["macropad_fw.ino", "main.cpp", "platformio.ini"],
+): string[] {
+  if (!extraFiles || typeof extraFiles !== "object") return [];
+  const written: string[] = [];
+  const rootResolved = path.resolve(targetDir);
+  const skipSet = new Set(skipBasenames.map((s) => s.toLowerCase()));
+
+  for (const [rawRel, content] of Object.entries(extraFiles)) {
+    if (typeof content !== "string") continue;
+    const rawStr = String(rawRel || "");
+    if (!rawStr || rawStr.includes("\0") || rawStr.startsWith("/") || rawStr.startsWith("\\") || /^[a-zA-Z]:/.test(rawStr)) {
+      continue;
+    }
+    const normalized = rawStr.replace(/\\/g, "/");
+    if (!normalized || normalized.split("/").some((seg) => seg === ".." || seg === ".")) {
+      continue;
+    }
+    const base = path.posix.basename(normalized).toLowerCase();
+    if (skipSet.has(base)) continue;
+    const dest = path.resolve(rootResolved, normalized);
+    if (!dest.startsWith(rootResolved + path.sep)) continue;
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.writeFileSync(dest, content, "utf8");
+    written.push(normalized);
+  }
+  return written;
+}
+

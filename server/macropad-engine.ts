@@ -7,6 +7,7 @@ import {
   ConditionClause,
   defaultTimingConfig,
   FlowBlock,
+  FlowRestartMode,
   hexToHsl,
   hslToHex,
   MacropadBinding,
@@ -151,6 +152,7 @@ export interface RuntimeDispatchHooks {
   executeScene?: (params: {
     controller: MacropadController;
     sceneId: number;
+    signal?: AbortSignal;
   }) => Promise<{ ok: boolean; message: string }>;
   getSmartHomeBundleState?: (bundleId: number) => VirtualTargetState | undefined;
   listSmartHomeBundleIds?: () => number[];
@@ -159,6 +161,31 @@ export interface RuntimeDispatchHooks {
     preset: string;
     args?: string[];
   }) => Promise<{ ok: boolean; message: string }>;
+}
+
+export interface RuntimeStreamEvent {
+  type: "input" | "run_start" | "run_end" | "error" | "led_frame" | "health";
+  at: string;
+  controller_id?: string;
+  control_id?: string;
+  trigger?: string;
+  run_id?: string;
+  status?: MacroRunStatus["status"];
+  message?: string;
+  led_frame?: LedFrameResult;
+  data?: Record<string, unknown>;
+}
+
+interface ActiveRunHandle {
+  status: MacroRunStatus;
+  bindingKey: string;
+  stopRequested: boolean;
+  pauseRequested: boolean;
+  resumeResolvers: Array<() => void>;
+  abortController: AbortController;
+  backgroundTasks: Promise<void>[];
+  isolateVars: boolean;
+  donePromise?: Promise<MacroRunStatus>;
 }
 
 interface KeyInputState {
@@ -813,15 +840,10 @@ export class MacroRuntimeCoordinator {
   private seenCmdIds = new Set<string>();
   private historyLog: RuntimeLogEntry[] = [];
   private errorLog: RuntimeErrorEntry[] = [];
-  private runningMacros = new Map<
-    string,
-    {
-      status: MacroRunStatus;
-      stopRequested: boolean;
-      pauseRequested: boolean;
-      resumeResolvers: Array<() => void>;
-    }
-  >();
+  private runningMacros = new Map<string, ActiveRunHandle>();
+  private bindingRuns = new Map<string, Set<string>>();
+  private recentRuns: MacroRunStatus[] = [];
+  private eventListeners = new Set<(ev: RuntimeStreamEvent) => void>();
 
   private hooks: RuntimeDispatchHooks;
   private persistenceCallback?: (ctrl: MacropadController) => void;
@@ -1002,6 +1024,26 @@ export class MacroRuntimeCoordinator {
 
   setHealth(controllerId: string, state: MacropadLedHealthState, reason = "") {
     this.healthState.set(controllerId, { state, reason });
+    this.emitEvent({ type: "health", controller_id: controllerId, message: reason, data: { state } });
+  }
+
+  subscribeEvents(listener: (ev: RuntimeStreamEvent) => void): () => void {
+    this.eventListeners.add(listener);
+    return () => {
+      this.eventListeners.delete(listener);
+    };
+  }
+
+  private emitEvent(ev: Omit<RuntimeStreamEvent, "at">) {
+    if (this.eventListeners.size === 0) return;
+    const payload: RuntimeStreamEvent = { at: new Date().toISOString(), ...ev };
+    for (const fn of this.eventListeners) {
+      try {
+        fn(payload);
+      } catch {
+        // Never break runtime loop because of a stream subscriber error
+      }
+    }
   }
 
   getVariable(ctrl: MacropadController, name: string): MacropadVariable | undefined {
@@ -1136,12 +1178,20 @@ export class MacroRuntimeCoordinator {
   }
 
   private recordError(entry: Omit<RuntimeErrorEntry, "id" | "at">) {
-    this.errorLog.unshift({
+    const rec: RuntimeErrorEntry = {
       id: `err_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
       at: new Date().toISOString(),
       ...entry,
-    });
+    };
+    this.errorLog.unshift(rec);
     if (this.errorLog.length > 150) this.errorLog.pop();
+    this.emitEvent({
+      type: "error",
+      controller_id: rec.controller_id,
+      control_id: rec.control_id,
+      message: rec.message,
+      data: { source: rec.source, simulated: rec.simulated },
+    });
   }
 
   createCommandRecord(params: {
@@ -1203,14 +1253,33 @@ export class MacroRuntimeCoordinator {
     return Array.from(this.runningMacros.values()).map((r) => r.status);
   }
 
+  listRecentRuns(limit = 30): MacroRunStatus[] {
+    return this.recentRuns.slice(0, limit);
+  }
+
+  getRunningMacroCount(): number {
+    return this.runningMacros.size;
+  }
+
+  private getEffectiveRestartMode(ctrl: MacropadController, binding: MacropadBinding): FlowRestartMode {
+    const m = binding.flow_restart_mode ?? ctrl.flow_restart_mode;
+    if (m === "ignore" || m === "cancel_restart" || m === "parallel") return m;
+    return "parallel";
+  }
+
   controlMacroRun(runId: string, command: "pause" | "resume" | "stop"): MacroRunStatus | null {
     const handle = this.runningMacros.get(runId);
     if (!handle) return null;
     if (command === "stop") {
       handle.stopRequested = true;
       handle.pauseRequested = false;
-      handle.status.status = "stopped";
-      handle.status.finished_at = new Date().toISOString();
+      if (handle.status.status === "running" || handle.status.status === "paused") {
+        handle.status.status = "stopped";
+        handle.status.finished_at = new Date().toISOString();
+      }
+      if (!handle.abortController.signal.aborted) {
+        handle.abortController.abort(new Error("Makro gestoppt"));
+      }
       handle.resumeResolvers.splice(0).forEach((fn) => fn());
     } else if (command === "pause" && handle.status.status === "running") {
       handle.pauseRequested = true;
@@ -1223,27 +1292,40 @@ export class MacroRuntimeCoordinator {
     return handle.status;
   }
 
-  private async waitGateAndDelay(
-    runHandle: { stopRequested: boolean; pauseRequested: boolean; resumeResolvers: Array<() => void> } | undefined,
-    ms: number,
-  ): Promise<boolean> {
-    if (runHandle?.stopRequested) return false;
-    if (runHandle?.pauseRequested) {
+  private async waitAbortablePause(runHandle: ActiveRunHandle | undefined): Promise<boolean> {
+    if (!runHandle) return true;
+    if (runHandle.stopRequested || runHandle.abortController.signal.aborted) return false;
+    if (runHandle.pauseRequested) {
       await new Promise<void>((resolve) => {
         runHandle.resumeResolvers.push(resolve);
       });
-      if (runHandle.stopRequested) return false;
+      if (runHandle.stopRequested || runHandle.abortController.signal.aborted) return false;
     }
+    return true;
+  }
+
+  private async waitGateAndDelay(
+    runHandle: ActiveRunHandle | undefined,
+    ms: number,
+  ): Promise<boolean> {
+    if (!(await this.waitAbortablePause(runHandle))) return false;
     if (ms > 0) {
       const clamped = Math.min(10_000, Math.round(ms));
-      await new Promise((r) => setTimeout(r, clamped));
-      if (runHandle?.stopRequested) return false;
-      if (runHandle?.pauseRequested) {
-        await new Promise<void>((resolve) => {
-          runHandle.resumeResolvers.push(resolve);
-        });
-        if (runHandle.stopRequested) return false;
-      }
+      const signal = runHandle?.abortController.signal;
+      if (signal?.aborted) return false;
+      const waitedOk = await new Promise<boolean>((resolve) => {
+        const timer = setTimeout(() => {
+          signal?.removeEventListener("abort", onAbort);
+          resolve(true);
+        }, clamped);
+        const onAbort = () => {
+          clearTimeout(timer);
+          resolve(false);
+        };
+        signal?.addEventListener("abort", onAbort, { once: true });
+      });
+      if (!waitedOk || runHandle?.stopRequested || signal?.aborted) return false;
+      if (!(await this.waitAbortablePause(runHandle))) return false;
     }
     return true;
   }
@@ -1253,10 +1335,11 @@ export class MacroRuntimeCoordinator {
     binding: MacropadBinding | undefined,
     dryRun: boolean,
     simVars?: Map<string, MacropadVariable>,
+    isolateVars = dryRun,
   ): ConditionEvalContext {
     return {
       activeLayers: this.activeLayers.get(ctrl.id) || new Set<string>(),
-      getVariable: (name) => (dryRun && simVars?.get(name)) || this.getVariable(ctrl, name),
+      getVariable: (name) => (isolateVars && simVars?.get(name)) || this.getVariable(ctrl, name),
       getTargetState: (tid) => {
         if (/^\d+$/.test(tid)) return this.readTargetState(`bundle:${tid}`, dryRun);
         return this.readTargetState(`direct:${tid}`, dryRun);
@@ -1346,7 +1429,9 @@ export class MacroRuntimeCoordinator {
     dryRun: boolean,
     simVars?: Map<string, MacropadVariable>,
     trigger?: string,
+    runHandle?: ActiveRunHandle,
   ): Promise<{ ok: boolean; message: string; eventsToFire?: Array<{ event: AutomationEventType; meta?: Record<string, unknown> }> }> {
+    const isolateVars = dryRun || Boolean(runHandle?.isolateVars);
     const effCtrl =
       st.target_controller_id && this.controllers.has(st.target_controller_id)
         ? this.controllers.get(st.target_controller_id)!
@@ -1397,14 +1482,14 @@ export class MacroRuntimeCoordinator {
         if (isVariable && cfg.variable_name) {
           const defVal = cfg.reset_value ?? 0;
           if (pa === "reset") {
-            this.setVariable(effCtrl, cfg.variable_name, "set", defVal, dryRun, simVars);
+            this.setVariable(effCtrl, cfg.variable_name, "set", defVal, isolateVars, simVars);
             return {
               ok: true,
               message: `${dryRun ? "[SIM] " : ""}Variable „${cfg.variable_name}“ zurückgesetzt → ${defVal}`,
               eventsToFire: [{ event: "variable_change", meta: { variable: cfg.variable_name, value: defVal } }],
             };
           }
-          const updated = this.setVariable(effCtrl, cfg.variable_name, "toggle", undefined, dryRun, simVars);
+          const updated = this.setVariable(effCtrl, cfg.variable_name, "toggle", undefined, isolateVars, simVars);
           return {
             ok: true,
             message: `${dryRun ? "[SIM] " : ""}Variable „${updated.name}“ = ${String(updated.value)}`,
@@ -1537,9 +1622,9 @@ export class MacroRuntimeCoordinator {
 
       if (isVariable) {
         const varName = cfg.variable_name || "encoder_val";
-        const cur = Number((dryRun ? simVars?.get(varName) : this.getVariable(effCtrl, varName))?.value ?? stepCfg.min);
+        const cur = Number((isolateVars ? simVars?.get(varName) : this.getVariable(effCtrl, varName))?.value ?? stepCfg.min);
         const res = computeValueStep(cur, stepCfg, mult);
-        this.setVariable(effCtrl, varName, "set", res.value, dryRun, simVars);
+        this.setVariable(effCtrl, varName, "set", res.value, isolateVars, simVars);
         return {
           ok: true,
           message: `${dryRun ? "[SIM] " : ""}Variable „${varName}“ → ${res.value}`,
@@ -1724,10 +1809,10 @@ export class MacroRuntimeCoordinator {
             : cfg;
 
       if (cfg.target_type === "variable" && cfg.variable_name) {
-        const cur = Number((dryRun ? simVars?.get(cfg.variable_name) : this.getVariable(effCtrl, cfg.variable_name))?.value ?? cfg.start_value ?? cfg.min ?? 0);
+        const cur = Number((isolateVars ? simVars?.get(cfg.variable_name) : this.getVariable(effCtrl, cfg.variable_name))?.value ?? cfg.start_value ?? cfg.min ?? 0);
         const res = computeValueStep(cur, effectiveCfg, mult);
         if (cfg.bounds === "bounce") cfg.direction = res.nextDirection;
-        this.setVariable(effCtrl, cfg.variable_name, "set", res.value, dryRun, simVars);
+        this.setVariable(effCtrl, cfg.variable_name, "set", res.value, isolateVars, simVars);
         return {
           ok: true,
           message: `Variable „${cfg.variable_name}“ → ${res.value}`,
@@ -1799,7 +1884,7 @@ export class MacroRuntimeCoordinator {
         st.variable_op.name,
         st.variable_op.op,
         st.variable_op.value,
-        dryRun,
+        isolateVars,
         simVars,
       );
       return {
@@ -1973,15 +2058,57 @@ export class MacroRuntimeCoordinator {
     }
 
     if (eff === "scene" || String(eff) === "scene_activate") {
-      const sceneId = Number((st as unknown as Record<string, unknown>).scene_id ?? 0);
+      const rec = st as unknown as Record<string, unknown>;
+      const sceneId = Number(rec.scene_id ?? 0);
+      const waitForScene = rec.wait_for_scene !== false;
       if (!Number.isInteger(sceneId) || sceneId <= 0) {
         return { ok: false, message: "Keine gültige Szenen-ID zugewiesen." };
       }
       if (dryRun || !this.hooks.executeScene) {
-        return { ok: true, message: `${dryRun ? "[SIM] " : ""}Szene #${sceneId} ausgelöst.` };
+        return {
+          ok: true,
+          message: `${dryRun ? "[SIM] " : ""}Szene #${sceneId} ${waitForScene ? "ausgelöst" : "im Hintergrund gestartet"}.`,
+        };
       }
-      const res = await this.hooks.executeScene({ controller: effCtrl, sceneId });
-      return { ok: res.ok, message: res.message };
+      const signal = runHandle?.abortController.signal;
+      if (signal?.aborted) {
+        return { ok: false, message: `Szene #${sceneId} abgebrochen.` };
+      }
+      if (!waitForScene) {
+        const bgTask = this.hooks
+          .executeScene({ controller: effCtrl, sceneId, signal })
+          .then((res) => {
+            if (!res.ok && !signal?.aborted) {
+              this.recordError({
+                controller_id: effCtrl.id,
+                source: "scene_background",
+                message: res.message || `Szene #${sceneId} fehlgeschlagen.`,
+                simulated: false,
+              });
+            }
+          })
+          .catch((err) => {
+            if (signal?.aborted) return;
+            this.recordError({
+              controller_id: effCtrl.id,
+              source: "scene_background",
+              message: err instanceof Error ? err.message : `Szene #${sceneId} Fehler.`,
+              simulated: false,
+            });
+          });
+        if (runHandle) {
+          runHandle.backgroundTasks.push(bgTask);
+        }
+        return { ok: true, message: `Szene #${sceneId} im Hintergrund gestartet.` };
+      }
+      try {
+        const res = await this.hooks.executeScene({ controller: effCtrl, sceneId, signal });
+        if (signal?.aborted) return { ok: false, message: `Szene #${sceneId} abgebrochen.` };
+        return { ok: res.ok, message: res.message };
+      } catch (err) {
+        if (signal?.aborted) return { ok: false, message: `Szene #${sceneId} abgebrochen.` };
+        return { ok: false, message: err instanceof Error ? err.message : `Szene #${sceneId} fehlgeschlagen.` };
+      }
     }
 
     if (eff === "select_target") {
@@ -2159,14 +2286,15 @@ export class MacroRuntimeCoordinator {
     dryRun: boolean,
     simVars: Map<string, MacropadVariable>,
     trace: MacroRunTraceStep[],
-    runHandle?: { stopRequested: boolean; pauseRequested: boolean; resumeResolvers: Array<() => void> },
+    runHandle?: ActiveRunHandle,
   ): Promise<{ ok: boolean; events: Array<{ event: AutomationEventType; meta?: Record<string, unknown> }> }> {
     let allOk = true;
     const events: Array<{ event: AutomationEventType; meta?: Record<string, unknown> }> = [];
+    const isolateVars = dryRun || Boolean(runHandle?.isolateVars);
 
     for (const block of blocks) {
       if (block.disabled) continue;
-      if (runHandle?.stopRequested) break;
+      if (runHandle?.stopRequested || runHandle?.abortController.signal.aborted) break;
       const t0 = Date.now();
 
       try {
@@ -2193,7 +2321,7 @@ export class MacroRuntimeCoordinator {
             ctrl,
             block.condition,
             undefined,
-            this.buildConditionContext(ctrl, undefined, dryRun, simVars),
+            this.buildConditionContext(ctrl, undefined, dryRun, simVars, isolateVars),
           );
           trace.push({
             block_id: block.id,
@@ -2289,7 +2417,7 @@ export class MacroRuntimeCoordinator {
                   ? { action: "led_group_set", led_group_op: block.led_group_op }
                   : { action: "none" };
 
-        const res = await this.executeStepLike(ctrl, stepPayload, steps, dryRun, simVars);
+        const res = await this.executeStepLike(ctrl, stepPayload, steps, dryRun, simVars, undefined, runHandle);
         if (!res.ok) {
           allOk = false;
           if (block.on_error?.length) {
@@ -2340,6 +2468,62 @@ export class MacroRuntimeCoordinator {
       throw new Error(`Controller '${params.controllerId}' nicht gefunden.`);
     }
     const dryRun = Boolean(params.dryRun);
+    const bindingKey = `${ctrl.id}::${params.controlId}::${params.binding.id}`;
+    const restartMode = this.getEffectiveRestartMode(ctrl, params.binding);
+
+    const existingIds = this.bindingRuns.get(bindingKey);
+    if (existingIds && existingIds.size > 0) {
+      if (restartMode === "ignore") {
+        const skippedStatus: MacroRunStatus = {
+          run_id: `run_skip_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+          controller_id: ctrl.id,
+          binding_id: params.binding.id,
+          label: params.binding.label || params.binding.action,
+          status: "stopped",
+          simulated: dryRun,
+          started_at: new Date().toISOString(),
+          finished_at: new Date().toISOString(),
+          steps_executed: 0,
+          trace: [
+            {
+              block_id: params.binding.id,
+              kind: "restart_mode_ignore",
+              label: "Bereits aktiv",
+              ok: true,
+              simulated: dryRun,
+              message: "Erneuter Start ignoriert (Flow läuft bereits).",
+              duration_ms: 0,
+            },
+          ],
+        };
+        this.recordLog({
+          controller_id: ctrl.id,
+          control_id: params.controlId,
+          trigger: params.binding.trigger,
+          action: params.binding.action,
+          simulated: dryRun,
+          ok: true,
+          summary: "Erneuter Start ignoriert (Flow läuft bereits)",
+        });
+        this.recentRuns.unshift(skippedStatus);
+        if (this.recentRuns.length > 40) this.recentRuns.pop();
+        return skippedStatus;
+      }
+      if (restartMode === "cancel_restart") {
+        const waiters: Promise<unknown>[] = [];
+        for (const id of Array.from(existingIds)) {
+          const prev = this.runningMacros.get(id);
+          if (prev) {
+            this.controlMacroRun(id, "stop");
+            if (prev.donePromise) waiters.push(prev.donePromise);
+          }
+        }
+        if (waiters.length > 0) {
+          await Promise.allSettled(waiters);
+        }
+      }
+    }
+
     const runId = `run_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
     const status: MacroRunStatus = {
       run_id: runId,
@@ -2352,8 +2536,41 @@ export class MacroRuntimeCoordinator {
       steps_executed: 0,
       trace: [],
     };
-    const handle = { status, stopRequested: false, pauseRequested: false, resumeResolvers: [] as Array<() => void> };
+    const isolateVars = dryRun || ctrl.flow_variable_scope === "local";
+    let resolveDone!: (s: MacroRunStatus) => void;
+    const donePromise = new Promise<MacroRunStatus>((resolve) => {
+      resolveDone = resolve;
+    });
+    const handle: ActiveRunHandle = {
+      status,
+      bindingKey,
+      stopRequested: false,
+      pauseRequested: false,
+      resumeResolvers: [],
+      abortController: new AbortController(),
+      backgroundTasks: [],
+      isolateVars,
+      donePromise,
+    };
+
     this.runningMacros.set(runId, handle);
+    let set = this.bindingRuns.get(bindingKey);
+    if (!set) {
+      set = new Set<string>();
+      this.bindingRuns.set(bindingKey, set);
+    }
+    set.add(runId);
+
+    this.emitEvent({
+      type: "run_start",
+      controller_id: ctrl.id,
+      control_id: params.controlId,
+      trigger: params.trigger || params.binding.trigger,
+      run_id: runId,
+      status: "running",
+      message: status.label,
+    });
+
     const collectedEvents: Array<{ event: AutomationEventType; meta?: Record<string, unknown> }> = [];
     const simVars = new Map<string, MacropadVariable>();
     for (const v of ctrl.variables || []) simVars.set(v.name, structuredClone(v));
@@ -2363,101 +2580,145 @@ export class MacroRuntimeCoordinator {
 
     try {
       if (params.binding.delay_ms && params.binding.delay_ms > 0) {
-        await this.waitGateAndDelay(handle, params.binding.delay_ms);
+        const okWait = await this.waitGateAndDelay(handle, params.binding.delay_ms);
+        if (!okWait) status.status = "stopped";
       }
 
-      if (params.binding.action === "flow" && Array.isArray(params.binding.flow_blocks)) {
-        const res = await this.runFlowBlocks(
-          ctrl,
-          params.binding.flow_blocks,
-          params.steps ?? 1,
-          dryRun,
-          simVars,
-          status.trace,
-          handle,
-        );
-        collectedEvents.push(...res.events);
-        status.steps_executed = status.trace.length;
-        if (!handle.stopRequested) {
-          status.status = res.ok ? "completed" : "failed";
-        }
-      } else if (params.binding.action === "sequence") {
-        const repeatCount = Math.max(1, Math.min(20, params.binding.repeat_count || 1));
-        let allOk = true;
-        for (let r = 0; r < repeatCount; r++) {
-          for (const st of params.binding.sequence_steps || []) {
-            if (handle.stopRequested) break;
-            if (st.delay_ms && st.delay_ms > 0) {
-              const okWait = await this.waitGateAndDelay(handle, st.delay_ms);
-              if (!okWait) break;
+      if (!handle.stopRequested) {
+        if (params.binding.action === "flow" && Array.isArray(params.binding.flow_blocks)) {
+          const res = await this.runFlowBlocks(
+            ctrl,
+            params.binding.flow_blocks,
+            params.steps ?? 1,
+            dryRun,
+            simVars,
+            status.trace,
+            handle,
+          );
+          collectedEvents.push(...res.events);
+          status.steps_executed = status.trace.length;
+          if (!handle.stopRequested) {
+            status.status = res.ok ? "completed" : "failed";
+          }
+        } else if (params.binding.action === "sequence") {
+          const repeatCount = Math.max(1, Math.min(20, params.binding.repeat_count || 1));
+          let allOk = true;
+          for (let r = 0; r < repeatCount; r++) {
+            for (const st of params.binding.sequence_steps || []) {
+              if (handle.stopRequested || handle.abortController.signal.aborted) break;
+              if (st.delay_ms && st.delay_ms > 0) {
+                const okWait = await this.waitGateAndDelay(handle, st.delay_ms);
+                if (!okWait) break;
+              }
+              const t0 = Date.now();
+              const res = await this.executeStepLike(ctrl, st, params.steps ?? 1, dryRun, simVars, undefined, handle);
+              if (!res.ok) allOk = false;
+              if (res.eventsToFire?.length) collectedEvents.push(...res.eventsToFire);
+              status.trace.push({
+                block_id: st.id || `seq_${r}_${status.trace.length}`,
+                kind: st.action,
+                label: st.label || st.action,
+                ok: res.ok,
+                simulated: dryRun,
+                message: res.message,
+                duration_ms: Date.now() - t0,
+              });
             }
+          }
+          status.steps_executed = status.trace.length;
+          if (!handle.stopRequested) {
+            status.status = allOk ? "completed" : "failed";
+          }
+        } else if (params.binding.action === "multi_toggle") {
+          const list = params.binding.sequence_steps || [];
+          if (list.length > 0) {
+            const key = `${ctrl.id}:${params.binding.id}`;
+            const cur = this.multiToggleCursors.get(key) ?? 0;
+            const picked = list[cur % list.length];
+            if (!dryRun) this.multiToggleCursors.set(key, (cur + 1) % list.length);
             const t0 = Date.now();
-            const res = await this.executeStepLike(ctrl, st, params.steps ?? 1, dryRun, simVars);
-            if (!res.ok) allOk = false;
+            const res = await this.executeStepLike(ctrl, picked, params.steps ?? 1, dryRun, simVars, undefined, handle);
             if (res.eventsToFire?.length) collectedEvents.push(...res.eventsToFire);
             status.trace.push({
-              block_id: st.id || `seq_${r}_${status.trace.length}`,
-              kind: st.action,
-              label: st.label || st.action,
+              block_id: picked.id || "mt_0",
+              kind: picked.action,
+              label: picked.label || picked.action,
               ok: res.ok,
               simulated: dryRun,
               message: res.message,
               duration_ms: Date.now() - t0,
             });
+            status.steps_executed = 1;
+            if (!handle.stopRequested) {
+              status.status = res.ok ? "completed" : "failed";
+            }
+          } else {
+            status.status = "completed";
           }
-        }
-        status.steps_executed = status.trace.length;
-        if (!handle.stopRequested) {
-          status.status = allOk ? "completed" : "failed";
-        }
-      } else if (params.binding.action === "multi_toggle") {
-        const list = params.binding.sequence_steps || [];
-        if (list.length > 0) {
-          const key = `${ctrl.id}:${params.binding.id}`;
-          const cur = this.multiToggleCursors.get(key) ?? 0;
-          const picked = list[cur % list.length];
-          if (!dryRun) this.multiToggleCursors.set(key, (cur + 1) % list.length);
+        } else {
           const t0 = Date.now();
-          const res = await this.executeStepLike(ctrl, picked, params.steps ?? 1, dryRun, simVars);
+          const res = await this.executeStepLike(ctrl, params.binding, params.steps ?? 1, dryRun, simVars, params.trigger, handle);
           if (res.eventsToFire?.length) collectedEvents.push(...res.eventsToFire);
           status.trace.push({
-            block_id: picked.id || "mt_0",
-            kind: picked.action,
-            label: picked.label || picked.action,
+            block_id: params.binding.id,
+            kind: params.binding.action,
+            label: params.binding.label || params.binding.action,
             ok: res.ok,
             simulated: dryRun,
             message: res.message,
             duration_ms: Date.now() - t0,
           });
           status.steps_executed = 1;
-          status.status = res.ok ? "completed" : "failed";
-        } else {
-          status.status = "completed";
+          if (!handle.stopRequested) {
+            status.status = res.ok ? "completed" : "failed";
+          }
         }
-      } else {
-        const t0 = Date.now();
-        const res = await this.executeStepLike(ctrl, params.binding, params.steps ?? 1, dryRun, simVars, params.trigger);
-        if (res.eventsToFire?.length) collectedEvents.push(...res.eventsToFire);
-        status.trace.push({
-          block_id: params.binding.id,
-          kind: params.binding.action,
-          label: params.binding.label || params.binding.action,
-          ok: res.ok,
-          simulated: dryRun,
-          message: res.message,
-          duration_ms: Date.now() - t0,
-        });
-        status.steps_executed = 1;
-        status.status = res.ok ? "completed" : "failed";
+      }
+      if (handle.stopRequested) {
+        status.status = "stopped";
       }
     } catch (err) {
-      status.status = "failed";
-      status.error = err instanceof Error ? err.message : "Makro-Fehler";
+      if (handle.stopRequested || handle.abortController.signal.aborted) {
+        status.status = "stopped";
+      } else {
+        status.status = "failed";
+        status.error = err instanceof Error ? err.message : "Makro-Fehler";
+      }
     } finally {
+      if (handle.stopRequested && handle.backgroundTasks.length > 0) {
+        await Promise.allSettled(handle.backgroundTasks);
+      }
+      // Guarantee single terminal state & cleanup from runningMacros/bindingRuns
+      if (status.status === "running" || status.status === "paused") {
+        status.status = handle.stopRequested ? "stopped" : "completed";
+      }
       status.finished_at = new Date().toISOString();
+      this.runningMacros.delete(runId);
+      const bSet = this.bindingRuns.get(bindingKey);
+      if (bSet) {
+        bSet.delete(runId);
+        if (bSet.size === 0) this.bindingRuns.delete(bindingKey);
+      }
+      this.recentRuns.unshift(status);
+      if (this.recentRuns.length > 40) this.recentRuns.pop();
+      resolveDone(status);
     }
 
-    if (collectedEvents.length > 0 && !String(params.binding.id || "").startsWith("auto_")) {
+    this.emitEvent({
+      type: "run_end",
+      controller_id: ctrl.id,
+      control_id: params.controlId,
+      trigger: params.trigger || params.binding.trigger,
+      run_id: runId,
+      status: status.status,
+      message: status.error || status.trace.map((t) => t.message).filter(Boolean).join(" | ") || status.status,
+    });
+
+    if (
+      status.status !== "stopped" &&
+      collectedEvents.length > 0 &&
+      !String(params.binding.id || "").startsWith("auto_")
+    ) {
       for (const ev of collectedEvents) {
         await this.fireAutomationEvent(ctrl.id, ev.event, { controlId: params.controlId, ...ev.meta }, dryRun, 1);
       }
@@ -2483,7 +2744,7 @@ export class MacroRuntimeCoordinator {
       trigger: params.binding.trigger,
       action: params.binding.action,
       simulated: dryRun,
-      ok: status.status === "completed",
+      ok: status.status !== "failed",
       summary: status.trace.map((t) => t.message).filter(Boolean).join(" | ") || status.status,
     });
 
@@ -2604,7 +2865,15 @@ export class MacroRuntimeCoordinator {
       }
     }
 
-    const allOk = runs.every((r) => r.status === "completed");
+    this.emitEvent({
+      type: "input",
+      controller_id: ctrl.id,
+      control_id: control.id,
+      trigger: params.trigger,
+      message: `${control.label} (${params.trigger})`,
+    });
+
+    const allOk = runs.every((r) => r.status !== "failed");
     const msg =
       runs.map((r) => r.trace.map((t) => t.message).join(" | ")).filter(Boolean).join(" | ") ||
       `Keine aktive Bindung für ${control.label} (${params.trigger}).`;

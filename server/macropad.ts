@@ -5,6 +5,10 @@ import type { DirectBleLedProtocol as ModularDirectBleLedProtocol } from "./firm
 export type MacropadWiringMode = "direct" | "matrix";
 export type MatrixScanDirection = "rows_out_cols_in" | "cols_out_rows_in";
 export type MacropadControlKind = "button" | "encoder";
+export type FlowRestartMode = "ignore" | "cancel_restart" | "parallel";
+export type VariableScopeMode = "shared" | "local";
+export const DEFAULT_ERROR_COLOR = "#ef4444";
+export const COLOR_SIMILARITY_THRESHOLD = 18;
 export type MacropadTrigger =
   | "click"
   | "double_click"
@@ -487,6 +491,8 @@ export interface MacropadSequenceStep {
   program_preset?: string;
   program_args?: string[];
   label?: string;
+  scene_id?: number | null;
+  wait_for_scene?: boolean;
 }
 
 export interface MacropadBinding {
@@ -534,6 +540,9 @@ export interface MacropadBinding {
   disabled?: boolean;
   label?: string;
   encoder_config?: EncoderFunctionConfig;
+  flow_restart_mode?: FlowRestartMode;
+  wait_for_scene?: boolean;
+  scene_id?: number | null;
 }
 
 export interface MacropadSavedMacro {
@@ -626,6 +635,14 @@ export interface MacropadController {
   active_direct_target_id?: string | null;
   active_smarthome_bundle_id?: number | null;
   all_targets_mode?: "connected" | "all";
+  flow_restart_mode?: FlowRestartMode;
+  flow_variable_scope?: VariableScopeMode;
+  ui_prefs?: {
+    locale?: "de" | "en";
+    density?: "comfortable" | "compact";
+    theme_style?: "studio" | "gaming";
+    sidebar_collapsed?: boolean;
+  };
   runtime_flags?: boolean[];
   saved_macros?: MacropadSavedMacro[];
   controls: MacropadControl[];
@@ -638,6 +655,13 @@ export interface MacropadPinIssue {
   message: string;
 }
 
+export interface MacropadValidationIssue {
+  level: "error" | "warning";
+  code: string;
+  message: string;
+  control_id?: string;
+}
+
 export interface MacropadValidationResult {
   valid: boolean;
   errors: string[];
@@ -646,6 +670,7 @@ export interface MacropadValidationResult {
   pinIssues?: Record<number, MacropadPinIssue[]>;
   unconfiguredControls?: string[];
   brokenReferences?: string[];
+  issues?: MacropadValidationIssue[];
 }
 
 export interface StatusLedPreviewItem {
@@ -684,6 +709,343 @@ export function defaultStatusLedConfig(legacySinglePin?: number | null): Macropa
     error_color: "#ef4444",
     connecting_color: "#f59e0b",
     ok_flash_color: "#22c55e",
+  };
+}
+
+// --- Standard Preset: 8 programmable keys + 1 rotary encoder (3×3 grid) ---
+// Row 1: Key 1 | Key 2 | Drehgeber
+// Row 2: Key 3 | Key 4 | Key 5
+// Row 3: Key 6 | Key 7 | Key 8
+export const STANDARD_8_KEY_PRESET_ID = "standard_8_encoder";
+
+export function createStandard8KeyEncoderControls(): MacropadControl[] {
+  const keyPins = [13, 14, 16, 17, 18, 19, 21, 32];
+  const positions: Array<{ keyNum: number; row: number; col: number }> = [
+    { keyNum: 1, row: 0, col: 0 },
+    { keyNum: 2, row: 0, col: 1 },
+    { keyNum: 3, row: 1, col: 0 },
+    { keyNum: 4, row: 1, col: 1 },
+    { keyNum: 5, row: 1, col: 2 },
+    { keyNum: 6, row: 2, col: 0 },
+    { keyNum: 7, row: 2, col: 1 },
+    { keyNum: 8, row: 2, col: 2 },
+  ];
+  const controls: MacropadControl[] = [];
+  for (const pos of positions) {
+    const idx = pos.keyNum - 1;
+    const isFirst = pos.keyNum === 1;
+    const isLast = pos.keyNum === 8;
+    controls.push({
+      id: `btn_${pos.keyNum}`,
+      label: `Key ${pos.keyNum}`,
+      kind: "button",
+      row: pos.row,
+      col: pos.col,
+      matrix_row: pos.row,
+      matrix_col: pos.col,
+      x: pos.col,
+      y: pos.row,
+      w: 1,
+      h: 1,
+      shape: "circle",
+      pin: keyPins[idx],
+      layers: {
+        "0": { macro: { kind: "none" } },
+        "1": { macro: { kind: "hotkey", keys: ["Ctrl", "Alt", String(pos.keyNum)] } },
+      },
+      bindings: isFirst
+        ? [
+            {
+              id: "b_btn1_led",
+              trigger: "click",
+              action: "toggle",
+              target_kind: "direct_led",
+              direct_target_id: "d_led_desk",
+              profile_index: 0,
+            },
+          ]
+        : isLast
+          ? [
+              {
+                id: "b_btn8_prof",
+                trigger: "click",
+                action: "next_profile",
+                target_kind: "profile",
+              },
+            ]
+          : [],
+    });
+  }
+  controls.splice(2, 0, {
+    id: "enc_1",
+    label: "Drehgeber",
+    kind: "encoder",
+    row: 0,
+    col: 2,
+    x: 2,
+    y: 0,
+    w: 1,
+    h: 1,
+    shape: "knob",
+    pin_a: 25,
+    pin_b: 26,
+    pin_sw: 27,
+    encoder_settings: { accel_enabled: true, accel_fast_ms: 65, accel_multiplier: 4, has_switch: true },
+    layers: {
+      "0": { macro: { kind: "none" } },
+      "1": {
+        macro: { kind: "media", media: "mute" },
+        triggers: {
+          cw: { kind: "media", media: "vol_up" },
+          ccw: { kind: "media", media: "vol_down" },
+          enc_press: { kind: "media", media: "mute" },
+        },
+      },
+    },
+    bindings: [
+      {
+        id: "b_enc_cw",
+        trigger: "cw",
+        action: "mode_step",
+        step: 15,
+        target_kind: "direct_led",
+        direct_target_id: "d_led_desk",
+        profile_index: 0,
+      },
+      {
+        id: "b_enc_ccw",
+        trigger: "ccw",
+        action: "mode_step",
+        step: -15,
+        target_kind: "direct_led",
+        direct_target_id: "d_led_desk",
+        profile_index: 0,
+      },
+      {
+        id: "b_enc_press",
+        trigger: "enc_press",
+        action: "cycle_mode",
+        modes: ["brightness", "hue"],
+        target_kind: "direct_led",
+        direct_target_id: "d_led_desk",
+        profile_index: 0,
+      },
+    ],
+  });
+  return controls;
+}
+
+export function createStandard8KeyEncoderPreset(boardId = "esp32-devkit-30"): MacropadController {
+  return normalizeMacropadController({
+    id: "mp_studio_1",
+    name: "Standard 8 Tasten + Drehgeber",
+    board_id: boardId,
+    variant: "a",
+    cols: 3,
+    rows: 3,
+    layout_mode: "grid",
+    wiring_mode: "direct",
+    matrix_row_pins: [16, 17, 18],
+    matrix_col_pins: [19, 21, 22],
+    status_led_pin: 4,
+    status_leds: defaultStatusLedConfig(4),
+    profiles: defaultProfiles(),
+    active_profile: 0,
+    flow_restart_mode: "parallel",
+    flow_variable_scope: "shared",
+    direct_targets: [
+      {
+        id: "d_led_desk",
+        name: "Schreibtisch-LED (Direkt BLE)",
+        transport: "ble_gatt",
+        ble_mac: "A4:C1:38:00:11:22",
+        ble_protocol: "govee_h617a",
+      },
+    ],
+    plugin_connected: false,
+    smarthome_url: "http://127.0.0.1:3000",
+    active_layer: 0,
+    active_encoder_mode: "brightness",
+    controls: createStandard8KeyEncoderControls(),
+  });
+}
+
+// --- Perceptual Color Safety Helpers (CIEDE2000 in CIE Lab + WCAG Contrast) ---
+export function parseHexRgb(raw: string): { r: number; g: number; b: number } | null {
+  const s = String(raw || "").trim();
+  const full = /^#?([0-9a-fA-F]{6})$/.exec(s);
+  if (full) {
+    const n = parseInt(full[1], 16);
+    return { r: (n >> 16) & 255, g: (n >> 8) & 255, b: n & 255 };
+  }
+  const short = /^#?([0-9a-fA-F]{3})$/.exec(s);
+  if (short) {
+    const [r, g, b] = short[1].split("").map((c) => parseInt(c + c, 16));
+    return { r, g, b };
+  }
+  return null;
+}
+
+export function rgbToHexStr(r: number, g: number, b: number): string {
+  const c = (n: number) => Math.max(0, Math.min(255, Math.round(n))).toString(16).padStart(2, "0");
+  return `#${c(r)}${c(g)}${c(b)}`;
+}
+
+export function rgbToLab(rgb: { r: number; g: number; b: number }): { L: number; a: number; b: number } {
+  const lin = (v: number) => {
+    const s = v / 255;
+    return s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+  };
+  const r = lin(rgb.r);
+  const g = lin(rgb.g);
+  const b = lin(rgb.b);
+  const x = (r * 0.4124564 + g * 0.3575761 + b * 0.1804375) / 0.95047;
+  const y = (r * 0.2126729 + g * 0.7151522 + b * 0.072175) / 1.0;
+  const z = (r * 0.0193339 + g * 0.119192 + b * 0.9503041) / 1.08883;
+  const f = (t: number) => (t > 0.008856 ? Math.cbrt(t) : 7.787 * t + 16 / 116);
+  const fx = f(x);
+  const fy = f(y);
+  const fz = f(z);
+  return { L: 116 * fy - 16, a: 500 * (fx - fy), b: 200 * (fy - fz) };
+}
+
+export function deltaECiede2000(hexA: string, hexB: string): number {
+  const ra = parseHexRgb(hexA);
+  const rb = parseHexRgb(hexB);
+  if (!ra || !rb) return 100;
+  const lab1 = rgbToLab(ra);
+  const lab2 = rgbToLab(rb);
+  const avgL = (lab1.L + lab2.L) / 2;
+  const c1 = Math.hypot(lab1.a, lab1.b);
+  const c2 = Math.hypot(lab2.a, lab2.b);
+  const avgC = (c1 + c2) / 2;
+  const pow7 = (x: number) => Math.pow(x, 7);
+  const g = 0.5 * (1 - Math.sqrt(pow7(avgC) / (pow7(avgC) + pow7(25))));
+  const a1p = lab1.a * (1 + g);
+  const a2p = lab2.a * (1 + g);
+  const c1p = Math.hypot(a1p, lab1.b);
+  const c2p = Math.hypot(a2p, lab2.b);
+  const avgCp = (c1p + c2p) / 2;
+  const deg = (rad: number) => (rad * 180) / Math.PI;
+  const rad = (d: number) => (d * Math.PI) / 180;
+  const hp = (a: number, b: number) => {
+    if (a === 0 && b === 0) return 0;
+    const h = deg(Math.atan2(b, a));
+    return h >= 0 ? h : h + 360;
+  };
+  const h1p = hp(a1p, lab1.b);
+  const h2p = hp(a2p, lab2.b);
+  const dLp = lab2.L - lab1.L;
+  const dCp = c2p - c1p;
+  let dhp = 0;
+  if (c1p * c2p !== 0) {
+    const diff = h2p - h1p;
+    dhp = Math.abs(diff) <= 180 ? diff : diff > 180 ? diff - 360 : diff + 360;
+  }
+  const dHp = 2 * Math.sqrt(c1p * c2p) * Math.sin(rad(dhp / 2));
+  let avgHp = h1p + h2p;
+  if (c1p * c2p !== 0) {
+    if (Math.abs(h1p - h2p) <= 180) avgHp = (h1p + h2p) / 2;
+    else avgHp = h1p + h2p < 360 ? (h1p + h2p + 360) / 2 : (h1p + h2p - 360) / 2;
+  }
+  const T =
+    1 -
+    0.17 * Math.cos(rad(avgHp - 30)) +
+    0.24 * Math.cos(rad(2 * avgHp)) +
+    0.32 * Math.cos(rad(3 * avgHp + 6)) -
+    0.2 * Math.cos(rad(4 * avgHp - 63));
+  const sl = 1 + (0.015 * Math.pow(avgL - 50, 2)) / Math.sqrt(20 + Math.pow(avgL - 50, 2));
+  const sc = 1 + 0.045 * avgCp;
+  const sh = 1 + 0.015 * avgCp * T;
+  const dTheta = 30 * Math.exp(-Math.pow((avgHp - 275) / 25, 2));
+  const rc = 2 * Math.sqrt(pow7(avgCp) / (pow7(avgCp) + pow7(25)));
+  const rt = -rc * Math.sin(rad(2 * dTheta));
+  return Math.sqrt(
+    Math.pow(dLp / sl, 2) +
+      Math.pow(dCp / sc, 2) +
+      Math.pow(dHp / sh, 2) +
+      rt * (dCp / sc) * (dHp / sh),
+  );
+}
+
+export function isColorTooSimilarToError(
+  colorHex: string,
+  errorColorHex: string = DEFAULT_ERROR_COLOR,
+  threshold: number = COLOR_SIMILARITY_THRESHOLD,
+): boolean {
+  return deltaECiede2000(colorHex, errorColorHex) < threshold;
+}
+
+export function relativeLuminance(hex: string): number {
+  const rgb = parseHexRgb(hex);
+  if (!rgb) return 0;
+  const ch = (v: number) => {
+    const s = v / 255;
+    return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+  };
+  return 0.2126 * ch(rgb.r) + 0.7152 * ch(rgb.g) + 0.0722 * ch(rgb.b);
+}
+
+export function wcagContrastRatio(hexA: string, hexB: string): number {
+  const l1 = relativeLuminance(hexA);
+  const l2 = relativeLuminance(hexB);
+  const hi = Math.max(l1, l2);
+  const lo = Math.min(l1, l2);
+  return (hi + 0.05) / (lo + 0.05);
+}
+
+export const SAFE_PROFILE_PALETTE = [
+  "#0284c7",
+  "#0f766e",
+  "#10b981",
+  "#2563eb",
+  "#6366f1",
+  "#7c3aed",
+  "#c026d3",
+  "#0891b2",
+  "#16a34a",
+  "#ca8a04",
+  "#ea580c",
+  "#475569",
+  "#ef4444",
+  "#dc2626",
+  "#e11d48",
+];
+
+export function suggestAllowedProfileColor(
+  colorHex: string,
+  errorColorHex: string = DEFAULT_ERROR_COLOR,
+  threshold: number = COLOR_SIMILARITY_THRESHOLD,
+): string {
+  const allowed = SAFE_PROFILE_PALETTE.filter((c) => deltaECiede2000(c, errorColorHex) >= threshold);
+  if (allowed.length === 0) return "#0284c7";
+  let best = allowed[0];
+  let bestDist = Infinity;
+  for (const cand of allowed) {
+    const d = deltaECiede2000(colorHex, cand);
+    if (d < bestDist) {
+      bestDist = d;
+      best = cand;
+    }
+  }
+  return best;
+}
+
+export function checkProfileColorSafety(
+  colorHex: string,
+  errorColorHex: string = DEFAULT_ERROR_COLOR,
+  surfaceHex = "#ffffff",
+  threshold: number = COLOR_SIMILARITY_THRESHOLD,
+): { deltaE: number; tooSimilar: boolean; suggestion: string | null; contrastRatio: number; lowContrast: boolean } {
+  const deltaE = Math.round(deltaECiede2000(colorHex, errorColorHex) * 10) / 10;
+  const tooSimilar = deltaE < threshold;
+  const contrastRatio = Math.round(wcagContrastRatio(colorHex, surfaceHex) * 100) / 100;
+  return {
+    deltaE,
+    tooSimilar,
+    suggestion: tooSimilar ? suggestAllowedProfileColor(colorHex, errorColorHex, threshold) : null,
+    contrastRatio,
+    lowContrast: contrastRatio < 3.0,
   };
 }
 
@@ -1331,8 +1693,22 @@ export function validateMacropadConfig(
   const layoutMode = (cfg as Partial<MacropadController>).layout_mode === "free" ? "free" : "grid";
   const unconfiguredControls: string[] = [];
   const brokenReferences: string[] = [];
+  const issues: MacropadValidationIssue[] = [];
   const directIds = new Set((cfg.direct_targets || []).map((t) => t.id));
   const groupIds = new Set(((cfg as Partial<MacropadController>).led_groups || []).map((g) => g.id));
+  const varNames = new Set(((cfg as Partial<MacropadController>).variables || []).map((v) => v.name || v.id));
+
+  // Check profile colors against error_color (perceptual CIEDE2000 warning, never silently overwrite)
+  const errColor = cfg.status_leds?.error_color || DEFAULT_ERROR_COLOR;
+  for (const prof of (cfg as Partial<MacropadController>).profiles || []) {
+    if (!prof.color) continue;
+    const safety = checkProfileColorSafety(prof.color, errColor);
+    if (safety.tooSimilar) {
+      const msg = `Profil „${prof.name}“: Farbe ${prof.color} ist der Fehlerfarbe ${errColor} zu ähnlich (ΔE₀₀=${safety.deltaE}). Vorschlag: ${safety.suggestion}.`;
+      warnings.push(msg);
+      issues.push({ level: "warning", code: "profile_color_similar_error", message: msg });
+    }
+  }
 
   for (const ctrl of cfg.controls || []) {
     const label = ctrl.label || ctrl.id;
@@ -1340,13 +1716,17 @@ export function validateMacropadConfig(
     const h = Math.max(1, ctrl.h || 1);
     if (layoutMode === "grid") {
       if (ctrl.col < 0 || ctrl.row < 0 || ctrl.col + w > cols || ctrl.row + h > rows) {
-        errors.push(`${label}: Position (${ctrl.col + 1}/${ctrl.row + 1}) liegt außerhalb des ${cols}×${rows}-Rasters.`);
+        const msg = `${label}: Position (${ctrl.col + 1}/${ctrl.row + 1}) liegt außerhalb des ${cols}×${rows}-Rasters.`;
+        errors.push(msg);
+        issues.push({ level: "error", code: "out_of_bounds", control_id: ctrl.id, message: msg });
       }
       for (let r = ctrl.row; r < ctrl.row + h; r++) {
         for (let c = ctrl.col; c < ctrl.col + w; c++) {
           const key = `${r}:${c}`;
           if (seenCell.has(key)) {
-            errors.push(`${label}: Überlappung auf Rasterfeld Spalte ${c + 1}, Zeile ${r + 1}.`);
+            const msg = `${label}: Überlappung auf Rasterfeld Spalte ${c + 1}, Zeile ${r + 1}.`;
+            errors.push(msg);
+            issues.push({ level: "error", code: "cell_overlap", control_id: ctrl.id, message: msg });
           } else {
             seenCell.add(key);
           }
@@ -1361,7 +1741,42 @@ export function validateMacropadConfig(
     if (activeBindings.length === 0 && !hasLegacyMacro) {
       unconfiguredControls.push(ctrl.id);
     }
+    const seenTriggerKey = new Set<string>();
     for (const b of activeBindings) {
+      const trigKey = `${b.profile_index ?? "all"}:${b.layer_index ?? "all"}:${b.trigger}:${b.condition?.flag_index ?? ""}`;
+      if (!b.condition && !b.compound_condition && b.trigger !== "chord") {
+        if (seenTriggerKey.has(trigKey)) {
+          const msg = `${label}: Doppelter Auslöser „${b.trigger}“ im selben Profil/Layer.`;
+          warnings.push(msg);
+          issues.push({ level: "warning", code: "duplicate_trigger", control_id: ctrl.id, message: msg });
+        } else {
+          seenTriggerKey.add(trigKey);
+        }
+      }
+      if (b.action === "flow" && (!Array.isArray(b.flow_blocks) || b.flow_blocks.length === 0)) {
+        const msg = `${label}: Leerer Flow (keine Blöcke definiert).`;
+        warnings.push(msg);
+        issues.push({ level: "warning", code: "empty_flow", control_id: ctrl.id, message: msg });
+      }
+      if (
+        b.action === "scene" &&
+        !(Number.isInteger(Number(b.scene_id)) && Number(b.scene_id) > 0) &&
+        (!Array.isArray(b.steps) || b.steps.length === 0)
+      ) {
+        const msg = `${label}: Szenen-Aktion ohne gültiges Ziel (keine scene_id oder Schritte).`;
+        warnings.push(msg);
+        issues.push({ level: "warning", code: "missing_scene", control_id: ctrl.id, message: msg });
+      }
+      if (b.action === "variable_set" && b.variable_op?.name && varNames.size > 0) {
+        const exists = ((cfg as Partial<MacropadController>).variables || []).some(
+          (v) => v.id === b.variable_op?.name || v.name === b.variable_op?.name,
+        );
+        if (!exists) {
+          const msg = `${label}: Ungültige Variablen-Referenz (${b.variable_op.name}).`;
+          warnings.push(msg);
+          issues.push({ level: "warning", code: "invalid_variable", control_id: ctrl.id, message: msg });
+        }
+      }
       if (
         b.target_kind === "direct_led" &&
         b.direct_target_id &&
@@ -1369,10 +1784,14 @@ export function validateMacropadConfig(
         b.direct_target_id !== "__selected__" &&
         !directIds.has(b.direct_target_id)
       ) {
-        brokenReferences.push(`${label}: Fehlendes LED-Ziel (${b.direct_target_id})`);
+        const msg = `${label}: Fehlendes LED-Ziel (${b.direct_target_id})`;
+        brokenReferences.push(msg);
+        issues.push({ level: "warning", code: "missing_target", control_id: ctrl.id, message: msg });
       }
       if (b.led_group_op?.group_id && b.led_group_op.group_id !== "__all__" && !groupIds.has(b.led_group_op.group_id)) {
-        brokenReferences.push(`${label}: Fehlende LED-Gruppe (${b.led_group_op.group_id})`);
+        const msg = `${label}: Fehlende LED-Gruppe (${b.led_group_op.group_id})`;
+        brokenReferences.push(msg);
+        issues.push({ level: "warning", code: "missing_led_group", control_id: ctrl.id, message: msg });
       }
     }
 
@@ -1408,6 +1827,17 @@ export function validateMacropadConfig(
     }
   }
 
+  for (const eMsg of errors) {
+    if (!issues.some((i) => i.level === "error" && i.message === eMsg)) {
+      issues.push({ level: "error", code: "pin_error", message: eMsg });
+    }
+  }
+  for (const wMsg of warnings) {
+    if (!issues.some((i) => i.level === "warning" && i.message === wMsg)) {
+      issues.push({ level: "warning", code: "warning", message: wMsg });
+    }
+  }
+
   return {
     valid: errors.length === 0,
     errors,
@@ -1416,6 +1846,7 @@ export function validateMacropadConfig(
     pinIssues,
     unconfiguredControls,
     brokenReferences,
+    issues,
   };
 }
 
@@ -1836,6 +2267,11 @@ export function normalizeMacropadController(input: Partial<MacropadController>, 
                       program_preset: st.program_preset,
                       program_args: st.program_args,
                       label: st.label ? String(st.label) : undefined,
+                      scene_id:
+                        st.scene_id !== null && st.scene_id !== undefined && Number.isFinite(Number(st.scene_id))
+                          ? Math.trunc(Number(st.scene_id))
+                          : null,
+                      wait_for_scene: st.wait_for_scene !== false,
                     }))
                   : undefined;
 
@@ -1923,6 +2359,15 @@ export function normalizeMacropadController(input: Partial<MacropadController>, 
                   disabled: Boolean(b.disabled),
                   label: b.label ? String(b.label) : undefined,
                   encoder_config: normalizedEncCfg,
+                  flow_restart_mode:
+                    b.flow_restart_mode === "ignore" || b.flow_restart_mode === "cancel_restart" || b.flow_restart_mode === "parallel"
+                      ? b.flow_restart_mode
+                      : undefined,
+                  wait_for_scene: b.wait_for_scene !== false,
+                  scene_id:
+                    b.scene_id !== null && b.scene_id !== undefined && Number.isFinite(Number(b.scene_id))
+                      ? Math.trunc(Number(b.scene_id))
+                      : null,
                 };
               })
               .sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
@@ -2040,6 +2485,19 @@ export function normalizeMacropadController(input: Partial<MacropadController>, 
         ? Math.trunc(Number(input.active_smarthome_bundle_id))
         : null,
     all_targets_mode: input.all_targets_mode === "connected" ? "connected" : "all",
+    flow_restart_mode:
+      input.flow_restart_mode === "ignore" || input.flow_restart_mode === "cancel_restart" || input.flow_restart_mode === "parallel"
+        ? input.flow_restart_mode
+        : "parallel",
+    flow_variable_scope: input.flow_variable_scope === "local" ? "local" : "shared",
+    ui_prefs: input.ui_prefs && typeof input.ui_prefs === "object"
+      ? {
+          locale: input.ui_prefs.locale === "en" ? "en" : "de",
+          density: input.ui_prefs.density === "compact" ? "compact" : "comfortable",
+          theme_style: input.ui_prefs.theme_style === "gaming" ? "gaming" : "studio",
+          sidebar_collapsed: Boolean(input.ui_prefs.sidebar_collapsed),
+        }
+      : undefined,
     runtime_flags: runtimeFlags,
     saved_macros: savedMacros,
     controls,

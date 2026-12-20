@@ -13,6 +13,7 @@ import {
   buildMacropadFirmwareFiles,
   computeStatusLedPreview,
   createProfileVersionSnapshot,
+  createStandard8KeyEncoderPreset,
   DirectBleLedProtocol,
   exportLogicalProfile,
   importLogicalProfileToController,
@@ -37,6 +38,7 @@ import {
   resolveEsp32Fqbn,
   resolveMacropadFlashTimeouts,
   stripAnsiCodes,
+  writeFirmwareCompanionFiles,
 } from "./firmware-helper.js";
 import {
   BleScanAdvertisement,
@@ -222,205 +224,69 @@ export function resolveEsp32ServerHost(requestedHost: string | undefined, smarth
 
 loadStudioState();
 
+function parseHostHeader(raw: string): { hostname: string; port: string } | null {
+  const trimmed = String(raw || "").trim().toLowerCase();
+  if (!trimmed) return null;
+  try {
+    const u = new URL(`http://${trimmed}`);
+    return { hostname: u.hostname.replace(/^\[|\]$/g, ""), port: u.port };
+  } catch {
+    return null;
+  }
+}
+
+export function createMacropadSecurityMiddleware(configuredHost?: string) {
+  const allowedHosts = new Set(["127.0.0.1", "localhost", "::1"]);
+  const envHost = String(configuredHost ?? process.env.MACROPAD_HOST ?? "").trim().toLowerCase();
+  if (envHost && envHost !== "0.0.0.0" && envHost !== "::") {
+    const parsedEnv = parseHostHeader(envHost);
+    if (parsedEnv?.hostname) allowedHosts.add(parsedEnv.hostname);
+  }
+
+  return (req: Request, res: Response, next: express.NextFunction) => {
+    const hostHeader = String(req.headers.host || "").trim();
+    const parsedHost = hostHeader ? parseHostHeader(hostHeader) : null;
+    if (hostHeader && (!parsedHost || !allowedHosts.has(parsedHost.hostname))) {
+      res.status(403).json({
+        detail: `Ungültiger Host-Header ('${hostHeader}'). Zugriff auf die lokale Macropad-API blockiert.`,
+      });
+      return;
+    }
+
+    const method = String(req.method || "GET").toUpperCase();
+    if (method === "POST" || method === "PUT" || method === "PATCH" || method === "DELETE") {
+      const originHeader = String(req.headers.origin || "").trim();
+      if (originHeader) {
+        let parsedOrigin: URL | null = null;
+        try {
+          parsedOrigin = new URL(originHeader);
+        } catch {
+          parsedOrigin = null;
+        }
+        const originHost = parsedOrigin ? parsedOrigin.hostname.replace(/^\[|\]$/g, "").toLowerCase() : "";
+        const originPort = parsedOrigin ? parsedOrigin.port || (parsedOrigin.protocol === "https:" ? "443" : "80") : "";
+        const reqPort = parsedHost ? parsedHost.port || "80" : "";
+        const samePort = !parsedHost || originPort === reqPort;
+        if (!parsedOrigin || !allowedHosts.has(originHost) || !samePort) {
+          res.status(403).json({
+            detail: `Fremder Origin ('${originHeader}') blockiert (CSRF-Schutz).`,
+          });
+          return;
+        }
+      }
+    }
+    next();
+  };
+}
+
 function createStarterProject(): MacropadController {
+  const boardId = boards["esp32-devkit-30"] ? "esp32-devkit-30" : Object.keys(boards)[0] || "esp32-devkit-30";
+  const preset = createStandard8KeyEncoderPreset(boardId);
   return normalizeMacropadController(
     {
+      ...preset,
       id: "mp_studio_1",
-      name: "Schreibtisch-Macropad 3×2 + Encoder",
-      board_id: boards["esp32-devkit-30"] ? "esp32-devkit-30" : Object.keys(boards)[0] || "esp32-devkit-30",
-      variant: "a",
-      cols: 3,
-      rows: 2,
-      wiring_mode: "direct",
-      matrix_row_pins: [16, 17],
-      matrix_col_pins: [18, 19, 21],
-      status_led_pin: 4,
-      status_leds: {
-        mode: "triple_ws2812",
-        ws2812_pin: 4,
-        pins: [4, 22, 23],
-        error_behavior: "all_red",
-        error_color: "#ef4444",
-        connecting_color: "#f59e0b",
-        ok_flash_color: "#22c55e",
-      },
-      profiles: [
-        { id: "prof_led", index: 0, name: "Profil 1 · LED & Geräte", mode: "led", color: "#0284c7", led_slot: 0 },
-        { id: "prof_macro", index: 1, name: "Profil 2 · Normales Macropad", mode: "macro", color: "#10b981", led_slot: 1 },
-      ],
-      active_profile: 0,
-      direct_targets: [
-        {
-          id: "d_led_desk",
-          name: "Schreibtisch-LED (Direkt BLE)",
-          transport: "ble_gatt",
-          ble_mac: "A4:C1:38:00:11:22",
-          ble_protocol: "govee_h617a",
-        },
-      ],
-      plugin_connected: false,
-      smarthome_url: "http://127.0.0.1:3000",
-      active_layer: 0,
-      active_encoder_mode: "brightness",
-      controls: [
-        {
-          id: "btn_1",
-          label: "LED An/Aus",
-          kind: "button",
-          row: 0,
-          col: 0,
-          pin: 13,
-          layers: {
-            "0": { macro: { kind: "none" } },
-            "1": { macro: { kind: "hotkey", keys: ["Ctrl", "Alt", "1"] } },
-          },
-          bindings: [
-            {
-              id: "b_btn1_led",
-              trigger: "click",
-              action: "toggle",
-              target_kind: "direct_led",
-              direct_target_id: "d_led_desk",
-              profile_index: 0,
-            },
-          ],
-        },
-        {
-          id: "btn_2",
-          label: "Warmweiß / Media",
-          kind: "button",
-          row: 0,
-          col: 1,
-          pin: 14,
-          layers: {
-            "0": { macro: { kind: "none" } },
-            "1": { macro: { kind: "media", media: "play_pause" } },
-          },
-          bindings: [
-            {
-              id: "b_btn2_led",
-              trigger: "click",
-              action: "set_color",
-              color: "#ff9b3d",
-              target_kind: "direct_led",
-              direct_target_id: "d_led_desk",
-              profile_index: 0,
-            },
-          ],
-        },
-        {
-          id: "enc_1",
-          label: "Dimmer / Lautstärke",
-          kind: "encoder",
-          row: 0,
-          col: 2,
-          pin_a: 25,
-          pin_b: 26,
-          pin_sw: 27,
-          layers: {
-            "0": { macro: { kind: "none" } },
-            "1": {
-              macro: { kind: "media", media: "mute" },
-              triggers: {
-                cw: { kind: "media", media: "vol_up" },
-                ccw: { kind: "media", media: "vol_down" },
-                enc_press: { kind: "media", media: "mute" },
-              },
-            },
-          },
-          bindings: [
-            {
-              id: "b_enc_cw",
-              trigger: "cw",
-              action: "mode_step",
-              step: 15,
-              target_kind: "direct_led",
-              direct_target_id: "d_led_desk",
-              profile_index: 0,
-            },
-            {
-              id: "b_enc_ccw",
-              trigger: "ccw",
-              action: "mode_step",
-              step: -15,
-              target_kind: "direct_led",
-              direct_target_id: "d_led_desk",
-              profile_index: 0,
-            },
-            {
-              id: "b_enc_press",
-              trigger: "enc_press",
-              action: "cycle_mode",
-              modes: ["brightness", "hue"],
-              target_kind: "direct_led",
-              direct_target_id: "d_led_desk",
-              profile_index: 0,
-            },
-          ],
-        },
-        {
-          id: "btn_3",
-          label: "Szene Abend",
-          kind: "button",
-          row: 1,
-          col: 0,
-          pin: 32,
-          layers: {
-            "0": { macro: { kind: "none" } },
-            "1": { macro: { kind: "text", text: "Guten Abend" } },
-          },
-          bindings: [
-            {
-              id: "b_btn3_led",
-              trigger: "click",
-              action: "set_color",
-              color: "#3b82f6",
-              target_kind: "direct_led",
-              direct_target_id: "d_led_desk",
-              profile_index: 0,
-            },
-          ],
-        },
-        {
-          id: "btn_4",
-          label: "Alles Aus / Mute",
-          kind: "button",
-          row: 1,
-          col: 1,
-          pin: 33,
-          layers: {
-            "0": { macro: { kind: "none" } },
-            "1": { macro: { kind: "hotkey", keys: ["Ctrl", "Shift", "M"] } },
-          },
-          bindings: [
-            {
-              id: "b_btn4_led",
-              trigger: "click",
-              action: "turn_off",
-              target_kind: "direct_led",
-              direct_target_id: "d_led_desk",
-              profile_index: 0,
-            },
-          ],
-        },
-        {
-          id: "btn_profile",
-          label: "Profil 1 / 2",
-          kind: "button",
-          row: 1,
-          col: 2,
-          pin: 18,
-          layers: { "0": { macro: { kind: "none" } } },
-          bindings: [
-            {
-              id: "b_prof_switch",
-              trigger: "click",
-              action: "next_profile",
-              target_kind: "profile",
-            },
-          ],
-        },
-      ],
+      name: "Standard-Macropad 8 Tasten + Drehgeber",
     },
     "mp_studio_1",
   );
@@ -609,6 +475,7 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
   const app = express();
   app.disable("x-powered-by");
   app.use(express.json({ limit: "2mb" }));
+  app.use("/api", createMacropadSecurityMiddleware());
 
   const runtime = new MacroRuntimeCoordinator(
     {
@@ -632,7 +499,7 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
           return { ok: false, message: err instanceof Error ? err.message : "SmartHome nicht erreichbar." };
         }
       },
-      executeScene: async ({ controller, sceneId }) => {
+      executeScene: async ({ controller, sceneId, signal }) => {
         if (!controller.smarthome_url) {
           return { ok: true, message: `Lokal simuliert für SmartHome-Szene #${sceneId}` };
         }
@@ -643,11 +510,15 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ control_id: "__direct__", trigger: "scene_activate", scene_id: sceneId }),
+              signal,
             },
           );
           const json = (await resp.json().catch(() => ({}))) as { message?: string; ok?: boolean };
           return { ok: resp.ok && json.ok !== false, message: json.message || `HTTP ${resp.status}` };
         } catch (err) {
+          if (signal?.aborted) {
+            return { ok: false, message: `Szene #${sceneId} abgebrochen.` };
+          }
           return { ok: false, message: err instanceof Error ? err.message : "SmartHome nicht erreichbar." };
         }
       },
@@ -2666,6 +2537,7 @@ try {
           fs.mkdirSync(path.join(tmpDir, "src"), { recursive: true });
           fs.writeFileSync(path.join(tmpDir, "platformio.ini"), files.platformioIni, "utf8");
           fs.writeFileSync(path.join(tmpDir, "src", "main.cpp"), files.sketchIno, "utf8");
+          writeFirmwareCompanionFiles(path.join(tmpDir, "src"), files.files);
           let pioUploadStarted = false;
           const pioLog = await runExec("pio", ["run", "-t", "upload", "--upload-port", port], {
             cwd: tmpDir,
@@ -2706,6 +2578,7 @@ try {
           fs.mkdirSync(sketchDir, { recursive: true });
           fs.mkdirSync(buildOutDir, { recursive: true });
           fs.writeFileSync(path.join(sketchDir, "macropad_fw.ino"), files.sketchIno, "utf8");
+          writeFirmwareCompanionFiles(sketchDir, files.files);
 
           job.stage = "compile";
           job.pct = 20;
@@ -3093,9 +2966,41 @@ try {
     res.json({
       controllers,
       runs: runtime.listMacroRuns().slice(0, 20),
+      recent_runs: runtime.listRecentRuns(20),
       history: runtime.getHistory(40),
       errors: runtime.getErrors(25),
       commands: runtime.getCommands(40),
+    });
+  });
+
+  app.get("/api/runtime/stream", (req: Request, res: Response) => {
+    res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+    res.setHeader("Cache-Control", "no-cache, no-transform");
+    res.setHeader("Connection", "keep-alive");
+    res.flushHeaders?.();
+
+    const send = (payload: unknown) => {
+      try {
+        res.write(`data: ${JSON.stringify(payload)}\n\n`);
+      } catch {
+        // Ignore broken pipe
+      }
+    };
+
+    send({ type: "connected", at: new Date().toISOString(), running: runtime.getRunningMacroCount() });
+    const unsubscribe = runtime.subscribeEvents((ev) => send(ev));
+    const keepAlive = setInterval(() => {
+      try {
+        res.write(": ping\n\n");
+      } catch {
+        clearInterval(keepAlive);
+      }
+    }, 15_000);
+
+    req.on("close", () => {
+      clearInterval(keepAlive);
+      unsubscribe();
+      res.end();
     });
   });
 

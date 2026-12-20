@@ -2214,9 +2214,12 @@ function renderPadGrid() {
         {
           type: "button",
           role: "gridcell",
+          "data-control-id": ctrl.id,
+          "data-row": String(ctrl.row ?? 0),
+          "data-col": String(ctrl.col ?? 0),
           "aria-pressed": isSelected ? "true" : "false",
           "aria-label": `${ctrl.label} (${roleTag}): ${info.summary}`,
-          style: `left:${leftPx}px; top:${topPx}px; width:${widthPx}px; height:${heightPx}px;`,
+          style: `left:${leftPx}px; top:${topPx}px; width:${widthPx}px; height:${heightPx}px;${ledColor ? ` --key-led:${ledColor};` : ""}`,
           class: `sym-key free-placed${shapeCls}${ctrl.kind === "encoder" ? " encoder" : ""}${isSelected ? " selected" : ""}${isMulti ? " multi-selected" : ""}${info.role === "profile" ? " is-profile-key" : ""}${info.role === "mode" ? " is-mode-key" : ""}${hasErr ? " has-pin-error" : ""}`,
           onclick: (e) => {
             if (e.shiftKey || e.ctrlKey || e.metaKey) {
@@ -2235,11 +2238,10 @@ function renderPadGrid() {
         h(
           "div",
           { class: "sym-key-badges" },
-          h("span", { class: "sym-role-tag" }, roleTag),
           hasErr
-            ? h("span", { class: "sym-count-tag", style: "color:var(--warn);border-color:var(--warn);" }, "⚠ Pin fehlt")
-            : info.ruleCount > 0
-              ? h("span", { class: `sym-count-tag${info.ruleCount > 1 ? " multi" : ""}` }, `${info.ruleCount}×`)
+            ? h("span", { class: "sym-issue-dot", title: "Pin-Konflikt oder fehlende Belegung" }, "!")
+            : info.ruleCount > 1
+              ? h("span", { class: "sym-count-tag multi", title: `${info.ruleCount} Aktionen` }, `${info.ruleCount}×`)
               : null,
         ),
         h("div", { class: "sym-icon-wrap" }, svgIcon(info.icon, 22)),
@@ -2321,9 +2323,13 @@ function renderPadGrid() {
             {
               type: "button",
               role: "gridcell",
+              "data-control-id": ctrl.id,
+              "data-row": String(r),
+              "data-col": String(c),
               "aria-pressed": isSelected ? "true" : "false",
               "aria-label": `${ctrl.label} (${roleTag}): ${info.summary}`,
-              class: `sym-key${ctrl.kind === "encoder" ? " encoder" : ""}${isSelected ? " selected" : ""}${isMulti ? " multi-selected" : ""}${info.role === "profile" ? " is-profile-key" : ""}${info.role === "mode" ? " is-mode-key" : ""}${hasErr ? " has-pin-error" : ""}`,
+              style: ledColor ? `--key-led:${ledColor};` : "",
+              class: `sym-key${ctrl.shape ? ` shape-${ctrl.shape}` : ""}${ctrl.kind === "encoder" ? " encoder" : ""}${isSelected ? " selected" : ""}${isMulti ? " multi-selected" : ""}${info.role === "profile" ? " is-profile-key" : ""}${info.role === "mode" ? " is-mode-key" : ""}${hasErr ? " has-pin-error" : ""}`,
               onclick: (e) => {
                 if (e.shiftKey || e.ctrlKey || e.metaKey) {
                   if (multiSelectedIds.has(ctrl.id)) multiSelectedIds.delete(ctrl.id);
@@ -2341,11 +2347,10 @@ function renderPadGrid() {
             h(
               "div",
               { class: "sym-key-badges" },
-              h("span", { class: "sym-role-tag" }, roleTag),
               hasErr
-                ? h("span", { class: "sym-count-tag", style: "color:var(--warn);border-color:var(--warn);" }, "⚠ Pin fehlt")
-                : info.ruleCount > 0
-                  ? h("span", { class: `sym-count-tag${info.ruleCount > 1 ? " multi" : ""}` }, `${info.ruleCount}×`)
+                ? h("span", { class: "sym-issue-dot", title: "Pin-Konflikt oder fehlende Belegung" }, "!")
+                : info.ruleCount > 1
+                  ? h("span", { class: "sym-count-tag multi", title: `${info.ruleCount} Aktionen` }, `${info.ruleCount}×`)
                   : null,
             ),
             h("div", { class: "sym-icon-wrap" }, svgIcon(info.icon, 24)),
@@ -6059,47 +6064,50 @@ function openSetupWizard(opts = {}) {
   const baseBoardId = b0?.id || "esp32-devkit-30";
   const baseVariant = b0?.variants?.[0]?.id || "a";
   const cols = 3;
-  const rows = 2;
-
+  const rows = 3;
   const controls = [];
-  for (let r = 0; r < rows; r++) {
-    for (let c = 0; c < cols; c++) {
-      if (r === 0 && c === cols - 1) {
-        controls.push({
-          id: "enc_1",
-          label: "Drehgeber",
-          kind: "encoder",
-          row: r,
-          col: c,
-          x: c,
-          y: r,
-          w_units: 1,
-          h_units: 1,
-          shape: "knob",
-          encoder_settings: { accel_enabled: true, accel_fast_ms: 65, accel_multiplier: 4, has_switch: true },
-          layers: {},
-          bindings: [],
-        });
-      } else {
-        const idx = r * cols + c + 1;
-        const isProf = r === rows - 1 && c === cols - 1;
-        controls.push({
-          id: `btn_${r}_${c}`,
-          label: isProf ? "Profil 1/2" : `Taste ${idx}`,
-          kind: "button",
-          row: r,
-          col: c,
-          x: c,
-          y: r,
-          w_units: 1,
-          h_units: 1,
-          shape: "rect",
-          layers: {},
-          bindings: isProf ? [{ id: "bp", trigger: "click", action: "next_profile", target_kind: "profile" }] : [],
-        });
-      }
-    }
+  const keyPositions = [
+    { keyNum: 1, row: 0, col: 0 },
+    { keyNum: 2, row: 0, col: 1 },
+    { keyNum: 3, row: 1, col: 0 },
+    { keyNum: 4, row: 1, col: 1 },
+    { keyNum: 5, row: 1, col: 2 },
+    { keyNum: 6, row: 2, col: 0 },
+    { keyNum: 7, row: 2, col: 1 },
+    { keyNum: 8, row: 2, col: 2 },
+  ];
+  for (const pos of keyPositions) {
+    const isProf = pos.keyNum === 8;
+    controls.push({
+      id: `btn_${pos.keyNum}`,
+      label: isProf ? "Key 8 (Profil)" : `Key ${pos.keyNum}`,
+      kind: "button",
+      row: pos.row,
+      col: pos.col,
+      x: pos.col,
+      y: pos.row,
+      w_units: 1,
+      h_units: 1,
+      shape: "circle",
+      layers: {},
+      bindings: isProf ? [{ id: "bp", trigger: "click", action: "next_profile", target_kind: "profile" }] : [],
+    });
   }
+  controls.push({
+    id: "enc_1",
+    label: "Drehgeber",
+    kind: "encoder",
+    row: 0,
+    col: 2,
+    x: 2,
+    y: 0,
+    w_units: 1,
+    h_units: 1,
+    shape: "knob",
+    encoder_settings: { accel_enabled: true, accel_fast_ms: 65, accel_multiplier: 4, has_switch: true },
+    layers: {},
+    bindings: [],
+  });
 
   const isOnboarding = Boolean(opts.isOnboarding);
   wizardState = {
@@ -6605,7 +6613,21 @@ function renderFlashModal(root) {
                         const st = await api(`/api/macropads/flash-jobs/${encodeURIComponent(startData.job)}`);
                         if (st.log) flashLogText = st.log;
                         else if (st.msg) flashLogText = st.msg;
-                        renderModal();
+                        // In-place update preserves scroll position & keyboard focus during polling
+                        const liveLogEl = document.querySelector("#modalRoot pre.flash-log");
+                        if (liveLogEl) {
+                          const wasNearBottom = liveLogEl.scrollHeight - liveLogEl.scrollTop - liveLogEl.clientHeight < 64;
+                          liveLogEl.textContent = flashLogText;
+                          if (wasNearBottom) liveLogEl.scrollTop = liveLogEl.scrollHeight;
+                        }
+                        const livePctEl = document.querySelector("#modalRoot [data-flash-pct]");
+                        if (livePctEl && typeof st.pct === "number") {
+                          livePctEl.style.width = `${Math.max(4, Math.min(100, st.pct))}%`;
+                        }
+                        const liveMsgEl = document.querySelector("#modalRoot [data-flash-msg]");
+                        if (liveMsgEl && st.msg) {
+                          liveMsgEl.textContent = `${st.msg}${typeof st.pct === "number" ? ` (${Math.round(st.pct)}%)` : ""}`;
+                        }
                         if (st.state === "done" || st.state === "error" || st.state === "cancelled") {
                           finalJob = st;
                           break;
@@ -6692,6 +6714,14 @@ function renderFlashModal(root) {
           flashSuccessText ? h("div", { class: "status-banner ok" }, flashSuccessText) : null,
           flashCancelledText ? h("div", { class: "status-banner info" }, flashCancelledText) : null,
           flashErrorText ? h("div", { class: "status-banner err" }, flashErrorText) : null,
+          flashRunning
+            ? h(
+                "div",
+                { class: "mp-flash-progress-wrap", "aria-live": "polite" },
+                h("div", { class: "mp-flash-progress-bar" }, h("div", { class: "mp-flash-progress-fill", "data-flash-pct": "1", style: "width:10%;" })),
+                h("div", { class: "meta-line", "data-flash-msg": "1" }, "Vorbereitung..."),
+              )
+            : null,
           flashLogText
             ? flashSuccessText
               ? h(
@@ -9365,6 +9395,7 @@ function renderAll() {
   renderValidationStrip();
   renderInspector();
   window.StudioModules?.onRenderAll?.();
+  window.StudioEnhancements?.onRenderAll?.();
 }
 
 // --- Static Wireups & Guards ---
@@ -9478,7 +9509,7 @@ async function init() {
       name: "Mein Macropad",
       board_id: preferredDefaultBoardId,
       cols: 3,
-      rows: 2,
+      rows: 3,
     });
     allProjects = [created];
     project = created;

@@ -282,6 +282,8 @@ test("static UI audit: theme wiring, zero hardcoded #2563eb, badge contrast toke
   assert.match(appJs, /\/api\/admin\/devices\/refresh/);
   assert.match(appJs, /refreshDevicesActive\(e\.currentTarget\)/);
   assert.match(appJs, /renderAdminSystem/);
+  assert.match(appJs, /\/api\/admin\/macropad-app\/downloads/);
+  assert.match(appJs, /\/api\/admin\/macropad-app\/build/);
   assert.match(appJs, /renderAppearancePanel/);
   assert.match(viewsExtra, /\/api\/admin\/energy\/config/);
 });

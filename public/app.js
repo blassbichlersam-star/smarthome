@@ -3185,9 +3185,10 @@ async function renderAdminSystem(body) {
     const m = Math.floor((s % 3600) / 60);
     return d > 0 ? `${d} T ${hr} Std ${m} Min` : hr > 0 ? `${hr} Std ${m} Min` : `${m} Min`;
   };
-  const [sys, sessRes] = await Promise.all([
+  const [sys, sessRes, mpDlRes] = await Promise.all([
     api("/api/admin/system"),
     api("/api/auth/sessions").catch(() => ({ sessions: [] })),
+    api("/api/admin/macropad-app/downloads").catch(() => ({ downloads: [], server_dir: "" })),
   ]);
   const osTotal = Number(sys.memory?.os_total_bytes ?? 0);
   const osFree = Number(sys.memory?.os_free_bytes ?? 0);
@@ -3196,6 +3197,39 @@ async function renderAdminSystem(body) {
   const barCls = (pct) => (pct >= 88 ? "is-err" : pct >= 70 ? "is-warn" : "is-ok");
   const sessions = sessRes.sessions || [];
   const otherCount = sessions.filter((s) => !s.current).length;
+  const mpDownloads = Array.isArray(mpDlRes?.downloads) ? mpDlRes.downloads : [];
+  const anyMpBuilt = mpDownloads.some((d) => d.available);
+  const downloadMacropadBinary = async (ev, item) => {
+    if (!fallbackSessionToken) return;
+    ev.preventDefault();
+    try {
+      const res = await fetch(item.url, {
+        credentials: "same-origin",
+        headers: { Authorization: `Bearer ${fallbackSessionToken}` },
+      });
+      if (!res.ok) {
+        let msg = `Download fehlgeschlagen (HTTP ${res.status}).`;
+        try {
+          const data = await res.json();
+          if (data?.detail) msg = data.detail;
+        } catch {
+          // ignore non-JSON error body
+        }
+        throw new Error(msg);
+      }
+      const blob = await res.blob();
+      const objUrl = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = objUrl;
+      a.download = item.file || "Macropad-Studio";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(objUrl), 4000);
+    } catch (err) {
+      toast(err?.message || "Download fehlgeschlagen.", "error");
+    }
+  };
 
   setChildren(
     body,
@@ -3284,6 +3318,92 @@ async function renderAdminSystem(body) {
       ),
       sys.network?.mqtt_last_error
         ? h("p", { class: "small meta-warn", style: "margin-top:8px" }, svgIcon("warn", 14), `Letzter MQTT-Fehler: ${sys.network.mqtt_last_error}`)
+        : null,
+    ),
+    h(
+      "section",
+      { class: "panel" },
+      h(
+        "div",
+        { class: "bar" },
+        h("h2", {}, "Macropad Studio (Desktop-App)"),
+        h(
+          "button",
+          {
+            type: "button",
+            class: anyMpBuilt ? "sm" : "sm primary",
+            onclick: (e) =>
+              withBusyButton(
+                e.currentTarget,
+                "Wird gebaut …",
+                async () => {
+                  await api("/api/admin/macropad-app/build", "POST");
+                  toast("Macropad Studio wurde erfolgreich gebaut.", "success");
+                  await renderAdminSystem(body);
+                },
+                { okLabel: "Fertig", flashMs: 1800 },
+              ),
+          },
+          svgIcon("cpu", 14),
+          anyMpBuilt ? "Neu bauen" : "Auf Server bauen",
+        ),
+      ),
+      h(
+        "p",
+        { class: "small muted" },
+        "Eigenständige Desktop-App für Windows und Linux zum Konfigurieren, Flashen und Testen von Macropads. Nach dem Bauen stehen die Dateien hier direkt zum Download bereit.",
+      ),
+      mpDownloads.length
+        ? h(
+            "div",
+            { class: "mcu-bundle-list" },
+            mpDownloads.map((item) =>
+              h(
+                "div",
+                { class: "mcu-bundle-row" },
+                h(
+                  "div",
+                  { class: "mcu-bundle-meta" },
+                  h("strong", {}, item.label || item.file),
+                  h(
+                    "span",
+                    { class: "small muted tabular" },
+                    `${item.platform || ""} · ${item.available ? fmtBytes(item.size_bytes) : "Noch nicht gebaut"}`,
+                  ),
+                ),
+                h(
+                  "div",
+                  { class: "btns" },
+                  item.available
+                    ? h(
+                        "a",
+                        {
+                          class: "btn-link sm primary",
+                          href: item.url,
+                          download: item.file,
+                          onclick: (ev) => downloadMacropadBinary(ev, item),
+                        },
+                        svgIcon("download", 14),
+                        "Herunterladen",
+                      )
+                    : h(
+                        "button",
+                        { type: "button", class: "sm", disabled: true },
+                        "Erst bauen",
+                      ),
+                ),
+              ),
+            ),
+          )
+        : h("p", { class: "small muted" }, "Download-Status konnte nicht geladen werden."),
+      !anyMpBuilt
+        ? h(
+            "p",
+            { class: "small muted" },
+            "Hinweis: Das Bauen auf dem Server kann einige Minuten dauern. Alternativ lokal mit ",
+            h("code", {}, "npm run build:macropad-exe"),
+            " erstellen.",
+          )
         : null,
     ),
     h(
