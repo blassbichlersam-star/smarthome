@@ -41,6 +41,12 @@ import {
   writeFirmwareCompanionFiles,
 } from "./firmware-helper.js";
 import {
+  executeAppVolumeControl,
+  KNOWN_AUDIO_APP_SUGGESTIONS,
+  LaptopBackgroundService,
+  listActiveAudioApps,
+} from "./laptop-service.js";
+import {
   BleScanAdvertisement,
   buildPairedDeviceKey,
   classifyBleRssi,
@@ -480,6 +486,11 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
   const runtime = new MacroRuntimeCoordinator(
     {
       launchProgram: ({ preset, args }) => launchSafeDesktopPreset(preset, args, isDesktop, APP_PATHS.dataDir),
+      executeAppVolume: ({ appName, delta, percent, mute }) =>
+        executeAppVolumeControl(
+          { appName, delta, percent, mute },
+          { allowSystemExec: isDesktop },
+        ),
       executeSmartHomeBundle: async ({ controller, bundleId, value }) => {
         if (!controller.smarthome_url) {
           return { ok: true, message: `Lokal simuliert für SmartHome-Bündel #${bundleId}` };
@@ -529,6 +540,34 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
     },
   );
   runtime.syncControllers(Array.from(projects.values()));
+
+  const laptopService = new LaptopBackgroundService(async (evt) => {
+    const targetCtrlId =
+      (evt.controller_id && projects.has(evt.controller_id) ? evt.controller_id : "") ||
+      Array.from(projects.keys())[0] ||
+      "";
+    if (!targetCtrlId) {
+      return { ok: false, summary: "Kein Macropad-Projekt geladen." };
+    }
+    const ctrl = projects.get(targetCtrlId);
+    if (ctrl) {
+      runtime.syncControllers([ctrl]);
+      if (evt.profile_index !== null && evt.profile_index !== undefined && evt.profile_index >= 0 && evt.profile_index < (ctrl.profiles?.length || 1)) {
+        ctrl.active_profile = evt.profile_index;
+      }
+    }
+    const res = await runtime.dispatchControlTrigger({
+      controllerId: targetCtrlId,
+      controlId: evt.control_id,
+      trigger: evt.trigger,
+      steps: evt.steps,
+      dryRun: false,
+    });
+    return {
+      ok: res.ok,
+      summary: res.message || `${evt.control_id} · ${evt.trigger}`,
+    };
+  }, true);
 
   app.get("/api/health", (_req: Request, res: Response) => {
     res.json({
@@ -1723,14 +1762,18 @@ try {
         } elseif ($obj.t -eq "ble_target") {
           Write-Output ("BLE_TARGET:" + ($obj | ConvertTo-Json -Compress))
           [Console]::Out.Flush()
-        } elseif ($obj.t -eq "macropad_event" -and -not [string]::IsNullOrWhiteSpace($SmartHomeUrl)) {
-          try {
-            $u = $SmartHomeUrl.TrimEnd('/') + "/api/plugins/macropad/controllers/" + [uri]::EscapeDataString([string]$obj.controller_id) + "/trigger"
-            $hdr = @{ "Content-Type" = "application/json" }
-            if (-not [string]::IsNullOrWhiteSpace($PluginKey)) { $hdr["X-Macropad-Plugin-Key"] = $PluginKey }
-            $body = (@{ control_id = $obj.control_id; trigger = $obj.trigger; steps = ($obj.steps ?? 1) } | ConvertTo-Json -Compress)
-            Invoke-RestMethod -Uri $u -Method Post -Headers $hdr -Body $body -TimeoutSec 2 | Out-Null
-          } catch {}
+        } elseif ($obj.t -eq "macropad_event") {
+          Write-Output ("RAW_EVENT:" + ($obj | ConvertTo-Json -Compress))
+          [Console]::Out.Flush()
+          if ($obj.mode -ne "raw" -and -not [string]::IsNullOrWhiteSpace($SmartHomeUrl)) {
+            try {
+              $u = $SmartHomeUrl.TrimEnd('/') + "/api/plugins/macropad/controllers/" + [uri]::EscapeDataString([string]$obj.controller_id) + "/trigger"
+              $hdr = @{ "Content-Type" = "application/json" }
+              if (-not [string]::IsNullOrWhiteSpace($PluginKey)) { $hdr["X-Macropad-Plugin-Key"] = $PluginKey }
+              $body = (@{ control_id = $obj.control_id; trigger = $obj.trigger; steps = ($obj.steps ?? 1) } | ConvertTo-Json -Compress)
+              Invoke-RestMethod -Uri $u -Method Post -Headers $hdr -Body $body -TimeoutSec 2 | Out-Null
+            } catch {}
+          }
         }
       }
     } catch [System.TimeoutException] {
@@ -1792,6 +1835,19 @@ try {
               });
               savePairedBleDevices();
             }
+          } catch {
+            // ignore malformed JSON
+          }
+        } else if (t.startsWith("RAW_EVENT:")) {
+          try {
+            const rawEvt = JSON.parse(t.slice(10));
+            void laptopService.processRawEvent(rawEvt).then((out) => {
+              const evLabel = `${out.event?.control_id || "?"}:${out.event?.trigger || "?"}`;
+              serialBridgeState.events_count += 1;
+              serialBridgeState.last_event = out.summary || evLabel;
+              serialBridgeState.recent.unshift(evLabel);
+              if (serialBridgeState.recent.length > 15) serialBridgeState.recent.pop();
+            });
           } catch {
             // ignore malformed JSON
           }
@@ -3244,6 +3300,53 @@ try {
     }
     const result = await launchSafeDesktopPreset(preset, args, isDesktop, APP_PATHS.dataDir);
     res.status(result.ok ? 200 : 500).json(result);
+  });
+
+  // --- Laptop Background Service (raw event -> local & SmartHome commands, per-app volume) ---
+  app.get("/api/service/status", (_req: Request, res: Response) => {
+    res.json({
+      ...laptopService.getStatus(),
+      desktop: isDesktop,
+      bridge_running: serialBridgeState.running,
+      known_apps: KNOWN_AUDIO_APP_SUGGESTIONS,
+    });
+  });
+
+  app.post("/api/service/start", (_req: Request, res: Response) => {
+    res.json(laptopService.start());
+  });
+
+  app.post("/api/service/stop", (_req: Request, res: Response) => {
+    res.json(laptopService.stop());
+  });
+
+  app.post("/api/service/event", async (req: Request, res: Response) => {
+    const out = await laptopService.processRawEvent(req.body);
+    res.status(out.ok ? 200 : out.skipped ? 409 : 400).json(out);
+  });
+
+  app.get("/api/service/audio-apps", async (_req: Request, res: Response) => {
+    const active = isDesktop ? await listActiveAudioApps() : [];
+    res.json({
+      active,
+      suggestions: KNOWN_AUDIO_APP_SUGGESTIONS,
+    });
+  });
+
+  app.post("/api/service/app-volume", async (req: Request, res: Response) => {
+    const appName = String(req.body?.app_name || req.body?.appName || "").trim();
+    if (!appName) {
+      res.status(400).json({ ok: false, message: "Bitte einen App-Namen angeben." });
+      return;
+    }
+    const delta = req.body?.delta !== undefined ? Number(req.body.delta) : undefined;
+    const percent = req.body?.percent !== undefined ? Number(req.body.percent) : undefined;
+    const mute = req.body?.mute === true ? true : undefined;
+    const result = await executeAppVolumeControl(
+      { appName, delta, percent, mute },
+      { allowSystemExec: isDesktop },
+    );
+    res.status(result.ok ? 200 : 400).json(result);
   });
 
   app.get("/tokens.css", (_req: Request, res: Response) => {

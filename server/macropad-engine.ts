@@ -161,6 +161,13 @@ export interface RuntimeDispatchHooks {
     preset: string;
     args?: string[];
   }) => Promise<{ ok: boolean; message: string }>;
+  executeAppVolume?: (params: {
+    controller: MacropadController;
+    appName: string;
+    delta?: number;
+    percent?: number;
+    mute?: boolean;
+  }) => Promise<{ ok: boolean; message: string }>;
 }
 
 export interface RuntimeStreamEvent {
@@ -1473,6 +1480,14 @@ export class MacroRuntimeCoordinator {
             eventsToFire: [{ event: "profile_change", meta: { profile_index: nextIdx } }],
           };
         }
+        if (cfg.fn === "app_volume" && pa === "mute") {
+          const appName = String(cfg.app_name || "").trim();
+          if (!appName) return { ok: false, message: "Kein App-Name für App-Lautstärke angegeben." };
+          if (dryRun || !this.hooks.executeAppVolume) {
+            return { ok: true, message: `${dryRun ? "[SIM] " : ""}App-Lautstärke „${appName}“: Stumm umgeschaltet.` };
+          }
+          return await this.hooks.executeAppVolume({ controller: effCtrl, appName, mute: true });
+        }
         if (isPc || pa === "play_pause" || pa === "hotkey" || (pa === "mute" && cfg.fn === "pc_volume")) {
           return {
             ok: true,
@@ -1603,6 +1618,18 @@ export class MacroRuntimeCoordinator {
       }
 
       // Encoder turn (cw / ccw)
+      if (cfg.fn === "app_volume") {
+        const appName = String(cfg.app_name || "").trim();
+        const delta = Math.round((Number(cfg.step) || 5) * dir * mult);
+        if (!appName) return { ok: false, message: "Kein App-Name für App-Lautstärke angegeben." };
+        if (dryRun || !this.hooks.executeAppVolume) {
+          return {
+            ok: true,
+            message: `${dryRun ? "[SIM] " : ""}App-Lautstärke „${appName}“ ${delta >= 0 ? `+${delta}` : delta}%.`,
+          };
+        }
+        return await this.hooks.executeAppVolume({ controller: effCtrl, appName, delta });
+      }
       if (isPc) {
         return {
           ok: true,
@@ -2144,6 +2171,28 @@ export class MacroRuntimeCoordinator {
         dryRun,
       );
       return { ok: true, message: `${dryRun ? "[SIM] " : ""}Aktives Ziel: ${res.label} (Rev. ${res.revision})` };
+    }
+
+    if (eff === "app_volume") {
+      const rec = st as unknown as Record<string, unknown>;
+      const appName = String(rec.app_name || "").trim();
+      if (!appName) return { ok: false, message: "Kein App-Name für App-Lautstärke angegeben." };
+      const mute = rec.volume_mute === true ? true : undefined;
+      const percent = rec.volume_percent !== undefined && Number.isFinite(Number(rec.volume_percent))
+        ? Math.max(0, Math.min(100, Math.round(Number(rec.volume_percent))))
+        : undefined;
+      const delta = mute || percent !== undefined
+        ? undefined
+        : Number.isFinite(Number(rec.volume_delta))
+          ? Math.round(Number(rec.volume_delta))
+          : Number.isFinite(Number(st.step))
+            ? Math.round(Number(st.step))
+            : 5;
+      if (dryRun || !this.hooks.executeAppVolume) {
+        const desc = mute ? "Stumm umgeschaltet" : percent !== undefined ? `auf ${percent}%` : `${(delta ?? 0) >= 0 ? "+" : ""}${delta ?? 0}%`;
+        return { ok: true, message: `${dryRun ? "[SIM] " : ""}App-Lautstärke „${appName}“: ${desc}.` };
+      }
+      return await this.hooks.executeAppVolume({ controller: effCtrl, appName, delta, percent, mute });
     }
 
     if (eff === "hotkey" || eff === "text" || eff === "media" || eff === "ble_command" || eff === "stop_repeat" || eff === "led_feedback" || eff === "esp_restart") {

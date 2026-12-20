@@ -631,7 +631,8 @@ export function buildModularMacropadFirmware(
 #define STATUS_ERROR_BEHAVIOR_${sled.error_behavior.toUpperCase()} 1
 #define DOUBLE_CLICK_MS ${Math.max(120, Math.min(1000, Math.round(globalTiming.double_click_ms || 400)))}
 #define LONG_PRESS_MS ${Math.max(150, Math.min(5000, Math.round(globalTiming.long_press_ms || 650)))}
-#define ALL_TARGETS_ONLY_CONNECTED ${controller.all_targets_mode === "connected" ? "1" : "0"}`;
+#define ALL_TARGETS_ONLY_CONNECTED ${controller.all_targets_mode === "connected" ? "1" : "0"}
+#define EXECUTION_MODE_RAW_EVENTS ${controller.execution_mode === "raw_events" ? "1" : "0"}`;
 
   const bleHidModule = wantsBleHid ? generateBleHidSupportCpp() : "";
   const bleClientModule = generateBleClientConnectHelperCpp({
@@ -1494,10 +1495,36 @@ ${useUsbConsumer ? `    else if (strcmp(localMacroRules[i].kind, "media") == 0) 
   }
 }
 
-void emitMacropadTrigger(const char* controlId, const char* trigger, int steps = 1) {
+void emitMacropadTrigger(const char* controlId, const char* trigger, int steps = 1, uint8_t clickCount = 1, uint32_t durationMs = 0) {
   uint8_t profileBeforeTrigger = activeProfile;
-  Serial.printf("{\\"t\\":\\"macropad_event\\",\\"proto\\":${SMARTHOME_PROTOCOL_VERSION},\\"controller_id\\":\\"%s\\",\\"profile\\":%u,\\"control_id\\":\\"%s\\",\\"trigger\\":\\"%s\\",\\"steps\\":%d}\\n",
-                CONTROLLER_ID, profileBeforeTrigger, controlId, trigger, steps);
+  Serial.printf("{\\"t\\":\\"macropad_event\\",\\"proto\\":${SMARTHOME_PROTOCOL_VERSION},\\"mode\\":\\"%s\\",\\"controller_id\\":\\"%s\\",\\"profile\\":%u,\\"control_id\\":\\"%s\\",\\"trigger\\":\\"%s\\",\\"steps\\":%d,\\"click_count\\":%u,\\"duration_ms\\":%lu}\\n",
+                EXECUTION_MODE_RAW_EVENTS ? "raw" : "mcu", CONTROLLER_ID, profileBeforeTrigger, controlId, trigger, steps, (unsigned)clickCount, (unsigned long)durationMs);
+
+#if EXECUTION_MODE_RAW_EVENTS
+  // Option 2: Microcontroller forwards only raw input info (control, clicks, duration, steps).
+  // All logic runs on the laptop background service / server.
+#if SMARTHOME_PLUGIN_ENABLED
+  if (wsReady) {
+    JsonDocument doc;
+    doc["t"] = "macropad_event";
+    doc["proto"] = ${SMARTHOME_PROTOCOL_VERSION};
+    doc["mode"] = "raw";
+    doc["controller_id"] = CONTROLLER_ID;
+    doc["control_id"] = controlId;
+    doc["trigger"] = trigger;
+    doc["steps"] = steps;
+    doc["click_count"] = clickCount;
+    doc["duration_ms"] = durationMs;
+    doc["profile_index"] = profileBeforeTrigger;
+    String out;
+    serializeJson(doc, out);
+    Serial.printf("[SmartHome-WS TX] %s\\n", out.c_str());
+    ws.sendTXT(out);
+  }
+#endif
+  setLedHealth(LED_TX_OK);
+  return;
+#endif
 
   if (strcmp(trigger, "release") == 0 || strcmp(trigger, "enc_release") == 0) {
     cancelScheduledTasksForControl(controlId);
@@ -1589,10 +1616,13 @@ void emitMacropadTrigger(const char* controlId, const char* trigger, int steps =
     JsonDocument doc;
     doc["t"] = "macropad_event";
     doc["proto"] = ${SMARTHOME_PROTOCOL_VERSION};
+    doc["mode"] = "mcu";
     doc["controller_id"] = CONTROLLER_ID;
     doc["control_id"] = controlId;
     doc["trigger"] = trigger;
     doc["steps"] = steps;
+    doc["click_count"] = clickCount;
+    doc["duration_ms"] = durationMs;
     doc["profile_index"] = profileBeforeTrigger;
     String out;
     serializeJson(doc, out);
@@ -1628,19 +1658,20 @@ void updateButtonState(T& b, bool pressedNow, uint32_t now) {
         emitMacropadTrigger(b.id, "click", 1);
       }
     } else {
-      emitMacropadTrigger(b.id, "release", 1);
+      uint32_t heldMs = now - b.pressStartMs;
+      emitMacropadTrigger(b.id, "release", 1, b.clickCount > 0 ? b.clickCount : 1, heldMs);
       if (!b.longFired) {
         if (!b.hasMultiClick) {
-          if (b.hasShortPress) emitMacropadTrigger(b.id, "short_press", 1);
-          if (b.hasHoldOrLong) emitMacropadTrigger(b.id, "click", 1);
+          if (b.hasShortPress) emitMacropadTrigger(b.id, "short_press", 1, 1, heldMs);
+          if (b.hasHoldOrLong) emitMacropadTrigger(b.id, "click", 1, 1, heldMs);
         } else {
           b.clickCount++;
           b.lastReleaseMs = now;
           if (!b.hasTripleClick && b.clickCount == 2) {
-            emitMacropadTrigger(b.id, "double_click", 1);
+            emitMacropadTrigger(b.id, "double_click", 1, 2, heldMs);
             b.clickCount = 0;
           } else if (b.hasTripleClick && b.clickCount >= 3) {
-            emitMacropadTrigger(b.id, "triple_click", 1);
+            emitMacropadTrigger(b.id, "triple_click", 1, b.clickCount, heldMs);
             b.clickCount = 0;
           }
         }
@@ -1648,24 +1679,25 @@ void updateButtonState(T& b, bool pressedNow, uint32_t now) {
     }
   }
   if (b.stable && !b.longFired && (now - b.pressStartMs) >= b.holdMs) {
+    uint32_t heldMs = now - b.pressStartMs;
     b.longFired = true;
     b.clickCount = 0;
     b.lastRepeatMs = now;
-    emitMacropadTrigger(b.id, "long_press", 1);
-    emitMacropadTrigger(b.id, "hold_repeat", 1);
+    emitMacropadTrigger(b.id, "long_press", 1, 1, heldMs);
+    emitMacropadTrigger(b.id, "hold_repeat", 1, 1, heldMs);
   } else if (b.stable && b.longFired && (now - b.lastRepeatMs) >= b.repeatMs) {
     b.lastRepeatMs = now;
-    emitMacropadTrigger(b.id, "hold_repeat", 1);
+    emitMacropadTrigger(b.id, "hold_repeat", 1, 1, now - b.pressStartMs);
   }
   uint16_t activeWinMs = (b.clickCount >= 2 && b.tripleClickMs > b.doubleClickMs) ? b.tripleClickMs : b.doubleClickMs;
   if (b.hasMultiClick && !b.stable && b.clickCount > 0 && (now - b.lastReleaseMs) >= activeWinMs) {
     if (b.clickCount >= 3) {
-      emitMacropadTrigger(b.id, "triple_click", 1);
+      emitMacropadTrigger(b.id, "triple_click", 1, b.clickCount, 0);
     } else if (b.clickCount == 2) {
-      emitMacropadTrigger(b.id, "double_click", 1);
+      emitMacropadTrigger(b.id, "double_click", 1, 2, 0);
     } else {
-      if (b.hasShortPress) emitMacropadTrigger(b.id, "short_press", 1);
-      emitMacropadTrigger(b.id, "click", 1);
+      if (b.hasShortPress) emitMacropadTrigger(b.id, "short_press", 1, 1, 0);
+      emitMacropadTrigger(b.id, "click", 1, 1, 0);
     }
     b.clickCount = 0;
   }

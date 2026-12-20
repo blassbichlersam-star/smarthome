@@ -233,9 +233,10 @@ const ENCODER_TRIGGERS = [
 
 const ENCODER_FUNCTION_GROUPS = [
   {
-    label: "PC-Funktionen (Lokal / USB-HID)",
+    label: "PC-Funktionen (Lokal / Hintergrund-Service / USB-HID)",
     items: [
       ["pc_volume", "PC-Systemlautstärke (Lauter / Leiser)"],
+      ["app_volume", "Einzelne App-Lautstärke (z. B. Spotify, Discord)"],
       ["pc_media", "PC-Mediensteuerung (Nächster / Vorheriger Titel)"],
       ["pc_scroll", "PC-Navigation / Scroll / Zoom"],
       ["pc_hotkey", "Benutzerdefinierte Tastenkombination (CW / CCW)"],
@@ -290,6 +291,8 @@ function encoderFnDefaults(fn) {
   switch (fn) {
     case "pc_volume":
       return { target_kind: "hid", step: 2, min: 0, max: 100, bounds: "clamp", reset_value: 50, press_action: "mute" };
+    case "app_volume":
+      return { target_kind: "hid", app_name: "", step: 5, min: 0, max: 100, bounds: "clamp", reset_value: 50, press_action: "mute" };
     case "pc_media":
       return { target_kind: "hid", step: 1, min: 0, max: 100, bounds: "clamp", press_action: "play_pause" };
     case "pc_scroll":
@@ -401,11 +404,12 @@ const ACTION_GROUPS = [
     ],
   },
   {
-    label: "Tastatur & Medien (USB-HID)",
+    label: "Tastatur, Medien & Hintergrund-Service",
     items: [
       ["hid:hotkey", "Tastenkombination (Hotkey)"],
       ["hid:text", "Textbaustein tippen"],
       ["hid:media", "Medientaste (Play / Vol / Mute)"],
+      ["hid:app_volume", "App-Lautstärke steuern (Spotify / Discord / …)"],
     ],
   },
   {
@@ -563,7 +567,7 @@ let project = null;
 let selectedControlId = null;
 let multiSelectedIds = new Set();
 let validationState = { valid: true, errors: [], warnings: [], usedPins: [], pinIssues: {} };
-let smarthomeTargets = { bundles: [], groups: [] };
+let smarthomeTargets = { bundles: [], groups: [], scenes: [] };
 let systemPresets = [];
 let onboardingState = { first_run: false, completed: true, capabilities: {} };
 let dirty = false;
@@ -908,6 +912,7 @@ function formatRuleActionSummary(b) {
       const cfg = b.encoder_config || { fn: "pc_volume" };
       const fnNames = {
         pc_volume: "PC-Lautstärke",
+        app_volume: `App-Lautstärke${cfg.app_name ? ` „${cfg.app_name}“` : ""}`,
         pc_media: "PC-Medien (Titel)",
         pc_scroll: `PC-Navigation (${ENCODER_SCROLL_MODES.find(([k]) => k === cfg.scroll_mode)?.[1]?.split(" (")[0] || "Scroll"})`,
         pc_hotkey: `PC-Hotkeys (${(cfg.cw_keys || []).join("+")} / ${(cfg.ccw_keys || []).join("+")})`,
@@ -1011,8 +1016,22 @@ function formatRuleActionSummary(b) {
       return "Gruppe Ein/Aus";
     case "group_brightness":
       return `Gruppe Helligkeit ${(b.step ?? 10) >= 0 ? "+" : ""}${b.step ?? 10}%`;
-    case "scene":
-      return `Szene (${b.steps?.length || 0} Geräte)`;
+    case "app_volume": {
+      const target = b.app_name ? `„${b.app_name}“` : "App wählen";
+      const valTxt = b.volume_mute
+        ? "Stumm"
+        : b.volume_percent !== undefined
+          ? `${b.volume_percent}%`
+          : `${(b.volume_delta ?? b.step ?? 5) >= 0 ? "+" : ""}${b.volume_delta ?? b.step ?? 5}%`;
+      return `App-Lautstärke ${target}: ${valTxt}`;
+    }
+    case "scene": {
+      const sid = Number(b.scene_id || 0);
+      const found = sid > 0 ? (smarthomeTargets.scenes || []).find((s) => Number(s.id) === sid) : null;
+      if (found) return `Server-Szene: ${found.name} (#${found.id})`;
+      if (sid > 0) return `Server-Szene #${sid}`;
+      return `Szene (${b.steps?.length || 0} Alt-Schritte)`;
+    }
     case "next_profile":
       return Number(b.step) < 0 ? "Vorheriges Geräte-Profil (−1)" : "Nächstes Geräte-Profil (+1)";
     case "set_profile": {
@@ -2516,7 +2535,7 @@ function renderDynamicStepFields(stepObj, onMutate, isSubStep = false) {
     const listBundles = compatibleBundles.length > 0 ? compatibleBundles : shBundles;
 
     const allowedPressOptions = ["none"];
-    if (fn === "pc_volume" || fn === "smarthome_volume") allowedPressOptions.push("mute");
+    if (fn === "pc_volume" || fn === "app_volume" || fn === "smarthome_volume") allowedPressOptions.push("mute");
     if (isPc) allowedPressOptions.push("play_pause");
     if (isSh || isDl || isVar) allowedPressOptions.push("toggle", "reset");
     allowedPressOptions.push("hotkey", "next_profile");
@@ -2658,6 +2677,50 @@ function renderDynamicStepFields(stepObj, onMutate, isSubStep = false) {
                   onMutate(true);
                 },
               }),
+            )
+          : null,
+
+        fn === "app_volume"
+          ? h(
+              "div",
+              { class: "grid-2" },
+              h(
+                "label",
+                { class: "field" },
+                "Programm / App-Name (Hintergrund-Service)",
+                h("input", {
+                  type: "text",
+                  list: "mpAudioAppSuggestions",
+                  placeholder: "z. B. Spotify, Discord, Chrome",
+                  value: cfg.app_name || "",
+                  onchange: (e) => {
+                    cfg.app_name = e.target.value.trim();
+                    onMutate(true);
+                  },
+                }),
+                h(
+                  "datalist",
+                  { id: "mpAudioAppSuggestions" },
+                  ["Spotify", "Discord", "Chrome", "Firefox", "Edge", "VLC", "Steam", "OBS", "Zoom", "Teams"].map((n) =>
+                    h("option", { value: n }),
+                  ),
+                ),
+              ),
+              h(
+                "label",
+                { class: "field" },
+                "Schrittweite je Rastung (%)",
+                h("input", {
+                  type: "number",
+                  min: "1",
+                  max: "50",
+                  value: String(cfg.step ?? 5),
+                  onchange: (e) => {
+                    cfg.step = Math.max(1, Math.min(50, Math.round(Number(e.target.value) || 5)));
+                    onMutate(true);
+                  },
+                }),
+              ),
             )
           : null,
 
@@ -3932,6 +3995,107 @@ function renderDynamicStepFields(stepObj, onMutate, isSubStep = false) {
     );
   }
 
+  if (act === "app_volume") {
+    const mode = stepObj.volume_mute ? "mute" : stepObj.volume_percent !== undefined ? "set" : "delta";
+    fields.push(
+      h(
+        "div",
+        { class: "card-box" },
+        h(
+          "label",
+          { class: "field" },
+          "Programm / App-Name (über Laptop-Hintergrundservice)",
+          h("input", {
+            type: "text",
+            list: "mpAudioAppSuggestionsBtn",
+            placeholder: "z. B. Spotify, Discord, Chrome",
+            value: stepObj.app_name || "",
+            onchange: (e) => {
+              stepObj.app_name = e.target.value.trim();
+              onMutate();
+            },
+          }),
+          h(
+            "datalist",
+            { id: "mpAudioAppSuggestionsBtn" },
+            ["Spotify", "Discord", "Chrome", "Firefox", "Edge", "VLC", "Steam", "OBS", "Zoom", "Teams"].map((n) =>
+              h("option", { value: n }),
+            ),
+          ),
+        ),
+        h(
+          "div",
+          { class: "grid-2" },
+          h(
+            "label",
+            { class: "field" },
+            "Modus",
+            h(
+              "select",
+              {
+                onchange: (e) => {
+                  const m = e.target.value;
+                  if (m === "mute") {
+                    stepObj.volume_mute = true;
+                    delete stepObj.volume_percent;
+                    delete stepObj.volume_delta;
+                  } else if (m === "set") {
+                    delete stepObj.volume_mute;
+                    stepObj.volume_percent = 50;
+                    delete stepObj.volume_delta;
+                  } else {
+                    delete stepObj.volume_mute;
+                    delete stepObj.volume_percent;
+                    stepObj.volume_delta = stepObj.volume_delta ?? 5;
+                  }
+                  onMutate(true);
+                },
+              },
+              [
+                ["delta", "Lauter / Leiser (± %)"],
+                ["set", "Fester Wert (%)"],
+                ["mute", "Stumm umschalten"],
+              ].map(([v, l]) => h("option", { value: v, selected: mode === v }, l)),
+            ),
+          ),
+          mode === "delta"
+            ? h(
+                "label",
+                { class: "field" },
+                "Änderung (% · z. B. +5 oder -5)",
+                h("input", {
+                  type: "number",
+                  min: "-100",
+                  max: "100",
+                  value: String(stepObj.volume_delta ?? 5),
+                  onchange: (e) => {
+                    stepObj.volume_delta = Math.max(-100, Math.min(100, Math.round(Number(e.target.value) || 0)));
+                    onMutate();
+                  },
+                }),
+              )
+            : mode === "set"
+              ? h(
+                  "label",
+                  { class: "field" },
+                  "Ziel-Lautstärke (%)",
+                  h("input", {
+                    type: "number",
+                    min: "0",
+                    max: "100",
+                    value: String(stepObj.volume_percent ?? 50),
+                    onchange: (e) => {
+                      stepObj.volume_percent = Math.max(0, Math.min(100, Math.round(Number(e.target.value) || 0)));
+                      onMutate();
+                    },
+                  }),
+                )
+              : h("div", { class: "small muted" }, "Schaltet den Ton der App beim Drücken stumm / aktiv."),
+        ),
+      ),
+    );
+  }
+
   if (act === "cross_pad_action") {
     fields.push(
       h(
@@ -4121,8 +4285,9 @@ function renderSequenceOrToggleBuilder(rule, onMutate) {
 }
 
 function renderSceneBuilder(rule, onMutate) {
-  if (!Array.isArray(rule.steps)) rule.steps = [];
-  const shBundles = smarthomeTargets.bundles || [];
+  const shScenes = smarthomeTargets.scenes || [];
+  const hasLegacySteps = Array.isArray(rule.steps) && rule.steps.length > 0;
+  const currentSceneId = Number(rule.scene_id || 0);
 
   return h(
     "div",
@@ -4130,84 +4295,95 @@ function renderSceneBuilder(rule, onMutate) {
     h(
       "div",
       { class: "row-inline", style: "justify-content:space-between;" },
-      h("strong", {}, "SmartHome-Szenen-Schritte"),
-      h(
-        "button",
-        {
-          type: "button",
-          class: "sm",
-          onclick: () => {
-            rule.steps.push({ bundle_id: shBundles[0]?.id || 1, value: { on: true, brightness: 80 } });
-            onMutate();
-          },
-        },
-        "+ Gerät zur Szene",
-      ),
+      h("strong", {}, "SmartHome-Server-Szene"),
+      h("span", { class: "small muted" }, "Wird auf dem Server ausgeführt"),
     ),
-    rule.steps.map((s, idx) =>
-      h(
-        "div",
-        { class: "step-item" },
-        h(
-          "div",
-          { class: "grid-2" },
+    shScenes.length
+      ? h(
+          "label",
+          { class: "field" },
+          "Szene auf dem SmartHome-Server",
           h(
-            "label",
-            { class: "field" },
-            `Gerät #${idx + 1}`,
-            shBundles.length
-              ? h(
-                  "select",
-                  {
-                    onchange: (e) => {
-                      s.bundle_id = Number(e.target.value);
-                      onMutate();
-                    },
-                  },
-                  shBundles.map((b) => h("option", { value: String(b.id), selected: Number(s.bundle_id) === b.id }, b.name)),
-                )
-              : h("input", {
-                  type: "number",
-                  value: String(s.bundle_id || 1),
-                  onchange: (e) => {
-                    s.bundle_id = Number(e.target.value) || 1;
-                    onMutate();
-                  },
-                }),
-          ),
-          h(
-            "label",
-            { class: "field" },
-            "Zielwert (JSON)",
-            h("input", {
-              type: "text",
-              class: "mono",
-              value: JSON.stringify(s.value || { on: true }),
+            "select",
+            {
               onchange: (e) => {
-                try {
-                  s.value = JSON.parse(e.target.value);
-                  onMutate();
-                } catch {
-                  toast("Ungültiges JSON in Szenen-Schritt.");
-                }
+                const sid = Number(e.target.value);
+                rule.scene_id = Number.isInteger(sid) && sid > 0 ? sid : null;
+                rule.target_kind = "smarthome";
+                onMutate(true);
+              },
+            },
+            [
+              h("option", { value: "", selected: currentSceneId <= 0 }, "– Server-Szene auswählen –"),
+              ...shScenes.map((sc) =>
+                h(
+                  "option",
+                  { value: String(sc.id), selected: currentSceneId === Number(sc.id) },
+                  `${sc.name} (#${sc.id}${sc.action_count ? ` · ${sc.action_count} Aktionen` : ""}${sc.enabled === false ? " · pausiert" : ""})`,
+                ),
+              ),
+            ],
+          ),
+        )
+      : h(
+          "div",
+          {},
+          h(
+            "label",
+            { class: "field" },
+            "Server-Szenen-ID",
+            h("input", {
+              type: "number",
+              min: "1",
+              placeholder: "z. B. 1",
+              value: currentSceneId > 0 ? String(currentSceneId) : "",
+              onchange: (e) => {
+                const sid = Math.trunc(Number(e.target.value) || 0);
+                rule.scene_id = sid > 0 ? sid : null;
+                rule.target_kind = "smarthome";
+                onMutate(true);
               },
             }),
           ),
+          h(
+            "p",
+            { class: "small muted" },
+            "Verbinde dich mit dem SmartHome-Server, um alle dort gespeicherten Szenen per Dropdown auszuwählen.",
+          ),
         ),
-        h(
-          "button",
-          {
-            type: "button",
-            class: "sm danger ghost",
-            onclick: () => {
-              rule.steps.splice(idx, 1);
-              onMutate();
-            },
-          },
-          "Entfernen",
-        ),
-      ),
+    h(
+      "label",
+      { class: "row-inline", style: "font-size:12.5px; cursor:pointer; margin-top:6px;" },
+      h("input", {
+        type: "checkbox",
+        checked: rule.wait_for_scene !== false,
+        onchange: (e) => {
+          rule.wait_for_scene = e.target.checked;
+          onMutate(false);
+        },
+      }),
+      "Auf Abschluss der Szene auf dem Server warten",
     ),
+    hasLegacySteps
+      ? h(
+          "div",
+          { class: "status-banner warn", style: "margin-top:8px;" },
+          `Hinweis: Dieses Profil enthält noch ${rule.steps.length} alte lokale Szenen-Schritte. Bitte wähle oben eine Server-Szene.`,
+          h(
+            "button",
+            {
+              type: "button",
+              class: "sm ghost",
+              style: "margin-left:8px;",
+              onclick: () => {
+                delete rule.steps;
+                onMutate(true);
+              },
+            },
+            "Alte Schritte entfernen",
+          ),
+        )
+      : null,
   );
 }
 
@@ -4494,6 +4670,17 @@ function renderRuleEditorCard(ctrl, rule, idxInVisible, totalVisible) {
                     { id: uid("st"), action: "turn_on", target_kind: "direct_led", direct_target_id: defaultDirectTargetId() || null, brightness: 100, delay_ms: 0 },
                     { id: uid("st"), action: "turn_off", target_kind: "direct_led", direct_target_id: defaultDirectTargetId() || null, delay_ms: 0 },
                   ];
+                }
+                if (act === "scene" && (!rule.scene_id || Number(rule.scene_id) <= 0)) {
+                  const firstScene = smarthomeTargets.scenes?.[0];
+                  rule.scene_id = firstScene ? Number(firstScene.id) : null;
+                  rule.wait_for_scene = rule.wait_for_scene !== false;
+                }
+                if (act === "app_volume") {
+                  rule.app_name = rule.app_name || "";
+                  if (rule.volume_delta === undefined && rule.volume_percent === undefined && !rule.volume_mute) {
+                    rule.volume_delta = 5;
+                  }
                 }
                 onMutate(true);
               },
@@ -4964,6 +5151,59 @@ function renderInspector() {
             type: "button",
             class: "sm primary",
             onclick: () => {
+              if (window.StudioEnhancements?.openFunctionPicker) {
+                window.StudioEnhancements.openFunctionPicker({
+                  controlKind: ctrl.kind,
+                  trigger: ctrl.kind === "encoder" ? "cw" : "click",
+                  onSelect: (fn) => {
+                    window.StudioModules?.pushUndoSnapshot?.();
+                    if (!Array.isArray(ctrl.bindings)) ctrl.bindings = [];
+                    const isScene = fn.id === "scene";
+                    const isAppVol = fn.id === "app_volume";
+                    const isEncFn = fn.id === "encoder_function";
+                    const firstScene = smarthomeTargets.scenes?.[0];
+                    const encCfg = isEncFn ? createDefaultEncoderConfig(prof) : undefined;
+                    const newRule = {
+                      id: uid("b"),
+                      trigger: ctrl.kind === "encoder" && fn.inputKinds?.includes("enc_turn") ? "cw" : "click",
+                      action: fn.id,
+                      target_kind: isScene
+                        ? "smarthome"
+                        : isEncFn
+                          ? encoderFnDefaults(encCfg.fn).target_kind
+                          : fn.category === "smarthome"
+                            ? "smarthome"
+                            : fn.category === "pc"
+                              ? "hid"
+                              : fn.category === "led"
+                                ? "direct_led"
+                                : "system",
+                      profile_index: pIdx,
+                      delay_ms: 0,
+                      condition: { kind: "always" },
+                      order: ctrl.bindings.length,
+                      ...(isEncFn ? { encoder_config: encCfg, bundle_id: encCfg.bundle_id ?? null, direct_target_id: encCfg.direct_target_id ?? null } : {}),
+                      ...(isScene ? { scene_id: firstScene ? Number(firstScene.id) : null, wait_for_scene: true } : {}),
+                      ...(isAppVol ? { app_name: "", volume_delta: 5 } : {}),
+                      ...(fn.id === "flow" ? { flow_blocks: [] } : {}),
+                    };
+                    ctrl.bindings.push(newRule);
+                    editingRuleId = newRule.id;
+                    markDirty();
+                    renderAll();
+                  },
+                });
+              }
+            },
+          },
+          "+ Funktion hinzufügen",
+        ),
+        h(
+          "button",
+          {
+            type: "button",
+            class: "sm",
+            onclick: () => {
               const isEnc = ctrl.kind === "encoder";
               const hasEncFnInProf = isEnc && activeProfileRules.some((r) => r.action === "encoder_function");
               let newRule;
@@ -5004,7 +5244,7 @@ function renderInspector() {
               renderAll();
             },
           },
-          "+ Aktion hinzufügen",
+          "+ Weitere Aktion",
         ),
       ),
     ),
@@ -5829,7 +6069,7 @@ async function syncControllerWithSmartHome(ctrl, { rotateToken = false, persist 
       allowPairingRequest: false,
     });
   }
-  smarthomeTargets = conn.targets || { bundles: [], groups: [] };
+  smarthomeTargets = { bundles: [], groups: [], scenes: [], ...(conn.targets || {}) };
   const res = await api("/api/smarthome/sync", "POST", {
     url,
     pluginKey,

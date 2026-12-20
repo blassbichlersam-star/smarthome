@@ -6534,7 +6534,12 @@ app.get("/api/plugins/macropad/targets", (req: Request, res: Response) => {
         capabilities,
       };
     });
-  res.json({ groups, bundles });
+  const scenes = automations.listScenes().map((s) => ({
+    id: s.id,
+    name: s.name,
+    action_count: Array.isArray(s.actions) ? s.actions.length : 0,
+  }));
+  res.json({ groups, bundles, scenes });
 });
 
 app.get("/api/plugins/macropad/controllers", (req: Request, res: Response) => {

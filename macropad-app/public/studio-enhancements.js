@@ -52,6 +52,7 @@
     { id: "media", category: "pc", icon: "music", label: "Medientaste", label_en: "Media Key", desc: "Play/Pause, Weiter, Zurück, Lauter, Leiser, Mute.", desc_en: "Play/Pause, Next, Prev, Volume, Mute.", inputKinds: ["button", "enc_turn", "enc_press"], hardwareReqs: ["usb_hid_or_ble"], implemented: true },
     { id: "text", category: "pc", label: "Text tippen", icon: "type", label_en: "Type Text", desc: "Tippt einen festgelegten Text automatisch ein.", desc_en: "Types a fixed text snippet.", inputKinds: ["button", "enc_press"], hardwareReqs: ["usb_hid_or_ble"], implemented: true },
     { id: "open_program", category: "pc", icon: "app", label: "Programm starten", label_en: "Launch Program", desc: "Öffnet eine erlaubte Desktop-Anwendung.", desc_en: "Launches an allowed desktop preset.", inputKinds: ["button", "enc_press"], implemented: true },
+    { id: "app_volume", category: "pc", icon: "volume", label: "App-Lautstärke steuern", label_en: "Per-App Volume", desc: "Regelt die Lautstärke einzelner Apps (z. B. Spotify, Discord) über den Hintergrund-Service.", desc_en: "Adjusts individual app volume via the laptop background service.", inputKinds: ["button", "enc_turn", "enc_press"], implemented: true },
 
     // Drehgeber & Werte
     { id: "encoder_function", category: "encoder", icon: "knob", label: "Drehgeber-Funktion", label_en: "Encoder Function", desc: "Konfigurierbare Dreh-/Druck-Funktion (Dimmer/Lautstärke).", desc_en: "Configurable turn/press encoder function.", inputKinds: ["enc_turn", "enc_press"], implemented: true },
@@ -95,11 +96,11 @@
     de: {
       searchPlaceholder: "Funktionen, Tasten, Profile, Szenen suchen…",
       paletteTitle: "Befehlspalette",
-      pickerTitle: "Funktion wählen",
+      pickerTitle: "Funktion hinzufügen",
       favorites: "Favoriten",
       recent: "Zuletzt genutzt",
       allCategories: "Alle Kategorien",
-      filterForControl: "Nur passend für Eingabe",
+      filterForControl: "Nur kompatible Funktionen anzeigen",
       noResults: "Keine passenden Einträge gefunden.",
       shortcutsTitle: "Tastenkürzel",
       draftFound: "Lokaler Entwurf gefunden",
@@ -135,11 +136,11 @@
     en: {
       searchPlaceholder: "Search functions, keys, profiles, scenes…",
       paletteTitle: "Command Palette",
-      pickerTitle: "Choose Function",
+      pickerTitle: "Add Function",
       favorites: "Favorites",
       recent: "Recently used",
       allCategories: "All categories",
-      filterForControl: "Only matching input",
+      filterForControl: "Show only compatible functions",
       noResults: "No matching entries found.",
       shortcutsTitle: "Keyboard Shortcuts",
       draftFound: "Unsaved local draft found",
@@ -539,7 +540,14 @@
       const q = searchQuery.trim().toLowerCase();
 
       const filtered = FUNCTION_CATALOG.filter((fn) => {
-        if (filterMatching && !fn.inputKinds.includes(inputKind)) return false;
+        if (filterMatching) {
+          if (!fn.implemented) return false;
+          if (!fn.inputKinds.includes(inputKind)) return false;
+          if (Array.isArray(fn.hardwareReqs) && fn.hardwareReqs.includes("ble")) {
+            const hasBle = Array.isArray(project?.direct_targets) && project.direct_targets.some((t) => t.transport === "ble_gatt");
+            if (project && !hasBle && activeCat === "all") return false;
+          }
+        }
         if (activeCat === "fav" && !favs.has(fn.id)) return false;
         if (activeCat === "recent" && !recents.includes(fn.id)) return false;
         if (activeCat !== "all" && activeCat !== "fav" && activeCat !== "recent" && fn.category !== activeCat) return false;
@@ -749,12 +757,15 @@
     if (!ctrl) return;
     window.StudioModules?.pushUndoSnapshot?.();
     if (!Array.isArray(ctrl.bindings)) ctrl.bindings = [];
+    const firstScene = typeof smarthomeTargets !== "undefined" ? smarthomeTargets?.scenes?.[0] : null;
     const newBinding = {
       id: `b_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
       trigger: ctrl.kind === "encoder" && fn.inputKinds.includes("enc_turn") ? "cw" : "click",
       action: fn.id,
+      target_kind: fn.id === "scene" ? "smarthome" : fn.id === "app_volume" ? "hid" : undefined,
       profile_index: project.active_profile ?? 0,
-      ...(fn.id === "scene" ? { wait_for_scene: true, scene_id: 1 } : {}),
+      ...(fn.id === "scene" ? { wait_for_scene: true, scene_id: firstScene ? Number(firstScene.id) : null } : {}),
+      ...(fn.id === "app_volume" ? { app_name: "", volume_delta: 5 } : {}),
       ...(fn.id === "flow" ? { flow_blocks: [] } : {}),
     };
     ctrl.bindings.push(newBinding);
@@ -1183,12 +1194,33 @@
     const flowMode = project.flow_restart_mode || "parallel";
     const varScope = project.flow_variable_scope || "shared";
 
+    const execMode = project.execution_mode === "raw_events" ? "raw_events" : "mcu_local";
+    const isEn = currentLocale === "en";
+
     enhBox.innerHTML = `
       <div class="mp-enh-section">
-        <button type="button" class="mp-open-picker-btn" data-open-picker="1">
-          <span>＋ ${t("pickerTitle")}</span>
-          <kbd>Strg+K</kbd>
-        </button>
+        <label class="mp-enh-field">
+          <span>${isEn ? "Execution mode (Firmware)" : "Ausführungsmodus (Firmware)"}</span>
+          <select data-exec-mode="1">
+            <option value="mcu_local"${execMode === "mcu_local" ? " selected" : ""}>${isEn ? "Option 1: Run on microcontroller" : "Option 1: Code läuft auf dem Microcontroller"}</option>
+            <option value="raw_events"${execMode === "raw_events" ? " selected" : ""}>${isEn ? "Option 2: Send raw clicks/duration, process on laptop/server" : "Option 2: Nur Klicks & Dauer senden (Verarbeitung auf Gerät)"}</option>
+          </select>
+          <small class="mp-enh-hint">${
+            execMode === "raw_events"
+              ? (isEn
+                ? "The MCU sends only control, click count, duration and steps. The laptop background service executes commands (e.g. per-app volume, server scenes)."
+                : "Der Microcontroller meldet nur Taste, Klickanzahl, Haltedauer und Drehschritte. Der Laptop-Hintergrundservice wandelt sie in Befehle um (z. B. App-Lautstärke, Server-Szenen).")
+              : (isEn
+                ? "Rules run directly on the microcontroller and report changes to the system."
+                : "Regeln laufen direkt auf dem Microcontroller und melden Änderungen an das System.")
+          }</small>
+        </label>
+      </div>
+      <div class="mp-enh-section" data-laptop-svc-box="1">
+        <div class="mp-color-row">
+          <span data-svc-label="1">${isEn ? "Laptop background service: checking…" : "Laptop-Hintergrundservice: prüft …"}</span>
+          <button type="button" class="sm" data-svc-toggle="1">${isEn ? "Pause" : "Pausieren"}</button>
+        </div>
       </div>
       <div class="mp-enh-grid">
         <label class="mp-enh-field">
@@ -1259,12 +1291,48 @@
       enhBox.appendChild(scBox);
     }
 
-    enhBox.querySelector("[data-open-picker]").addEventListener("click", () => {
-      openFunctionPicker({
-        controlKind: ctrl.kind,
-        trigger: ctrl.kind === "encoder" ? "cw" : "click",
-        onSelect: (fn) => assignFunctionToSelectedControl(fn),
-      });
+    enhBox.querySelector("[data-exec-mode]").addEventListener("change", (e) => {
+      window.StudioModules?.pushUndoSnapshot?.();
+      project.execution_mode = e.target.value === "raw_events" ? "raw_events" : "mcu_local";
+      markDirty();
+      refreshValidation();
+      enhanceInspector();
+    });
+
+    const svcLbl = enhBox.querySelector("[data-svc-label]");
+    const svcBtn = enhBox.querySelector("[data-svc-toggle]");
+    let svcRunning = true;
+    const syncSvcUi = (st) => {
+      svcRunning = Boolean(st?.running);
+      if (svcLbl) {
+        const cnt = Number(st?.events_processed || 0);
+        svcLbl.textContent = isEn
+          ? `Laptop service: ${svcRunning ? "Active" : "Paused"} · ${cnt} events`
+          : `Laptop-Service: ${svcRunning ? "Aktiv" : "Pausiert"} · ${cnt} Ereignisse`;
+      }
+      if (svcBtn) {
+        svcBtn.textContent = svcRunning ? (isEn ? "Pause" : "Pausieren") : (isEn ? "Start" : "Starten");
+      }
+    };
+    if (typeof fetch === "function") {
+      fetch("/api/service/status")
+        .then((r) => (r.ok ? r.json() : null))
+        .then((st) => { if (st) syncSvcUi(st); })
+        .catch(() => {
+          if (svcLbl) svcLbl.textContent = isEn ? "Laptop service unavailable" : "Laptop-Service nicht erreichbar";
+        });
+    }
+    svcBtn?.addEventListener("click", () => {
+      const endpoint = svcRunning ? "/api/service/stop" : "/api/service/start";
+      fetch(endpoint, { method: "POST" })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((st) => {
+          if (st) {
+            syncSvcUi(st);
+            toast(st.running ? "Hintergrund-Service gestartet." : "Hintergrund-Service pausiert.");
+          }
+        })
+        .catch(() => toast("Status konnte nicht geändert werden."));
     });
 
     enhBox.querySelector("[data-flow-restart]").addEventListener("change", (e) => {

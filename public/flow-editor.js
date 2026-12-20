@@ -249,6 +249,9 @@
               (connectFromId === node.id ? " is-connecting" : "") +
               (issue?.level === "error" ? " has-error" : ""),
             style: `left:${node.x}px;top:${node.y}px`,
+            tabindex: "0",
+            role: "button",
+            "aria-label": `${node.label || def?.label || node.type} (Entf zum Löschen)`,
             onclick: (e) => {
               e.stopPropagation();
               selectedNodeId = node.id;
@@ -497,19 +500,49 @@
             type: "button",
             class: "danger sm",
             style: "margin-top:8px",
-            onclick: () => {
-              activeFlow.nodes = activeFlow.nodes.filter((n) => n.id !== node.id);
-              activeFlow.edges = activeFlow.edges.filter((e) => e.from !== node.id && e.to !== node.id);
-              selectedNodeId = null;
-              pushHistory();
-              paintCanvas();
-              paintInspector();
-            },
+            onclick: () => deleteSelectedNode(),
           },
           "Block löschen",
         ),
       );
     }
+
+    function deleteSelectedNode() {
+      if (!activeFlow || !selectedNodeId) return false;
+      const exists = (activeFlow.nodes || []).some((n) => n.id === selectedNodeId);
+      if (!exists) return false;
+      const delId = selectedNodeId;
+      activeFlow.nodes = activeFlow.nodes.filter((n) => n.id !== delId);
+      activeFlow.edges = (activeFlow.edges || []).filter((e) => e.from !== delId && e.to !== delId);
+      selectedNodeId = null;
+      if (connectFromId === delId) connectFromId = null;
+      pushHistory();
+      paintCanvas();
+      paintInspector();
+      toast("Block gelöscht.", "info");
+      return true;
+    }
+
+    const onFlowKeydown = (e) => {
+      if (!root.isConnected) {
+        window.removeEventListener("keydown", onFlowKeydown);
+        return;
+      }
+      if (e.key !== "Delete" && e.key !== "Backspace") return;
+      const t = e.target;
+      if (t) {
+        const tag = String(t.tagName || "").toLowerCase();
+        if (tag === "input" || tag === "textarea" || tag === "select" || t.isContentEditable) return;
+      }
+      if (selectedNodeId && deleteSelectedNode()) {
+        e.preventDefault();
+      }
+    };
+    if (window.__shFlowEditorKeyHandler) {
+      window.removeEventListener("keydown", window.__shFlowEditorKeyHandler);
+    }
+    window.__shFlowEditorKeyHandler = onFlowKeydown;
+    window.addEventListener("keydown", onFlowKeydown);
 
     function paintPalette() {
       const q = searchQuery.trim().toLowerCase();

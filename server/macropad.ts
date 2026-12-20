@@ -37,6 +37,7 @@ export type MacropadLedHealthState = "ok" | "connecting" | "tx" | "error";
 export type DirectLedTransport = "ble_gatt" | "http_json" | "gpio_pwm" | "neopixel";
 export type DirectBleLedProtocol = ModularDirectBleLedProtocol;
 export type MacropadLayoutMode = "grid" | "free";
+export type MacropadExecutionMode = "mcu_local" | "raw_events";
 export type MacropadControlShape = "rect" | "wide" | "tall" | "circle" | "knob";
 
 export interface ControllerTimingConfig {
@@ -140,11 +141,13 @@ export type MacropadActionType =
   | "led_effect_stop"
   | "flow"
   | "open_program"
+  | "app_volume"
   | "cross_pad_action"
   | "encoder_function";
 
 export type EncoderFunctionKind =
   | "pc_volume"
+  | "app_volume"
   | "pc_media"
   | "pc_scroll"
   | "pc_hotkey"
@@ -182,6 +185,7 @@ export interface EncoderFunctionConfig {
   bundle_id?: number | null;
   direct_target_id?: string | null;
   variable_name?: string;
+  app_name?: string;
   step?: number;
   min?: number;
   max?: number;
@@ -543,6 +547,10 @@ export interface MacropadBinding {
   flow_restart_mode?: FlowRestartMode;
   wait_for_scene?: boolean;
   scene_id?: number | null;
+  app_name?: string;
+  volume_delta?: number;
+  volume_percent?: number;
+  volume_mute?: boolean;
 }
 
 export interface MacropadSavedMacro {
@@ -635,6 +643,7 @@ export interface MacropadController {
   active_direct_target_id?: string | null;
   active_smarthome_bundle_id?: number | null;
   all_targets_mode?: "connected" | "all";
+  execution_mode?: MacropadExecutionMode;
   flow_restart_mode?: FlowRestartMode;
   flow_variable_scope?: VariableScopeMode;
   ui_prefs?: {
@@ -851,6 +860,7 @@ export function createStandard8KeyEncoderPreset(boardId = "esp32-devkit-30"): Ma
     status_leds: defaultStatusLedConfig(4),
     profiles: defaultProfiles(),
     active_profile: 0,
+    execution_mode: "mcu_local",
     flow_restart_mode: "parallel",
     flow_variable_scope: "shared",
     direct_targets: [
@@ -1329,6 +1339,7 @@ export function computeValueStep(
 
 export const ENCODER_FUNCTION_KINDS: readonly EncoderFunctionKind[] = [
   "pc_volume",
+  "app_volume",
   "pc_media",
   "pc_scroll",
   "pc_hotkey",
@@ -1349,6 +1360,8 @@ export function resolveEncoderConfigDefaults(fn: EncoderFunctionKind): Omit<Enco
   switch (fn) {
     case "pc_volume":
       return { step: 2, min: 0, max: 100, bounds: "clamp", reset_value: 50, press_action: "mute" };
+    case "app_volume":
+      return { app_name: "", step: 5, min: 0, max: 100, bounds: "clamp", reset_value: 50, press_action: "mute" };
     case "pc_media":
       return { step: 1, min: 0, max: 100, bounds: "clamp", press_action: "play_pause" };
     case "pc_scroll":
@@ -1428,6 +1441,7 @@ export function normalizeEncoderConfig(raw?: Partial<EncoderFunctionConfig> | nu
       : null,
     direct_target_id: raw?.direct_target_id ? String(raw.direct_target_id) : null,
     variable_name: raw?.variable_name ? String(raw.variable_name).trim().slice(0, 48) : undefined,
+    app_name: raw?.app_name ? String(raw.app_name).trim().slice(0, 80) : undefined,
     step,
     min: lo,
     max: hi,
@@ -2368,6 +2382,16 @@ export function normalizeMacropadController(input: Partial<MacropadController>, 
                     b.scene_id !== null && b.scene_id !== undefined && Number.isFinite(Number(b.scene_id))
                       ? Math.trunc(Number(b.scene_id))
                       : null,
+                  app_name: b.app_name ? String(b.app_name).trim().slice(0, 80) : undefined,
+                  volume_delta:
+                    b.volume_delta !== undefined && Number.isFinite(Number(b.volume_delta))
+                      ? Math.max(-100, Math.min(100, Math.round(Number(b.volume_delta))))
+                      : undefined,
+                  volume_percent:
+                    b.volume_percent !== undefined && Number.isFinite(Number(b.volume_percent))
+                      ? Math.max(0, Math.min(100, Math.round(Number(b.volume_percent))))
+                      : undefined,
+                  volume_mute: typeof b.volume_mute === "boolean" ? b.volume_mute : undefined,
                 };
               })
               .sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
@@ -2485,6 +2509,7 @@ export function normalizeMacropadController(input: Partial<MacropadController>, 
         ? Math.trunc(Number(input.active_smarthome_bundle_id))
         : null,
     all_targets_mode: input.all_targets_mode === "connected" ? "connected" : "all",
+    execution_mode: input.execution_mode === "raw_events" ? "raw_events" : "mcu_local",
     flow_restart_mode:
       input.flow_restart_mode === "ignore" || input.flow_restart_mode === "cancel_restart" || input.flow_restart_mode === "parallel"
         ? input.flow_restart_mode
