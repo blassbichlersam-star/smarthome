@@ -10,7 +10,6 @@ export function generateProtocolV2WsCpp(opts: {
   if (!opts.pluginEnabled) return "";
   const hasPrefs = opts.supportsPreferences !== false;
   return `bool wsEverConnected = false;
-bool wsPendingApproval = false;
 uint16_t wsDisconnectCount = 0;
 uint32_t lastWsPingSentMs = 0;
 

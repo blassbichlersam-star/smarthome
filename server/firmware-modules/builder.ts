@@ -723,6 +723,7 @@ const bool SH_USE_TLS = ${serverUseTls ? "true" : "false"};
 const char* DEVICE_TOKEN = "${cEscape(deviceToken)}"; // Optional – ohne gueltiges Token erfolgt Freigabe ueber Admin-Meldung auf der Website
 WebSocketsClient ws;
 bool wsReady = false;
+bool wsPendingApproval = false;
 String wsActiveToken = "";
 String wsAuthHeader = "";
 uint32_t lastWifiRetryMs = 0;

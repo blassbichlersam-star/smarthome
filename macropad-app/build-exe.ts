@@ -6,7 +6,7 @@ import * as esbuild from "esbuild";
 
 const ROOT = process.cwd();
 const OUT_DIR = path.resolve(ROOT, "dist-macropad");
-const STAGE_DIR = path.join(OUT_DIR, ".stage");
+const STAGE_DIR = path.join(OUT_DIR, "stage");
 
 function resetDir(dir: string) {
   fs.rmSync(dir, { recursive: true, force: true });

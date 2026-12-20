@@ -295,7 +295,7 @@ export function formatStudioFlashError(rawInput: string): string {
 export function writeFirmwareCompanionFiles(
   targetDir: string,
   extraFiles?: Record<string, string>,
-  skipBasenames: string[] = ["macropad_fw.ino", "main.cpp", "platformio.ini"],
+  skipBasenames: string[] = ["macropad_fw.ino", "macropad.ino", "main.cpp", "platformio.ini"],
 ): string[] {
   if (!extraFiles || typeof extraFiles !== "object") return [];
   const written: string[] = [];
@@ -314,6 +314,7 @@ export function writeFirmwareCompanionFiles(
     }
     const base = path.posix.basename(normalized).toLowerCase();
     if (skipSet.has(base)) continue;
+    if (skipSet.has("macropad_fw.ino") && base.endsWith(".ino")) continue;
     const dest = path.resolve(rootResolved, normalized);
     if (!dest.startsWith(rootResolved + path.sep)) continue;
     fs.mkdirSync(path.dirname(dest), { recursive: true });

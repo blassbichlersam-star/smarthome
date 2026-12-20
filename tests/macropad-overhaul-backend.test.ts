@@ -379,14 +379,41 @@ test("Flashing helper: writeFirmwareCompanionFiles writes valid companion files 
       "../escape.h": "BAD",
       "/abs/evil.h": "BAD",
       "macropad_fw.ino": "SHOULD_SKIP",
+      "macropad.ino": "SHOULD_SKIP",
+      "duplicate.ino": "SHOULD_SKIP",
       "main.cpp": "SHOULD_SKIP",
     });
     assert.deepEqual(written.sort(), ["config.h", "modules/led_fx.h"]);
     assert.equal(fs.existsSync(path.join(tmp, "config.h")), true);
     assert.equal(fs.existsSync(path.join(tmp, "modules/led_fx.h")), true);
     assert.equal(fs.existsSync(path.join(tmp, "macropad_fw.ino")), false);
+    assert.equal(fs.existsSync(path.join(tmp, "macropad.ino")), false);
+    assert.equal(fs.existsSync(path.join(tmp, "duplicate.ino")), false);
     assert.equal(fs.existsSync(path.join(tmp, "..", "escape.h")), false);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("Firmware build: wsPendingApproval is declared once and before emitMacropadTrigger references it", () => {
+  const boards = loadBoards();
+  const ctrl = normalizeMacropadController({
+    ...createStandard8KeyEncoderPreset("esp32-devkit-30"),
+    id: "mp_fw_order_test",
+    plugin_connected: true,
+    smarthome_host: "127.0.0.1",
+    smarthome_port: 3000,
+  });
+  const fw = buildMacropadFirmwareFiles(ctrl, {
+    board: boards["esp32-devkit-30"],
+    serverHost: "127.0.0.1",
+    serverPort: 3000,
+  });
+  const declMatches = fw.sketchIno.match(/bool\s+wsPendingApproval\s*=/g) || [];
+  assert.equal(declMatches.length, 1, "wsPendingApproval must be declared exactly once");
+  const declPos = fw.sketchIno.indexOf("bool wsPendingApproval =");
+  const usePos = fw.sketchIno.indexOf("wsPendingApproval ? ");
+  assert.ok(declPos >= 0 && usePos >= 0, "wsPendingApproval declaration and usage must exist");
+  assert.ok(declPos < usePos, "wsPendingApproval must be declared before its usage in emitMacropadTrigger");
+});
+

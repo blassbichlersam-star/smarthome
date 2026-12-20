@@ -3431,15 +3431,30 @@ try {
     res.status(result.ok ? 200 : 400).json(result);
   });
 
+  const sendPackagedAsset = (res: Response, filePath: string, contentType: string, label: string) => {
+    try {
+      const content = fs.readFileSync(filePath);
+      res.setHeader("Content-Type", contentType);
+      res.send(content);
+    } catch {
+      res.status(404).json({ ok: false, detail: `${label} nicht gefunden.` });
+    }
+  };
+
   app.get("/service", (_req: Request, res: Response) => {
-    res.sendFile(path.join(APP_PATHS.publicDir, "service.html"));
+    sendPackagedAsset(
+      res,
+      path.join(APP_PATHS.publicDir, "service.html"),
+      "text/html; charset=utf-8",
+      "service.html",
+    );
   });
 
   app.get("/tokens.css", (_req: Request, res: Response) => {
     const tokensPath = APP_PATHS.isPackaged
       ? path.join(APP_PATHS.publicDir, "tokens.css")
       : path.resolve(process.cwd(), "shared", "tokens.css");
-    res.sendFile(tokensPath);
+    sendPackagedAsset(res, tokensPath, "text/css; charset=utf-8", "tokens.css");
   });
 
   app.use("/", express.static(APP_PATHS.publicDir));

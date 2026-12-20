@@ -333,3 +333,15 @@ test("service-policy: buildWindowsTrayScript produces safe PowerShell NotifyIcon
   assert.equal(ps.includes("Macropad 'Test'\nWrite-Host"), false);
 });
 
+test("packaged exe safety: /service and /tokens.css avoid bare sendFile and build-exe avoids dot-prefixed stage dir", () => {
+  const serverTs = fs.readFileSync(path.join(process.cwd(), "macropad-app/server.ts"), "utf8");
+  assert.equal(serverTs.includes('res.sendFile(path.join(APP_PATHS.publicDir, "service.html"))'), false);
+  assert.equal(serverTs.includes("res.sendFile(tokensPath)"), false);
+  assert.ok(serverTs.includes("sendPackagedAsset("));
+
+  const buildExeTs = fs.readFileSync(path.join(process.cwd(), "macropad-app/build-exe.ts"), "utf8");
+  assert.equal(buildExeTs.includes('".stage"'), false);
+  assert.ok(buildExeTs.includes('"stage"'));
+});
+
+
