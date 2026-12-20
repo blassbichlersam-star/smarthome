@@ -19,6 +19,7 @@ import {
 import { MacroRuntimeCoordinator } from "../server/macropad-engine.js";
 import {
   applyEncoderPresetToControl,
+  buildWindowsSerialBridgeScript,
   buildWindowsTrayScript,
   detectEncoderPreset,
   ENCODER_PRESETS,
@@ -26,6 +27,10 @@ import {
   requiresBackgroundServiceForAction,
   resolveEffectiveProfileExecutionMode,
 } from "../macropad-app/service-policy.js";
+import {
+  resolveArduinoBuildCacheDir,
+  shouldResetArduinoBuildCache,
+} from "../macropad-app/firmware-helper.js";
 
 test("laptop-service: sanitizeAppName strips shell metacharacters and keeps safe names", () => {
   assert.equal(sanitizeAppName("Spotify"), "Spotify");
@@ -318,19 +323,74 @@ test("service-policy: encoder presets apply cleanly and round-trip detectEncoder
   assert.equal(appBinding?.encoder_config?.fn, "pc_scroll");
 });
 
-test("service-policy: buildWindowsTrayScript produces safe PowerShell NotifyIcon script", () => {
+test("service-policy: buildWindowsTrayScript opens Macropad Studio directly on left-click", () => {
   const ps = buildWindowsTrayScript({
     tooltip: "Macropad 'Test'\nWrite-Host BAD",
-    openServiceLabel: "Quick'Menu",
+    openStudioLabel: "Macropad Studio'App",
     exitLabel: "Beenden",
   });
   assert.ok(ps.includes("System.Windows.Forms.NotifyIcon"));
-  assert.ok(ps.includes("OPEN_SERVICE"));
   assert.ok(ps.includes("OPEN_STUDIO"));
+  assert.equal(ps.includes("OPEN_SERVICE"), false, "Tray must open Studio directly instead of a separate quick menu window");
   assert.ok(ps.includes("TOGGLE_SERVICE"));
   assert.ok(ps.includes("EXIT_APP"));
   assert.ok(ps.includes("Macropad ''Test'' Write-Host BAD"));
   assert.equal(ps.includes("Macropad 'Test'\nWrite-Host"), false);
+});
+
+test("service-policy: buildWindowsSerialBridgeScript is PowerShell 5.1-safe and forwards clicks/duration", () => {
+  const ps = buildWindowsSerialBridgeScript();
+  assert.equal(ps.includes("??"), false, "Must not use PowerShell 7-only null-coalescing operator ??");
+  assert.equal(ps.includes("?."), false, "Must not use PowerShell 7-only null-conditional operator ?.");
+  assert.ok(ps.includes("click_count"));
+  assert.ok(ps.includes("duration_ms"));
+  assert.ok(ps.includes("RAW_EVENT:"));
+  assert.ok(ps.includes("BRIDGE_READY:"));
+});
+
+test("Option 2 raw_events firmware always enables multi-click & duration tracking even without bindings", () => {
+  const starter = normalizeMacropadController({
+    ...createStandard8KeyEncoderPreset("esp32-devkit-30"),
+    execution_mode: "raw_events",
+  });
+  // Strip all double/triple/long bindings to verify raw mode still tracks click_count & duration_ms
+  starter.controls = starter.controls.map((c) => ({ ...c, bindings: [] }));
+  const fw = buildMacropadFirmwareFiles(starter);
+  assert.ok(fw.sketchIno.includes("#define EXECUTION_MODE_RAW_EVENTS 1"));
+  assert.ok(fw.sketchIno.includes("lastPressDurMs"));
+  assert.ok(fw.sketchIno.includes("swLastPressDurMs"));
+  assert.ok(
+    /DirectBtn directBtns\[\] = \{[\s\S]*?true, true, true, false/.test(fw.sketchIno),
+    "Direct buttons must force hasMultiClick/hasTripleClick/hasHoldOrLong=true in raw_events mode",
+  );
+  assert.ok(
+    /EncoderCfg encoders\[\] = \{[\s\S]*?true, true, true,/.test(fw.sketchIno),
+    "Encoder switches must force hasMultiClick/hasTripleClick/hasHoldOrLong=true in raw_events mode",
+  );
+});
+
+test("flash speed & reliability: persistent build-path cache and cache-reset detection", () => {
+  const dir = resolveArduinoBuildCacheDir("/tmp/mp-data", "esp32:esp32:esp32");
+  assert.equal(dir, path.join("/tmp/mp-data", "arduino-build-cache", "esp32_esp32_esp32"));
+  assert.equal(shouldResetArduinoBuildCache("file truncated reading foo.o"), true);
+  assert.equal(shouldResetArduinoBuildCache("archive has no index"), true);
+  assert.equal(shouldResetArduinoBuildCache("Failed to connect to ESP32: Timed out"), false);
+
+  const serverTs = fs.readFileSync(path.join(process.cwd(), "macropad-app/server.ts"), "utf8");
+  assert.ok(serverTs.includes('"--build-path"'), "arduino-cli compile must use persistent --build-path cache");
+  assert.ok(serverTs.includes('"--jobs"'), "arduino-cli compile should compile in parallel");
+  assert.ok(serverTs.includes("verifiedToolchainCache"), "ensureArduinoCliAndEsp32 must cache verified toolchain checks");
+});
+
+test("Studio UI: Option 1 / Option 2 bar lives inline inside #mpModeBar without /service window link", () => {
+  const enhJs = fs.readFileSync(path.join(process.cwd(), "macropad-app/public/studio-enhancements.js"), "utf8");
+  execFileSync(process.execPath, ["--check", path.join(process.cwd(), "macropad-app/public/studio-enhancements.js")], { stdio: "pipe" });
+  assert.ok(enhJs.includes("renderModeBar"));
+  assert.ok(enhJs.includes('href="/service"') === false, "Studio must not push users to a separate /service window");
+  assert.ok(enhJs.includes("data-svc-last-raw"));
+
+  const mainTs = fs.readFileSync(path.join(process.cwd(), "macropad-app/main.ts"), "utf8");
+  assert.equal(mainTs.includes("serviceUrl"), false, "main.ts must open Macropad Studio directly instead of a separate /service window");
 });
 
 test("packaged exe safety: /service and /tokens.css avoid bare sendFile and build-exe avoids dot-prefixed stage dir", () => {
@@ -343,5 +403,3 @@ test("packaged exe safety: /service and /tokens.css avoid bare sendFile and buil
   assert.equal(buildExeTs.includes('".stage"'), false);
   assert.ok(buildExeTs.includes('"stage"'));
 });
-
-

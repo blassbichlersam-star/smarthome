@@ -324,3 +324,25 @@ export function writeFirmwareCompanionFiles(
   return written;
 }
 
+/**
+ * Returns a persistent per-FQBN build cache directory so arduino-cli reuses
+ * compiled ESP32 core and library objects across flashes instead of recompiling
+ * everything from scratch every time.
+ */
+export function resolveArduinoBuildCacheDir(dataDir: string, fqbn: string): string {
+  const safeFqbn = String(fqbn || "default")
+    .trim()
+    .replace(/[^a-zA-Z0-9._-]+/g, "_")
+    .replace(/^_+|_+$/g, "")
+    .slice(0, 96) || "default";
+  return path.join(dataDir, "arduino-build-cache", safeFqbn);
+}
+
+/**
+ * Detects compiler/linker errors caused by a stale or partially written build cache.
+ */
+export function shouldResetArduinoBuildCache(rawError: string): boolean {
+  return /file truncated|undefined reference to `|cannot open .*\.a:|archive has no index|internal compiler error|error reading .*\.o|ld returned \d+ exit status/i.test(
+    String(rawError || ""),
+  );
+}

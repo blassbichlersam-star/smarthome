@@ -281,8 +281,7 @@ export function buildWindowsTrayScript(opts: WindowsTrayScriptOptions = {}): str
       .replace(/'/g, "''")
       .slice(0, 80);
 
-  const tooltip = escPs(opts.tooltip || "Macropad Studio Service");
-  const openServiceLabel = escPs(opts.openServiceLabel || "Macropad Schnellmenue oeffnen");
+  const tooltip = escPs(opts.tooltip || "Macropad Studio");
   const openStudioLabel = escPs(opts.openStudioLabel || "Macropad Studio oeffnen");
   const toggleServiceLabel = escPs(opts.toggleServiceLabel || "Hintergrundservice umschalten");
   const exitLabel = escPs(opts.exitLabel || "Beenden");
@@ -314,11 +313,8 @@ export function buildWindowsTrayScript(opts: WindowsTrayScriptOptions = {}): str
     "$tray.Visible = $true",
     "",
     "$menu = New-Object System.Windows.Forms.ContextMenuStrip",
-    `$mQuick = $menu.Items.Add('${openServiceLabel}')`,
-    "$mQuick.Font = New-Object System.Drawing.Font($mQuick.Font, [System.Drawing.FontStyle]::Bold)",
-    "$mQuick.Add_Click({ [Console]::WriteLine('OPEN_SERVICE'); [Console]::Out.Flush() })",
-    "",
     `$mStudio = $menu.Items.Add('${openStudioLabel}')`,
+    "$mStudio.Font = New-Object System.Drawing.Font($mStudio.Font, [System.Drawing.FontStyle]::Bold)",
     "$mStudio.Add_Click({ [Console]::WriteLine('OPEN_STUDIO'); [Console]::Out.Flush() })",
     "",
     `$mToggle = $menu.Items.Add('${toggleServiceLabel}')`,
@@ -337,7 +333,7 @@ export function buildWindowsTrayScript(opts: WindowsTrayScriptOptions = {}): str
     "$tray.Add_MouseClick({",
     "  param($sender, $e)",
     "  if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Left) {",
-    "    [Console]::WriteLine('OPEN_SERVICE')",
+    "    [Console]::WriteLine('OPEN_STUDIO')",
     "    [Console]::Out.Flush()",
     "  }",
     "})",
@@ -353,3 +349,153 @@ export function buildWindowsTrayScript(opts: WindowsTrayScriptOptions = {}): str
     "$fg.Dispose()",
   ].join("\n");
 }
+
+/**
+ * Generates a Windows PowerShell 5.1-compatible USB-Serial bridge script.
+ * Strictly avoids PowerShell 7+ operators (like `??` or `?.`) so it runs
+ * reliably on stock Windows 10 and Windows 11.
+ */
+export function buildWindowsSerialBridgeScript(): string {
+  return `
+param([string]$PortName, [string]$SmartHomeUrl = "", [string]$PluginKey = "")
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class WinKeySender {
+  [DllImport("user32.dll")]
+  public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
+  public const uint KEYEVENTF_KEYUP = 0x0002;
+}
+"@
+
+function Resolve-Vk([string]$tok) {
+  $u = $tok.Trim().ToUpperInvariant()
+  switch ($u) {
+    "CTRL" { return 0x11 } "CONTROL" { return 0x11 } "STRG" { return 0x11 }
+    "SHIFT" { return 0x10 }
+    "ALT" { return 0x12 }
+    "GUI" { return 0x5B } "WIN" { return 0x5B } "CMD" { return 0x5B }
+    "ENTER" { return 0x0D } "RETURN" { return 0x0D }
+    "TAB" { return 0x09 }
+    "ESC" { return 0x1B } "ESCAPE" { return 0x1B }
+    "SPACE" { return 0x20 }
+    "BACKSPACE" { return 0x08 }
+    "DELETE" { return 0x2E } "DEL" { return 0x2E }
+    "INSERT" { return 0x2D } "INS" { return 0x2D }
+    "HOME" { return 0x24 } "POS1" { return 0x24 }
+    "END" { return 0x23 } "ENDE" { return 0x23 }
+    "PAGEUP" { return 0x21 } "PGUP" { return 0x21 }
+    "PAGEDOWN" { return 0x22 } "PGDN" { return 0x22 }
+    "UP" { return 0x26 } "DOWN" { return 0x28 } "LEFT" { return 0x25 } "RIGHT" { return 0x27 }
+  }
+  if ($u -match '^F(\\d{1,2})$') {
+    $n = [int]$Matches[1]
+    if ($n -ge 1 -and $n -le 24) { return (0x6F + $n) }
+  }
+  if ($u.Length -eq 1) {
+    $ch = [int][char]$u[0]
+    if (($ch -ge 65 -and $ch -le 90) -or ($ch -ge 48 -and $ch -le 57)) { return $ch }
+  }
+  return 0
+}
+
+function Send-HotkeyCombo([string]$combo) {
+  $parts = $combo -split '\\+' | Where-Object { $_.Trim() -ne '' }
+  $vks = @()
+  foreach ($p in $parts) {
+    $vk = Resolve-Vk $p
+    if ($vk -gt 0) { $vks += [byte]$vk }
+  }
+  foreach ($vk in $vks) { [WinKeySender]::keybd_event($vk, 0, 0, [UIntPtr]::Zero) }
+  Start-Sleep -Milliseconds 20
+  for ($i = $vks.Count - 1; $i -ge 0; $i--) {
+    [WinKeySender]::keybd_event($vks[$i], 0, [WinKeySender]::KEYEVENTF_KEYUP, [UIntPtr]::Zero)
+  }
+}
+
+function Send-Media([string]$cmd) {
+  $vk = switch ($cmd) {
+    "play_pause" { 0xB3 }
+    "next" { 0xB0 }
+    "prev" { 0xB1 }
+    "vol_up" { 0xAF }
+    "vol_down" { 0xAE }
+    "mute" { 0xAD }
+    default { 0 }
+  }
+  if ($vk -gt 0) {
+    [WinKeySender]::keybd_event([byte]$vk, 0, 0, [UIntPtr]::Zero)
+    Start-Sleep -Milliseconds 15
+    [WinKeySender]::keybd_event([byte]$vk, 0, [WinKeySender]::KEYEVENTF_KEYUP, [UIntPtr]::Zero)
+  }
+}
+
+function Send-PlainText([string]$txt) {
+  if ([string]::IsNullOrEmpty($txt)) { return }
+  $escaped = ($txt -replace '([+^%~(){}\\[\\]])', '{$1}')
+  [System.Windows.Forms.SendKeys]::SendWait($escaped)
+}
+
+$sp = New-Object System.IO.Ports.SerialPort($PortName, 115200, [System.IO.Ports.Parity]::None, 8, [System.IO.Ports.StopBits]::One)
+$sp.DtrEnable = $false
+$sp.RtsEnable = $false
+$sp.ReadTimeout = 300
+$sp.NewLine = "\`n"
+$sp.Open()
+Write-Output ("BRIDGE_READY:" + $PortName)
+[Console]::Out.Flush()
+
+try {
+  while ($sp.IsOpen) {
+    try {
+      $line = $sp.ReadLine().Trim()
+      if ($line.StartsWith("{")) {
+        $obj = $null
+        try {
+          $obj = $line | ConvertFrom-Json
+        } catch {
+          continue
+        }
+        if ($null -eq $obj) { continue }
+        if ($obj.t -eq "macro") {
+          if ($obj.kind -eq "hotkey") { Send-HotkeyCombo ([string]$obj.payload) }
+          elseif ($obj.kind -eq "media") { Send-Media ([string]$obj.payload) }
+          elseif ($obj.kind -eq "text") { Send-PlainText ([string]$obj.payload) }
+          Write-Output ("EVENT:" + $obj.kind + "=" + $obj.payload)
+          [Console]::Out.Flush()
+        } elseif ($obj.t -eq "ble_target") {
+          Write-Output ("BLE_TARGET:" + ($obj | ConvertTo-Json -Compress))
+          [Console]::Out.Flush()
+        } elseif ($obj.t -eq "macropad_event") {
+          Write-Output ("RAW_EVENT:" + ($obj | ConvertTo-Json -Compress))
+          [Console]::Out.Flush()
+          if ($obj.mode -ne "raw" -and -not [string]::IsNullOrWhiteSpace($SmartHomeUrl)) {
+            try {
+              $stepsVal = 1
+              if ($null -ne $obj.steps) { $stepsVal = [int]$obj.steps }
+              $clicksVal = 1
+              if ($null -ne $obj.click_count) { $clicksVal = [int]$obj.click_count }
+              $durVal = 0
+              if ($null -ne $obj.duration_ms) { $durVal = [int]$obj.duration_ms }
+              $u = $SmartHomeUrl.TrimEnd('/') + "/api/plugins/macropad/controllers/" + [uri]::EscapeDataString([string]$obj.controller_id) + "/trigger"
+              $hdr = @{ "Content-Type" = "application/json" }
+              if (-not [string]::IsNullOrWhiteSpace($PluginKey)) { $hdr["X-Macropad-Plugin-Key"] = $PluginKey }
+              $body = (@{ control_id = $obj.control_id; trigger = $obj.trigger; steps = $stepsVal; click_count = $clicksVal; duration_ms = $durVal } | ConvertTo-Json -Compress)
+              Invoke-RestMethod -Uri $u -Method Post -Headers $hdr -Body $body -TimeoutSec 2 | Out-Null
+            } catch {}
+          }
+        }
+      }
+    } catch [System.TimeoutException] {
+      continue
+    }
+  }
+} finally {
+  if ($sp.IsOpen) { $sp.Close() }
+}
+`;
+}
+

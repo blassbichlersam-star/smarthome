@@ -35,8 +35,10 @@ import {
   parseInstalledEsp32CoreVersion,
   pickCompatibleEsp32CoreVersion,
   prepareStudioFirmwareFiles,
+  resolveArduinoBuildCacheDir,
   resolveEsp32Fqbn,
   resolveMacropadFlashTimeouts,
+  shouldResetArduinoBuildCache,
   stripAnsiCodes,
   writeFirmwareCompanionFiles,
 } from "./firmware-helper.js";
@@ -47,6 +49,7 @@ import {
   listActiveAudioApps,
 } from "./laptop-service.js";
 import {
+  buildWindowsSerialBridgeScript,
   ENCODER_PRESETS,
   resolveEffectiveProfileExecutionMode,
 } from "./service-policy.js";
@@ -576,15 +579,29 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
       steps: evt.steps,
       dryRun: false,
     });
+    const outSummary = res.message || `${evt.control_id} · ${evt.trigger}`;
+    broadcastServiceEvent({
+      type: "raw_event",
+      controller_id: targetCtrlId,
+      control_id: evt.control_id,
+      trigger: evt.trigger,
+      click_count: evt.click_count,
+      duration_ms: evt.duration_ms,
+      steps: evt.steps,
+      mode: evt.mode,
+      ok: res.ok,
+      summary: outSummary,
+      events_processed: laptopService.getStatus().events_processed + 1,
+    });
     return {
       ok: res.ok,
-      summary: res.message || `${evt.control_id} · ${evt.trigger}`,
+      summary: outSummary,
     };
   }, true);
 
   let serviceRevision = 1;
   const serviceSseSenders = new Set<(payload: unknown) => void>();
-  const broadcastServiceEvent = (payload: Record<string, unknown>) => {
+  function broadcastServiceEvent(payload: Record<string, unknown>) {
     serviceRevision += 1;
     const msg = { ...payload, revision: serviceRevision, at: new Date().toISOString() };
     for (const send of serviceSseSenders) {
@@ -594,7 +611,7 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
         // ignore broken client
       }
     }
-  };
+  }
 
   if (typeof options.onServiceControllerReady === "function") {
     options.onServiceControllerReady({
@@ -1483,6 +1500,13 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
     return textRes ? parseInstalledEsp32CoreVersion(textRes.stdout || textRes.combined) : null;
   }
 
+  let verifiedToolchainCache: {
+    bin: string;
+    esp32Version: string;
+    verifiedLibs: Set<string>;
+    checkedAt: number;
+  } | null = null;
+
   async function ensureArduinoCliAndEsp32(
     neededLibs: string[],
     opts: {
@@ -1490,6 +1514,7 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
       onChildProcess?: (child: ChildProcess) => void;
       onLog?: (line: string) => void;
       compileTimeoutMs?: number;
+      forceVerify?: boolean;
     } = {},
   ): Promise<{ bin: string; setupLog: string[] }> {
     const setupLog: string[] = [];
@@ -1504,7 +1529,21 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
     assertNotAborted();
     let bin = resolveArduinoCliBin();
 
+    // Fast path: reuse verified toolchain & libs from earlier in this session
+    if (
+      !opts.forceVerify &&
+      bin &&
+      verifiedToolchainCache &&
+      verifiedToolchainCache.bin === bin &&
+      Date.now() - verifiedToolchainCache.checkedAt < 60 * 60 * 1000 &&
+      neededLibs.every((lib) => verifiedToolchainCache!.verifiedLibs.has(lib.toLowerCase()))
+    ) {
+      pushSetup(`Toolchain bereit (ESP32-Core ${verifiedToolchainCache.esp32Version}, zwischengespeichert).`);
+      return { bin, setupLog };
+    }
+
     if (!bin) {
+      verifiedToolchainCache = null;
       fs.mkdirSync(managedToolchainDir, { recursive: true });
       fs.mkdirSync(managedArduinoRoot, { recursive: true });
       const arch = process.arch === "arm64" ? "ARM64" : "64bit";
@@ -1564,10 +1603,14 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
 
     assertNotAborted();
     // Ensure compatible ESP32 core (3.x; core 4.x removed BLEDevice.h)
-    const installedEsp32Version = await readInstalledEsp32Version(bin, opts.signal);
+    let activeEsp32Version =
+      !opts.forceVerify && verifiedToolchainCache && verifiedToolchainCache.bin === bin
+        ? verifiedToolchainCache.esp32Version
+        : await readInstalledEsp32Version(bin, opts.signal);
     const incompatibleDiskDirs = listDiskIncompatibleEsp32Dirs();
 
-    if (needsEsp32CoreSwitch(installedEsp32Version) || incompatibleDiskDirs.length > 0) {
+    if (needsEsp32CoreSwitch(activeEsp32Version) || incompatibleDiskDirs.length > 0) {
+      verifiedToolchainCache = null;
       const esp32IndexUrl = "https://espressif.github.io/arduino-esp32/package_esp32_index.json";
       await runExec(bin, ["core", "update-index", "--no-color", "--additional-urls", esp32IndexUrl], {
         signal: opts.signal,
@@ -1583,7 +1626,7 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
       });
       const targetCoreVersion = pickCompatibleEsp32CoreVersion(searchOut.stdout || searchOut.combined, "3.3.13");
 
-      const detectedBadVersion = installedEsp32Version || incompatibleDiskDirs.join(", ");
+      const detectedBadVersion = activeEsp32Version || incompatibleDiskDirs.join(", ");
       if (detectedBadVersion) {
         pushSetup(
           `Inkompatibles ESP32-Core ${detectedBadVersion} erkannt – wechsle automatisch auf kompatibles ESP32-Core ${targetCoreVersion}...`,
@@ -1615,11 +1658,17 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
           `Wechsel auf ESP32-Core 3.x (${targetCoreVersion}) fehlgeschlagen (aktuell: ${verifiedVersion || "unbekannt"}). Bitte Internetverbindung prüfen oder Ordner '${getEsp32HardwareDir()}' bereinigen.`,
         );
       }
-      pushSetup(`ESP32-Core ${verifiedVersion || targetCoreVersion} aktiv.`);
+      activeEsp32Version = verifiedVersion || targetCoreVersion;
+      pushSetup(`ESP32-Core ${activeEsp32Version} aktiv.`);
     }
 
     assertNotAborted();
-    if (neededLibs.length > 0) {
+    const cachedLibs =
+      !opts.forceVerify && verifiedToolchainCache && verifiedToolchainCache.bin === bin
+        ? new Set(verifiedToolchainCache.verifiedLibs)
+        : new Set<string>();
+    const missingFromCache = neededLibs.filter((l) => !cachedLibs.has(l.toLowerCase()));
+    if (missingFromCache.length > 0) {
       const libsRes = await runExecDetailed(bin, ["lib", "list", "--no-color", "--format", "json"], {
         signal: opts.signal,
         onChildProcess: opts.onChildProcess,
@@ -1631,7 +1680,8 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
         }).catch(() => ({ stdout: "", stderr: "", combined: "" }));
       });
       const installedSet = parseInstalledArduinoLibs(libsRes.stdout || libsRes.combined);
-      for (const lib of neededLibs) {
+      for (const libName of installedSet) cachedLibs.add(libName);
+      for (const lib of missingFromCache) {
         assertNotAborted();
         if (!installedSet.has(lib.toLowerCase())) {
           pushSetup(`Installiere Bibliothek: ${lib}...`);
@@ -1641,8 +1691,16 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
             onChildProcess: opts.onChildProcess,
           });
         }
+        cachedLibs.add(lib.toLowerCase());
       }
     }
+
+    verifiedToolchainCache = {
+      bin,
+      esp32Version: activeEsp32Version || "3.x",
+      verifiedLibs: cachedLibs,
+      checkedAt: Date.now(),
+    };
 
     return { bin, setupLog };
   }
@@ -1704,134 +1762,7 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
     }
     fs.mkdirSync(APP_PATHS.dataDir, { recursive: true });
     const bridgeScriptPath = path.join(APP_PATHS.dataDir, "usb-hid-bridge.ps1");
-    const psScript = `
-param([string]$PortName, [string]$SmartHomeUrl = "", [string]$PluginKey = "")
-$ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName System.Windows.Forms
-Add-Type @"
-using System;
-using System.Runtime.InteropServices;
-public class WinKeySender {
-  [DllImport("user32.dll")]
-  public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
-  public const uint KEYEVENTF_KEYUP = 0x0002;
-}
-"@
-
-function Resolve-Vk([string]$tok) {
-  $u = $tok.Trim().ToUpperInvariant()
-  switch ($u) {
-    "CTRL" { return 0x11 } "CONTROL" { return 0x11 } "STRG" { return 0x11 }
-    "SHIFT" { return 0x10 }
-    "ALT" { return 0x12 }
-    "GUI" { return 0x5B } "WIN" { return 0x5B } "CMD" { return 0x5B }
-    "ENTER" { return 0x0D } "RETURN" { return 0x0D }
-    "TAB" { return 0x09 }
-    "ESC" { return 0x1B } "ESCAPE" { return 0x1B }
-    "SPACE" { return 0x20 }
-    "BACKSPACE" { return 0x08 }
-    "DELETE" { return 0x2E } "DEL" { return 0x2E }
-    "INSERT" { return 0x2D } "INS" { return 0x2D }
-    "HOME" { return 0x24 } "POS1" { return 0x24 }
-    "END" { return 0x23 } "ENDE" { return 0x23 }
-    "PAGEUP" { return 0x21 } "PGUP" { return 0x21 }
-    "PAGEDOWN" { return 0x22 } "PGDN" { return 0x22 }
-    "UP" { return 0x26 } "DOWN" { return 0x28 } "LEFT" { return 0x25 } "RIGHT" { return 0x27 }
-  }
-  if ($u -match '^F(\\d{1,2})$') {
-    $n = [int]$Matches[1]
-    if ($n -ge 1 -and $n -le 24) { return (0x6F + $n) }
-  }
-  if ($u.Length -eq 1) {
-    $ch = [int][char]$u[0]
-    if (($ch -ge 65 -and $ch -le 90) -or ($ch -ge 48 -and $ch -le 57)) { return $ch }
-  }
-  return 0
-}
-
-function Send-HotkeyCombo([string]$combo) {
-  $parts = $combo -split '\\+' | Where-Object { $_.Trim() -ne '' }
-  $vks = @()
-  foreach ($p in $parts) {
-    $vk = Resolve-Vk $p
-    if ($vk -gt 0) { $vks += [byte]$vk }
-  }
-  foreach ($vk in $vks) { [WinKeySender]::keybd_event($vk, 0, 0, [UIntPtr]::Zero) }
-  Start-Sleep -Milliseconds 20
-  for ($i = $vks.Count - 1; $i -ge 0; $i--) {
-    [WinKeySender]::keybd_event($vks[$i], 0, [WinKeySender]::KEYEVENTF_KEYUP, [UIntPtr]::Zero)
-  }
-}
-
-function Send-Media([string]$cmd) {
-  $vk = switch ($cmd) {
-    "play_pause" { 0xB3 }
-    "next" { 0xB0 }
-    "prev" { 0xB1 }
-    "vol_up" { 0xAF }
-    "vol_down" { 0xAE }
-    "mute" { 0xAD }
-    default { 0 }
-  }
-  if ($vk -gt 0) {
-    [WinKeySender]::keybd_event([byte]$vk, 0, 0, [UIntPtr]::Zero)
-    Start-Sleep -Milliseconds 15
-    [WinKeySender]::keybd_event([byte]$vk, 0, [WinKeySender]::KEYEVENTF_KEYUP, [UIntPtr]::Zero)
-  }
-}
-
-function Send-PlainText([string]$txt) {
-  if ([string]::IsNullOrEmpty($txt)) { return }
-  $escaped = ($txt -replace '([+^%~(){}\\[\\]])', '{$1}')
-  [System.Windows.Forms.SendKeys]::SendWait($escaped)
-}
-
-$sp = New-Object System.IO.Ports.SerialPort($PortName, 115200, [System.IO.Ports.Parity]::None, 8, [System.IO.Ports.StopBits]::One)
-$sp.DtrEnable = $false
-$sp.RtsEnable = $false
-$sp.ReadTimeout = 300
-$sp.NewLine = "\`n"
-$sp.Open()
-Write-Output ("BRIDGE_READY:" + $PortName)
-[Console]::Out.Flush()
-
-try {
-  while ($sp.IsOpen) {
-    try {
-      $line = $sp.ReadLine().Trim()
-      if ($line.StartsWith("{")) {
-        $obj = $line | ConvertFrom-Json
-        if ($obj.t -eq "macro") {
-          if ($obj.kind -eq "hotkey") { Send-HotkeyCombo ([string]$obj.payload) }
-          elseif ($obj.kind -eq "media") { Send-Media ([string]$obj.payload) }
-          elseif ($obj.kind -eq "text") { Send-PlainText ([string]$obj.payload) }
-          Write-Output ("EVENT:" + $obj.kind + "=" + $obj.payload)
-          [Console]::Out.Flush()
-        } elseif ($obj.t -eq "ble_target") {
-          Write-Output ("BLE_TARGET:" + ($obj | ConvertTo-Json -Compress))
-          [Console]::Out.Flush()
-        } elseif ($obj.t -eq "macropad_event") {
-          Write-Output ("RAW_EVENT:" + ($obj | ConvertTo-Json -Compress))
-          [Console]::Out.Flush()
-          if ($obj.mode -ne "raw" -and -not [string]::IsNullOrWhiteSpace($SmartHomeUrl)) {
-            try {
-              $u = $SmartHomeUrl.TrimEnd('/') + "/api/plugins/macropad/controllers/" + [uri]::EscapeDataString([string]$obj.controller_id) + "/trigger"
-              $hdr = @{ "Content-Type" = "application/json" }
-              if (-not [string]::IsNullOrWhiteSpace($PluginKey)) { $hdr["X-Macropad-Plugin-Key"] = $PluginKey }
-              $body = (@{ control_id = $obj.control_id; trigger = $obj.trigger; steps = ($obj.steps ?? 1) } | ConvertTo-Json -Compress)
-              Invoke-RestMethod -Uri $u -Method Post -Headers $hdr -Body $body -TimeoutSec 2 | Out-Null
-            } catch {}
-          }
-        }
-      }
-    } catch [System.TimeoutException] {
-      continue
-    }
-  }
-} finally {
-  if ($sp.IsOpen) { $sp.Close() }
-}
-`;
+    const psScript = buildWindowsSerialBridgeScript();
     fs.writeFileSync(bridgeScriptPath, psScript, "utf8");
     const args = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", bridgeScriptPath, "-PortName", port];
     if (smarthomeUrl) args.push("-SmartHomeUrl", smarthomeUrl);
@@ -2483,6 +2414,9 @@ try {
     // Always release USB-Serial Live Bridge before flashing so COM port is free
     if (serialBridgeState.running && (!port || serialBridgeState.port === port)) {
       await stopSerialBridge();
+      if (process.platform === "win32") {
+        await new Promise((r) => setTimeout(r, 450));
+      }
     }
 
     if (
@@ -2628,6 +2562,7 @@ try {
 
     const runFlashPipeline = async () => {
       const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mp-flash-"));
+      let buildCacheDir = "";
       try {
         let tool = "arduino-cli";
         const setupLogs: string[] = [];
@@ -2642,9 +2577,12 @@ try {
           fs.writeFileSync(path.join(tmpDir, "platformio.ini"), files.platformioIni, "utf8");
           fs.writeFileSync(path.join(tmpDir, "src", "main.cpp"), files.sketchIno, "utf8");
           writeFirmwareCompanionFiles(path.join(tmpDir, "src"), files.files);
+          const pioCacheDir = path.join(APP_PATHS.dataDir, "pio-build-cache", board.chip || "esp32");
+          fs.mkdirSync(pioCacheDir, { recursive: true });
           let pioUploadStarted = false;
           const pioLog = await runExec("pio", ["run", "-t", "upload", "--upload-port", port], {
             cwd: tmpDir,
+            env: { ...process.env, PLATFORMIO_BUILD_DIR: pioCacheDir },
             timeout: compileTimeoutMs + uploadTimeoutMs,
             timeoutMarker: "FLASH_COMPILE_TIMEOUT",
             signal: abortCtrl.signal,
@@ -2679,17 +2617,34 @@ try {
 
           const sketchDir = path.join(tmpDir, "macropad_fw");
           const buildOutDir = path.join(tmpDir, "build");
+          buildCacheDir = resolveArduinoBuildCacheDir(APP_PATHS.dataDir, fqbnInfo.fqbn);
+          const cacheWarm = fs.existsSync(buildCacheDir);
           fs.mkdirSync(sketchDir, { recursive: true });
           fs.mkdirSync(buildOutDir, { recursive: true });
+          fs.mkdirSync(buildCacheDir, { recursive: true });
           fs.writeFileSync(path.join(sketchDir, "macropad_fw.ino"), files.sketchIno, "utf8");
           writeFirmwareCompanionFiles(sketchDir, files.files);
 
           job.stage = "compile";
           job.pct = 20;
-          job.msg = "Kompiliere ESP32-Firmware (arduino-cli)...";
+          job.msg = cacheWarm
+            ? "Kompiliere Firmware (mit Build-Cache — deutlich schneller)..."
+            : "Kompiliere ESP32-Firmware (erster Lauf baut Build-Cache auf)...";
           const compileLog = await runExec(
             ensured.bin,
-            ["compile", "--no-color", "--fqbn", fqbnInfo.fqbn, "--output-dir", buildOutDir, sketchDir],
+            [
+              "compile",
+              "--no-color",
+              "--jobs",
+              "0",
+              "--fqbn",
+              fqbnInfo.fqbn,
+              "--build-path",
+              buildCacheDir,
+              "--output-dir",
+              buildOutDir,
+              sketchDir,
+            ],
             {
               cwd: sketchDir,
               timeout: compileTimeoutMs,
@@ -2697,7 +2652,21 @@ try {
               signal: abortCtrl.signal,
               onOutput: (chunk) => {
                 appendJobLog(chunk.trimEnd());
-                if (job.pct < 60) job.pct = Math.min(60, job.pct + 1);
+                if (/compiling sketch/i.test(chunk)) {
+                  job.msg = "Kompiliere Sketch...";
+                  job.pct = Math.max(job.pct, 28);
+                } else if (/compiling libraries/i.test(chunk)) {
+                  job.msg = "Kompiliere Bibliotheken...";
+                  job.pct = Math.max(job.pct, 40);
+                } else if (/compiling core/i.test(chunk)) {
+                  job.msg = "Kompiliere ESP32-Core (Cache)...";
+                  job.pct = Math.max(job.pct, 50);
+                } else if (/linking everything/i.test(chunk)) {
+                  job.msg = "Verlinke Firmware...";
+                  job.pct = Math.max(job.pct, 58);
+                } else if (job.pct < 60) {
+                  job.pct = Math.min(60, job.pct + 1);
+                }
               },
             },
           );
@@ -2720,6 +2689,8 @@ try {
                   const devPct = Math.max(0, Math.min(100, Number(pctMatch[1])));
                   job.pct = Math.min(98, Math.round(65 + (devPct / 100) * 33));
                   job.msg = `Übertrage Firmware auf ${port} (${devPct}%)...`;
+                } else if (/connecting/i.test(chunk)) {
+                  job.msg = `Verbinde mit ESP32 auf ${port} (ggf. BOOT kurz halten)...`;
                 } else if (job.pct < 95) {
                   job.pct = Math.min(95, job.pct + 2);
                 }
@@ -2736,6 +2707,21 @@ try {
         job.exit_code = 0;
         job.msg = "Firmware erfolgreich übertragen!";
         job.log = combinedLog || job.log;
+
+        // Auto-start USB-Serial live bridge on Windows after flashing Option 2 (raw_events) firmware
+        const usesRawMode =
+          ctrl.execution_mode === "raw_events" ||
+          (ctrl.profiles || []).some((p) => p.execution_mode === "raw_events");
+        if (process.platform === "win32" && usesRawMode && port) {
+          setTimeout(() => {
+            if (!serialBridgeState.running) {
+              const pluginKey = String(
+                (ctrl as unknown as Record<string, unknown>).smarthome_plugin_key || "",
+              );
+              startWindowsSerialBridge(port, ctrl.smarthome_url || "", pluginKey);
+            }
+          }, 1200).unref?.();
+        }
       } catch (err) {
         if (err instanceof FlashCancelledError || abortCtrl.signal.aborted || job.state === "cancelled") {
           job.state = "cancelled";
@@ -2748,6 +2734,13 @@ try {
           return;
         }
         const raw = err instanceof Error ? err.message : "Upload auf ESP32 fehlgeschlagen.";
+        if (buildCacheDir && shouldResetArduinoBuildCache(raw)) {
+          try {
+            fs.rmSync(buildCacheDir, { recursive: true, force: true });
+          } catch {
+            // ignore cache reset errors
+          }
+        }
         job.state = "error";
         job.stage = "error";
         job.exit_code = 1;
@@ -3365,6 +3358,10 @@ try {
       ...laptopService.getStatus(),
       desktop: isDesktop,
       bridge_running: serialBridgeState.running,
+      bridge_supported: serialBridgeState.supported,
+      bridge_port: serialBridgeState.port,
+      bridge_error: serialBridgeState.error,
+      bridge_last_event: serialBridgeState.last_event,
       known_apps: KNOWN_AUDIO_APP_SUGGESTIONS,
       active_controller_id: firstId,
       revision: serviceRevision,

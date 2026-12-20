@@ -193,12 +193,10 @@ async function boot() {
     }
   }
 
-  const startInServiceView = process.argv.includes("--service");
   const appUrl = `http://127.0.0.1:${activePort}`;
-  const serviceUrl = `${appUrl}/service`;
 
   const trayHandle = startWindowsTray({
-    onOpenService: () => openAppWindow(serviceUrl, { compact: true }),
+    onOpenService: () => openAppWindow(appUrl, { compact: false }),
     onOpenStudio: () => openAppWindow(appUrl, { compact: false }),
     onToggleService: () => toggleBackgroundService(),
     onExitApp: doShutdown,
@@ -212,7 +210,7 @@ async function boot() {
   writeLog(`Macropad Studio gestartet (${CURRENT_BUILD_ID}): ${appUrl} (Daten: ${paths.dataDir}, Tray: ${trayHandle.supported ? "aktiv" : "nicht verfügbar"})`);
   console.log(`Macropad Studio gestartet (${CURRENT_BUILD_ID}): ${appUrl}`);
   console.log(`Datenverzeichnis: ${paths.dataDir}`);
-  openAppWindow(startInServiceView ? serviceUrl : appUrl, { compact: startInServiceView });
+  openAppWindow(appUrl, { compact: false });
 }
 
 boot().catch((err) => {

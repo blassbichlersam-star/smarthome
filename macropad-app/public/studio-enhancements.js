@@ -204,6 +204,14 @@
   let lastFocusedBeforeOverlay = null;
   let legendOpen = false;
   let moreMenuOpen = false;
+  let svcRunning = true;
+  let svcEventsCount = 0;
+  let svcBridgeRunning = false;
+  let svcBridgeSupported = false;
+  let svcBridgePort = "";
+  let svcBridgeError = "";
+  let svcLastRawText = "";
+  let svcStatusLoaded = false;
 
   function t(key) {
     return I18N[currentLocale]?.[key] || I18N.de[key] || key;
@@ -1122,6 +1130,17 @@
             errorBadgeCount += 1;
             updateNavErrorBadge();
             flashKeyGlow(msg.control_id, "error");
+          } else if (msg.type === "raw_event") {
+            flashKeyGlow(msg.control_id, msg.ok === false ? "error" : "active");
+            if (typeof msg.events_processed === "number") svcEventsCount = msg.events_processed;
+            else svcEventsCount += 1;
+            const clicks = Number(msg.click_count || 1);
+            const dur = Number(msg.duration_ms || 0);
+            svcLastRawText = `${msg.control_id || "?"} · ${msg.trigger || "click"}${clicks > 1 ? ` ×${clicks}` : ""}${dur > 0 ? ` (${dur} ms)` : ""}`;
+            updateModeBarServiceReadout();
+          } else if (msg.type === "service_status") {
+            svcRunning = Boolean(msg.running);
+            updateModeBarServiceReadout();
           }
         } catch {}
       };
@@ -1230,12 +1249,15 @@
       dialog.querySelector("[data-svc-accept]").addEventListener("click", async () => {
         try {
           await fetch("/api/service/start", { method: "POST" });
+          svcRunning = true;
           const prof = (project?.profiles || [])[project?.active_profile ?? 0];
           if (prof) {
             prof.execution_mode = "raw_events";
             prof.hardcoded = false;
           }
           markDirty();
+          renderModeBar();
+          refreshServiceStatus();
           toast("Hintergrundservice aktiviert.");
           cleanup(true);
         } catch {
@@ -1249,6 +1271,215 @@
     });
   }
 
+  function applyServiceStatusPayload(st) {
+    if (!st) return;
+    svcStatusLoaded = true;
+    svcRunning = Boolean(st.running);
+    svcEventsCount = Number(st.events_processed || 0);
+    svcBridgeRunning = Boolean(st.bridge_running);
+    svcBridgeSupported = Boolean(st.bridge_supported);
+    svcBridgePort = String(st.bridge_port || "");
+    svcBridgeError = String(st.bridge_error || "");
+    if (st.last_event) svcLastRawText = String(st.last_event);
+    updateModeBarServiceReadout();
+  }
+
+  function refreshServiceStatus() {
+    if (typeof fetch !== "function") return;
+    fetch("/api/service/status")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((st) => { if (st) applyServiceStatusPayload(st); })
+      .catch(() => {
+        const lbl = document.querySelector("#mpModeBar [data-svc-label]");
+        if (lbl) lbl.textContent = currentLocale === "en" ? "Service offline" : "Service nicht erreichbar";
+      });
+  }
+
+  function updateModeBarServiceReadout() {
+    const bar = document.getElementById("mpModeBar");
+    if (!bar) return;
+    const isEn = currentLocale === "en";
+    const lbl = bar.querySelector("[data-svc-label]");
+    const btn = bar.querySelector("[data-svc-toggle]");
+    const dot = bar.querySelector("[data-svc-dot]");
+    const rawEl = bar.querySelector("[data-svc-last-raw]");
+    const bridgeBtn = bar.querySelector("[data-bridge-connect]");
+    if (lbl) {
+      lbl.textContent = isEn
+        ? `Service: ${svcRunning ? "Active" : "Paused"} · ${svcEventsCount}`
+        : `Service: ${svcRunning ? "Aktiv" : "Pausiert"} · ${svcEventsCount}`;
+    }
+    if (dot) {
+      dot.className = `mp-dot ${svcRunning ? "ok" : "warn"}`;
+    }
+    if (btn) {
+      btn.textContent = svcRunning ? (isEn ? "Pause" : "Pausieren") : (isEn ? "Start" : "Starten");
+    }
+    if (rawEl) {
+      if (svcLastRawText) {
+        rawEl.textContent = isEn ? `Last key: ${svcLastRawText}` : `Letzter Druck: ${svcLastRawText}`;
+        rawEl.hidden = false;
+      } else {
+        rawEl.hidden = true;
+      }
+    }
+    if (bridgeBtn) {
+      const execMode = project?.execution_mode === "raw_events" ? "raw_events" : "mcu_local";
+      const activeProf = (project?.profiles || [])[project?.active_profile ?? 0];
+      const wantsRaw = execMode === "raw_events" || getEffectiveProfileMode(activeProf) === "raw_events";
+      if (svcBridgeSupported && wantsRaw) {
+        bridgeBtn.hidden = false;
+        bridgeBtn.textContent = svcBridgeRunning
+          ? `USB aktiv (${svcBridgePort})`
+          : isEn ? "Connect USB bridge" : "USB-Brücke verbinden";
+        bridgeBtn.title = svcBridgeError || "";
+      } else {
+        bridgeBtn.hidden = true;
+      }
+    }
+  }
+
+  function renderModeBar() {
+    const canvasPane = document.querySelector("#editorWorkspace .canvas-pane");
+    if (!canvasPane || !project) return;
+    let bar = document.getElementById("mpModeBar");
+    if (!bar) {
+      bar = document.createElement("div");
+      bar.id = "mpModeBar";
+      bar.className = "mp-mode-bar";
+      bar.setAttribute("data-laptop-svc-box", "1");
+      const toolbar = document.getElementById("layoutToolbar");
+      if (toolbar && toolbar.parentElement === canvasPane) {
+        toolbar.insertAdjacentElement("afterend", bar);
+      } else {
+        canvasPane.prepend(bar);
+      }
+    }
+    const isEn = currentLocale === "en";
+    const execMode = project.execution_mode === "raw_events" ? "raw_events" : "mcu_local";
+    const activeProfIdx = project.active_profile ?? 0;
+    const activeProf = (project.profiles || [])[activeProfIdx];
+    const profExecMode = getEffectiveProfileMode(activeProf);
+    const profName = activeProf?.name || (isEn ? `Profile ${activeProfIdx + 1}` : `Profil ${activeProfIdx + 1}`);
+
+    bar.innerHTML = `
+      <div class="mp-mode-bar-row">
+        <label class="mp-mode-field">
+          <span>${isEn ? "Mode" : "Modus"}</span>
+          <select data-exec-mode="1" aria-label="${isEn ? "Execution mode" : "Ausführungsmodus"}">
+            <option value="mcu_local"${execMode === "mcu_local" ? " selected" : ""}>${isEn ? "Option 1: Microcontroller" : "Option 1: Auf Microcontroller"}</option>
+            <option value="raw_events"${execMode === "raw_events" ? " selected" : ""}>${isEn ? "Option 2: Raw clicks & duration" : "Option 2: Nur Klicks & Dauer"}</option>
+          </select>
+        </label>
+        ${activeProf ? `
+        <label class="mp-mode-field">
+          <span title="${profName}">${isEn ? "Profile" : "Profil"}</span>
+          <select data-profile-exec-mode="1" aria-label="${isEn ? `Profile mode for ${profName}` : `Profil-Modus für ${profName}`}">
+            <option value="mcu_local"${profExecMode === "mcu_local" ? " selected" : ""}>${isEn ? "Hardcoded (MCU)" : "Fest auf MCU"}</option>
+            <option value="server_direct"${profExecMode === "server_direct" ? " selected" : ""}>${isEn ? "Direct to server" : "Direkt zum Server"}</option>
+            <option value="raw_events"${profExecMode === "raw_events" ? " selected" : ""}>${isEn ? "Background service" : "Hintergrundservice"}</option>
+          </select>
+        </label>` : ""}
+      </div>
+      <div class="mp-mode-meta">
+        <div class="mp-mode-svc">
+          <span class="mp-dot ${svcRunning ? "ok" : "warn"}" data-svc-dot="1"></span>
+          <span class="mp-mode-svc-lbl" data-svc-label="1">${isEn ? "Service: checking…" : "Service: prüft …"}</span>
+          <button type="button" class="sm" data-svc-toggle="1">${svcRunning ? (isEn ? "Pause" : "Pausieren") : (isEn ? "Start" : "Starten")}</button>
+          <button type="button" class="sm" data-bridge-connect="1" hidden>${isEn ? "Connect USB bridge" : "USB-Brücke verbinden"}</button>
+        </div>
+        <span class="mp-mode-last-raw" data-svc-last-raw="1" hidden></span>
+      </div>
+    `;
+
+    bar.querySelector("[data-exec-mode]").addEventListener("change", (e) => {
+      window.StudioModules?.pushUndoSnapshot?.();
+      project.execution_mode = e.target.value === "raw_events" ? "raw_events" : "mcu_local";
+      markDirty();
+      refreshValidation();
+      renderModeBar();
+      enhanceInspector();
+    });
+
+    const profModeSel = bar.querySelector("[data-profile-exec-mode]");
+    if (profModeSel && activeProf) {
+      profModeSel.addEventListener("change", async (e) => {
+        const nextVal = e.target.value;
+        const prevVal = getEffectiveProfileMode(activeProf);
+        if (nextVal === "raw_events" && !svcRunning) {
+          const ok = await promptEnableBackgroundService(
+            "Dieses Profil soll über den Laptop-Hintergrundservice laufen. Möchtest du ihn jetzt aktivieren?",
+          );
+          if (!ok) {
+            e.target.value = prevVal;
+            return;
+          }
+        }
+        window.StudioModules?.pushUndoSnapshot?.();
+        activeProf.execution_mode = nextVal;
+        activeProf.hardcoded = nextVal === "mcu_local";
+        markDirty();
+        refreshValidation();
+        renderModeBar();
+        enhanceInspector();
+      });
+    }
+
+    bar.querySelector("[data-svc-toggle]")?.addEventListener("click", () => {
+      const endpoint = svcRunning ? "/api/service/stop" : "/api/service/start";
+      fetch(endpoint, { method: "POST" })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((st) => {
+          if (st) {
+            applyServiceStatusPayload(st);
+            toast(st.running ? "Hintergrundservice gestartet." : "Hintergrundservice pausiert.");
+          }
+        })
+        .catch(() => toast("Status konnte nicht geändert werden."));
+    });
+
+    bar.querySelector("[data-bridge-connect]")?.addEventListener("click", async () => {
+      if (svcBridgeRunning) {
+        await fetch("/api/serial/bridge/stop", { method: "POST" }).catch(() => {});
+        refreshServiceStatus();
+        toast("USB-Brücke getrennt.");
+        return;
+      }
+      try {
+        const pRes = await fetch("/api/serial/ports").then((r) => r.json());
+        const ports = Array.isArray(pRes?.ports) ? pRes.ports : [];
+        if (!ports.length) {
+          toast("Kein USB/COM-Port gefunden. Bitte Macropad anschließen.");
+          return;
+        }
+        const chosen = ports[0].address;
+        const sRes = await fetch("/api/serial/bridge/start", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            port: chosen,
+            smarthome_url: project?.smarthome_url || "",
+          }),
+        });
+        const sData = await sRes.json().catch(() => ({}));
+        if (!sRes.ok) {
+          toast(sData?.error || sData?.detail || "USB-Brücke konnte nicht gestartet werden.");
+        } else {
+          toast(`USB-Brücke mit ${chosen} verbunden.`);
+        }
+        refreshServiceStatus();
+      } catch {
+        toast("USB-Brücke konnte nicht gestartet werden.");
+      }
+    });
+
+    if (!svcStatusLoaded) {
+      refreshServiceStatus();
+    } else {
+      updateModeBarServiceReadout();
+    }
+  }
+
   // --- Inspector Enhancement: Function Picker Button + Flow/Scene/Color Controls ---
   function enhanceInspector() {
     const pane = document.getElementById("inspectorPane");
@@ -1256,7 +1487,6 @@
     const ctrl = (project.controls || []).find((c) => c.id === selectedControlId);
     if (!ctrl) return;
 
-    // 1) Add clean "Funktion wählen…" picker button right inside inspector header/actions
     let enhBox = pane.querySelector("#mpInspectorEnhBox");
     if (!enhBox) {
       enhBox = document.createElement("div");
@@ -1272,11 +1502,8 @@
     const safety = checkProfileColorSafety(profColor, errColor);
     const flowMode = project.flow_restart_mode || "parallel";
     const varScope = project.flow_variable_scope || "shared";
-
-    const execMode = project.execution_mode === "raw_events" ? "raw_events" : "mcu_local";
     const isEn = currentLocale === "en";
 
-    const profExecMode = getEffectiveProfileMode(activeProf);
     const isEncoderCtrl = ctrl.kind === "encoder";
     const encPresetOptions = [
       ["bright_color_toggle", "Helligkeit ↔ Farbe wechseln"],
@@ -1300,35 +1527,6 @@
     const curEncPreset = isEncoderCtrl ? detectCurEncPreset() : "";
 
     enhBox.innerHTML = `
-      <div class="mp-enh-section">
-        <label class="mp-enh-field">
-          <span>${isEn ? "Execution mode (Project default)" : "Ausführungsmodus (Firmware)"}</span>
-          <select data-exec-mode="1">
-            <option value="mcu_local"${execMode === "mcu_local" ? " selected" : ""}>${isEn ? "Option 1: Run on microcontroller" : "Option 1: Code läuft auf dem Microcontroller"}</option>
-            <option value="raw_events"${execMode === "raw_events" ? " selected" : ""}>${isEn ? "Option 2: Send raw clicks/duration, process on laptop/server" : "Option 2: Nur Klicks & Dauer senden (Verarbeitung auf Gerät)"}</option>
-          </select>
-          <small class="mp-enh-hint">${
-            execMode === "raw_events"
-              ? (isEn
-                ? "The MCU sends only control, click count, duration and steps. The laptop background service executes commands (e.g. per-app volume, server scenes)."
-                : "Der Microcontroller meldet nur Taste, Klickanzahl, Haltedauer und Drehschritte. Der Laptop-Hintergrundservice wandelt sie in Befehle um (z. B. App-Lautstärke, Server-Szenen).")
-              : (isEn
-                ? "Rules run directly on the microcontroller and report changes to the system."
-                : "Regeln laufen direkt auf dem Microcontroller und melden Änderungen an das System. Bei PC-/App-Funktionen wird vorher gefragt, ob der Hintergrundservice gestartet werden soll.")
-          }</small>
-        </label>
-      </div>
-      ${activeProf ? `
-      <div class="mp-enh-section">
-        <label class="mp-enh-field">
-          <span>${isEn ? `Mode for ${activeProf.name}` : `Profil-Modus (${activeProf.name || `Profil ${activeProfIdx + 1}`})`}</span>
-          <select data-profile-exec-mode="1">
-            <option value="mcu_local"${profExecMode === "mcu_local" ? " selected" : ""}>${isEn ? "Hardcoded on MCU (no service required)" : "Fest auf Microcontroller / Hardcoded (kein Service nötig)"}</option>
-            <option value="server_direct"${profExecMode === "server_direct" ? " selected" : ""}>${isEn ? "Direct to SmartHome server (no laptop service)" : "Direkt zum SmartHome-Server (kein Laptop-Service)"}</option>
-            <option value="raw_events"${profExecMode === "raw_events" ? " selected" : ""}>${isEn ? "Background service (live updates & PC actions)" : "Hintergrundservice (live änderbar & PC-/App-Aktionen)"}</option>
-          </select>
-        </label>
-      </div>` : ""}
       ${isEncoderCtrl ? `
       <div class="mp-enh-section">
         <label class="mp-enh-field">
@@ -1339,15 +1537,6 @@
           </select>
         </label>
       </div>` : ""}
-      <div class="mp-enh-section" data-laptop-svc-box="1">
-        <div class="mp-color-row">
-          <span data-svc-label="1">${isEn ? "Laptop background service: checking…" : "Laptop-Hintergrundservice: prüft …"}</span>
-          <div style="display:flex;gap:6px;align-items:center;">
-            <a href="/service" class="sm" style="text-decoration:none;padding:4px 8px;border:1px solid var(--line);border-radius:6px;color:var(--ink);font-size:12px;">${isEn ? "Quick menu" : "Schnellmenü"}</a>
-            <button type="button" class="sm" data-svc-toggle="1">${isEn ? "Pause" : "Pausieren"}</button>
-          </div>
-        </div>
-      </div>
       <div class="mp-enh-grid">
         <label class="mp-enh-field">
           <span>${t("flowBehavior")}</span>
@@ -1417,37 +1606,6 @@
       enhBox.appendChild(scBox);
     }
 
-    enhBox.querySelector("[data-exec-mode]").addEventListener("change", (e) => {
-      window.StudioModules?.pushUndoSnapshot?.();
-      project.execution_mode = e.target.value === "raw_events" ? "raw_events" : "mcu_local";
-      markDirty();
-      refreshValidation();
-      enhanceInspector();
-    });
-
-    const profModeSel = enhBox.querySelector("[data-profile-exec-mode]");
-    if (profModeSel && activeProf) {
-      profModeSel.addEventListener("change", async (e) => {
-        const nextVal = e.target.value;
-        const prevVal = getEffectiveProfileMode(activeProf);
-        if (nextVal === "raw_events" && !svcRunning) {
-          const ok = await promptEnableBackgroundService(
-            "Dieses Profil soll über den Laptop-Hintergrundservice laufen. Möchtest du ihn jetzt aktivieren?",
-          );
-          if (!ok) {
-            e.target.value = prevVal;
-            return;
-          }
-        }
-        window.StudioModules?.pushUndoSnapshot?.();
-        activeProf.execution_mode = nextVal;
-        activeProf.hardcoded = nextVal === "mcu_local";
-        markDirty();
-        refreshValidation();
-        enhanceInspector();
-      });
-    }
-
     const encPresetSel = enhBox.querySelector("[data-encoder-preset]");
     if (encPresetSel && isEncoderCtrl) {
       encPresetSel.addEventListener("change", async (e) => {
@@ -1509,42 +1667,6 @@
         toast("Drehgeber-Preset übernommen.");
       });
     }
-
-    const svcLbl = enhBox.querySelector("[data-svc-label]");
-    const svcBtn = enhBox.querySelector("[data-svc-toggle]");
-    let svcRunning = true;
-    const syncSvcUi = (st) => {
-      svcRunning = Boolean(st?.running);
-      if (svcLbl) {
-        const cnt = Number(st?.events_processed || 0);
-        svcLbl.textContent = isEn
-          ? `Laptop service: ${svcRunning ? "Active" : "Paused"} · ${cnt} events`
-          : `Laptop-Service: ${svcRunning ? "Aktiv" : "Pausiert"} · ${cnt} Ereignisse`;
-      }
-      if (svcBtn) {
-        svcBtn.textContent = svcRunning ? (isEn ? "Pause" : "Pausieren") : (isEn ? "Start" : "Starten");
-      }
-    };
-    if (typeof fetch === "function") {
-      fetch("/api/service/status")
-        .then((r) => (r.ok ? r.json() : null))
-        .then((st) => { if (st) syncSvcUi(st); })
-        .catch(() => {
-          if (svcLbl) svcLbl.textContent = isEn ? "Laptop service unavailable" : "Laptop-Service nicht erreichbar";
-        });
-    }
-    svcBtn?.addEventListener("click", () => {
-      const endpoint = svcRunning ? "/api/service/stop" : "/api/service/start";
-      fetch(endpoint, { method: "POST" })
-        .then((r) => (r.ok ? r.json() : null))
-        .then((st) => {
-          if (st) {
-            syncSvcUi(st);
-            toast(st.running ? "Hintergrund-Service gestartet." : "Hintergrund-Service pausiert.");
-          }
-        })
-        .catch(() => toast("Status konnte nicht geändert werden."));
-    });
 
     enhBox.querySelector("[data-flow-restart]").addEventListener("change", (e) => {
       window.StudioModules?.pushUndoSnapshot?.();
@@ -1778,6 +1900,7 @@
   function onRenderAll() {
     applyUiPrefs();
     renderHeaderEnhancements();
+    renderModeBar();
     enhanceLegendPopover();
     enhanceValidationStrip();
     enhanceInspector();
@@ -1791,6 +1914,7 @@
   setTimeout(() => {
     applyUiPrefs();
     renderHeaderEnhancements();
+    renderModeBar();
     renderMobileTabBar();
     connectSseStream();
     updateStatusBar();

@@ -106,6 +106,9 @@ export function buildModularMacropadFirmware(
   const encoders = controller.controls.filter((c) => c.kind === "encoder");
 
   const globalTiming = controller.timing || fallbackTiming();
+  const hasAnyRawProfile =
+    controller.execution_mode === "raw_events" ||
+    (controller.profiles || []).some((p) => p.execution_mode === "raw_events");
   const controlTimingMeta = (ctrl: MacropadControl) => {
     const activeBindings = (ctrl.bindings || []).filter((b) => !b.disabled);
     const triggersInLayers = Object.values(ctrl.layers || {}).flatMap((l) =>
@@ -117,13 +120,15 @@ export function buildModularMacropadFirmware(
       ...activeBindings.map((b) => b.trigger),
       ...triggersInLayers,
     ]);
-    const hasTripleClick = allTrigs.has("triple_click") || allTrigs.has("enc_triple");
+    const hasTripleClick = hasAnyRawProfile || allTrigs.has("triple_click") || allTrigs.has("enc_triple");
     const hasMultiClick =
+      hasAnyRawProfile ||
       hasTripleClick ||
       allTrigs.has("double_click") ||
       allTrigs.has("enc_double");
     const hasShortPress = allTrigs.has("short_press");
     const hasHoldOrLong =
+      hasAnyRawProfile ||
       hasShortPress ||
       allTrigs.has("long_press") ||
       allTrigs.has("hold_repeat") ||
@@ -143,7 +148,7 @@ export function buildModularMacropadFirmware(
     controller.wiring_mode === "direct"
       ? buttons.map((b) => {
           const tm = controlTimingMeta(b);
-          return `{ "${cEscape(b.id)}", "${cEscape(b.label)}", ${b.pin ?? -1}, ${tm.debounceMs}, ${tm.doubleClickMs}, ${tm.tripleClickMs}, ${tm.holdMs}, ${tm.repeatMs}, ${tm.hasMultiClick ? "true" : "false"}, ${tm.hasTripleClick ? "true" : "false"}, ${tm.hasHoldOrLong ? "true" : "false"}, ${tm.hasShortPress ? "true" : "false"}, false, false, 0, 0, false, 0, 0, 0 }`;
+          return `{ "${cEscape(b.id)}", "${cEscape(b.label)}", ${b.pin ?? -1}, ${tm.debounceMs}, ${tm.doubleClickMs}, ${tm.tripleClickMs}, ${tm.holdMs}, ${tm.repeatMs}, ${tm.hasMultiClick ? "true" : "false"}, ${tm.hasTripleClick ? "true" : "false"}, ${tm.hasHoldOrLong ? "true" : "false"}, ${tm.hasShortPress ? "true" : "false"}, false, false, 0, 0, false, 0, 0, 0, 0 }`;
         })
       : [];
 
@@ -151,7 +156,7 @@ export function buildModularMacropadFirmware(
     controller.wiring_mode === "matrix"
       ? buttons.map((b) => {
           const tm = controlTimingMeta(b);
-          return `{ "${cEscape(b.id)}", "${cEscape(b.label)}", ${b.matrix_row ?? 0}, ${b.matrix_col ?? 0}, ${tm.debounceMs}, ${tm.doubleClickMs}, ${tm.tripleClickMs}, ${tm.holdMs}, ${tm.repeatMs}, ${tm.hasMultiClick ? "true" : "false"}, ${tm.hasTripleClick ? "true" : "false"}, ${tm.hasHoldOrLong ? "true" : "false"}, ${tm.hasShortPress ? "true" : "false"}, false, false, 0, 0, false, 0, 0, 0 }`;
+          return `{ "${cEscape(b.id)}", "${cEscape(b.label)}", ${b.matrix_row ?? 0}, ${b.matrix_col ?? 0}, ${tm.debounceMs}, ${tm.doubleClickMs}, ${tm.tripleClickMs}, ${tm.holdMs}, ${tm.repeatMs}, ${tm.hasMultiClick ? "true" : "false"}, ${tm.hasTripleClick ? "true" : "false"}, ${tm.hasHoldOrLong ? "true" : "false"}, ${tm.hasShortPress ? "true" : "false"}, false, false, 0, 0, false, 0, 0, 0, 0 }`;
         })
       : [];
 
@@ -160,7 +165,7 @@ export function buildModularMacropadFirmware(
     const accelEnabled = e.encoder_settings?.accel_enabled !== false;
     const accelFastMs = Math.max(15, Math.min(300, Math.round(Number(e.encoder_settings?.accel_fast_ms) || 65)));
     const accelMult = Math.max(1, Math.min(10, Math.round(Number(e.encoder_settings?.accel_multiplier) || 4)));
-    return `{ "${cEscape(e.id)}", "${cEscape(e.label)}", ${e.pin_a ?? -1}, ${e.pin_b ?? -1}, ${e.pin_sw ?? -1}, ${tm.debounceMs}, ${tm.doubleClickMs}, ${tm.tripleClickMs}, ${tm.holdMs}, ${tm.repeatMs}, ${tm.hasMultiClick ? "true" : "false"}, ${tm.hasTripleClick ? "true" : "false"}, ${tm.hasHoldOrLong ? "true" : "false"}, ${accelEnabled ? "true" : "false"}, ${accelFastMs}, ${accelMult}, 0, 0, 0, false, false, 0, 0, false, 0, 0, 0 }`;
+    return `{ "${cEscape(e.id)}", "${cEscape(e.label)}", ${e.pin_a ?? -1}, ${e.pin_b ?? -1}, ${e.pin_sw ?? -1}, ${tm.debounceMs}, ${tm.doubleClickMs}, ${tm.tripleClickMs}, ${tm.holdMs}, ${tm.repeatMs}, ${tm.hasMultiClick ? "true" : "false"}, ${tm.hasTripleClick ? "true" : "false"}, ${tm.hasHoldOrLong ? "true" : "false"}, ${accelEnabled ? "true" : "false"}, ${accelFastMs}, ${accelMult}, 0, 0, 0, false, false, 0, 0, false, 0, 0, 0, 0 }`;
   });
 
   const serverHost = opts.serverHost || "192.168.178.10";
@@ -760,6 +765,7 @@ struct DirectBtn {
   uint8_t clickCount;
   uint32_t lastReleaseMs;
   uint32_t lastRepeatMs;
+  uint32_t lastPressDurMs;
 };
 
 ${
@@ -795,6 +801,7 @@ struct MatrixBtn {
   uint8_t clickCount;
   uint32_t lastReleaseMs;
   uint32_t lastRepeatMs;
+  uint32_t lastPressDurMs;
 };
 
 ${
@@ -831,6 +838,7 @@ struct EncoderCfg {
   uint8_t swClicks;
   uint32_t swReleaseMs;
   uint32_t swRepeatMs;
+  uint32_t swLastPressDurMs;
 };
 
 ${
@@ -1663,13 +1671,15 @@ void updateButtonState(T& b, bool pressedNow, uint32_t now) {
       b.pressStartMs = now;
       b.lastRepeatMs = now;
       b.longFired = false;
-      emitMacropadTrigger(b.id, "press", 1);
+      emitMacropadTrigger(b.id, "press", 1, 1, 0);
       if (!b.hasMultiClick && !b.hasHoldOrLong) {
-        emitMacropadTrigger(b.id, "click", 1);
+        emitMacropadTrigger(b.id, "click", 1, 1, 0);
       }
     } else {
       uint32_t heldMs = now - b.pressStartMs;
-      emitMacropadTrigger(b.id, "release", 1, b.clickCount > 0 ? b.clickCount : 1, heldMs);
+      b.lastPressDurMs = heldMs;
+      uint8_t pendingClicks = b.longFired ? 1 : (b.clickCount + 1);
+      emitMacropadTrigger(b.id, "release", 1, pendingClicks, heldMs);
       if (!b.longFired) {
         if (!b.hasMultiClick) {
           if (b.hasShortPress) emitMacropadTrigger(b.id, "short_press", 1, 1, heldMs);
@@ -1701,13 +1711,14 @@ void updateButtonState(T& b, bool pressedNow, uint32_t now) {
   }
   uint16_t activeWinMs = (b.clickCount >= 2 && b.tripleClickMs > b.doubleClickMs) ? b.tripleClickMs : b.doubleClickMs;
   if (b.hasMultiClick && !b.stable && b.clickCount > 0 && (now - b.lastReleaseMs) >= activeWinMs) {
+    uint32_t durMs = b.lastPressDurMs;
     if (b.clickCount >= 3) {
-      emitMacropadTrigger(b.id, "triple_click", 1, b.clickCount, 0);
+      emitMacropadTrigger(b.id, "triple_click", 1, b.clickCount, durMs);
     } else if (b.clickCount == 2) {
-      emitMacropadTrigger(b.id, "double_click", 1, 2, 0);
+      emitMacropadTrigger(b.id, "double_click", 1, 2, durMs);
     } else {
-      if (b.hasShortPress) emitMacropadTrigger(b.id, "short_press", 1, 1, 0);
-      emitMacropadTrigger(b.id, "click", 1, 1, 0);
+      if (b.hasShortPress) emitMacropadTrigger(b.id, "short_press", 1, 1, durMs);
+      emitMacropadTrigger(b.id, "click", 1, 1, durMs);
     }
     b.clickCount = 0;
   }
@@ -1935,21 +1946,24 @@ ${useBleDevice ? "  maintainBleConnections(now);" : ""}
           enc.swRepeatMs = now;
           enc.swLongFired = false;
           if (!enc.hasMultiClick && !enc.hasHoldOrLong) {
-            emitMacropadTrigger(enc.id, "enc_press", 1);
+            emitMacropadTrigger(enc.id, "enc_press", 1, 1, 0);
           }
         } else {
-          emitMacropadTrigger(enc.id, "enc_release", 1);
+          uint32_t encHeldMs = now - enc.swPressMs;
+          enc.swLastPressDurMs = encHeldMs;
+          uint8_t encPending = enc.swLongFired ? 1 : (enc.swClicks + 1);
+          emitMacropadTrigger(enc.id, "enc_release", 1, encPending, encHeldMs);
           if (!enc.swLongFired) {
             if (!enc.hasMultiClick) {
-              if (enc.hasHoldOrLong) emitMacropadTrigger(enc.id, "enc_press", 1);
+              if (enc.hasHoldOrLong) emitMacropadTrigger(enc.id, "enc_press", 1, 1, encHeldMs);
             } else {
               enc.swClicks++;
               enc.swReleaseMs = now;
               if (!enc.hasTripleClick && enc.swClicks == 2) {
-                emitMacropadTrigger(enc.id, "enc_double", 1);
+                emitMacropadTrigger(enc.id, "enc_double", 1, 2, encHeldMs);
                 enc.swClicks = 0;
               } else if (enc.hasTripleClick && enc.swClicks >= 3) {
-                emitMacropadTrigger(enc.id, "enc_triple", 1);
+                emitMacropadTrigger(enc.id, "enc_triple", 1, enc.swClicks, encHeldMs);
                 enc.swClicks = 0;
               }
             }
@@ -1957,19 +1971,20 @@ ${useBleDevice ? "  maintainBleConnections(now);" : ""}
         }
       }
       if (enc.swStable && !enc.swLongFired && (now - enc.swPressMs) >= enc.holdMs) {
+        uint32_t encHeldMs = now - enc.swPressMs;
         enc.swLongFired = true;
         enc.swClicks = 0;
         enc.swRepeatMs = now;
-        emitMacropadTrigger(enc.id, "enc_long", 1);
-        emitMacropadTrigger(enc.id, "enc_hold_repeat", 1);
+        emitMacropadTrigger(enc.id, "enc_long", 1, 1, encHeldMs);
+        emitMacropadTrigger(enc.id, "enc_hold_repeat", 1, 1, encHeldMs);
       } else if (enc.swStable && enc.swLongFired && (now - enc.swRepeatMs) >= enc.repeatMs) {
         enc.swRepeatMs = now;
-        emitMacropadTrigger(enc.id, "enc_hold_repeat", 1);
+        emitMacropadTrigger(enc.id, "enc_hold_repeat", 1, 1, now - enc.swPressMs);
       }
       uint16_t encWinMs = (enc.swClicks >= 2 && enc.tripleClickMs > enc.doubleClickMs) ? enc.tripleClickMs : enc.doubleClickMs;
       if (enc.hasMultiClick && !enc.swStable && enc.swClicks > 0 && (now - enc.swReleaseMs) >= encWinMs) {
         const char* trig = enc.swClicks >= 3 ? "enc_triple" : enc.swClicks == 2 ? "enc_double" : "enc_press";
-        emitMacropadTrigger(enc.id, trig, 1);
+        emitMacropadTrigger(enc.id, trig, 1, enc.swClicks, enc.swLastPressDurMs);
         enc.swClicks = 0;
       }
     }
