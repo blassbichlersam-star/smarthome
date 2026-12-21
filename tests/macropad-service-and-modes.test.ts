@@ -26,8 +26,10 @@ import {
   needsServicePromptForProfile,
   requiresBackgroundServiceForAction,
   resolveEffectiveProfileExecutionMode,
+  verifyServiceAuthKey,
 } from "../macropad-app/service-policy.js";
 import {
+  formatStudioFlashError,
   resolveArduinoBuildCacheDir,
   shouldResetArduinoBuildCache,
 } from "../macropad-app/firmware-helper.js";
@@ -406,3 +408,73 @@ test("packaged exe safety: /service and /tokens.css avoid bare sendFile and buil
   assert.equal(buildExeTs.includes('".stage"'), false);
   assert.ok(buildExeTs.includes('"stage"'));
 });
+
+test("compile timeout diagnostics: preserves last non-secret build step and strips secret lines", () => {
+  const errWithStep = formatStudioFlashError(
+    "FLASH_COMPILE_TIMEOUT\nCompiling core...\n/tmp/build/BLEDevice.cpp.o",
+  );
+  assert.ok(errWithStep.includes("Letzter Schritt: /tmp/build/BLEDevice.cpp.o"));
+
+  const errWithSecret = formatStudioFlashError(
+    "FLASH_COMPILE_TIMEOUT\nCompiling sketch...\nconst char* SERVICE_AUTH_KEY = \"super-secret-value\";",
+  );
+  assert.equal(errWithSecret.includes("super-secret-value"), false);
+  assert.ok(errWithSecret.includes("Letzter Schritt: Compiling sketch..."));
+});
+
+test("service auth handshake: timing-safe verify, PS 5.1 bridge gating, and firmware retry loop", () => {
+  assert.equal(verifyServiceAuthKey("abc1234567890abcdef", "abc1234567890abcdef"), true);
+  assert.equal(verifyServiceAuthKey("abc1234567890abcdee", "abc1234567890abcdef"), false);
+  assert.equal(verifyServiceAuthKey("short", "abc1234567890abcdef"), false);
+  assert.equal(verifyServiceAuthKey("", "abc1234567890abcdef"), false);
+  assert.equal(verifyServiceAuthKey("   ", ""), false);
+
+  const ps = buildWindowsSerialBridgeScript();
+  assert.equal(ps.includes("??"), false);
+  assert.equal(ps.includes("?."), false);
+  assert.ok(ps.includes("SERVICE_AUTH_REQ:"));
+  assert.ok(ps.includes("SERVICE_AUTH_OK"));
+  assert.ok(ps.includes("SERVICE_AUTH_FAIL"));
+  assert.ok(ps.includes("SERVICE_AUTH_RESET"));
+  assert.ok(ps.includes("-RequireAuth") || ps.includes("$RequireAuth"));
+
+  const ctrl = normalizeMacropadController({
+    ...createStandard8KeyEncoderPreset("esp32s3-devkitc-1"),
+    execution_mode: "mcu_local",
+    profiles: [
+      { id: "p0", index: 0, name: "Lokal", mode: "led", color: "#0284c7", led_slot: 0, execution_mode: "mcu_local" },
+      { id: "p1", index: 1, name: "Service", mode: "macro", color: "#10b981", led_slot: 1, execution_mode: "raw_events" },
+    ],
+  });
+  const testKey = "0123456789abcdef0123456789abcdef";
+  const fw = buildMacropadFirmwareFiles(ctrl, { serviceAuthKey: testKey });
+  assert.ok(fw.sketchIno.includes("#define SERVICE_AUTH_ENABLED 1"));
+  assert.ok(fw.sketchIno.includes("void sendServiceAuthFrame(uint32_t now)"));
+  assert.ok(fw.sketchIno.includes("void maintainServiceAuth(uint32_t now)"));
+  assert.ok(fw.sketchIno.includes("SERVICE_AUTH_OK"));
+  assert.ok(fw.sketchIno.includes("SERVICE_AUTH_FAIL"));
+  assert.ok(fw.sketchIno.includes("bool isRawMode;"));
+  assert.ok(fw.sketchIno.includes('profiles[profileBeforeTrigger].isRawMode'));
+  assert.ok(fw.files["protocol_v2.h"].includes("svcAuth=%s"));
+  assert.equal(fw.files["protocol_v2.h"].includes(testKey), false, "DEBUG_STATUS / protocol_v2 must never embed raw auth key");
+});
+
+test("global raw_events mode skips heavy unused BLE/HTTP/HID modules to speed up compilation", () => {
+  const ctrl = normalizeMacropadController({
+    ...createStandard8KeyEncoderPreset("esp32s3-devkitc-1"),
+    execution_mode: "raw_events",
+    plugin_connected: false,
+    direct_targets: [
+      { id: "t1", name: "Govee Strip", transport: "ble_gatt", ble_mac: "E6:55:85:86:1F:79", ble_protocol: "govee_h617a" },
+      { id: "t2", name: "WLED", transport: "http_json", http_url: "http://192.168.1.50/json/state" },
+    ],
+  });
+  const fw = buildMacropadFirmwareFiles(ctrl);
+  assert.ok(fw.sketchIno.includes("#define EXECUTION_MODE_RAW_EVENTS 1"));
+  assert.equal(fw.useDirectBle, false);
+  assert.equal(fw.useDirectHttp, false);
+  assert.equal(fw.sketchIno.includes("<BLEDevice.h>"), false);
+  assert.equal(fw.sketchIno.includes("<HTTPClient.h>"), false);
+  assert.equal(fw.sketchIno.includes("USBHIDKeyboard"), false);
+});
+

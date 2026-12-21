@@ -57,6 +57,7 @@ import {
   buildWindowsSerialBridgeScript,
   ENCODER_PRESETS,
   resolveEffectiveProfileExecutionMode,
+  verifyServiceAuthKey,
 } from "./service-policy.js";
 import {
   BleScanAdvertisement,
@@ -164,6 +165,7 @@ export interface StudioAppState {
   last_wifi_ssid?: string | null;
   server_transfer_enabled?: boolean;
   default_execution_mode?: "mcu_local" | "raw_events";
+  service_auth_key?: string | null;
 }
 
 const boards = loadBoards(APP_PATHS.boardsDir);
@@ -176,7 +178,23 @@ let studioState: StudioAppState = {
   last_wifi_ssid: null,
   server_transfer_enabled: true,
   default_execution_mode: "mcu_local",
+  service_auth_key: null,
 };
+
+function ensureServiceAuthKey(): string {
+  const existing = String(studioState.service_auth_key || "").trim();
+  if (existing.length >= 16) return existing;
+  const generated = crypto.randomBytes(32).toString("hex");
+  studioState.service_auth_key = generated;
+  saveStudioState();
+  return generated;
+}
+
+function getServiceAuthKeyFingerprint(): string {
+  const key = String(studioState.service_auth_key || "").trim();
+  if (!key) return "";
+  return crypto.createHash("sha256").update(key, "utf8").digest("hex").slice(0, 8);
+}
 
 function loadStudioState() {
   if (isMemoryOnly() || !fs.existsSync(STATE_PATH)) return;
@@ -189,6 +207,9 @@ function loadStudioState() {
       last_wifi_ssid: typeof raw.last_wifi_ssid === "string" ? raw.last_wifi_ssid : null,
       server_transfer_enabled: raw.server_transfer_enabled !== false,
       default_execution_mode: raw.default_execution_mode === "raw_events" ? "raw_events" : "mcu_local",
+      service_auth_key: typeof raw.service_auth_key === "string" && raw.service_auth_key.trim().length >= 16
+        ? raw.service_auth_key.trim()
+        : null,
     };
   } catch {
     // ignore corrupt state file
@@ -523,11 +544,16 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
           return { ok: true, message: `Lokal simuliert für SmartHome-Bündel #${bundleId}` };
         }
         try {
+          const pluginKey = String(
+            (controller as unknown as Record<string, unknown>).smarthome_plugin_key || "",
+          ).trim();
+          const bundleHeaders: Record<string, string> = { "Content-Type": "application/json" };
+          if (pluginKey) bundleHeaders["X-Macropad-Plugin-Key"] = pluginKey;
           const resp = await fetch(
             `${controller.smarthome_url.replace(/\/+$/, "")}/api/plugins/macropad/controllers/${encodeURIComponent(controller.id)}/trigger`,
             {
               method: "POST",
-              headers: { "Content-Type": "application/json" },
+              headers: bundleHeaders,
               body: JSON.stringify({ control_id: "__direct__", trigger: "set_bundle", bundle_id: bundleId, value }),
             },
           );
@@ -545,11 +571,16 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
           return { ok: true, message: `Lokal simuliert für SmartHome-Szene #${sceneId}` };
         }
         try {
+          const pluginKey = String(
+            (controller as unknown as Record<string, unknown>).smarthome_plugin_key || "",
+          ).trim();
+          const sceneHeaders: Record<string, string> = { "Content-Type": "application/json" };
+          if (pluginKey) sceneHeaders["X-Macropad-Plugin-Key"] = pluginKey;
           const resp = await fetch(
             `${controller.smarthome_url.replace(/\/+$/, "")}/api/plugins/macropad/controllers/${encodeURIComponent(controller.id)}/trigger`,
             {
               method: "POST",
-              headers: { "Content-Type": "application/json" },
+              headers: sceneHeaders,
               body: JSON.stringify({ control_id: "__direct__", trigger: "scene_activate", scene_id: sceneId }),
               signal,
             },
@@ -795,6 +826,7 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
     const completed = req.body?.completed !== false;
     const mode = req.body?.connection_mode ? String(req.body.connection_mode).trim().slice(0, 40) : studioState.last_connection_mode;
     studioState = {
+      ...studioState,
       onboarding_completed: completed,
       onboarding_completed_at: completed ? new Date().toISOString() : null,
       last_connection_mode: mode || null,
@@ -803,18 +835,31 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
     res.json({
       ok: true,
       first_run: !studioState.onboarding_completed,
-      ...studioState,
+      onboarding_completed: studioState.onboarding_completed,
+      onboarding_completed_at: studioState.onboarding_completed_at,
+      last_connection_mode: studioState.last_connection_mode,
+      server_transfer_enabled: isServerTransferAllowed(),
+      default_execution_mode: studioState.default_execution_mode === "raw_events" ? "raw_events" : "mcu_local",
     });
   });
 
   app.post("/api/onboarding/reset", (_req: Request, res: Response) => {
     studioState = {
+      ...studioState,
       onboarding_completed: false,
       onboarding_completed_at: null,
       last_connection_mode: null,
     };
     saveStudioState();
-    res.json({ ok: true, first_run: true, ...studioState });
+    res.json({
+      ok: true,
+      first_run: true,
+      onboarding_completed: studioState.onboarding_completed,
+      onboarding_completed_at: studioState.onboarding_completed_at,
+      last_connection_mode: studioState.last_connection_mode,
+      server_transfer_enabled: isServerTransferAllowed(),
+      default_execution_mode: studioState.default_execution_mode === "raw_events" ? "raw_events" : "mcu_local",
+    });
   });
 
   app.get("/api/boards", (_req: Request, res: Response) => {
@@ -908,6 +953,7 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
     saveProjects();
     syncPairedBleRegistry();
     studioState = {
+      ...studioState,
       onboarding_completed: true,
       onboarding_completed_at: new Date().toISOString(),
       last_connection_mode: "import",
@@ -1223,6 +1269,7 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
       serverPort: effectivePort,
       useTls,
       deviceToken: isServerTransferAllowed() ? effectiveToken : undefined,
+      serviceAuthKey: req.body?.include_service_auth === false ? "" : ensureServiceAuthKey(),
     });
     const autoReconnectByTarget = (ctrl.direct_targets || []).map(
       (t) => (t as unknown as { auto_reconnect?: boolean }).auto_reconnect !== false,
@@ -1792,6 +1839,9 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
     supported: boolean;
     running: boolean;
     port: string;
+    authenticated: boolean;
+    auth_required: boolean;
+    auth_attempts: number;
     events_count: number;
     last_event: string;
     error: string;
@@ -1802,6 +1852,9 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
     supported: process.platform === "win32",
     running: false,
     port: "",
+    authenticated: false,
+    auth_required: false,
+    auth_attempts: 0,
     events_count: 0,
     last_event: "",
     error: "",
@@ -1820,17 +1873,31 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
       }
     }
     serialBridgeState.running = false;
+    serialBridgeState.authenticated = false;
+    serialBridgeState.auth_attempts = 0;
   }
 
   function startWindowsSerialBridge(port: string, smarthomeUrl: string, pluginKey: string): SerialBridgeStatus {
     if (process.platform !== "win32") {
       return { ...serialBridgeState, supported: false, running: false, error: "USB-Live-Brücke ist nur auf Windows verfügbar." };
     }
+    const activeServiceAuthKey = ensureServiceAuthKey();
+    const authRequired = activeServiceAuthKey.length >= 16;
     fs.mkdirSync(APP_PATHS.dataDir, { recursive: true });
     const bridgeScriptPath = path.join(APP_PATHS.dataDir, "usb-hid-bridge.ps1");
     const psScript = buildWindowsSerialBridgeScript();
     fs.writeFileSync(bridgeScriptPath, psScript, "utf8");
-    const args = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", bridgeScriptPath, "-PortName", port];
+    const args = [
+      "-NoProfile",
+      "-ExecutionPolicy",
+      "Bypass",
+      "-File",
+      bridgeScriptPath,
+      "-PortName",
+      port,
+      "-RequireAuth",
+      authRequired ? "1" : "0",
+    ];
     if (isServerTransferAllowed() && smarthomeUrl) args.push("-SmartHomeUrl", smarthomeUrl);
     if (isServerTransferAllowed() && pluginKey) args.push("-PluginKey", pluginKey);
 
@@ -1838,13 +1905,18 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
       supported: true,
       running: true,
       port,
+      authenticated: !authRequired,
+      auth_required: authRequired,
+      auth_attempts: 0,
       events_count: 0,
-      last_event: `Starte USB-Live-Brücke auf ${port}...`,
+      last_event: authRequired
+        ? `Verbunden mit ${port} – warte auf Auth-Key vom Macropad...`
+        : `Starte USB-Live-Brücke auf ${port}...`,
       error: "",
       recent: [],
     };
     const child = spawn("powershell", args, {
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
     });
     serialBridgeProc = child;
@@ -1858,8 +1930,49 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
         const t = ln.trim();
         if (!t) continue;
         if (t.startsWith("BRIDGE_READY:")) {
-          serialBridgeState.last_event = `Verbunden mit ${port} (bereit für Hotkeys & Medien)`;
+          serialBridgeState.last_event = serialBridgeState.auth_required && !serialBridgeState.authenticated
+            ? `Verbunden mit ${port} – warte auf Auth-Key...`
+            : `Verbunden mit ${port} (bereit für Hotkeys & Medien)`;
+        } else if (t.startsWith("SERVICE_AUTH_REQ:")) {
+          try {
+            const authReq = JSON.parse(t.slice(17)) as { controller_id?: string; key?: string };
+            serialBridgeState.auth_attempts += 1;
+            const valid = verifyServiceAuthKey(authReq.key, activeServiceAuthKey);
+            if (valid) {
+              serialBridgeState.authenticated = true;
+              serialBridgeState.error = "";
+              serialBridgeState.last_event = `Macropad authentifiziert (${port})`;
+              try {
+                child.stdin?.write("SERVICE_AUTH_OK\n");
+              } catch {
+                // ignore broken pipe on shutdown
+              }
+              broadcastServiceEvent({
+                type: "bridge_auth",
+                authenticated: true,
+                controller_id: String(authReq.controller_id || ""),
+                port,
+              });
+            } else {
+              serialBridgeState.authenticated = false;
+              serialBridgeState.last_event = `Auth-Key abgelehnt (${port}) – bitte Firmware mit aktuellem Key flashen`;
+              try {
+                child.stdin?.write("SERVICE_AUTH_FAIL\n");
+              } catch {
+                // ignore broken pipe on shutdown
+              }
+              broadcastServiceEvent({
+                type: "bridge_auth",
+                authenticated: false,
+                controller_id: String(authReq.controller_id || ""),
+                port,
+              });
+            }
+          } catch {
+            // ignore malformed auth request without logging sensitive content
+          }
         } else if (t.startsWith("BLE_TARGET:")) {
+          if (serialBridgeState.auth_required && !serialBridgeState.authenticated) continue;
           try {
             const bleEvt = JSON.parse(t.slice(11)) as { id?: string; status?: string; rssi?: number };
             if (bleEvt.id) {
@@ -1884,6 +1997,7 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
             // ignore malformed JSON
           }
         } else if (t.startsWith("RAW_EVENT:")) {
+          if (serialBridgeState.auth_required && !serialBridgeState.authenticated) continue;
           try {
             const rawEvt = JSON.parse(t.slice(10));
             void laptopService.processRawEvent(rawEvt).then((out) => {
@@ -1897,6 +2011,7 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
             // ignore malformed JSON
           }
         } else if (t.startsWith("EVENT:")) {
+          if (serialBridgeState.auth_required && !serialBridgeState.authenticated) continue;
           const ev = t.slice(6);
           serialBridgeState.events_count += 1;
           serialBridgeState.last_event = ev;
@@ -1913,6 +2028,7 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
       if (serialBridgeProc === child) {
         serialBridgeProc = null;
         serialBridgeState.running = false;
+        serialBridgeState.authenticated = false;
         if (code && !serialBridgeState.error) {
           serialBridgeState.error = `USB-Brücke beendet (Code ${code}).`;
         }
@@ -2564,6 +2680,7 @@ try {
       serverPort: effectivePort,
       useTls,
       deviceToken: isServerTransferAllowed() ? effectiveToken : undefined,
+      serviceAuthKey: ensureServiceAuthKey(),
     });
     const autoReconnectByTarget = (ctrl.direct_targets || []).map(
       (t) => (t as unknown as { auto_reconnect?: boolean }).auto_reconnect !== false,
@@ -2707,43 +2824,69 @@ try {
           fs.mkdirSync(buildOutDir, { recursive: true });
           fs.mkdirSync(persistentBuildPath, { recursive: true });
           fs.writeFileSync(path.join(sketchDir, "macropad_fw.ino"), files.sketchIno, "utf8");
-          writeFirmwareCompanionFiles(sketchDir, files.files);
+          // Inline headers (hal_config.h, ble_drivers.h, protocol_v2.h) are already embedded in macropad_fw.ino;
+          // skipping them cuts unnecessary disk writes and Windows Defender scan overhead.
+          writeFirmwareCompanionFiles(sketchDir, files.files, [
+            "macropad_fw.ino",
+            "macropad.ino",
+            "main.cpp",
+            "platformio.ini",
+            "hal_config.h",
+            "ble_drivers.h",
+            "protocol_v2.h",
+          ]);
 
           const safeJobs = resolveSafeCompileJobs(os.cpus().length);
           job.stage = "compile";
           job.pct = 20;
           job.msg = `Kompiliere ESP32-Firmware (${safeJobs} Worker)...`;
           const compileStartMs = Date.now();
+          let lastCompileOutputAt = compileStartMs;
+          let lastCompilePhase = `Kompiliere ESP32-Firmware (${safeJobs} Worker)`;
+          let lastCompileFile = "";
           let compileLog = "";
           const onCompileOutput = (chunk: string) => {
+            lastCompileOutputAt = Date.now();
             appendJobLog(chunk.trimEnd());
+            const srcMatch = chunk.match(/([^\\/\s"']+\.(?:ino|cpp|c|S|a|elf|bin))\b/i);
+            if (srcMatch) {
+              lastCompileFile = srcMatch[1].slice(0, 48);
+            }
             if (/compiling sketch|kompiliere sketch|detecting libraries|bibliothek/i.test(chunk)) {
-              job.msg = /detecting libraries|bibliothek/i.test(chunk) ? "Prüfe Bibliotheken..." : "Kompiliere Sketch...";
+              lastCompilePhase = /detecting libraries|bibliothek/i.test(chunk) ? "Prüfe Bibliotheken" : "Kompiliere Sketch";
+              job.msg = `${lastCompilePhase}...`;
               job.pct = Math.max(job.pct, /detecting libraries/i.test(chunk) ? 24 : 28);
             } else if (/compiling libraries|using library|benutzte bibliothek/i.test(chunk)) {
-              job.msg = "Kompiliere Bibliotheken...";
+              lastCompilePhase = "Kompiliere Bibliotheken";
+              job.msg = lastCompileFile ? `${lastCompilePhase}: ${lastCompileFile}` : `${lastCompilePhase}...`;
               job.pct = Math.max(job.pct, 40);
             } else if (/compiling core|using core|verwendete plattform/i.test(chunk)) {
-              job.msg = "Kompiliere ESP32-Core...";
+              lastCompilePhase = "Kompiliere ESP32-Core";
+              job.msg = lastCompileFile ? `${lastCompilePhase}: ${lastCompileFile}` : `${lastCompilePhase}...`;
               job.pct = Math.max(job.pct, 50);
             } else if (/linking everything|verlinke|esptool|elf2bin/i.test(chunk)) {
-              job.msg = "Verlinke Firmware...";
+              lastCompilePhase = "Verlinke Firmware";
+              job.msg = `${lastCompilePhase}...`;
               job.pct = Math.max(job.pct, 58);
             } else if (/sketch uses|der sketch verwendet|global variables|globale variablen/i.test(chunk)) {
-              job.msg = "Kompilierung abgeschlossen – bereite Upload vor...";
+              lastCompilePhase = "Kompilierung abgeschlossen – bereite Upload vor";
+              job.msg = `${lastCompilePhase}...`;
               job.pct = Math.max(job.pct, 62);
-            } else if (job.pct < 60) {
-              job.pct = Math.min(60, job.pct + 1);
+            } else if (job.pct < 59) {
+              job.pct = Math.min(59, job.pct + 1);
             }
           };
           const compileHeartbeat = setInterval(() => {
             if (abortCtrl.signal.aborted || job.state !== "running" || job.stage !== "compile") return;
-            const elapsedSec = Math.max(1, Math.round((Date.now() - compileStartMs) / 1000));
-            if (job.pct < 58) job.pct = Math.min(58, job.pct + 1);
-            if (!/\(\d+\s*s\)$/.test(job.msg)) {
-              job.msg = `${job.msg.replace(/…$/, "")} (${elapsedSec} s)`;
+            const nowMs = Date.now();
+            const elapsedSec = Math.max(1, Math.round((nowMs - compileStartMs) / 1000));
+            const idleSec = Math.max(0, Math.round((nowMs - lastCompileOutputAt) / 1000));
+            if (idleSec < 15 && job.pct < 58) job.pct = Math.min(58, job.pct + 1);
+            const filePart = lastCompileFile ? ` · ${lastCompileFile}` : "";
+            if (idleSec >= 30) {
+              job.msg = `${lastCompilePhase}${filePart} (${elapsedSec} s · keine neue Ausgabe seit ${idleSec} s)`;
             } else {
-              job.msg = job.msg.replace(/\(\d+\s*s\)$/, `(${elapsedSec} s)`);
+              job.msg = `${lastCompilePhase}${filePart} (${elapsedSec} s)`;
             }
           }, 2500);
           compileHeartbeat.unref?.();
@@ -3597,7 +3740,29 @@ try {
   });
 
   // --- Laptop Background Service (raw event -> local & SmartHome commands, per-app volume) ---
+  app.post("/api/service/auth-key/rotate", async (_req: Request, res: Response) => {
+    studioState.service_auth_key = crypto.randomBytes(32).toString("hex");
+    saveStudioState();
+    const prevPort = serialBridgeState.running ? serialBridgeState.port : "";
+    if (prevPort) {
+      await stopSerialBridge();
+      startWindowsSerialBridge(prevPort, "", "");
+    }
+    const fingerprint = getServiceAuthKeyFingerprint();
+    broadcastServiceEvent({
+      type: "service_auth_key_rotated",
+      fingerprint,
+    });
+    res.json({
+      ok: true,
+      service_auth_key_configured: true,
+      service_auth_key_fingerprint: fingerprint,
+      hint: "Bitte Macropad neu flashen, damit es den neuen Auth-Key beim Einstecken sendet.",
+    });
+  });
+
   app.get("/api/service/status", (_req: Request, res: Response) => {
+    ensureServiceAuthKey();
     const firstId = Array.from(projects.keys())[0] || null;
     res.json({
       ...laptopService.getStatus(),
@@ -3607,8 +3772,13 @@ try {
       bridge_running: serialBridgeState.running,
       bridge_supported: serialBridgeState.supported,
       bridge_port: serialBridgeState.port,
+      bridge_authenticated: serialBridgeState.authenticated,
+      bridge_auth_required: serialBridgeState.auth_required,
+      bridge_auth_attempts: serialBridgeState.auth_attempts,
       bridge_error: serialBridgeState.error,
       bridge_last_event: serialBridgeState.last_event,
+      service_auth_key_configured: true,
+      service_auth_key_fingerprint: getServiceAuthKeyFingerprint(),
       known_apps: KNOWN_AUDIO_APP_SUGGESTIONS,
       active_controller_id: firstId,
       revision: serviceRevision,

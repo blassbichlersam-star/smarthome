@@ -161,9 +161,11 @@ export function generateMacropadSerialInfoCpp(opts: {
   hasWifi: boolean;
   pluginEnabled?: boolean;
   supportsPreferences?: boolean;
+  serviceAuthEnabled?: boolean;
 }): string {
   const hasPlugin = opts.pluginEnabled ?? opts.hasWifi;
   const hasTokenStore = hasPlugin && opts.supportsPreferences !== false;
+  const hasServiceAuth = Boolean(opts.serviceAuthEnabled);
   return `String mpSerialLine = "";
 void pollMacropadSerial() {
   while (Serial.available()) {
@@ -171,16 +173,43 @@ void pollMacropadSerial() {
     if (c == '\\n') {
       mpSerialLine.trim();
       if (mpSerialLine == "SMARTHOME_INFO") {
-        Serial.printf("SMARTHOME_INFO {\\"proto\\":${SMARTHOME_PROTOCOL_VERSION},\\"kind\\":\\"macropad\\",\\"chip\\":\\"${opts.chip}\\",\\"controller_id\\":\\"%s\\",\\"fw\\":\\"macropad-3.1.0\\",\\"wifi\\":%s,\\"profile\\":%u}\\n",
-                      CONTROLLER_ID, ${opts.hasWifi ? '(WiFi.status() == WL_CONNECTED ? "true" : "false")' : '"false"'}, activeProfile);
+        Serial.printf("SMARTHOME_INFO {\\"proto\\":${SMARTHOME_PROTOCOL_VERSION},\\"kind\\":\\"macropad\\",\\"chip\\":\\"${opts.chip}\\",\\"controller_id\\":\\"%s\\",\\"fw\\":\\"macropad-3.1.0\\",\\"wifi\\":%s,\\"profile\\":%u,\\"service_auth\\":%s}\\n",
+                      CONTROLLER_ID, ${opts.hasWifi ? '(WiFi.status() == WL_CONNECTED ? "true" : "false")' : '"false"'}, activeProfile, ${hasServiceAuth ? '(serviceAuthConnected ? "true" : "false")' : '"true"'});
       } else if (mpSerialLine == "DEBUG_STATUS") {
-        Serial.printf("[DEBUG] ctrl=%s | profile=%u (%s) | wifi=%d | ip=%s | wsReady=%s | pending=%s | health=%u | lastErr=%s | heap=%u\\n",
+        Serial.printf("[DEBUG] ctrl=%s | profile=%u (%s) | wifi=%d | ip=%s | wsReady=%s | pending=%s | svcAuth=%s | health=%u | lastErr=%s | heap=%u\\n",
                       CONTROLLER_ID, activeProfile, profiles[activeProfile].name,
                       ${opts.hasWifi ? "(int)WiFi.status()" : "-1"},
                       ${opts.hasWifi ? "WiFi.localIP().toString().c_str()" : '"-"'},
                       ${hasPlugin ? '(wsReady ? "true" : "false")' : '"false"'},
                       ${hasPlugin ? '(wsPendingApproval ? "true" : "false")' : '"false"'},
+                      ${hasServiceAuth ? '(serviceAuthConnected ? "ok" : "waiting")' : '"off"'},
                       currentHealth, lastErrorMsg.c_str(), (unsigned)ESP.getFreeHeap());
+      } else if (mpSerialLine == "SERVICE_AUTH_OK" || (mpSerialLine.startsWith("{") && mpSerialLine.indexOf("\\"service_auth_ack\\"") >= 0 && mpSerialLine.indexOf("true") >= 0)) {
+        ${
+          hasServiceAuth
+            ? `if (!serviceAuthConnected) {
+          serviceAuthConnected = true;
+          Serial.println("[Service-AUTH] Mit Hintergrundservice verbunden und authentifiziert.");
+          setLedHealth(LED_TX_OK);
+        }`
+            : `Serial.println("[Service-AUTH] Keine Authentifizierung konfiguriert.");`
+        }
+      } else if (mpSerialLine == "SERVICE_AUTH_FAIL" || (mpSerialLine.startsWith("{") && mpSerialLine.indexOf("\\"service_auth_ack\\"") >= 0 && mpSerialLine.indexOf("false") >= 0)) {
+        ${
+          hasServiceAuth
+            ? `serviceAuthConnected = false;
+        setLedHealth(LED_ERROR, "Auth-Key vom Hintergrundservice abgelehnt");
+        Serial.println("[Service-AUTH] Auth-Key abgelehnt – sende erneut...");`
+            : ""
+        }
+      } else if (mpSerialLine == "SERVICE_AUTH_RESET") {
+        ${
+          hasServiceAuth
+            ? `serviceAuthConnected = false;
+        lastServiceAuthSendMs = 0;
+        Serial.println("[Service-AUTH] Handshake wird neu gestartet.");`
+            : ""
+        }
       } else if (mpSerialLine == "CLEAR_TOKEN") {
         ${
           hasTokenStore

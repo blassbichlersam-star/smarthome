@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import type {
   EncoderFunctionKind,
   MacropadBinding,
@@ -355,13 +356,27 @@ export function buildWindowsTrayScript(opts: WindowsTrayScriptOptions = {}): str
 }
 
 /**
+ * Verifies a service auth key sent by a plugged-in macropad using constant-time
+ * comparison. Returns false for empty, whitespace-only, or mismatched keys.
+ */
+export function verifyServiceAuthKey(provided: unknown, expected: unknown): boolean {
+  const p = String(provided ?? "").trim();
+  const e = String(expected ?? "").trim();
+  if (!p || !e) return false;
+  const pBuf = Buffer.from(p, "utf8");
+  const eBuf = Buffer.from(e, "utf8");
+  if (pBuf.length !== eBuf.length) return false;
+  return crypto.timingSafeEqual(pBuf, eBuf);
+}
+
+/**
  * Generates a Windows PowerShell 5.1-compatible USB-Serial bridge script.
  * Strictly avoids PowerShell 7+ operators (like `??` or `?.`) so it runs
  * reliably on stock Windows 10 and Windows 11.
  */
 export function buildWindowsSerialBridgeScript(): string {
   return `
-param([string]$PortName, [string]$SmartHomeUrl = "", [string]$PluginKey = "")
+param([string]$PortName, [string]$SmartHomeUrl = "", [string]$PluginKey = "", [string]$RequireAuth = "0")
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 Add-Type -AssemblyName System.Windows.Forms
@@ -443,10 +458,14 @@ function Send-PlainText([string]$txt) {
   [System.Windows.Forms.SendKeys]::SendWait($escaped)
 }
 
+$authRequired = ($RequireAuth -eq "1")
+$authVerified = -not $authRequired
+$stdinTask = [Console]::In.ReadLineAsync()
+
 $sp = New-Object System.IO.Ports.SerialPort($PortName, 115200, [System.IO.Ports.Parity]::None, 8, [System.IO.Ports.StopBits]::One)
 $sp.DtrEnable = $false
 $sp.RtsEnable = $false
-$sp.ReadTimeout = 300
+$sp.ReadTimeout = 200
 $sp.NewLine = "\`n"
 $sp.Open()
 Write-Output ("BRIDGE_READY:" + $PortName)
@@ -454,6 +473,25 @@ Write-Output ("BRIDGE_READY:" + $PortName)
 
 try {
   while ($sp.IsOpen) {
+    if ($null -ne $stdinTask -and $stdinTask.IsCompleted) {
+      $cmdLine = $stdinTask.Result
+      if ($null -ne $cmdLine) {
+        $cmdTrim = $cmdLine.Trim()
+        if ($cmdTrim -eq "SERVICE_AUTH_OK") {
+          $authVerified = $true
+          try { $sp.WriteLine("SERVICE_AUTH_OK") } catch {}
+        } elseif ($cmdTrim -eq "SERVICE_AUTH_FAIL") {
+          $authVerified = $false
+          try { $sp.WriteLine("SERVICE_AUTH_FAIL") } catch {}
+        } elseif ($cmdTrim -eq "SERVICE_AUTH_RESET") {
+          $authVerified = -not $authRequired
+          try { $sp.WriteLine("SERVICE_AUTH_RESET") } catch {}
+        }
+        $stdinTask = [Console]::In.ReadLineAsync()
+      } else {
+        $stdinTask = $null
+      }
+    }
     try {
       $line = $sp.ReadLine().Trim()
       if ($line.StartsWith("{")) {
@@ -464,6 +502,14 @@ try {
           continue
         }
         if ($null -eq $obj) { continue }
+        if ($obj.t -eq "service_auth") {
+          Write-Output ("SERVICE_AUTH_REQ:" + ($obj | ConvertTo-Json -Compress))
+          [Console]::Out.Flush()
+          continue
+        }
+        if ($authRequired -and -not $authVerified) {
+          continue
+        }
         if ($obj.t -eq "macro") {
           if ($obj.kind -eq "hotkey") { Send-HotkeyCombo ([string]$obj.payload) }
           elseif ($obj.kind -eq "media") { Send-Media ([string]$obj.payload) }
