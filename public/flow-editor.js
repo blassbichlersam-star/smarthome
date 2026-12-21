@@ -86,6 +86,7 @@
     };
     const op = (v) => OP_SYMBOLS[String(v || "eq")] || String(v || "=");
 
+    const base = (() => {
     switch (node.type) {
       case "in_manual": return "Start per Klick / API";
       case "in_pin": return `${devName(cfg.device_id)} · Pin ${cfg.pin ?? "?"} · ${cfg.mode || "rising"}`;
@@ -116,7 +117,10 @@
       case "logic_and": return "Alle Eingänge wahr";
       case "logic_or": return "Mind. 1 Eingang wahr";
       case "logic_not": return "Signal invertieren";
+      case "logic_nand": return "Nicht alle Eingänge wahr";
+      case "logic_nor": return "Kein Eingang wahr";
       case "logic_xor": return "Genau 1 Eingang wahr";
+      case "logic_xnor": return "Eingänge gleich";
       case "logic_if_else": return `Wenn ${op(cfg.op)} ${String(cfg.value ?? true)} → Ja / Nein`;
       case "logic_multi_condition": return `${Array.isArray(cfg.rules) ? cfg.rules.length : 0} Regel(n) · ${cfg.match === "any" ? "ODER" : "UND"}`;
       case "logic_condition": return `${bundleName(cfg.bundle_id)} · ${cfg.field || "on"} ${op(cfg.op)} ${cfg.value ?? ""}`;
@@ -128,6 +132,8 @@
       case "logic_counter": return `Zähler „${cfg.key || "counter_1"}“ (${cfg.action || "inc"})`;
       case "logic_switch": return Array.isArray(cfg.cases) && cfg.cases.length ? `Fälle: ${cfg.cases.slice(0, 3).join(", ")}` : "Mehrfachauswahl";
       case "logic_debounce": return `Entprellen: ${cfg.window_ms ?? 1000} ms`;
+      case "logic_r_trig": return "Steigende Flanke (CLK: 0→1)";
+      case "logic_f_trig": return "Fallende Flanke (CLK: 1→0)";
       case "time_timer": return `Timer: ${cfg.seconds ?? 5} s`;
       case "time_delay": return `Verzögerung: ${cfg.delay_ms ?? 2000} ms`;
       case "time_interval": return `Abstand: ${cfg.interval_s ?? 60} s`;
@@ -157,6 +163,8 @@
       case "out_set_value": return `${bundleName(cfg.bundle_id)} · ${cfg.field || "brightness"} = ${cfg.value ?? ""}`;
       default: return "";
     }
+    })();
+    return base;
   }
 
   function clientAutoLayout(nodes, edges, catalog) {
@@ -614,13 +622,15 @@
         const f = idMap.get(e.from);
         const t = idMap.get(e.to);
         if (f && t) {
-          activeFlow.edges.push({
+          const clonedEdge = {
             id: `e_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
             from: f,
             to: t,
             fromPort: e.fromPort || "out",
             toPort: e.toPort || "in",
-          });
+          };
+          if (e.negated === true) clonedEdge.negated = true;
+          activeFlow.edges.push(clonedEdge);
         }
       }
       selectedIds = newIds;
@@ -850,6 +860,17 @@
       return Math.round(((idx + 1) / (def.outputPorts.length + 1)) * nodeHeight);
     }
 
+    function toggleEdgeNegation(edge) {
+      if (!edge) return;
+      edge.negated = edge.negated ? undefined : true;
+      selectedEdgeId = edge.id;
+      selectedIds.clear();
+      pushHistory();
+      paintCanvas();
+      paintInspector();
+      toast(edge.negated ? "Verbindung negiert (NICHT)." : "Negation entfernt.", "info");
+    }
+
     function drawWires() {
       while (wireSvg.firstChild) wireSvg.removeChild(wireSvg.firstChild);
       if (!activeFlow) return;
@@ -866,31 +887,92 @@
         const x2 = to.x;
         const y2 = to.y + Math.round(h2 / 2);
         const dx = Math.max(54, Math.abs(x2 - x1) * 0.5);
-        const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
-        path.setAttribute("d", `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`);
-        let cls = "fe-wire";
-        if (edge.id === selectedEdgeId) cls += " is-selected";
-        if (edge.fromPort === "true") cls += " is-port-true";
-        if (edge.fromPort === "false") cls += " is-port-false";
-        path.setAttribute("class", cls);
-        path.setAttribute("title", "Klicken zum Auswählen (Entf zum Löschen)");
-        path.addEventListener("click", (e) => {
+        const dAttr = `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
+        const midX = Math.round((x1 + x2) / 2);
+        const midY = Math.round((y1 + y2) / 2);
+
+        const grp = document.createElementNS("http://www.w3.org/2000/svg", "g");
+        let grpCls = "fe-wire-group";
+        if (edge.id === selectedEdgeId) grpCls += " is-selected";
+        if (edge.negated) grpCls += " is-negated";
+        grp.setAttribute("class", grpCls);
+
+        const hit = document.createElementNS("http://www.w3.org/2000/svg", "path");
+        hit.setAttribute("d", dAttr);
+        hit.setAttribute("class", "fe-wire-hit");
+        hit.setAttribute("title", "Klicken: Auswählen · Doppelklick / Rechtsklick: Negation (NICHT) umschalten · Entf: Löschen");
+        const onSelect = (e) => {
           e.stopPropagation();
           selectedEdgeId = selectedEdgeId === edge.id ? null : edge.id;
           if (selectedEdgeId) selectedIds.clear();
           paintCanvas();
           paintInspector();
-        });
-        wireSvg.appendChild(path);
+        };
+        const onToggleNeg = (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          toggleEdgeNegation(edge);
+        };
+        hit.addEventListener("click", onSelect);
+        hit.addEventListener("dblclick", onToggleNeg);
+        hit.addEventListener("contextmenu", onToggleNeg);
+        grp.appendChild(hit);
 
-        if (edge.fromPort && edge.fromPort !== "out") {
-          const tx = document.createElementNS("http://www.w3.org/2000/svg", "text");
-          tx.setAttribute("x", String(Math.round((x1 + x2) / 2)));
-          tx.setAttribute("y", String(Math.round((y1 + y2) / 2) - 6));
-          tx.setAttribute("class", "fe-wire-label");
-          tx.textContent = edge.fromPort === "true" ? "Ja" : edge.fromPort === "false" ? "Nein" : edge.fromPort;
-          wireSvg.appendChild(tx);
+        const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+        path.setAttribute("d", dAttr);
+        let cls = "fe-wire";
+        if (edge.id === selectedEdgeId) cls += " is-selected";
+        if (edge.fromPort === "true") cls += " is-port-true";
+        if (edge.fromPort === "false") cls += " is-port-false";
+        if (edge.negated) cls += " is-negated";
+        path.setAttribute("class", cls);
+        grp.appendChild(path);
+
+        if (edge.negated) {
+          const bubble = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+          bubble.setAttribute("cx", String(x2 - 10));
+          bubble.setAttribute("cy", String(y2));
+          bubble.setAttribute("r", "5.5");
+          bubble.setAttribute("class", "fe-wire-neg-bubble");
+          bubble.setAttribute("title", "Negation entfernen");
+          bubble.addEventListener("click", onToggleNeg);
+          grp.appendChild(bubble);
         }
+
+        // One-click negation toggle button on hovered or selected wires
+        const btn = document.createElementNS("http://www.w3.org/2000/svg", "g");
+        btn.setAttribute("class", "fe-wire-neg-btn" + (edge.negated ? " is-active" : ""));
+        btn.setAttribute("transform", `translate(${midX}, ${midY})`);
+        btn.addEventListener("click", onToggleNeg);
+        const btnBg = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+        btnBg.setAttribute("r", "10");
+        const btnTitle = document.createElementNS("http://www.w3.org/2000/svg", "title");
+        btnTitle.textContent = edge.negated ? "Negation entfernen (NICHT aus)" : "Verbindung negieren (NICHT an)";
+        const btnTxt = document.createElementNS("http://www.w3.org/2000/svg", "text");
+        btnTxt.setAttribute("text-anchor", "middle");
+        btnTxt.setAttribute("dominant-baseline", "central");
+        btnTxt.textContent = "¬";
+        btn.appendChild(btnTitle);
+        btn.appendChild(btnBg);
+        btn.appendChild(btnTxt);
+        grp.appendChild(btn);
+
+        const basePortLabel = edge.fromPort && edge.fromPort !== "out"
+          ? (edge.fromPort === "true" ? "Ja" : edge.fromPort === "false" ? "Nein" : edge.fromPort)
+          : "";
+        const wireLabel = edge.negated ? (basePortLabel ? `NICHT ${basePortLabel}` : "NICHT") : basePortLabel;
+        if (wireLabel) {
+          const tx = document.createElementNS("http://www.w3.org/2000/svg", "text");
+          tx.setAttribute("x", String(midX));
+          tx.setAttribute("y", String(midY - 14));
+          tx.setAttribute("text-anchor", "middle");
+          tx.setAttribute("class", "fe-wire-label is-clickable" + (edge.negated ? " is-negated" : ""));
+          tx.textContent = wireLabel;
+          tx.addEventListener("click", onToggleNeg);
+          grp.appendChild(tx);
+        }
+
+        wireSvg.appendChild(grp);
       }
     }
 
@@ -1125,10 +1207,32 @@
     async function paintInspector() {
       const selNodeId = primarySelectedId();
       if (selectedEdgeId && !selNodeId) {
+        const edge = activeFlow?.edges?.find((e) => e.id === selectedEdgeId);
         setChildren(
           inspectorHost,
           h("h3", {}, "Verbindung"),
-          h("p", { class: "small muted" }, "Verbindung ausgewählt. Klicke unten oder drücke Entf zum Löschen."),
+          edge
+            ? h("div", { class: "btns", style: "margin:6px 0 8px;flex-wrap:wrap" },
+                h("button", {
+                  type: "button",
+                  class: edge.negated ? "primary sm" : "sm",
+                  onclick: () => toggleEdgeNegation(edge),
+                }, edge.negated ? "¬ Negation aufheben" : "¬ Verbindung negieren"),
+              )
+            : null,
+          edge
+            ? h("label", { class: "check", style: "margin:4px 0 8px" },
+                h("input", {
+                  type: "checkbox",
+                  checked: Boolean(edge.negated),
+                  onchange: () => toggleEdgeNegation(edge),
+                }),
+                "Verbindung negieren (NICHT)",
+              )
+            : null,
+          edge
+            ? h("p", { class: "small muted" }, "Kehrt das Signal auf dieser Verbindung um (wahr ↔ falsch). Schnellzugriff: Klick auf „¬“ auf der Linie, Doppelklick, Rechtsklick oder Taste N.")
+            : h("p", { class: "small muted" }, "Verbindung ausgewählt."),
           h("button", { type: "button", class: "danger sm", onclick: deleteSelected }, "Verbindung löschen"),
         );
         return;
@@ -1310,6 +1414,21 @@
       if (node.type === "logic_debounce") {
         fields.push(h("label", {}, "Zeitfenster (ms)", h("input", { type: "number", min: 0, value: cfg.window_ms ?? 1000, oninput: (e) => upd("window_ms", Number(e.target.value)) })));
       }
+      if (node.type === "logic_r_trig" || node.type === "logic_f_trig") {
+        fields.push(h("p", { class: "small muted" },
+          node.type === "logic_r_trig"
+            ? "Beckhoff R_TRIG: Eingang CLK, Ausgang Q. Q wird genau einmal WAHR, wenn CLK von 0 auf 1 wechselt (Q = CLK UND NICHT M)."
+            : "Beckhoff F_TRIG: Eingang CLK, Ausgang Q. Q wird genau einmal WAHR, wenn CLK von 1 auf 0 wechselt (Q = NICHT CLK UND M).",
+        ));
+        fields.push(h("label", { class: "check" },
+          h("input", {
+            type: "checkbox",
+            checked: Boolean(cfg.init_high),
+            onchange: (e) => upd("init_high", e.target.checked ? true : false),
+          }),
+          "Startwert M (vorheriger CLK) = 1",
+        ));
+      }
       if (node.type === "in_mqtt" || node.type === "out_mqtt") {
         fields.push(h("label", {}, "MQTT-Topic", h("input", { value: cfg.topic || "", oninput: (e) => upd("topic", e.target.value) })));
         if (node.type === "in_mqtt") fields.push(h("label", {}, "Textfilter (optional)", h("input", { value: cfg.match || "", oninput: (e) => upd("match", e.target.value) })));
@@ -1485,6 +1604,10 @@
       if (mod && e.key.toLowerCase() === "d") { e.preventDefault(); duplicateSelected(); return; }
       if (mod && e.key.toLowerCase() === "z") { e.preventDefault(); if (e.shiftKey) redo(); else undo(); return; }
       if (mod && e.key.toLowerCase() === "s") { e.preventDefault(); persistFlow(false); return; }
+      if (!mod && e.key.toLowerCase() === "n" && selectedEdgeId) {
+        const edge = activeFlow?.edges?.find((ed) => ed.id === selectedEdgeId);
+        if (edge) { e.preventDefault(); toggleEdgeNegation(edge); return; }
+      }
       if (e.key === "Delete" || e.key === "Backspace") {
         if (deleteSelected()) e.preventDefault();
       }

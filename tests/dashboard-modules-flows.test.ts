@@ -5,7 +5,16 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { SmarthomeDatabase } from "../server/db.js";
-import { executeFlowGraph, FLOW_NODE_CATALOG, validateFlowGraph, type FlowEdge, type FlowNode } from "../server/flows.js";
+import {
+  executeFlowGraph,
+  FLOW_NODE_CATALOG,
+  summarizeFlowNode,
+  validateFlowGraph,
+  type FlowEdge,
+  type FlowExecutionContext,
+  type FlowNode,
+} from "../server/flows.js";
+import { loadPersistentFlowMaps } from "../server/flow-state.js";
 import {
   buildDefaultModuleState,
   MODULE_CATALOG,
@@ -424,3 +433,213 @@ test("static frontend checks: macropad tab removed, energy hidden by default, ne
   assert.match(viewsExtra, /pin_trigger/);
   assert.match(viewsExtra, /eligible-pins/);
 });
+
+function makeDryRunCtx(overrides: Partial<FlowExecutionContext> = {}): FlowExecutionContext {
+  return {
+    triggerType: "manual",
+    event: { device_id: 1, pin: 4, value: 1 },
+    dryRun: true,
+    lastRunByNode: new Map(),
+    readBundleValue: () => ({ on: false }),
+    readDeviceOnline: () => true,
+    readPinValue: () => 1,
+    executeBundle: async () => ({ ok: true, message: "OK" }),
+    setPin: async () => ({ ok: true, message: "OK" }),
+    activateScene: async () => ({ ok: true, message: "OK" }),
+    triggerAutomation: async () => ({ ok: true, message: "OK" }),
+    publishMqtt: async () => ({ ok: true }),
+    ...overrides,
+  };
+}
+
+test("flows negation: NAND, NOR, XNOR truth tables and no per-block negation metadata", async () => {
+  for (const gateType of ["logic_nand", "logic_nor", "logic_xnor"] as const) {
+    assert.ok(
+      FLOW_NODE_CATALOG.some((d) => d.type === gateType),
+      `${gateType} must be in FLOW_NODE_CATALOG`,
+    );
+  }
+  assert.ok(
+    FLOW_NODE_CATALOG.every((d) => !(d as any).negatable),
+    "no block should be marked negatable (only wires are negated)",
+  );
+
+  const combos: Array<[boolean, boolean]> = [
+    [false, false],
+    [false, true],
+    [true, false],
+    [true, true],
+  ];
+  for (const [a, b] of combos) {
+    const nodes: FlowNode[] = [
+      { id: "a", type: "in_device_online", label: "A", x: 0, y: 0, config: { device_id: 1 } },
+      { id: "b", type: "in_device_online", label: "B", x: 0, y: 120, config: { device_id: 2 } },
+      { id: "nand", type: "logic_nand", x: 240, y: 0, config: {} },
+      { id: "nor", type: "logic_nor", x: 240, y: 120, config: {} },
+      { id: "xnor", type: "logic_xnor", x: 240, y: 240, config: {} },
+    ];
+    const edges: FlowEdge[] = [
+      { id: "e1", from: "a", to: "nand" },
+      { id: "e2", from: "b", to: "nand" },
+      { id: "e3", from: "a", to: "nor" },
+      { id: "e4", from: "b", to: "nor" },
+      { id: "e5", from: "a", to: "xnor" },
+      { id: "e6", from: "b", to: "xnor" },
+    ];
+    const res = await executeFlowGraph(
+      nodes,
+      edges,
+      makeDryRunCtx({ readDeviceOnline: (id) => (id === 1 ? a : b) }),
+    );
+    assert.equal(res.ok, true);
+    const getActive = (id: string) => res.trace.find((t) => t.node_id === id)?.active;
+    assert.equal(getActive("nand"), !(a && b), `NAND(${a},${b})`);
+    assert.equal(getActive("nor"), !(a || b), `NOR(${a},${b})`);
+    assert.equal(getActive("xnor"), a === b, `XNOR(${a},${b})`);
+  }
+});
+
+test("flows negation: edge.negated validation, signal inversion, and block config.negated ignored", async () => {
+  const nodes: FlowNode[] = [
+    { id: "in1", type: "in_device_online", x: 0, y: 0, config: { device_id: 1, negated: true } },
+    { id: "if1", type: "logic_if_else", x: 220, y: 0, config: { op: "eq", value: true } },
+    { id: "outTrueNeg", type: "out_device_on", x: 480, y: -60, config: { bundle_id: 1 } },
+    { id: "outFalseNeg", type: "out_device_on", x: 480, y: 60, config: { bundle_id: 2 } },
+    { id: "outPlain", type: "out_device_on", x: 480, y: 180, config: { bundle_id: 3 } },
+  ];
+  const edges: FlowEdge[] = [
+    { id: "e1", from: "in1", to: "if1" },
+    { id: "e2", from: "if1", fromPort: "true", to: "outTrueNeg", negated: true },
+    { id: "e3", from: "if1", fromPort: "false", to: "outFalseNeg", negated: true },
+    { id: "e4", from: "in1", to: "outPlain", negated: true },
+  ];
+
+  // Block summary must not have NICHT prefix even if legacy config.negated is present
+  assert.doesNotMatch(summarizeFlowNode(nodes[0]), /^NICHT:/);
+
+  const valid = validateFlowGraph(nodes, edges, {
+    validDeviceIds: new Set([1]),
+    validBundleIds: new Set([1, 2, 3]),
+    validSceneIds: new Set(),
+    validAutomationIds: new Set(),
+  });
+  assert.equal(valid.ok, true);
+  assert.equal(valid.edges.find((e) => e.id === "e2")?.negated, true);
+  assert.equal(valid.edges.find((e) => e.id === "e4")?.negated, true);
+
+  // in1 ignores config.negated and stays true -> if1 cond is true -> true-branch active, false-branch inactive
+  // Negating true-branch yields false; negating false-branch yields true; negating in1 yields false
+  const res = await executeFlowGraph(
+    nodes,
+    edges,
+    makeDryRunCtx({ readDeviceOnline: () => true }),
+  );
+  assert.equal(res.ok, true);
+  assert.equal(res.trace.find((t) => t.node_id === "in1")?.active, true, "block config.negated must be ignored");
+  assert.equal(res.trace.find((t) => t.node_id === "outTrueNeg")?.active, false);
+  assert.equal(res.trace.find((t) => t.node_id === "outFalseNeg")?.active, true);
+  assert.equal(res.trace.find((t) => t.node_id === "outPlain")?.active, false);
+});
+
+test("flows Beckhoff triggers: R_TRIG, F_TRIG, negated wire combo, flow isolation, and SQLite persistence", async () => {
+  assert.ok(FLOW_NODE_CATALOG.some((d) => d.type === "logic_r_trig"));
+  assert.ok(FLOW_NODE_CATALOG.some((d) => d.type === "logic_f_trig"));
+  assert.match(summarizeFlowNode({ id: "r1", type: "logic_r_trig", label: "R_TRIG", x: 0, y: 0, config: {} }), /0→1/);
+  assert.match(summarizeFlowNode({ id: "f1", type: "logic_f_trig", label: "F_TRIG", x: 0, y: 0, config: {} }), /1→0/);
+
+  const edgeMem = new Map<string, boolean>();
+  const nodes: FlowNode[] = [
+    { id: "clk", type: "in_device_online", x: 0, y: 0, config: { device_id: 1 } },
+    { id: "rtrig", type: "logic_r_trig", x: 220, y: 0, config: {} },
+    { id: "ftrig", type: "logic_f_trig", x: 220, y: 120, config: {} },
+    { id: "rtrigNeg", type: "logic_r_trig", x: 220, y: 240, config: {} },
+  ];
+  const edges: FlowEdge[] = [
+    { id: "e1", from: "clk", to: "rtrig" },
+    { id: "e2", from: "clk", to: "ftrig" },
+    { id: "e3", from: "clk", to: "rtrigNeg", negated: true },
+  ];
+
+  // Sequence: 0, 0, 1, 1, 0, 0, 1, 0
+  const seq = [false, false, true, true, false, false, true, false];
+  const rOut: boolean[] = [];
+  const fOut: boolean[] = [];
+  const rNegOut: boolean[] = [];
+  for (const clkVal of seq) {
+    const res = await executeFlowGraph(
+      nodes,
+      edges,
+      makeDryRunCtx({
+        edgeStateByNode: edgeMem,
+        stateKeyPrefix: "flowA:",
+        readDeviceOnline: () => clkVal,
+      }),
+    );
+    rOut.push(Boolean(res.trace.find((t) => t.node_id === "rtrig")?.active));
+    fOut.push(Boolean(res.trace.find((t) => t.node_id === "ftrig")?.active));
+    rNegOut.push(Boolean(res.trace.find((t) => t.node_id === "rtrigNeg")?.active));
+  }
+
+  // R_TRIG fires on 0->1 transitions (indices 2 and 6)
+  assert.deepEqual(rOut, [false, false, true, false, false, false, true, false]);
+  // F_TRIG fires on 1->0 transitions (indices 4 and 7)
+  assert.deepEqual(fOut, [false, false, false, false, true, false, false, true]);
+  // R_TRIG with negated wire: inverted input is [1, 1, 0, 0, 1, 1, 0, 1] -> rises at 0 (from default M=0), 4, 7
+  assert.deepEqual(rNegOut, [true, false, false, false, true, false, false, true]);
+
+  // Different flow with same node ID must be isolated by stateKeyPrefix
+  const flowBRes = await executeFlowGraph(
+    nodes.slice(0, 2),
+    edges.slice(0, 1),
+    makeDryRunCtx({
+      edgeStateByNode: edgeMem,
+      stateKeyPrefix: "flowB:",
+      readDeviceOnline: () => true,
+    }),
+  );
+  assert.equal(flowBRes.trace.find((t) => t.node_id === "rtrig")?.active, true, "flowB must start with fresh M=0");
+
+  // SQLite persistence check for edge_trig kind
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sh-edgetrig-"));
+  const dbPath = path.join(dir, "smarthome.sqlite");
+  try {
+    let db = new SmarthomeDatabase(dbPath);
+    const maps1 = loadPersistentFlowMaps(db);
+    maps1.edgeStates.set("42:r1", true);
+    db.close();
+
+    db = new SmarthomeDatabase(dbPath);
+    const maps2 = loadPersistentFlowMaps(db);
+    assert.equal(maps2.edgeStates.get("42:r1"), true);
+    db.close();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("flows negation & triggers: frontend editor and stylesheet wiring", () => {
+  const editorJs = fs.readFileSync("public/flow-editor.js", "utf8");
+  const styleCss = fs.readFileSync("public/style.css", "utf8");
+
+  assert.match(editorJs, /fe-wire-hit/);
+  assert.match(editorJs, /fe-wire-neg-btn/);
+  assert.match(editorJs, /fe-wire-neg-bubble/);
+  assert.match(editorJs, /Verbindung negieren \(NICHT\)/);
+  assert.match(editorJs, /toggleEdgeNegation/);
+  assert.match(editorJs, /contextmenu/);
+  assert.match(editorJs, /logic_r_trig/);
+  assert.match(editorJs, /logic_f_trig/);
+
+  // Block negation UI must be removed
+  assert.doesNotMatch(editorJs, /Ergebnis negieren \(NICHT\)/);
+  assert.doesNotMatch(editorJs, /Bedingung negieren/);
+  assert.doesNotMatch(editorJs, /fe-mini-badge is-negated/);
+
+  assert.match(styleCss, /\.fe-wire-hit/);
+  assert.match(styleCss, /\.fe-wire\.is-negated/);
+  assert.match(styleCss, /\.fe-wire-neg-bubble/);
+  assert.match(styleCss, /\.fe-wire-neg-btn/);
+  assert.match(styleCss, /\.fe-wire-label\.is-negated/);
+  assert.doesNotMatch(styleCss, /\.fe-mini-badge\.is-negated/);
+});
+

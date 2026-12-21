@@ -1,4 +1,4 @@
-export type FlowStateKind = "var" | "counter" | "stopwatch" | "countdown" | "device_status";
+export type FlowStateKind = "var" | "counter" | "stopwatch" | "countdown" | "device_status" | "edge_trig";
 
 export interface StopwatchState {
   started_at_ms: number;
@@ -316,6 +316,7 @@ export function loadPersistentFlowMaps(
   counters: PersistentMap<number>;
   stopwatches: PersistentMap<number>;
   countdowns: PersistentMap<CountdownState>;
+  edgeStates: PersistentMap<boolean>;
   restoreErrors: string[];
 } {
   const restoreErrors: string[] = [];
@@ -362,11 +363,14 @@ export function loadPersistentFlowMaps(
     return undefined;
   });
 
+  const edgeInit = loadKind<boolean>("edge_trig", (v) => (typeof v === "boolean" ? v : undefined));
+
   return {
     variables: new PersistentMap<unknown>("var", storage, onError, varInit),
     counters: new PersistentMap<number>("counter", storage, onError, cntInit),
     stopwatches: new PersistentMap<number>("stopwatch", storage, onError, swInit),
     countdowns: new PersistentMap<CountdownState>("countdown", storage, onError, cdInit),
+    edgeStates: new PersistentMap<boolean>("edge_trig", storage, onError, edgeInit),
     restoreErrors,
   };
 }

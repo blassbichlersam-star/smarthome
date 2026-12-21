@@ -4428,6 +4428,19 @@ body.is-grid-dragging {
 .fe-tint-red { border-left: 4px solid #ef4444; }
 .fe-tint-teal { border-left: 4px solid #14b8a6; }
 
+.fe-wire-hit {
+  fill: none;
+  stroke: transparent;
+  stroke-width: 16;
+  pointer-events: stroke;
+  cursor: pointer;
+}
+
+.fe-wire-group:hover .fe-wire {
+  stroke: var(--warn);
+  stroke-width: 3.2;
+}
+
 .fe-wire.is-selected {
   stroke: var(--acc);
   stroke-width: 3.2;
@@ -4441,6 +4454,57 @@ body.is-grid-dragging {
   stroke: var(--warn, #ef4444);
 }
 
+.fe-wire.is-negated {
+  stroke: var(--warn, #ef4444);
+  stroke-dasharray: 6 4;
+}
+
+.fe-wire-neg-bubble {
+  fill: var(--surf);
+  stroke: var(--warn, #ef4444);
+  stroke-width: 2.2;
+  pointer-events: all;
+  cursor: pointer;
+}
+
+.fe-wire-neg-btn {
+  opacity: 0;
+  pointer-events: none;
+  cursor: pointer;
+  transition: opacity 120ms ease;
+}
+
+.fe-wire-group:hover .fe-wire-neg-btn,
+.fe-wire-group.is-selected .fe-wire-neg-btn {
+  opacity: 1;
+  pointer-events: all;
+}
+
+.fe-wire-neg-btn circle {
+  fill: var(--surf);
+  stroke: var(--line-strong);
+  stroke-width: 1.8;
+}
+
+.fe-wire-neg-btn:hover circle,
+.fe-wire-neg-btn.is-active circle {
+  fill: var(--warn, #ef4444);
+  stroke: var(--warn, #ef4444);
+}
+
+.fe-wire-neg-btn text {
+  font-size: 13px;
+  font-weight: 700;
+  fill: var(--ink);
+  pointer-events: none;
+  user-select: none;
+}
+
+.fe-wire-neg-btn:hover text,
+.fe-wire-neg-btn.is-active text {
+  fill: #fff;
+}
+
 .fe-wire-label {
   font-size: 10px;
   font-weight: 700;
@@ -4448,6 +4512,15 @@ body.is-grid-dragging {
   paint-order: stroke;
   stroke: var(--surf);
   stroke-width: 3px;
+}
+
+.fe-wire-label.is-clickable {
+  pointer-events: all;
+  cursor: pointer;
+}
+
+.fe-wire-label.is-negated {
+  fill: var(--warn, #ef4444);
 }
 
 .fe-port.is-true {

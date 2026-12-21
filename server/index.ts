@@ -6680,6 +6680,7 @@ function buildFlowExecutionContext(
   triggerType: "manual" | "pin" | "sensor" | "device" | "mqtt" | "schedule" | "discovered",
   ev?: DomainEvent & { reconnected?: boolean; protocol?: string },
   dryRun = false,
+  flowId?: number,
 ) {
   const sunTimes = automations.getSolarInfo?.() || null;
   return {
@@ -6705,6 +6706,8 @@ function buildFlowExecutionContext(
     stopwatches: persistentFlow.stopwatches,
     countdowns: persistentFlow.countdowns,
     debounceByNode: flowDebounceByNode,
+    edgeStateByNode: dryRun ? new Map(persistentFlow.edgeStates) : persistentFlow.edgeStates,
+    ...(flowId ? { stateKeyPrefix: `${flowId}:` } : {}),
     ...(sunTimes ? { solarInfo: { sunrise_hhmm: sunTimes.sunrise_hhmm, sunset_hhmm: sunTimes.sunset_hhmm } } : {}),
     readBundleValue: (bundleId: number) => {
       const b = store.bundles.get(bundleId);
@@ -6816,7 +6819,7 @@ async function evaluateFlowsForEvent(ev: DomainEvent & { reconnected?: boolean; 
 
     activeFlowIds.add(row.id);
     try {
-      const res = await executeFlowGraph(nodes, edges, buildFlowExecutionContext(triggerType, ev, false));
+      const res = await executeFlowGraph(nodes, edges, buildFlowExecutionContext(triggerType, ev, false, row.id));
       store.db.updateFlowGraph(row.id, { last_error: res.ok ? null : `${res.failed_outputs} Ausgang/Ausgänge fehlgeschlagen` });
     } catch (err) {
       store.db.updateFlowGraph(row.id, { last_error: err instanceof Error ? err.message : String(err) });
@@ -7024,7 +7027,7 @@ app.post("/api/flows/:id/run", async (req: Request, res: Response) => {
   const dryRun = Boolean(req.body?.dry_run);
   activeFlowIds.add(id);
   try {
-    const result = await executeFlowGraph(nodes, edges, buildFlowExecutionContext("manual", undefined, dryRun));
+    const result = await executeFlowGraph(nodes, edges, buildFlowExecutionContext("manual", undefined, dryRun, id));
     res.json({ ...result, dry_run: dryRun });
   } finally {
     activeFlowIds.delete(id);

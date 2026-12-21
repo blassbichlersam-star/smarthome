@@ -22,7 +22,10 @@ export type FlowNodeType =
   | "logic_and"
   | "logic_or"
   | "logic_not"
+  | "logic_nand"
+  | "logic_nor"
   | "logic_xor"
+  | "logic_xnor"
   | "logic_if_else"
   | "logic_multi_condition"
   | "logic_condition"
@@ -34,6 +37,8 @@ export type FlowNodeType =
   | "logic_counter"
   | "logic_switch"
   | "logic_debounce"
+  | "logic_r_trig"
+  | "logic_f_trig"
   // Zeit
   | "time_timer"
   | "time_delay"
@@ -84,6 +89,7 @@ export interface FlowEdge {
   to: string;
   fromPort?: string;
   toPort?: string;
+  negated?: boolean;
 }
 
 export interface FlowNodeDef {
@@ -136,7 +142,12 @@ export const FLOW_NODE_CATALOG: FlowNodeDef[] = [
   { type: "logic_and", category: "logic", label: "AND (UND)", description: "Nur wahr, wenn alle verbundenen Eingänge wahr sind.", inputs: 2, outputs: 1, defaultConfig: {} },
   { type: "logic_or", category: "logic", label: "OR (ODER)", description: "Wahr, sobald mindestens ein Eingang wahr ist.", inputs: 2, outputs: 1, defaultConfig: {} },
   { type: "logic_not", category: "logic", label: "NOT (NICHT)", description: "Invertiert das Eingangssignal.", inputs: 1, outputs: 1, defaultConfig: {} },
+  { type: "logic_nand", category: "logic", label: "NAND (NICHT-UND)", description: "Wahr, außer alle verbundenen Eingänge sind gleichzeitig wahr.", inputs: 2, outputs: 1, defaultConfig: {} },
+  { type: "logic_nor", category: "logic", label: "NOR (NICHT-ODER)", description: "Wahr, nur wenn kein verbundener Eingang wahr ist.", inputs: 2, outputs: 1, defaultConfig: {} },
   { type: "logic_xor", category: "logic", label: "XOR (Entweder/Oder)", description: "Wahr, wenn genau ein Eingang wahr ist.", inputs: 2, outputs: 1, defaultConfig: {} },
+  { type: "logic_xnor", category: "logic", label: "XNOR (Gleichheit)", description: "Wahr, wenn alle Eingänge gleich sind (gerade Anzahl wahr).", inputs: 2, outputs: 1, defaultConfig: {} },
+  { type: "logic_r_trig", category: "logic", label: "R_TRIG (Steigende Flanke)", description: "Wie Beckhoff/IEC 61131-3: Q ist genau einmal WAHR beim Wechsel von CLK von FALSCH auf WAHR.", inputs: 1, outputs: 1, defaultConfig: { init_high: false } },
+  { type: "logic_f_trig", category: "logic", label: "F_TRIG (Fallende Flanke)", description: "Wie Beckhoff/IEC 61131-3: Q ist genau einmal WAHR beim Wechsel von CLK von WAHR auf FALSCH.", inputs: 1, outputs: 1, defaultConfig: { init_high: false } },
   { type: "logic_if_else", category: "logic", label: "Wenn / Dann / Sonst", description: "Verzweigt anhand einer Bedingung auf die Ausgänge „Ja“ (true) oder „Nein“ (false).", inputs: 1, outputs: 2, outputPorts: ["true", "false"], defaultConfig: { op: "eq", value: true } },
   { type: "logic_multi_condition", category: "logic", label: "Mehrfachbedingung", description: "Prüft mehrere Regeln (alle/mindestens eine) auf einmal.", inputs: 1, outputs: 1, defaultConfig: { match: "all", rules: [{ bundle_id: null, field: "on", op: "eq", value: true }] } },
   { type: "logic_condition", category: "logic", label: "Bedingung", description: "Prüft einen Bündel-Zustand oder Wert als Gate.", inputs: 1, outputs: 1, defaultConfig: { bundle_id: null, field: "on", op: "eq", value: true } },
@@ -220,6 +231,7 @@ export function summarizeFlowNode(node: FlowNode, lookup: FlowLookup = {}): stri
   };
   const opSym = (op: unknown) => OP_SYMBOLS[String(op || "eq")] || String(op || "=");
 
+  const baseSummary = (() => {
   switch (node.type) {
     case "in_manual":
       return "Start per Klick / API";
@@ -268,8 +280,14 @@ export function summarizeFlowNode(node: FlowNode, lookup: FlowLookup = {}): stri
       return "Mind. 1 Eingang wahr";
     case "logic_not":
       return "Signal invertieren";
+    case "logic_nand":
+      return "Nicht alle Eingänge wahr";
+    case "logic_nor":
+      return "Kein Eingang wahr";
     case "logic_xor":
       return "Genau 1 Eingang wahr";
+    case "logic_xnor":
+      return "Eingänge gleich";
     case "logic_if_else":
       return `Wenn ${opSym(cfg.op)} ${String(cfg.value ?? true)} → Ja / Nein`;
     case "logic_multi_condition": {
@@ -296,6 +314,10 @@ export function summarizeFlowNode(node: FlowNode, lookup: FlowLookup = {}): stri
     }
     case "logic_debounce":
       return `Entprellen: ${String(cfg.window_ms ?? 1000)} ms`;
+    case "logic_r_trig":
+      return "Steigende Flanke (CLK: 0→1)";
+    case "logic_f_trig":
+      return "Fallende Flanke (CLK: 1→0)";
     case "time_timer":
       return `Timer: ${String(cfg.seconds ?? 5)} s`;
     case "time_delay":
@@ -351,6 +373,8 @@ export function summarizeFlowNode(node: FlowNode, lookup: FlowLookup = {}): stri
     default:
       return "";
   }
+  })();
+  return baseSummary;
 }
 
 export function autoLayoutFlowGraph(nodes: FlowNode[], edges: FlowEdge[]): FlowNode[] {
@@ -609,13 +633,15 @@ export function validateFlowGraph(
     const key = `${from}:${fromPort}->${to}:${toPort}`;
     if (seenEdge.has(key)) continue;
     seenEdge.add(key);
-    edges.push({
+    const edge: FlowEdge = {
       id: String(obj.id || `e_${from}_${to}_${fromPort}`).slice(0, 80),
       from,
       to,
       fromPort,
       toPort,
-    });
+    };
+    if (obj.negated === true) edge.negated = true;
+    edges.push(edge);
     adj.get(from)!.push(to);
     outgoing.set(from, (outgoing.get(from) || 0) + 1);
     incoming.set(to, (incoming.get(to) || 0) + 1);
@@ -753,6 +779,8 @@ export interface FlowExecutionContext {
   stopwatches?: Map<string, number>;
   countdowns?: Map<string, { ends_at_ms: number; duration_ms: number; started_at_ms: number }>;
   debounceByNode?: Map<string, number>;
+  edgeStateByNode?: Map<string, boolean>;
+  stateKeyPrefix?: string;
   solarInfo?: { sunrise_hhmm?: string; sunset_hhmm?: string };
   readBundleValue: (bundleId: number) => Record<string, unknown> | null;
   readDeviceOnline: (deviceId: number) => boolean;
@@ -878,16 +906,22 @@ export async function executeFlowGraph(
   const stopwatches = ctx.stopwatches || new Map<string, number>();
   const countdowns = ctx.countdowns || new Map<string, { ends_at_ms: number; duration_ms: number; started_at_ms: number }>();
   const debounceByNode = ctx.debounceByNode || new Map<string, number>();
+  const edgeStateByNode = ctx.edgeStateByNode || new Map<string, boolean>();
+  const stateKey = (nodeId: string) => (ctx.stateKeyPrefix ? `${ctx.stateKeyPrefix}${nodeId}` : nodeId);
   let executedOutputs = 0;
   let failedOutputs = 0;
 
   const isEdgeActive = (e: FlowEdge) => {
     const src = results.get(e.from);
     if (!src) return { active: false, value: null };
-    if (src.portActive && e.fromPort && e.fromPort !== "out") {
-      return { active: Boolean(src.portActive[e.fromPort]), value: src.value };
+    const rawActive =
+      src.portActive && e.fromPort && e.fromPort !== "out"
+        ? Boolean(src.portActive[e.fromPort])
+        : Boolean(src.active);
+    if (e.negated) {
+      return { active: !rawActive, value: !rawActive };
     }
-    return { active: src.active, value: src.value };
+    return { active: rawActive, value: src.value };
   };
 
   for (const node of ordered) {
@@ -1144,11 +1178,50 @@ export async function executeFlowGraph(
           message = `NOT → ${active ? "WAHR" : "FALSCH"}`;
           break;
         }
+        case "logic_nand": {
+          active = !(inStates.length > 0 && inStates.every((s) => s.active));
+          value = active;
+          message = `NAND → ${active ? "WAHR" : "FALSCH"}`;
+          break;
+        }
+        case "logic_nor": {
+          active = !inStates.some((s) => s.active);
+          value = active;
+          message = `NOR → ${active ? "WAHR" : "FALSCH"}`;
+          break;
+        }
         case "logic_xor": {
           const trueCount = inStates.filter((s) => s.active).length;
           active = trueCount === 1;
           value = active;
           message = `XOR → ${active ? "WAHR" : "FALSCH"}`;
+          break;
+        }
+        case "logic_xnor": {
+          const trueCount = inStates.filter((s) => s.active).length;
+          active = inStates.length > 0 && trueCount % 2 === 0;
+          value = active;
+          message = `XNOR → ${active ? "WAHR" : "FALSCH"}`;
+          break;
+        }
+        case "logic_r_trig": {
+          const clk = Boolean(inStates[0]?.active);
+          const key = stateKey(node.id);
+          const prevM = edgeStateByNode.has(key) ? Boolean(edgeStateByNode.get(key)) : Boolean(cfg.init_high);
+          active = clk && !prevM;
+          value = active;
+          edgeStateByNode.set(key, clk);
+          message = `R_TRIG · CLK=${clk ? "1" : "0"}, M=${prevM ? "1" : "0"} → Q=${active ? "1" : "0"}`;
+          break;
+        }
+        case "logic_f_trig": {
+          const clk = Boolean(inStates[0]?.active);
+          const key = stateKey(node.id);
+          const prevM = edgeStateByNode.has(key) ? Boolean(edgeStateByNode.get(key)) : Boolean(cfg.init_high);
+          active = !clk && prevM;
+          value = active;
+          edgeStateByNode.set(key, clk);
+          message = `F_TRIG · CLK=${clk ? "1" : "0"}, M=${prevM ? "1" : "0"} → Q=${active ? "1" : "0"}`;
           break;
         }
         case "logic_if_else": {
