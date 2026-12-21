@@ -237,10 +237,16 @@ test("website & server: Macropad & Service admin menu and server transfer guards
   assert.match(webAppJs, /macropad_default_execution_mode/);
   assert.match(webAppJs, /\/api\/admin\/macropad\/clear-cache/);
 
-  const srvIdx = fs.readFileSync(path.resolve("server/index.ts"), "utf8");
-  const guardMatches = srvIdx.match(/isMacropadDataTransferEnabled\(\)/g) || [];
-  assert.ok(guardMatches.length >= 6, `Expected >= 6 transfer guards in server/index.ts, found ${guardMatches.length}`);
-  assert.match(srvIdx, /app\.post\("\/api\/admin\/macropad\/clear-cache"/);
+  const srvCombined = [
+    "server/index.ts",
+    "server/routes/admin-settings.ts",
+    "server/routes/macropad-plugin.ts",
+  ]
+    .map((rel) => fs.readFileSync(path.resolve(rel), "utf8"))
+    .join("\n");
+  const guardMatches = srvCombined.match(/isMacropadDataTransferEnabled\(\)/g) || [];
+  assert.ok(guardMatches.length >= 6, `Expected >= 6 transfer guards across server sources, found ${guardMatches.length}`);
+  assert.match(srvCombined, /app\.post\("\/api\/admin\/macropad\/clear-cache"/);
 
   const svcJs = fs.readFileSync(path.resolve("macropad-app/public/service.js"), "utf8");
   assert.match(svcJs, /svcServerTransferToggle/);

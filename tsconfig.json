@@ -9,5 +9,5 @@
     "noEmit": true,
     "types": ["node"]
   },
-  "include": ["server/**/*.ts", "macropad-app/**/*.ts"]
+  "include": ["server/**/*.ts", "macropad-app/**/*.ts", "shared/**/*.ts"]
 }

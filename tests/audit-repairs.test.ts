@@ -304,7 +304,7 @@ test("flasher: pruneCompletedFlashJobs caps finished jobs while keeping running 
 
 test("sw.js: notificationclick enforces same-origin URL and navigates existing window", async () => {
   const swSource = fs.readFileSync(path.resolve(process.cwd(), "public", "sw.js"), "utf8");
-  assert.ok(swSource.includes('CACHE_NAME = "smarthome-shell-v8"'));
+  assert.match(swSource, /const CACHE_NAME = "smarthome-shell-v\d+";/);
 
   const listeners: Record<string, (ev: unknown) => void> = {};
   const calls: string[] = [];

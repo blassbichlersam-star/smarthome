@@ -132,13 +132,30 @@ self.addEventListener("push", (event) => {
 
 self.addEventListener("notificationclick", (event) => {
   event.notification.close();
-  const targetUrl = event.notification.data?.url || "/";
+  let safeUrl = `${self.location.origin}/`;
+  try {
+    const raw = event.notification.data?.url || "/";
+    const parsed = new URL(String(raw), self.location.origin);
+    if (parsed.origin === self.location.origin) {
+      safeUrl = parsed.toString();
+    }
+  } catch {
+    safeUrl = `${self.location.origin}/`;
+  }
   event.waitUntil(
     self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((clients) => {
       for (const c of clients) {
-        if ("focus" in c) return c.focus();
+        if (c.url === safeUrl && "focus" in c) {
+          return c.focus();
+        }
+        if ("navigate" in c) {
+          return c.navigate(safeUrl).then((navigated) => (navigated && "focus" in navigated ? navigated.focus() : undefined));
+        }
+        if ("focus" in c) {
+          return c.focus();
+        }
       }
-      if (self.clients.openWindow) return self.clients.openWindow(targetUrl);
+      if (self.clients.openWindow) return self.clients.openWindow(safeUrl);
     }),
   );
 });

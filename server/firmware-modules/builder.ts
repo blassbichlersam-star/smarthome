@@ -8,7 +8,7 @@ import {
   type MacropadLocalMacro,
   type MacropadProfile,
   type MacropadStatusLedConfig,
-} from "../macropad.js";
+} from "../macropad-types.js";
 import {
   generateBleClientConnectHelperCpp,
   generateBleHidSupportCpp,

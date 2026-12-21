@@ -13,7 +13,9 @@ esac
 
 REPO_URL="${SMARTHOME_REPO:-https://github.com/blassbichlersam-star/smarthome.git}"
 BRANCH="${SMARTHOME_BRANCH:-main}"
+REF="${SMARTHOME_REF:-}"
 BUNDLE_URL="${SMARTHOME_BUNDLE_URL:-$DEFAULT_BUNDLE_URL}"
+BUNDLE_SHA256="${SMARTHOME_BUNDLE_SHA256:-}"
 INSTALL_DIR="${SMARTHOME_INSTALL_DIR:-/opt/smarthome}"
 DATA_DIR="${SMARTHOME_DATA_DIR:-/var/lib/smarthome}"
 ENV_FILE="${SMARTHOME_ENV_FILE:-/etc/smarthome/smarthome.env}"
@@ -49,8 +51,10 @@ Optionen:
   --user <benutzer>          Systembenutzer für den Dienst (Standard: smarthome)
   --admin-password <pw>      Optional: Admin-Passwort (>= 10 Zeichen) vorab setzen
   --bundle-url <url>         Tarball-URL für direkte Installation
+  --sha256 <hex>             Erwartete SHA-256-Prüfsumme für Bundle/Archiv (64 Hex-Zeichen)
   --repo <git-url>           Git-Repository (Standard: blassbichlersam-star/smarthome)
   --branch <branch>          Git-Branch (Standard: main)
+  --ref <tag|commit>         Fester Release-Tag oder Commit-SHA (empfohlen statt main)
   --no-service               Keinen systemd-Dienst einrichten
   --rebuild-apps             Macropad-Studio (.exe & Linux) immer neu bauen
   --skip-app-build           Keinen Macropad-Studio Build ausführen
@@ -71,8 +75,10 @@ while [ "$#" -gt 0 ]; do
     --user) SERVICE_USER="${2:?Wert für --user fehlt}"; shift 2 ;;
     --admin-password) ADMIN_PASSWORD="${2:?Wert für --admin-password fehlt}"; shift 2 ;;
     --bundle-url) BUNDLE_URL="${2:?Wert für --bundle-url fehlt}"; shift 2 ;;
+    --sha256) BUNDLE_SHA256="${2:?Wert für --sha256 fehlt}"; shift 2 ;;
     --repo) REPO_URL="${2:?Wert für --repo fehlt}"; BUNDLE_URL=""; shift 2 ;;
     --branch) BRANCH="${2:?Wert für --branch fehlt}"; shift 2 ;;
+    --ref) REF="${2:?Wert für --ref fehlt}"; shift 2 ;;
     --no-service) NO_SERVICE=1; shift ;;
     --rebuild-apps) REBUILD_APPS=1; shift ;;
     --skip-app-build) SKIP_APP_BUILD=1; shift ;;
@@ -287,18 +293,50 @@ trap cleanup EXIT
 
 SRC_DIR="$TMP_DIR/src"
 
+verify_sha256() {
+  local file_path="$1"
+  local expected="${2:-}"
+  if [ -z "$expected" ]; then
+    return 0
+  fi
+  expected="$(printf '%s' "$expected" | tr 'A-F' 'a-f')"
+  if ! [[ "$expected" =~ ^[0-9a-f]{64}$ ]]; then
+    fail "Ungültiges SHA-256-Format für --sha256 (erwartet 64 Hex-Zeichen)."
+  fi
+  local actual=""
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual="$(sha256sum "$file_path" | awk '{print tolower($1)}')"
+  elif command -v shasum >/dev/null 2>&1; then
+    actual="$(shasum -a 256 "$file_path" | awk '{print tolower($1)}')"
+  else
+    fail "Weder sha256sum noch shasum gefunden – Prüfsumme kann nicht verifiziert werden."
+  fi
+  if [ "$actual" != "$expected" ]; then
+    fail "SHA-256-Prüfsumme stimmt nicht überein! Erwartet: $expected, erhalten: $actual"
+  fi
+  ok "SHA-256-Prüfsumme verifiziert ($actual)."
+}
+
 fetch_sources() {
   rm -rf "$SRC_DIR"
   mkdir -p "$SRC_DIR"
 
+  if [ -z "$REF" ] && [ -z "$BUNDLE_SHA256" ] && [ "$BRANCH" = "main" ]; then
+    warn "Ungepinnte Installation vom Branch 'main'. Für Produktivsysteme --ref <tag|commit> oder --bundle-url + --sha256 verwenden."
+  fi
+
   if [ -n "$BUNDLE_URL" ]; then
     log "Lade Smarthome-Paket von $BUNDLE_URL ..."
     if curl -fsSL "$BUNDLE_URL" -o "$TMP_DIR/bundle.tar.gz"; then
+      verify_sha256 "$TMP_DIR/bundle.tar.gz" "$BUNDLE_SHA256"
       tar -xzf "$TMP_DIR/bundle.tar.gz" -C "$SRC_DIR"
       if [ -f "$SRC_DIR/package.json" ] && [ -f "$SRC_DIR/server/index.ts" ]; then
         ok "App-Paket erfolgreich geladen."
         return 0
       fi
+    fi
+    if [ -n "$BUNDLE_SHA256" ]; then
+      fail "Bundle-Download mit erwarteter SHA-256-Prüfsumme fehlgeschlagen (kein unverified Fallback)."
     fi
     warn "Direkter Paket-Download von $BUNDLE_URL fehlgeschlagen, versuche GitHub-Repository..."
     rm -rf "$SRC_DIR"
@@ -306,24 +344,42 @@ fetch_sources() {
   fi
 
   if command -v git >/dev/null 2>&1; then
-    log "Klone Repository $REPO_URL (Branch: $BRANCH)..."
-    rm -rf "$SRC_DIR"
-    if git clone --depth 1 --branch "$BRANCH" "$REPO_URL" "$SRC_DIR" >/dev/null 2>&1; then
-      if [ -f "$SRC_DIR/package.json" ] && [ -f "$SRC_DIR/server/index.ts" ]; then
-        ok "Repository geklont."
-        return 0
+    if [ -n "$REF" ]; then
+      log "Klone Repository $REPO_URL (fester Ref: $REF)..."
+      rm -rf "$SRC_DIR"
+      if git clone --depth 1 --branch "$REF" "$REPO_URL" "$SRC_DIR" >/dev/null 2>&1 || \
+         (git clone "$REPO_URL" "$SRC_DIR" >/dev/null 2>&1 && git -C "$SRC_DIR" checkout --detach "$REF" >/dev/null 2>&1); then
+        if [ -f "$SRC_DIR/package.json" ] && [ -f "$SRC_DIR/server/index.ts" ]; then
+          ok "Repository auf festem Ref '$REF' ausgecheckt."
+          return 0
+        fi
       fi
+      warn "git clone/checkout für Ref '$REF' fehlgeschlagen, versuche GitHub-Archiv per curl..."
+    else
+      log "Klone Repository $REPO_URL (Branch: $BRANCH)..."
+      rm -rf "$SRC_DIR"
+      if git clone --depth 1 --branch "$BRANCH" "$REPO_URL" "$SRC_DIR" >/dev/null 2>&1; then
+        if [ -f "$SRC_DIR/package.json" ] && [ -f "$SRC_DIR/server/index.ts" ]; then
+          ok "Repository geklont."
+          return 0
+        fi
+      fi
+      warn "git clone fehlgeschlagen, versuche GitHub-Archiv per curl..."
     fi
-    warn "git clone fehlgeschlagen, versuche GitHub-Archiv per curl..."
     rm -rf "$SRC_DIR"
     mkdir -p "$SRC_DIR"
   fi
 
   # Fallback: GitHub Archiv via curl + tar (ohne git)
   local archive_url
-  archive_url="${REPO_URL%.git}/archive/refs/heads/${BRANCH}.tar.gz"
+  if [ -n "$REF" ]; then
+    archive_url="${REPO_URL%.git}/archive/${REF}.tar.gz"
+  else
+    archive_url="${REPO_URL%.git}/archive/refs/heads/${BRANCH}.tar.gz"
+  fi
   log "Lade Repository-Archiv von $archive_url ..."
   curl -fsSL "$archive_url" -o "$TMP_DIR/repo.tar.gz" || fail "Quellcode konnte weder über Bundle-URL noch über GitHub geladen werden."
+  verify_sha256 "$TMP_DIR/repo.tar.gz" "$BUNDLE_SHA256"
   tar -xzf "$TMP_DIR/repo.tar.gz" -C "$SRC_DIR" --strip-components=1
   if [ ! -f "$SRC_DIR/package.json" ] || [ ! -f "$SRC_DIR/server/index.ts" ]; then
     fail "Heruntergeladenes Archiv ist unvollständig (package.json/server/index.ts fehlt)."

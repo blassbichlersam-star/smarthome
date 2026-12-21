@@ -205,18 +205,27 @@ export interface PinEventRow {
 export class SmarthomeDatabase {
   readonly db: DatabaseSync;
   readonly sqlitePath: string;
+  private readonly lockPath: string | null = null;
+  private lockOwned = false;
 
   constructor(sqlitePath: string | null) {
     if (sqlitePath) {
       fs.mkdirSync(path.dirname(sqlitePath), { recursive: true });
       this.sqlitePath = sqlitePath;
+      this.lockPath = `${sqlitePath}.lock`;
+      this.acquireLock();
     } else {
       this.sqlitePath = ":memory:";
     }
-    this.db = new DatabaseSync(this.sqlitePath);
-    if (this.sqlitePath !== ":memory:") {
-      this.db.exec("PRAGMA journal_mode = WAL;");
-      this.db.exec("PRAGMA synchronous = NORMAL;");
+    try {
+      this.db = new DatabaseSync(this.sqlitePath);
+      if (this.sqlitePath !== ":memory:") {
+        this.db.exec("PRAGMA journal_mode = WAL;");
+        this.db.exec("PRAGMA synchronous = NORMAL;");
+      }
+    } catch (err) {
+      this.releaseLock();
+      throw err;
     }
     this.db.exec("PRAGMA foreign_keys = ON;");
     this.initSchema();
@@ -1796,11 +1805,75 @@ export class SmarthomeDatabase {
       .all(limit) as unknown as PinEventRow[];
   }
 
+  private isPidAlive(pid: number): boolean {
+    if (!Number.isInteger(pid) || pid <= 0) return false;
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (err) {
+      return (err as NodeJS.ErrnoException)?.code === "EPERM";
+    }
+  }
+
+  private acquireLock() {
+    if (!this.lockPath) return;
+    const payload = JSON.stringify({ pid: process.pid, started_at: new Date().toISOString() });
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const fd = fs.openSync(this.lockPath, "wx", 0o600);
+        try {
+          fs.writeFileSync(fd, payload, "utf8");
+        } finally {
+          fs.closeSync(fd);
+        }
+        this.lockOwned = true;
+        return;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") throw err;
+        let ownerPid: number | null = null;
+        try {
+          const parsed = JSON.parse(fs.readFileSync(this.lockPath, "utf8")) as { pid?: unknown };
+          if (typeof parsed.pid === "number") ownerPid = parsed.pid;
+        } catch {
+          ownerPid = null;
+        }
+        if (ownerPid !== null && ownerPid !== process.pid && !this.isPidAlive(ownerPid)) {
+          try {
+            fs.unlinkSync(this.lockPath);
+          } catch {
+            // another process may have removed it
+          }
+          continue;
+        }
+        const lockErr = new Error(
+          `SQLite-Datenbank ist bereits durch eine andere Instanz gesperrt (${this.lockPath}${ownerPid ? `, PID ${ownerPid}` : ""}).`,
+        ) as Error & { code?: string };
+        lockErr.code = "SQLITE_DB_LOCKED";
+        throw lockErr;
+      }
+    }
+  }
+
+  private releaseLock() {
+    if (!this.lockPath || !this.lockOwned) return;
+    try {
+      if (fs.existsSync(this.lockPath)) {
+        fs.unlinkSync(this.lockPath);
+      }
+    } catch {
+      // ignore cleanup failures on shutdown
+    } finally {
+      this.lockOwned = false;
+    }
+  }
+
   public close() {
     try {
       this.db.close();
     } catch {
       // ignore if already closed
+    } finally {
+      this.releaseLock();
     }
   }
 }

@@ -128,7 +128,7 @@ test("SQLite sessions persist across Store instances and reload", () => {
     const env = {
       NODE_ENV: "production",
       SMARTHOME_DATA_DIR: dataDir,
-      SMARTHOME_SECRET_KEY: "SessionKey!2026",
+      SMARTHOME_SECRET_KEY: "SessionKeyStrong!2026",
       SMARTHOME_ADMIN_PASSWORD: "AdminSuperSafePassword!2026",
     };
     const store1 = new Store(env);

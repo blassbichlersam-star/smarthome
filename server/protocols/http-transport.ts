@@ -1,5 +1,4 @@
-import { Device } from "../store.js";
-import { Bundle } from "../store.js";
+import type { TransportBundle, TransportDevice } from "./types.js";
 import { safeOutboundFetch, validateOutboundUrl } from "./net-guard.js";
 
 export interface HttpCommandResult {
@@ -10,7 +9,7 @@ export interface HttpCommandResult {
   error?: string;
 }
 
-export function resolveDeviceHttpUrl(dev: Device, suffix = "/api/cmd"): string {
+export function resolveDeviceHttpUrl(dev: TransportDevice, suffix = "/api/cmd"): string {
   const endpoint = (dev.connection?.http_endpoint || "").trim();
   if (endpoint) {
     if (endpoint.startsWith("http://") || endpoint.startsWith("https://")) {
@@ -30,8 +29,8 @@ export function resolveDeviceHttpUrl(dev: Device, suffix = "/api/cmd"): string {
 }
 
 export async function sendHttpDeviceCommand(
-  dev: Device,
-  bundle: Bundle,
+  dev: TransportDevice,
+  bundle: TransportBundle,
   pins: Record<number, number>,
   nextState: Record<string, unknown>,
   opts: { timeoutMs?: number; headers?: Record<string, string> } = {},

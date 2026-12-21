@@ -8,8 +8,10 @@ services:
     cap_drop:
       - ALL
     ports:
-      - "${SMARTHOME_BIND:-0.0.0.0}:${SMARTHOME_PORT:-3000}:3000"
-      - "${SMARTHOME_BIND:-0.0.0.0}:${SMARTHOME_HTTPS_PORT:-3443}:3443"
+      # Sicherer Standard: nur lokal erreichbar (ideal mit Caddy-Profil "proxy").
+      # Für direkten Heimnetz-Zugriff SMARTHOME_BIND=0.0.0.0 in .env setzen.
+      - "${SMARTHOME_BIND:-127.0.0.1}:${SMARTHOME_PORT:-3000}:3000"
+      - "${SMARTHOME_BIND:-127.0.0.1}:${SMARTHOME_HTTPS_PORT:-3443}:3443"
     environment:
       NODE_ENV: production
       HOST: 0.0.0.0
