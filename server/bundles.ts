@@ -45,18 +45,202 @@ export interface BundleState {
   locked?: boolean;
   // Fan
   speed?: number;
+  // Audio / Media volume (optional on controllable bundles)
+  volume?: number;
   // Camera
   motion?: boolean;
   stream_url?: string;
   // Alarm
   armed?: boolean;
   triggered?: boolean;
+  // Light effects / transitions (optional)
+  effect?: string;
+  transition_ms?: number;
   // Energy meter / Multi-metric sensor
   power_w?: number | null;
   voltage_v?: number | null;
   current_a?: number | null;
   energy_kwh?: number | null;
   metrics?: Record<string, number | boolean | string>;
+}
+
+export const AVAILABLE_EFFECTS = [
+  "none",
+  "pulse",
+  "rainbow",
+  "candle",
+  "wave",
+  "strobe",
+  "fade",
+  "warm_glow",
+] as const;
+
+export function normalizeColorHex(v: unknown): string | null {
+  if (typeof v === "string") {
+    const s = v.trim();
+    if (/^#[0-9a-fA-F]{6}$/.test(s)) return s.toLowerCase();
+    const short = /^#([0-9a-fA-F]{3})$/.exec(s);
+    if (short) {
+      const [r, g, b] = short[1].toLowerCase().split("");
+      return `#${r}${r}${g}${g}${b}${b}`;
+    }
+    return null;
+  }
+  if (v && typeof v === "object" && !Array.isArray(v)) {
+    const obj = v as Record<string, unknown>;
+    const r = Number(obj.r);
+    const g = Number(obj.g);
+    const b = Number(obj.b);
+    if (
+      Number.isFinite(r) &&
+      Number.isFinite(g) &&
+      Number.isFinite(b) &&
+      r >= 0 && r <= 255 &&
+      g >= 0 && g <= 255 &&
+      b >= 0 && b <= 255
+    ) {
+      const hex = (n: number) => Math.round(n).toString(16).padStart(2, "0");
+      return `#${hex(r)}${hex(g)}${hex(b)}`;
+    }
+  }
+  return null;
+}
+
+export interface GroupCapabilities {
+  power: boolean;
+  brightness: boolean;
+  color: boolean;
+  white: boolean;
+  effect: boolean;
+  transition: boolean;
+  speed: boolean;
+  position: boolean;
+  target_temp: boolean;
+  lock: boolean;
+  alarm: boolean;
+  controllable_count: number;
+  by_capability: {
+    power: number[];
+    brightness: number[];
+    color: number[];
+    white: number[];
+    effect: number[];
+  };
+}
+
+export function getBundleCapabilities(t: BundleType): {
+  power: boolean;
+  brightness: boolean;
+  color: boolean;
+  white: boolean;
+  effect: boolean;
+  transition: boolean;
+  speed: boolean;
+  position: boolean;
+  target_temp: boolean;
+  lock: boolean;
+  alarm: boolean;
+} {
+  const isLight = t === "dimmer" || t === "rgb" || t === "rgbw";
+  return {
+    power: CONTROL.has(t),
+    brightness: isLight,
+    color: t === "rgb" || t === "rgbw",
+    white: t === "rgbw",
+    effect: t === "rgb" || t === "rgbw",
+    transition: isLight,
+    speed: t === "fan",
+    position: t === "cover",
+    target_temp: t === "thermostat",
+    lock: t === "lock",
+    alarm: t === "alarm",
+  };
+}
+
+export function computeGroupCapabilities(bundles: Array<{ id: number; type: BundleType }>): GroupCapabilities {
+  const caps: GroupCapabilities = {
+    power: false,
+    brightness: false,
+    color: false,
+    white: false,
+    effect: false,
+    transition: false,
+    speed: false,
+    position: false,
+    target_temp: false,
+    lock: false,
+    alarm: false,
+    controllable_count: 0,
+    by_capability: { power: [], brightness: [], color: [], white: [], effect: [] },
+  };
+  for (const b of bundles) {
+    const bc = getBundleCapabilities(b.type);
+    if (bc.power) {
+      caps.power = true;
+      caps.controllable_count += 1;
+      caps.by_capability.power.push(b.id);
+    }
+    if (bc.brightness) {
+      caps.brightness = true;
+      caps.by_capability.brightness.push(b.id);
+    }
+    if (bc.color) {
+      caps.color = true;
+      caps.by_capability.color.push(b.id);
+    }
+    if (bc.white) {
+      caps.white = true;
+      caps.by_capability.white.push(b.id);
+    }
+    if (bc.effect) {
+      caps.effect = true;
+      caps.by_capability.effect.push(b.id);
+    }
+    if (bc.transition) caps.transition = true;
+    if (bc.speed) caps.speed = true;
+    if (bc.position) caps.position = true;
+    if (bc.target_temp) caps.target_temp = true;
+    if (bc.lock) caps.lock = true;
+    if (bc.alarm) caps.alarm = true;
+  }
+  return caps;
+}
+
+export function filterPayloadForBundle(t: BundleType, raw: Record<string, unknown>): Record<string, unknown> {
+  if (!CONTROL.has(t)) return {};
+  const bc = getBundleCapabilities(t);
+  const out: Record<string, unknown> = {};
+  if (typeof raw.on === "boolean" && bc.power) out.on = raw.on;
+  if (typeof raw.brightness === "number" && Number.isFinite(raw.brightness) && bc.brightness) {
+    out.brightness = Math.max(0, Math.min(100, Math.round(raw.brightness)));
+  }
+  if (raw.color !== undefined && bc.color) {
+    const norm = normalizeColorHex(raw.color);
+    if (norm) out.color = norm;
+  }
+  if (typeof raw.white === "number" && Number.isFinite(raw.white) && bc.white) {
+    out.white = Math.max(0, Math.min(100, Math.round(raw.white)));
+  }
+  if (typeof raw.effect === "string" && bc.effect) {
+    const eff = raw.effect.trim().toLowerCase().slice(0, 32);
+    if (eff) out.effect = eff;
+  }
+  if (typeof raw.transition_ms === "number" && Number.isFinite(raw.transition_ms) && bc.transition) {
+    out.transition_ms = Math.max(0, Math.min(30000, Math.round(raw.transition_ms)));
+  }
+  if (typeof raw.speed === "number" && Number.isFinite(raw.speed) && bc.speed) {
+    out.speed = Math.max(0, Math.min(100, Math.round(raw.speed)));
+  }
+  if (typeof raw.position === "number" && Number.isFinite(raw.position) && bc.position) {
+    out.position = Math.max(0, Math.min(100, Math.round(raw.position)));
+  }
+  if (typeof raw.target_temp === "number" && Number.isFinite(raw.target_temp) && bc.target_temp) {
+    out.target_temp = Math.max(5, Math.min(35, Math.round(raw.target_temp * 2) / 2));
+  }
+  if (typeof raw.locked === "boolean" && bc.lock) out.locked = raw.locked;
+  if (typeof raw.armed === "boolean" && bc.alarm) out.armed = raw.armed;
+  if (typeof raw.mode === "string" && (bc.alarm || bc.target_temp)) out.mode = raw.mode;
+  return out;
 }
 
 export const NEED: Record<BundleType, number> = {
@@ -87,7 +271,6 @@ export const CONTROL = new Set<BundleType>([
   "camera",
   "alarm",
 ]);
-const HEX = /^#[0-9a-fA-F]{6}$/;
 
 export function defaultState(t: BundleType): BundleState {
   switch (t) {
@@ -146,8 +329,16 @@ export function clean(t: BundleType, value: unknown, old: BundleState): BundleSt
       }
     } else if ((k === "brightness" || k === "white") && k in s && typeof v === "number" && Number.isFinite(v)) {
       s[k] = Math.max(0, Math.min(100, Math.trunc(v)));
-    } else if (k === "color" && "color" in s && typeof v === "string" && HEX.test(v)) {
-      s.color = v.toLowerCase();
+    } else if (k === "color" && "color" in s) {
+      const norm = normalizeColorHex(v);
+      if (!norm) throw new Error("Ungültige Farbe (erwartet #rrggbb oder { r, g, b }).");
+      s.color = norm;
+    } else if (k === "effect" && (t === "rgb" || t === "rgbw") && typeof v === "string") {
+      const eff = v.trim().toLowerCase().slice(0, 32);
+      if (!eff || !/^[a-z0-9_-]+$/.test(eff)) throw new Error("Ungültiger Effekt.");
+      s.effect = eff;
+    } else if (k === "transition_ms" && (t === "dimmer" || t === "rgb" || t === "rgbw") && typeof v === "number" && Number.isFinite(v)) {
+      s.transition_ms = Math.max(0, Math.min(30000, Math.round(v)));
     } else if (t === "thermostat" && k === "target_temp" && typeof v === "number" && Number.isFinite(v)) {
       s.target_temp = Math.max(5, Math.min(35, Math.round(v * 2) / 2));
     } else if (t === "thermostat" && k === "mode" && typeof v === "string" && ["heat", "cool", "auto", "off"].includes(v)) {
@@ -171,6 +362,8 @@ export function clean(t: BundleType, value: unknown, old: BundleState): BundleSt
     } else if (t === "fan" && k === "speed" && typeof v === "number" && Number.isFinite(v)) {
       s.speed = Math.max(0, Math.min(100, Math.round(v)));
       if (s.speed === 0) s.on = false;
+    } else if (k === "volume" && typeof v === "number" && Number.isFinite(v)) {
+      s.volume = Math.max(0, Math.min(100, Math.round(v)));
     } else if (t === "alarm" && k === "armed" && typeof v === "boolean") {
       s.armed = v;
       s.on = v || Boolean(s.triggered);

@@ -3,41 +3,112 @@ services:
     build: .
     container_name: smarthome
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     ports:
-      - "${SMARTHOME_PORT:-3000}:3000"
-      - "${SMARTHOME_HTTPS_PORT:-3443}:3443"
+      # Sicherer Standard: nur lokal erreichbar (ideal mit Caddy-Profil "proxy").
+      # Für direkten Heimnetz-Zugriff SMARTHOME_BIND=0.0.0.0 in .env setzen.
+      - "${SMARTHOME_BIND:-127.0.0.1}:${SMARTHOME_PORT:-3000}:3000"
+      - "${SMARTHOME_BIND:-127.0.0.1}:${SMARTHOME_HTTPS_PORT:-3443}:3443"
     environment:
       NODE_ENV: production
       HOST: 0.0.0.0
+      SMARTHOME_HOST: 0.0.0.0
       PORT: 3000
       SMARTHOME_PORT: 3000
       SMARTHOME_HTTPS_PORT: 3443
       SMARTHOME_DATA_DIR: /data
       SMARTHOME_TLS_CERT: /data/tls/cert.pem
       SMARTHOME_TLS_KEY: /data/tls/key.pem
+      SMARTHOME_TRUST_PROXY: "${SMARTHOME_TRUST_PROXY:-0}"
+      TZ: "${TZ:-Europe/Berlin}"
       # Optional: vorab setzen oder im Browser über Ersteinrichtung festlegen
       # SMARTHOME_ADMIN_PASSWORD: ""
       # SMARTHOME_SECRET_KEY: ""
+    # Für USB/Serial-Geräte unter Linux bei Bedarf einkommentieren:
+    # devices:
+    #   - /dev/ttyUSB0:/dev/ttyUSB0
     volumes:
       - smarthome_data:/data
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  smarthome-ble:
+    build: .
+    container_name: smarthome-ble
+    profiles: ["ble"]
+    restart: unless-stopped
+    network_mode: host
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    environment:
+      NODE_ENV: production
+      HOST: "${SMARTHOME_BLE_HOST:-127.0.0.1}"
+      SMARTHOME_HOST: "${SMARTHOME_BLE_HOST:-127.0.0.1}"
+      PORT: "${SMARTHOME_BLE_PORT:-3001}"
+      SMARTHOME_PORT: "${SMARTHOME_BLE_PORT:-3001}"
+      SMARTHOME_HTTPS_PORT: "${SMARTHOME_BLE_HTTPS_PORT:-3444}"
+      SMARTHOME_DATA_DIR: /data
+      SMARTHOME_TLS_CERT: /data/tls/cert.pem
+      SMARTHOME_TLS_KEY: /data/tls/key.pem
+      SMARTHOME_TRUST_PROXY: "${SMARTHOME_TRUST_PROXY:-0}"
+      TZ: "${TZ:-Europe/Berlin}"
+    # Eigene Ports (3001/3444) und eigenes Volume verhindern Konflikte mit dem Standard-Service 'smarthome'.
+    # Wenn 'smarthome-ble' den Hauptserver ersetzen soll, mit '--scale smarthome=0' starten und Ports/Volume anpassen.
+    volumes:
+      - smarthome_ble_data:/data
+      - /var/run/dbus:/var/run/dbus
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:' + (process.env.SMARTHOME_PORT || 3001) + '/api/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
 
   mosquitto:
     image: eclipse-mosquitto:2
     container_name: smarthome-mosquitto
     profiles: ["mqtt"]
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     ports:
-      - "1883:1883"
+      - "${SMARTHOME_MQTT_BIND:-127.0.0.1}:1883:1883"
     volumes:
       - mosquitto_data:/mosquitto/data
+    healthcheck:
+      test: ["CMD-SHELL", "mosquitto_pub -h 127.0.0.1 -p 1883 -t healthcheck -m ok -q 0 || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
 
   caddy:
     image: caddy:2-alpine
     container_name: smarthome-caddy
     profiles: ["proxy"]
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     depends_on:
-      - smarthome
+      smarthome:
+        condition: service_healthy
+    environment:
+      SMARTHOME_SITE: "${SMARTHOME_SITE:-smarthome.example.local}"
+      SMARTHOME_UPSTREAM: smarthome:3000
     ports:
       - "80:80"
       - "443:443"
@@ -47,5 +118,6 @@ services:
 
 volumes:
   smarthome_data:
+  smarthome_ble_data:
   mosquitto_data:
   caddy_data:

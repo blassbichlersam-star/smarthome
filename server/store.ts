@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { BundleOptions, BundleState, BundleType, defaultState } from "./bundles.js";
 import { HardwareProtocol, PinAssignment } from "./boards.js";
+import { isRandomMacPlugin } from "./ble.js";
 import { SecretVault } from "./crypto.js";
 import { SmarthomeDatabase } from "./db.js";
 import { MacropadController, normalizeMacropadController } from "./macropad.js";
@@ -13,6 +14,7 @@ import {
   ConnectionConfig,
   ConnectionType,
   ConnectivityStatus,
+  DeviceRole,
   DeviceStatus,
   DeviceType,
   McuDeviceConfig,
@@ -60,7 +62,10 @@ export interface Device {
   canonical_key?: string;
   name: string;
   kind: "microcontroller" | "ble";
+  device_role?: DeviceRole;
   device_type: DeviceType;
+  macropad_user_id?: number | null;
+  studio_legacy_unscoped?: boolean;
   manufacturer: string;
   model: string;
   connection_type: ConnectionType;
@@ -90,11 +95,16 @@ export interface Device {
   mac?: string;
   chip?: string;
   fw_version?: string;
+  protocol_version?: number;
   token_hash?: string;
   token_revoked?: boolean;
+  allow_tokenless?: boolean;
+  approved_at?: string;
+  approved_by?: string;
   last_seen?: string;
   ble_address?: string;
   ble_plugin?: string;
+  ble_name?: string;
   ble_last_hex?: string;
 }
 
@@ -246,7 +256,12 @@ export class Store {
     ["buffer_offline", "0"],
     ["usb_detect", "1"],
     ["macropad_plugin_enabled", "0"],
+    ["macropad_data_transfer_enabled", "1"],
+    ["macropad_background_service_enabled", "1"],
+    ["macropad_default_execution_mode", "mcu_local"],
     ["health_check_interval_ms", "15000"],
+    ["reconnect_interval_ms", "30000"],
+    ["auto_reconnect_enabled", "1"],
     ["heartbeat_timeout_ms", "10000"],
     ["unstable_threshold", "1"],
     ["offline_threshold", "3"],
@@ -265,6 +280,7 @@ export class Store {
     adapter: "",
     max_connections: 5,
     hold_ms: 3_600_000,
+    test_keepalive: false,
   };
   bleStatus: "idle" | "scanning" | "no_bluetooth" | "no_permission" | "error" = "no_bluetooth";
   bleDiscovered = new Map<
@@ -277,6 +293,10 @@ export class Store {
       plugin_label: string;
       device_type: DeviceType;
       manufacturer: string;
+      confidence?: "high" | "medium" | "low";
+      ambiguous?: boolean;
+      reason?: string;
+      candidates?: Array<{ id: string; label: string; device_type: DeviceType }>;
       service_uuids?: string[];
       services?: BleDeviceConfig["services"];
     }
@@ -314,13 +334,18 @@ export class Store {
           this.createUser("admin", envPw, "admin");
         }
       }
-      // Migrate any legacy plaintext secret settings to AES-256-GCM
+      // Migrate any legacy plaintext secret settings to AES-256-GCM and verify encrypted secrets can be decrypted
       let migrated = false;
       for (const secretKey of SECRET_SETTING_KEYS) {
         const rawVal = this.settings.get(secretKey);
-        if (rawVal && !this.vault.isEncrypted(rawVal)) {
+        if (!rawVal) continue;
+        if (!this.vault.isEncrypted(rawVal)) {
           this.settings.set(secretKey, this.vault.encrypt(rawVal));
           migrated = true;
+        } else if (!this.vault.tryDecrypt(rawVal).ok) {
+          console.error(
+            `[VAULT-FEHLER] Gespeichertes Geheimnis „${secretKey}“ kann mit dem aktuellen Schlüssel (Fingerprint ${this.vault.getKeyFingerprint()}) nicht entschlüsselt werden! Bitte SMARTHOME_SECRET_KEY / .secret.key prüfen.`,
+          );
         }
       }
       if (migrated) this.save();
@@ -350,29 +375,65 @@ export class Store {
         this.groups.set(UNASSIGNED_GROUP_ID, { id: UNASSIGNED_GROUP_ID, name: "Unzugeordnet" });
       }
       this.perms = new Map(raw.perms || []);
+      const loadedMacropads = new Map(
+        Array.isArray(raw.macropads)
+          ? raw.macropads.map((m) => {
+              const normalized = normalizeMacropadController(m);
+              return [normalized.id, normalized] as const;
+            })
+          : [],
+      );
+      const macropadDeviceIds = new Set<number>();
+      for (const mp of loadedMacropads.values()) {
+        if (mp.smarthome_device_id) macropadDeviceIds.add(mp.smarthome_device_id);
+      }
       this.devices = new Map(
-        (raw.devices || []).map((d) => [
-          d.id,
-          {
-            ...d,
-            canonical_key:
-              d.canonical_key ||
-              computeCanonicalDeviceKey({
-                kind: d.kind,
-                connection_type: d.connection_type,
-                address: d.address || d.ble_address,
-                mac: d.mac,
-                connection: d.connection,
-              }),
-            secondary_group_id: d.secondary_group_id ?? null,
-            // Real hardware connections start unverified ("unknown") until health-checked / connected
-            online: false,
-            status: "unknown",
-            connectivity_status: "unknown",
-            missed_heartbeats: 0,
-            offline_since: d.offline_since,
-          },
-        ]),
+        (raw.devices || []).map((d) => {
+          const isMcu = d.kind === "microcontroller";
+          const resolvedRole: DeviceRole | undefined = isMcu
+            ? d.device_role === "macropad" || d.device_role === "microcontroller"
+              ? d.device_role
+              : d.device_type === "macropad" || macropadDeviceIds.has(d.id)
+                ? "macropad"
+                : "microcontroller"
+            : undefined;
+          const resolvedType: DeviceType = isMcu
+            ? resolvedRole === "macropad"
+              ? "macropad"
+              : "microcontroller"
+            : d.device_type;
+          const resolvedUid =
+            isMcu && resolvedRole === "macropad" && typeof d.macropad_user_id === "number"
+              ? d.macropad_user_id
+              : null;
+          return [
+            d.id,
+            {
+              ...d,
+              device_role: resolvedRole,
+              device_type: resolvedType,
+              macropad_user_id: resolvedUid,
+              studio_legacy_unscoped:
+                isMcu && resolvedRole === "macropad" && resolvedUid === null && Boolean(d.studio_legacy_unscoped),
+              canonical_key:
+                d.canonical_key ||
+                computeCanonicalDeviceKey({
+                  kind: d.kind,
+                  connection_type: d.connection_type,
+                  address: d.address || d.ble_address,
+                  mac: d.mac,
+                  connection: d.connection,
+                }),
+              secondary_group_id: d.secondary_group_id ?? null,
+              // Real hardware connections start unverified ("unknown") until health-checked / connected
+              online: false,
+              status: "unknown",
+              connectivity_status: "unknown",
+              missed_heartbeats: 0,
+              offline_since: d.offline_since,
+            },
+          ];
+        }),
       );
       this.bundles = new Map((raw.bundles || []).map((b) => [b.id, b]));
       this.layouts = new Map(raw.layouts || []);
@@ -486,6 +547,13 @@ export class Store {
     this.db.deleteSessionsForUser(userId);
   }
 
+  endOtherSessionsForUser(userId: number, keepTokenHash: string): number {
+    for (const [k, s] of this.sessions.entries()) {
+      if (s.userId === userId && k !== keepTokenHash) this.sessions.delete(k);
+    }
+    return this.db.deleteOtherSessionsForUser(userId, keepTokenHash);
+  }
+
   deleteSessionByRawToken(rawToken: string | undefined) {
     if (!rawToken) return;
     const h = sha256(rawToken);
@@ -593,6 +661,8 @@ export class Store {
     };
     return {
       health_check_interval_ms: num("health_check_interval_ms", 15000, 1000, 300000),
+      reconnect_interval_ms: num("reconnect_interval_ms", 30000, 1000, 300000),
+      auto_reconnect_enabled: this.settings.get("auto_reconnect_enabled") !== "0",
       heartbeat_timeout_ms: num("heartbeat_timeout_ms", 10000, 500, 120000),
       unstable_threshold: num("unstable_threshold", 1, 1, 10),
       offline_threshold: num("offline_threshold", 3, 1, 20),
@@ -603,6 +673,18 @@ export class Store {
 
   isMacropadPluginEnabled(): boolean {
     return this.settings.get("macropad_plugin_enabled") === "1";
+  }
+
+  isMacropadDataTransferEnabled(): boolean {
+    return this.settings.get("macropad_data_transfer_enabled") !== "0";
+  }
+
+  isMacropadBackgroundServiceEnabled(): boolean {
+    return this.settings.get("macropad_background_service_enabled") !== "0";
+  }
+
+  getMacropadDefaultExecutionMode(): "mcu_local" | "raw_events" {
+    return this.settings.get("macropad_default_execution_mode") === "raw_events" ? "raw_events" : "mcu_local";
   }
 
   ensureMacropadPluginKey(): string {
@@ -629,10 +711,15 @@ export class Store {
     address?: string;
     mac?: string;
     connection?: ConnectionConfig;
+    plugin_id?: string;
+    ble_name?: string;
   }): Device | undefined {
     const candidateKey = computeCanonicalDeviceKey(input);
     const candidateMac = normalizeMac(input.mac);
     const candidateAddr = String(input.address || "").trim().toLowerCase();
+    const candidateNormAddr = normalizeMac(input.address);
+    const candidatePlugin = String(input.plugin_id || "").trim();
+    const candidateBleName = String(input.ble_name || "").trim().toLowerCase();
 
     for (const d of this.devices.values()) {
       if (input.device_uid && d.device_uid === input.device_uid) return d;
@@ -649,7 +736,17 @@ export class Store {
 
       if (input.kind === "ble" && d.kind === "ble") {
         const dAddr = (d.ble_address || d.address || "").trim().toLowerCase();
+        const dNorm = normalizeMac(d.ble_address || d.address);
         if (candidateAddr && dAddr && dAddr === candidateAddr) return d;
+        if (candidateNormAddr && dNorm && dNorm === candidateNormAddr) return d;
+
+        if (candidateBleName && isRandomMacPlugin(candidatePlugin || d.ble?.plugin_id || d.ble_plugin)) {
+          const dPlugin = d.ble?.plugin_id || d.ble_plugin || "";
+          const dBleName = (d.ble?.advertised_name || d.ble_name || "").trim().toLowerCase();
+          if (dPlugin === candidatePlugin && dBleName && dBleName === candidateBleName) {
+            return d;
+          }
+        }
       }
 
       if (candidateMac && d.mac && normalizeMac(d.mac) === candidateMac) {
@@ -657,6 +754,28 @@ export class Store {
       }
     }
     return undefined;
+  }
+
+  rebindBleAddress(deviceId: number, newAddress: string, advertisedName?: string): Device | undefined {
+    const dev = this.devices.get(deviceId);
+    if (!dev || dev.kind !== "ble") return undefined;
+    const norm = normalizeMac(newAddress) || newAddress.trim();
+    if (!norm) return dev;
+    dev.address = norm;
+    dev.ble_address = norm;
+    dev.mac = norm;
+    dev.canonical_key = computeCanonicalDeviceKey({
+      kind: "ble",
+      connection_type: "ble",
+      address: norm,
+      mac: norm,
+    });
+    if (advertisedName) {
+      dev.ble_name = advertisedName;
+      if (dev.ble) dev.ble.advertised_name = advertisedName;
+    }
+    this.save();
+    return dev;
   }
 
   evaluateDeviceWarning(dev: Device): { active: boolean; acknowledged: boolean; info: WarningInfo | null } {
@@ -701,10 +820,30 @@ export class Store {
       });
     const secondary =
       input.secondary_group_id && input.secondary_group_id !== input.group_id ? input.secondary_group_id : null;
+    const isMcu = input.kind === "microcontroller";
+    const resolvedRole: DeviceRole | undefined = isMcu
+      ? input.device_role === "macropad" || input.device_type === "macropad"
+        ? "macropad"
+        : "microcontroller"
+      : undefined;
+    const resolvedType: DeviceType = isMcu
+      ? resolvedRole === "macropad"
+        ? "macropad"
+        : "microcontroller"
+      : input.device_type;
+    const resolvedUid =
+      isMcu && resolvedRole === "macropad" && typeof input.macropad_user_id === "number"
+        ? input.macropad_user_id
+        : null;
     const device: Device = {
       ...input,
       id,
       device_uid,
+      device_role: resolvedRole,
+      device_type: resolvedType,
+      macropad_user_id: resolvedUid,
+      studio_legacy_unscoped:
+        isMcu && resolvedRole === "macropad" && resolvedUid === null && Boolean(input.studio_legacy_unscoped),
       canonical_key,
       connectivity_status: input.connectivity_status || (input.online ? "online" : "unknown"),
       missed_heartbeats: input.missed_heartbeats ?? 0,
@@ -723,6 +862,28 @@ export class Store {
     dev.token_revoked = false;
     this.save();
     return `${dev.id}.${secret}`;
+  }
+
+  approveDeviceConnection(
+    deviceId: number,
+    opts?: { adminName?: string; mac?: string; issueIfMissing?: boolean },
+  ): string | undefined {
+    const dev = this.devices.get(deviceId);
+    if (!dev) throw new Error("Gerät nicht gefunden.");
+    const hadRevoked = Boolean(dev.token_revoked);
+    dev.token_revoked = false;
+    dev.allow_tokenless = true;
+    dev.approved_at = new Date().toISOString();
+    if (opts?.adminName) dev.approved_by = opts.adminName;
+    if (opts?.mac && !dev.mac) dev.mac = opts.mac;
+    let issued: string | undefined;
+    if (opts?.issueIfMissing !== false && (!dev.token_hash || hadRevoked)) {
+      const secret = crypto.randomBytes(24).toString("base64url");
+      dev.token_hash = sha256(secret);
+      issued = `${dev.id}.${secret}`;
+    }
+    this.save();
+    return issued;
   }
 
   createBundle(input: Omit<Bundle, "id" | "state">): Bundle {
@@ -807,6 +968,8 @@ export class Store {
   exportBackupPayload(): {
     version: number;
     exported_at: string;
+    vault_key_fingerprint: string;
+    vault_canary: string;
     snapshot: PersistedSnapshot;
     sqlite: ReturnType<SmarthomeDatabase["exportSqliteTables"]>;
     checksum_sha256: string;
@@ -828,10 +991,15 @@ export class Store {
       macropads: Array.from(this.macropads.values()),
     };
     const sqlite = this.db.exportSqliteTables();
-    const coreStr = JSON.stringify({ version: 2, snapshot, sqlite });
+    const version = 3;
+    const vault_key_fingerprint = this.vault.getKeyFingerprint();
+    const vault_canary = this.vault.createKeyCanary();
+    const coreStr = JSON.stringify({ version, vault_key_fingerprint, vault_canary, snapshot, sqlite });
     return {
-      version: 2,
+      version,
       exported_at: new Date().toISOString(),
+      vault_key_fingerprint,
+      vault_canary,
       snapshot,
       sqlite,
       checksum_sha256: sha256(coreStr),
@@ -842,6 +1010,8 @@ export class Store {
     if (!raw || typeof raw !== "object") return { ok: false, error: "Ungültiges Backup-Format." };
     const payload = raw as {
       version?: number;
+      vault_key_fingerprint?: string;
+      vault_canary?: string;
       snapshot?: PersistedSnapshot;
       sqlite?: ReturnType<SmarthomeDatabase["exportSqliteTables"]>;
       checksum_sha256?: string;
@@ -849,48 +1019,195 @@ export class Store {
     if (!payload.snapshot || !Array.isArray(payload.snapshot.users) || !Array.isArray(payload.snapshot.groups)) {
       return { ok: false, error: "Backup enthält keine gültigen Benutzer- oder Gruppendaten." };
     }
-    if (payload.checksum_sha256) {
-      const expected = sha256(JSON.stringify({ version: payload.version ?? 2, snapshot: payload.snapshot, sqlite: payload.sqlite }));
-      if (expected !== payload.checksum_sha256) {
-        return { ok: false, error: "Backup-Prüfsumme (SHA-256) stimmt nicht überein." };
-      }
+    const version = Number(payload.version ?? 2);
+    if (!payload.checksum_sha256 || !/^[a-f0-9]{64}$/i.test(String(payload.checksum_sha256))) {
+      return { ok: false, error: "Backup-Prüfsumme (checksum_sha256) fehlt oder ist ungültig." };
     }
-    const snap = payload.snapshot;
-    this.nextUserId = snap.nextUserId || 1;
-    this.nextGroupId = snap.nextGroupId || 1;
-    this.nextDeviceId = snap.nextDeviceId || 1;
-    this.nextBundleId = snap.nextBundleId || 1;
-    this.users = new Map((snap.users || []).map((u) => [u.id, u]));
-    this.groups = new Map((snap.groups || []).map((g) => [g.id, g]));
-    if (!this.groups.has(UNASSIGNED_GROUP_ID)) {
-      this.groups.set(UNASSIGNED_GROUP_ID, { id: UNASSIGNED_GROUP_ID, name: "Unzugeordnet" });
+    const checksumInput =
+      version >= 3
+        ? {
+            version,
+            vault_key_fingerprint: payload.vault_key_fingerprint,
+            vault_canary: payload.vault_canary,
+            snapshot: payload.snapshot,
+            sqlite: payload.sqlite,
+          }
+        : {
+            version,
+            snapshot: payload.snapshot,
+            sqlite: payload.sqlite,
+          };
+    const expected = sha256(JSON.stringify(checksumInput));
+    if (expected !== payload.checksum_sha256) {
+      return { ok: false, error: "Backup-Prüfsumme (SHA-256) stimmt nicht überein." };
     }
-    this.perms = new Map(snap.perms || []);
-    this.devices = new Map((snap.devices || []).map((d) => [d.id, d]));
-    this.bundles = new Map((snap.bundles || []).map((b) => [b.id, b]));
-    this.layouts = new Map(snap.layouts || []);
-    if (Array.isArray(snap.settings)) {
-      this.settings.clear();
-      for (const [k, v] of snap.settings) {
-        if (SECRET_SETTING_KEYS.has(k) && v && !this.vault.isEncrypted(v)) {
-          this.settings.set(k, this.vault.encrypt(v));
-        } else {
-          this.settings.set(k, v);
+
+    // Verify SecretVault key compatibility before modifying DB or state
+    if (payload.vault_canary && !this.vault.verifyKeyCanary(payload.vault_canary)) {
+      return {
+        ok: false,
+        error: `Schlüssel-Fehler (SecretVault): Backup-Secrets sind mit Key-Fingerprint ${payload.vault_key_fingerprint || "unbekannt"} verschlüsselt, aktueller Key ist ${this.vault.getKeyFingerprint()}. Bitte ursprünglichen SMARTHOME_SECRET_KEY oder .secret.key setzen.`,
+      };
+    }
+    if (Array.isArray(payload.snapshot.settings)) {
+      for (const [k, v] of payload.snapshot.settings) {
+        if (SECRET_SETTING_KEYS.has(k) && v && this.vault.isEncrypted(v) && !this.vault.tryDecrypt(v).ok) {
+          return {
+            ok: false,
+            error: `Schlüssel-Fehler (SecretVault): Verschlüsseltes Geheimnis „${k}“ kann mit dem aktuellen Key nicht entschlüsselt werden.`,
+          };
         }
       }
     }
-    if (snap.bleConfig) this.bleConfig = { ...this.bleConfig, ...snap.bleConfig };
-    this.bleIgnored = new Set(snap.bleIgnored || []);
-    if (Array.isArray(snap.macropads)) {
-      this.macropads = new Map(snap.macropads.map((m) => [m.id, normalizeMacropadController(m)]));
+
+    // Capture in-memory rollback state before touching SQLite or maps
+    const prevState = {
+      nextUserId: this.nextUserId,
+      nextGroupId: this.nextGroupId,
+      nextDeviceId: this.nextDeviceId,
+      nextBundleId: this.nextBundleId,
+      users: new Map(this.users),
+      groups: new Map(this.groups),
+      perms: new Map(this.perms),
+      devices: new Map(this.devices),
+      bundles: new Map(this.bundles),
+      layouts: new Map(this.layouts),
+      settings: new Map(this.settings),
+      bleConfig: { ...this.bleConfig },
+      bleIgnored: new Set(this.bleIgnored),
+      macropads: new Map(this.macropads),
+    };
+    const prevSqlite = payload.sqlite ? this.db.exportSqliteTables() : null;
+
+    try {
+      if (payload.sqlite) {
+        this.db.importSqliteTables(payload.sqlite);
+      }
+
+      const snap = payload.snapshot;
+      this.nextUserId = snap.nextUserId || 1;
+      this.nextGroupId = snap.nextGroupId || 1;
+      this.nextDeviceId = snap.nextDeviceId || 1;
+      this.nextBundleId = snap.nextBundleId || 1;
+      this.users = new Map((snap.users || []).map((u) => [u.id, u]));
+      this.groups = new Map((snap.groups || []).map((g) => [g.id, g]));
+      if (!this.groups.has(UNASSIGNED_GROUP_ID)) {
+        this.groups.set(UNASSIGNED_GROUP_ID, { id: UNASSIGNED_GROUP_ID, name: "Unzugeordnet" });
+      }
+      this.perms = new Map(snap.perms || []);
+      const restoredMacropads = Array.isArray(snap.macropads)
+        ? new Map(snap.macropads.map((m) => [m.id, normalizeMacropadController(m)]))
+        : new Map(this.macropads);
+      const restoredMpDeviceIds = new Set<number>();
+      for (const mp of restoredMacropads.values()) {
+        if (mp.smarthome_device_id) restoredMpDeviceIds.add(mp.smarthome_device_id);
+      }
+      this.devices = new Map(
+        (snap.devices || []).map((d) => {
+          const isMcu = d.kind === "microcontroller";
+          const resolvedRole: DeviceRole | undefined = isMcu
+            ? d.device_role === "macropad" || d.device_role === "microcontroller"
+              ? d.device_role
+              : d.device_type === "macropad" || restoredMpDeviceIds.has(d.id)
+                ? "macropad"
+                : "microcontroller"
+            : undefined;
+          const resolvedType: DeviceType = isMcu
+            ? resolvedRole === "macropad"
+              ? "macropad"
+              : "microcontroller"
+            : d.device_type;
+          const resolvedUid =
+            isMcu && resolvedRole === "macropad" && typeof d.macropad_user_id === "number"
+              ? d.macropad_user_id
+              : null;
+          return [
+            d.id,
+            {
+              ...d,
+              device_role: resolvedRole,
+              device_type: resolvedType,
+              macropad_user_id: resolvedUid,
+              studio_legacy_unscoped:
+                isMcu && resolvedRole === "macropad" && resolvedUid === null && Boolean(d.studio_legacy_unscoped),
+            },
+          ];
+        }),
+      );
+      this.bundles = new Map((snap.bundles || []).map((b) => [b.id, b]));
+      this.layouts = new Map(snap.layouts || []);
+      if (Array.isArray(snap.settings)) {
+        this.settings.clear();
+        for (const [k, v] of snap.settings) {
+          if (SECRET_SETTING_KEYS.has(k) && v && !this.vault.isEncrypted(v)) {
+            this.settings.set(k, this.vault.encrypt(v));
+          } else {
+            this.settings.set(k, v);
+          }
+        }
+      }
+      if (snap.bleConfig) this.bleConfig = { ...this.bleConfig, ...snap.bleConfig };
+      this.bleIgnored = new Set(snap.bleIgnored || []);
+      if (Array.isArray(snap.macropads)) {
+        this.macropads = restoredMacropads;
+      }
+      this.save();
+      return { ok: true };
+    } catch (err) {
+      // Roll back both in-memory maps and SQLite tables if anything failed mid-restore
+      this.nextUserId = prevState.nextUserId;
+      this.nextGroupId = prevState.nextGroupId;
+      this.nextDeviceId = prevState.nextDeviceId;
+      this.nextBundleId = prevState.nextBundleId;
+      this.users = prevState.users;
+      this.groups = prevState.groups;
+      this.perms = prevState.perms;
+      this.devices = prevState.devices;
+      this.bundles = prevState.bundles;
+      this.layouts = prevState.layouts;
+      this.settings = prevState.settings;
+      this.bleConfig = prevState.bleConfig;
+      this.bleIgnored = prevState.bleIgnored;
+      this.macropads = prevState.macropads;
+      if (prevSqlite) {
+        try {
+          this.db.importSqliteTables(prevSqlite);
+        } catch {
+          // best effort rollback
+        }
+      }
+      return { ok: false, error: err instanceof Error ? err.message : "Wiederherstellung fehlgeschlagen." };
     }
-    if (payload.sqlite) {
-      this.db.importSqliteTables(payload.sqlite);
-    }
-    this.save();
-    return { ok: true };
   }
 }
 
 export const InMemoryStore = Store;
-export const store = new Store();
+
+let _defaultStore: Store | null = null;
+function getDefaultStore(): Store {
+  if (!_defaultStore) {
+    _defaultStore = new Store();
+  }
+  return _defaultStore;
+}
+
+export const store: Store = new Proxy({} as Store, {
+  get(_target, prop) {
+    const instance = getDefaultStore();
+    const val = Reflect.get(instance, prop, instance);
+    return typeof val === "function" ? val.bind(instance) : val;
+  },
+  set(_target, prop, value) {
+    const instance = getDefaultStore();
+    return Reflect.set(instance, prop, value, instance);
+  },
+  has(_target, prop) {
+    return prop in getDefaultStore();
+  },
+  ownKeys() {
+    return Reflect.ownKeys(getDefaultStore());
+  },
+  getOwnPropertyDescriptor(_target, prop) {
+    return Reflect.getOwnPropertyDescriptor(getDefaultStore(), prop);
+  },
+});

@@ -13,6 +13,7 @@
   </head>
   <body>
     <div id="a11yLive" class="sr-only" aria-live="polite"></div>
+    <a class="mp-skip-link" href="#padGrid">Direkt zum Macropad-Layout</a>
 
     <div class="app-frame">
       <header class="topbar" role="banner">
@@ -99,16 +100,6 @@
               <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
             </svg>
           </button>
-          <button
-            type="button"
-            id="exitAppBtn"
-            class="danger ghost"
-            title="Desktop-Anwendung beenden"
-            aria-label="Macropad Studio beenden"
-            hidden
-          >
-            Beenden
-          </button>
         </div>
       </header>
 
@@ -137,5 +128,6 @@
     <div id="toast" role="status" aria-live="polite"></div>
     <script src="/app.js"></script>
     <script src="/studio-modules.js"></script>
+    <script src="/studio-enhancements.js"></script>
   </body>
 </html>

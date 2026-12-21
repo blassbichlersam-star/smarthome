@@ -1,0 +1,426 @@
+import assert from "node:assert/strict";
+import { ChildProcess, spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { SmarthomeDatabase } from "../server/db.js";
+import { executeFlowGraph, FLOW_NODE_CATALOG, validateFlowGraph, type FlowEdge, type FlowNode } from "../server/flows.js";
+import {
+  buildDefaultModuleState,
+  MODULE_CATALOG,
+  MODULE_CATEGORIES,
+  resolveModuleState,
+  validateModuleUpdates,
+} from "../server/modules.js";
+
+async function startServerWithDir(dataDir: string) {
+  const port = 37000 + Math.floor(Math.random() * 8000);
+  const tsxBin = path.resolve(process.cwd(), "node_modules", ".bin", "tsx");
+  const proc: ChildProcess = spawn(tsxBin, ["server/index.ts"], {
+    cwd: process.cwd(),
+    env: {
+      ...process.env,
+      PORT: String(port),
+      SMARTHOME_DATA_DIR: dataDir,
+      NODE_ENV: "test",
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let logs = "";
+  proc.stdout?.on("data", (d) => (logs += String(d)));
+  proc.stderr?.on("data", (d) => (logs += String(d)));
+  const baseUrl = `http://127.0.0.1:${port}`;
+  for (let i = 0; i < 60; i++) {
+    try {
+      const r = await fetch(`${baseUrl}/api/auth/config`);
+      if (r.ok) return { proc, baseUrl, getLogs: () => logs };
+    } catch {
+      // wait
+    }
+    await new Promise((res) => setTimeout(res, 150));
+  }
+  proc.kill("SIGTERM");
+  throw new Error(`Server did not start on ${baseUrl}: ${logs}`);
+}
+
+class ApiClient {
+  private cookie = "";
+  private csrf = "";
+  constructor(private baseUrl: string) {}
+  async req(method: string, urlPath: string, body?: unknown) {
+    const headers: Record<string, string> = {};
+    if (this.cookie) headers.cookie = this.cookie;
+    if (this.csrf && method !== "GET" && method !== "HEAD") headers["x-csrf-token"] = this.csrf;
+    if (body !== undefined) headers["content-type"] = "application/json";
+    const resp = await fetch(`${this.baseUrl}${urlPath}`, {
+      method,
+      headers,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    const setCookie = resp.headers.get("set-cookie");
+    if (setCookie) {
+      const kv = setCookie.split(";")[0];
+      if (kv) this.cookie = kv;
+    }
+    const text = await resp.text();
+    let json: any = null;
+    try {
+      json = JSON.parse(text);
+    } catch {
+      // non-json
+    }
+    if (json?.csrf_token) this.csrf = json.csrf_token;
+    return { status: resp.status, ok: resp.ok, json, text, headers: resp.headers };
+  }
+}
+
+test("modules catalog: defaults, energy disabled, dependencies auto-enable and cascade disable", () => {
+  assert.ok(MODULE_CATEGORIES.length >= 5);
+  assert.ok(MODULE_CATALOG.length >= 25);
+
+  const defaults = buildDefaultModuleState();
+  assert.equal(defaults.energy_management, false, "energy_management must default to false");
+  assert.equal(defaults.custom_dashboard, true);
+  assert.equal(defaults.visual_flow_editor, true);
+
+  // Disabling parent `mcu_management` cascades to `bundle_management`
+  const cascade = validateModuleUpdates(defaults, { mcu_management: false });
+  assert.equal(cascade.ok, true);
+  if (cascade.ok) {
+    assert.equal(cascade.next.mcu_management, false);
+    assert.equal(cascade.next.bundle_management, false);
+    assert.ok(cascade.autoDisabled.includes("bundle_management"));
+
+    // Enabling dependent `bundle_management` auto-enables parent `mcu_management`
+    const autoUp = validateModuleUpdates(cascade.next, { bundle_management: true });
+    assert.equal(autoUp.ok, true);
+    if (autoUp.ok) {
+      assert.equal(autoUp.next.bundle_management, true);
+      assert.equal(autoUp.next.mcu_management, true);
+      assert.ok(autoUp.autoEnabled.includes("mcu_management"));
+    }
+  }
+
+  const bad = validateModuleUpdates(defaults, { nonexistent_module: true });
+  assert.equal(bad.ok, false);
+
+  const resolved = resolveModuleState({ energy_management: false });
+  assert.equal(resolved.energy_management, false);
+});
+
+test("flows engine: validation rejects cycles/unknown types and executes logic DAG in dry-run", async () => {
+  assert.ok(FLOW_NODE_CATALOG.length >= 20);
+
+  const badNodes = [
+    { id: "n1", type: "unknown_block", x: 0, y: 0, config: {} },
+    { id: "n2", type: "logic_and", x: 200, y: 0, config: {} },
+    { id: "n3", type: "logic_not", x: 400, y: 0, config: {} },
+  ];
+  const badEdges = [
+    { id: "e1", from: "n2", to: "n2" }, // self-loop
+    { id: "e2", from: "n2", to: "n3" },
+    { id: "e3", from: "n3", to: "n2" }, // cycle
+  ];
+  const invalid = validateFlowGraph(badNodes, badEdges, {
+    validDeviceIds: new Set(),
+    validBundleIds: new Set(),
+    validSceneIds: new Set(),
+    validAutomationIds: new Set(),
+  });
+  assert.equal(invalid.ok, false);
+  assert.ok(invalid.issues.some((i) => i.message.includes("Unbekannter Blocktyp")));
+  assert.ok(invalid.issues.some((i) => i.message.includes("mit sich selbst")));
+  assert.ok(invalid.issues.some((i) => i.message.includes("Schleife")));
+
+  const nodes: FlowNode[] = [
+    { id: "in1", type: "in_pin", label: "Pin 4", x: 0, y: 0, config: { device_id: 1, pin: 4, mode: "high" } },
+    { id: "in2", type: "in_manual", label: "Manuell", x: 0, y: 120, config: {} },
+    { id: "xor1", type: "logic_xor", label: "XOR", x: 240, y: 60, config: {} },
+    { id: "not1", type: "logic_not", label: "NOT", x: 480, y: 60, config: {} },
+    { id: "out1", type: "out_device_on", label: "Licht Ein", x: 720, y: 60, config: { bundle_id: 10 } },
+  ];
+  const edges: FlowEdge[] = [
+    { id: "e1", from: "in1", to: "xor1" },
+    { id: "e2", from: "in2", to: "xor1" },
+    { id: "e3", from: "xor1", to: "not1" },
+    { id: "e4", from: "not1", to: "out1" },
+  ];
+  const valid = validateFlowGraph(nodes, edges, {
+    validDeviceIds: new Set([1]),
+    validBundleIds: new Set([10]),
+    validSceneIds: new Set(),
+    validAutomationIds: new Set(),
+  });
+  assert.equal(valid.ok, true);
+
+  let executed = 0;
+  const res = await executeFlowGraph(nodes, edges, {
+    triggerType: "manual",
+    event: { device_id: 1, pin: 4, value: 1 },
+    dryRun: true,
+    lastRunByNode: new Map(),
+    readBundleValue: () => ({ on: false }),
+    readDeviceOnline: () => true,
+    readPinValue: () => 1,
+    executeBundle: async () => {
+      executed++;
+      return { ok: true, message: "OK" };
+    },
+    setPin: async () => ({ ok: true, message: "OK" }),
+    activateScene: async () => ({ ok: true, message: "OK" }),
+    triggerAutomation: async () => ({ ok: true, message: "OK" }),
+    publishMqtt: async () => ({ ok: true }),
+  });
+  // in1=true, in2=true -> xor=false -> not=true -> out1 evaluated in dry-run (not executed physically)
+  assert.equal(res.ok, true);
+  assert.equal(executed, 0, "dryRun must not execute physical bundle command");
+  const outTrace = res.trace.find((t) => t.node_id === "out1");
+  assert.ok(outTrace, "output node trace must exist");
+  assert.equal(outTrace?.ok, true);
+  assert.match(outTrace?.message || "", /Simulation/i);
+});
+
+test("sqlite persistence: module_settings, dashboard_layouts, flow_graphs, mcu_bundles, pin_events", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sh-newtables-"));
+  const dbPath = path.join(dir, "smarthome.sqlite");
+  try {
+    let db = new SmarthomeDatabase(dbPath);
+    db.setModuleSettings({ energy_management: true, custom_dashboard: true });
+    const layout = db.createDashboardLayout({
+      user_id: 1,
+      name: "Test-Layout",
+      is_default: true,
+      widgets_json: JSON.stringify([{ id: "w1", type: "clock_greeting", x: 0, y: 0, w: 6, h: 2, visible: true, config: {} }]),
+    });
+    const flow = db.createFlowGraph({
+      name: "Licht-Flow",
+      kind: "automation",
+      description: "Test",
+      enabled: 1,
+      nodes_json: "[]",
+      edges_json: "[]",
+    });
+    db.recordPinEvent({
+      device_id: 99,
+      pin: 12,
+      prev_value: "0",
+      new_value: "1",
+      edge: "rising",
+    });
+    db.close();
+
+    // Reopen and verify persistence
+    db = new SmarthomeDatabase(dbPath);
+    assert.equal(db.getModuleSettingsMap().energy_management, true);
+    assert.equal(db.listDashboardLayouts(1).find((l) => l.id === layout.id)?.name, "Test-Layout");
+    assert.equal(db.getFlowGraph(flow.id)?.name, "Licht-Flow");
+    assert.equal(db.listPinEvents({ device_id: 99 }).length, 1);
+    db.close();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("http e2e: modules, dashboard, local-info, pin triggers, mcu bundles ownership, flows API", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sh-e2e-hub-"));
+  let srv = await startServerWithDir(dir);
+  try {
+    const api = new ApiClient(srv.baseUrl);
+    // Setup admin
+    const setup = await api.req("POST", "/api/setup", { name: "admin", password: "StrongPassword123!" });
+    assert.equal(setup.status, 201);
+
+    // 1. /api/me includes modules with energy_management === false
+    const me = await api.req("GET", "/api/me");
+    assert.equal(me.status, 200);
+    assert.equal(me.json.modules.energy_management, false);
+    assert.equal(me.json.modules.custom_dashboard, true);
+
+    // 2. Local network info (no public domain needed)
+    const localInfo = await api.req("GET", "/api/network/local-info");
+    assert.equal(localInfo.status, 200);
+    assert.ok(Array.isArray(localInfo.json.suggested_urls));
+    assert.equal(localInfo.json.cloud_required, false);
+    assert.equal(localInfo.json.local_only, true);
+
+    // 3. Create scene, disable advanced_scenes module, confirm scene is NOT deleted
+    const devA = await api.req("POST", "/api/devices/microcontroller", {
+      name: "ESP32-Flur",
+      group_id: 1,
+      board_id: "esp32s3-devkitc-1",
+      connection_type: "websocket",
+      address: "ws://192.168.178.40",
+    });
+    assert.equal(devA.status, 201);
+    const devIdA = (devA.json.device?.id ?? devA.json.id) as number;
+
+    const devB = await api.req("POST", "/api/devices/microcontroller", {
+      name: "ESP32-Küche",
+      group_id: 1,
+      board_id: "esp32s3-devkitc-1",
+      connection_type: "websocket",
+      address: "ws://192.168.178.41",
+    });
+    assert.equal(devB.status, 201);
+    const devIdB = (devB.json.device?.id ?? devB.json.id) as number;
+
+    const scene = await api.req("POST", "/api/scenes", {
+      name: "Abendtest",
+      description: "Bleibt erhalten",
+      actions: [],
+    });
+    assert.equal(scene.status, 201);
+
+    const sceneId = scene.json.scene.id as number;
+    const modUpdate = await api.req("PUT", "/api/admin/modules", { modules: { advanced_scenes: false } });
+    assert.equal(modUpdate.status, 200);
+    assert.equal(modUpdate.json.state.advanced_scenes, false);
+
+    const scenesAfter = await api.req("GET", "/api/scenes");
+    assert.equal(scenesAfter.status, 200);
+    const sceneList = Array.isArray(scenesAfter.json) ? scenesAfter.json : scenesAfter.json.scenes || [];
+    assert.ok(sceneList.some((s: any) => s.id === sceneId), "disabling module must not delete data");
+
+    // 4. Dashboard layouts CRUD & summary
+    const createdLayout = await api.req("POST", "/api/dashboard/layouts", {
+      name: "Wohnzimmer-Ansicht",
+      is_default: true,
+      widgets: [{ id: "w_clock", type: "clock_greeting", x: 0, y: 0, w: 6, h: 2, visible: true, config: {} }],
+    });
+    assert.equal(createdLayout.status, 201);
+    const layoutId = createdLayout.json.layout.id as number;
+
+    const sum = await api.req("GET", "/api/dashboard/summary");
+    assert.equal(sum.status, 200);
+    assert.ok(sum.json.devices.total >= 2);
+    assert.ok(Array.isArray(sum.json.microcontrollers));
+    assert.ok(Array.isArray(sum.json.thermostats));
+
+    // 5. Eligible pins & pin state edge detection + deduplication + pin_trigger automation
+    const pinsRes = await api.req("GET", `/api/devices/${devIdA}/eligible-pins`);
+    assert.equal(pinsRes.status, 200);
+    assert.ok(Array.isArray(pinsRes.json.pins));
+    assert.ok(pinsRes.json.pins.length > 0);
+    assert.ok(pinsRes.json.pins.some((p: any) => p.pin === 4));
+    assert.ok(!pinsRes.json.pins.some((p: any) => /flash/i.test(String(p.label || ""))));
+
+    const autoPin = await api.req("POST", "/api/automations", {
+      name: "Pin-Test",
+      enabled: true,
+      cooldown_s: 0,
+      trigger: { type: "pin_trigger", device_id: devIdA, pin: 4, mode: "rising" },
+      conditions: [],
+      actions: [{ type: "notify", title: "Pin 4 HIGH", message: "Flanke erkannt" }],
+    });
+    assert.equal(autoPin.status, 201);
+
+    // First low -> high transition triggers rising edge
+    const pLow = await api.req("POST", `/api/admin/devices/${devIdA}/pin-state`, { pin: 4, value: 0 });
+    assert.equal(pLow.status, 200);
+    const pHigh = await api.req("POST", `/api/admin/devices/${devIdA}/pin-state`, { pin: 4, value: 1 });
+    assert.equal(pHigh.status, 200);
+    assert.equal(pHigh.json.changed, true);
+    assert.equal(pHigh.json.edge, "rising");
+
+    // Same value again must deduplicate (changed: false)
+    const pDup = await api.req("POST", `/api/admin/devices/${devIdA}/pin-state`, { pin: 4, value: 1 });
+    assert.equal(pDup.status, 200);
+    assert.equal(pDup.json.changed, false);
+
+    // 6. MCU Bundles CRUD + strict device ownership
+    const createdBundle = await api.req("POST", `/api/admin/devices/${devIdA}/bundles`, {
+      format: "ino",
+      version: "1.2.3",
+      name: "Flur Firmware",
+    });
+    assert.equal(createdBundle.status, 201);
+    const bid = createdBundle.json.bundle.id as number;
+
+    const dlOk = await api.req("GET", `/api/admin/devices/${devIdA}/bundles/${bid}/download`);
+    assert.equal(dlOk.status, 200);
+    assert.ok(dlOk.text.length > 50);
+
+    // Strict ownership: wrong device_id must return 404
+    const dlWrong = await api.req("GET", `/api/admin/devices/${devIdB}/bundles/${bid}/download`);
+    assert.equal(dlWrong.status, 404);
+
+    // 7. Flows API CRUD, cycle rejection, dry-run
+    const badFlow = await api.req("POST", "/api/flows", {
+      name: "Zyklus",
+      kind: "automation",
+      nodes: [
+        { id: "a", type: "logic_and", x: 0, y: 0, config: {} },
+        { id: "b", type: "logic_or", x: 200, y: 0, config: {} },
+      ],
+      edges: [
+        { id: "e1", from: "a", to: "b" },
+        { id: "e2", from: "b", to: "a" },
+      ],
+    });
+    assert.equal(badFlow.status, 201);
+    assert.equal(badFlow.json.validation.ok, false);
+    assert.ok(badFlow.json.validation.issues.some((i: any) => /Schleife|Zyklus/i.test(String(i.message))));
+
+    const goodFlow = await api.req("POST", "/api/flows", {
+      name: "Test-Flow",
+      kind: "scene",
+      nodes: [
+        { id: "m1", type: "in_manual", x: 0, y: 0, config: {} },
+        { id: "n1", type: "logic_not", x: 220, y: 0, config: {} },
+      ],
+      edges: [{ id: "e1", from: "m1", to: "n1" }],
+    });
+    assert.equal(goodFlow.status, 201);
+    const flowId = goodFlow.json.flow.id as number;
+
+    const runRes = await api.req("POST", `/api/flows/${flowId}/run`, { dry_run: true });
+    assert.equal(runRes.status, 200);
+    assert.equal(runRes.json.dry_run, true);
+    assert.equal(runRes.json.ok, true);
+
+    // Restart server and verify persistence
+    srv.proc.kill("SIGTERM");
+    await new Promise((r) => setTimeout(r, 300));
+    srv = await startServerWithDir(dir);
+    const api2 = new ApiClient(srv.baseUrl);
+    await api2.req("POST", "/api/login", { name: "admin", password: "StrongPassword123!" });
+
+    const layoutsAfter = await api2.req("GET", "/api/dashboard/layouts");
+    assert.ok(layoutsAfter.json.layouts.some((l: any) => l.id === layoutId && l.name === "Wohnzimmer-Ansicht"));
+    const flowsAfter = await api2.req("GET", "/api/flows");
+    assert.ok(flowsAfter.json.flows.some((f: any) => f.id === flowId && f.name === "Test-Flow"));
+    const modsAfter = await api2.req("GET", "/api/modules");
+    assert.equal(modsAfter.json.state.advanced_scenes, false);
+    const bundlesAfter = await api2.req("GET", `/api/admin/devices/${devIdA}/bundles`);
+    assert.ok(bundlesAfter.json.bundles.some((b: any) => b.id === bid && b.version === "1.2.3"));
+  } finally {
+    srv.proc.kill("SIGTERM");
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("static frontend checks: macropad tab removed, energy hidden by default, new assets wired", () => {
+  const indexHtml = fs.readFileSync("public/index.html", "utf8");
+  const swJs = fs.readFileSync("public/sw.js", "utf8");
+  const appJs = fs.readFileSync("public/app.js", "utf8");
+  const viewsExtra = fs.readFileSync("public/views-extra.js", "utf8");
+
+  assert.match(indexHtml, /\/dashboard-hub\.js/);
+  assert.match(indexHtml, /\/modules-settings\.js/);
+  assert.match(indexHtml, /\/flow-editor\.js/);
+
+  assert.match(swJs, /smarthome-shell-v9/);
+  assert.match(swJs, /\/dashboard-hub\.js/);
+  assert.match(swJs, /\/modules-settings\.js/);
+  assert.match(swJs, /\/flow-editor\.js/);
+
+  assert.doesNotMatch(appJs, /nav_macropad/);
+  assert.doesNotMatch(appJs, /#\/macropad/);
+  assert.doesNotMatch(appJs, /loadMacropadPluginView/);
+  assert.doesNotMatch(appJs, /macropadPluginToggle/);
+  assert.match(appJs, /energy_management === true/);
+
+  assert.match(viewsExtra, /pin_trigger/);
+  assert.match(viewsExtra, /eligible-pins/);
+});

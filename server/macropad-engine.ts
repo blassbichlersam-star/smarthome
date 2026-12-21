@@ -7,6 +7,7 @@ import {
   ConditionClause,
   defaultTimingConfig,
   FlowBlock,
+  FlowRestartMode,
   hexToHsl,
   hslToHex,
   MacropadBinding,
@@ -21,6 +22,8 @@ import {
   MacropadSequenceStep,
   MacropadTrigger,
   MacropadVariable,
+  normalizeEncoderConfig,
+  resolveEncoderConfigDefaults,
   StatusLedPreviewItem,
   stepBrightness,
   stepHueHex,
@@ -77,6 +80,9 @@ export interface VirtualTargetState {
   volume: number;
   effect_speed: number;
   value: number;
+  target_temp?: number;
+  speed?: number;
+  position?: number;
   capabilities?: {
     on?: boolean;
     brightness?: boolean;
@@ -143,12 +149,50 @@ export interface RuntimeDispatchHooks {
     action: "toggle" | "brightness";
     delta?: number;
   }) => Promise<{ ok: boolean; message: string }>;
+  executeScene?: (params: {
+    controller: MacropadController;
+    sceneId: number;
+    signal?: AbortSignal;
+  }) => Promise<{ ok: boolean; message: string }>;
   getSmartHomeBundleState?: (bundleId: number) => VirtualTargetState | undefined;
   listSmartHomeBundleIds?: () => number[];
+  listSmartHomeConnectedBundleIds?: () => number[];
   launchProgram?: (params: {
     preset: string;
     args?: string[];
   }) => Promise<{ ok: boolean; message: string }>;
+  executeAppVolume?: (params: {
+    controller: MacropadController;
+    appName: string;
+    delta?: number;
+    percent?: number;
+    mute?: boolean;
+  }) => Promise<{ ok: boolean; message: string }>;
+}
+
+export interface RuntimeStreamEvent {
+  type: "input" | "run_start" | "run_end" | "error" | "led_frame" | "health";
+  at: string;
+  controller_id?: string;
+  control_id?: string;
+  trigger?: string;
+  run_id?: string;
+  status?: MacroRunStatus["status"];
+  message?: string;
+  led_frame?: LedFrameResult;
+  data?: Record<string, unknown>;
+}
+
+interface ActiveRunHandle {
+  status: MacroRunStatus;
+  bindingKey: string;
+  stopRequested: boolean;
+  pauseRequested: boolean;
+  resumeResolvers: Array<() => void>;
+  abortController: AbortController;
+  backgroundTasks: Promise<void>[];
+  isolateVars: boolean;
+  donePromise?: Promise<MacroRunStatus>;
 }
 
 interface KeyInputState {
@@ -198,15 +242,48 @@ export class InputTriggerProcessor {
     this.recentChordKeys.delete(controllerId);
   }
 
+  hasPendingEvents(): boolean {
+    for (const st of this.states.values()) {
+      if (st.pressed || st.clickCount > 0) return true;
+    }
+    return false;
+  }
+
   private resolveThresholds(ctrl: MacropadController, control: MacropadControl) {
     const t = ctrl.timing || defaultTimingConfig();
     return {
       debounceMs: control.debounce_ms ?? t.debounce_ms,
       doubleClickMs: control.double_click_ms ?? t.double_click_ms,
-      tripleClickMs: t.triple_click_ms,
+      tripleClickMs: control.triple_click_ms ?? t.triple_click_ms,
       longPressMs: control.long_press_ms ?? t.long_press_ms,
       holdRepeatMs: control.hold_repeat_ms ?? t.hold_repeat_ms,
       chordWindowMs: t.chord_window_ms,
+    };
+  }
+
+  private getControlMultiClickFlags(ctrl: MacropadController, control: MacropadControl) {
+    const activeProf = ctrl.active_profile ?? 0;
+    const trigs = new Set<string>();
+    for (const b of control.bindings || []) {
+      if (b.disabled || b.action === "none") continue;
+      const profOk =
+        b.profile_index === null ||
+        b.profile_index === undefined ||
+        Number(b.profile_index) === activeProf;
+      if (profOk) trigs.add(b.trigger);
+    }
+    const layerTriggers = control.layers?.[String(activeProf)]?.triggers;
+    if (layerTriggers && typeof layerTriggers === "object") {
+      for (const [trigName, m] of Object.entries(layerTriggers)) {
+        if (m && m.kind !== "none") trigs.add(trigName);
+      }
+    }
+    const hasDoubleClick = trigs.has("double_click") || trigs.has("enc_double");
+    const hasTripleClick = trigs.has("triple_click") || trigs.has("enc_triple");
+    return {
+      hasDoubleClick,
+      hasTripleClick,
+      hasMultiClick: hasDoubleClick || hasTripleClick,
     };
   }
 
@@ -222,11 +299,12 @@ export class InputTriggerProcessor {
     const st = this.getState(ctrl.id, controlId);
     const isEncoderBtn = control.kind === "encoder";
 
-    if (nowMs - st.lastRawMs < th.debounceMs && st.pressed === pressed) {
+    if (st.pressed === pressed) return [];
+    // Debounce mechanical bounce: ignore rapid re-press immediately after a release
+    if (pressed && st.releaseMs > 0 && nowMs - st.releaseMs < th.debounceMs) {
       return [];
     }
     st.lastRawMs = nowMs;
-    if (st.pressed === pressed) return [];
 
     const out: Array<{ trigger: MacropadTrigger; control_id: string; steps: number; combo_keys?: string[] }> = [];
 
@@ -290,33 +368,39 @@ export class InputTriggerProcessor {
       return out;
     }
 
-    // Short press & accumulate click window
-    if (!isEncoderBtn) {
-      out.push({ trigger: "short_press", control_id: controlId, steps: 1 });
-    }
-    st.clickCount += 1;
-    const winMs = st.clickCount >= 2 ? Math.max(th.doubleClickMs, th.tripleClickMs) : th.doubleClickMs;
-    st.clickDeadlineMs = nowMs + winMs;
+    const { hasMultiClick, hasTripleClick } = this.getControlMultiClickFlags(ctrl, control);
 
-    // Fast dispatch if no double/triple bindings exist? Keeping deterministic window check via tick() guarantees accurate double/triple disambiguation!
-    // Check if control even uses double/triple click bindings -> if not, emit click immediately so single clicks stay instant unless multi-click is configured.
-    const hasMultiClick = (control.bindings || []).some(
-      (b) =>
-        !b.disabled &&
-        (b.trigger === "double_click" ||
-          b.trigger === "triple_click" ||
-          b.trigger === "enc_double" ||
-          b.trigger === "enc_triple"),
-    );
-    if (!hasMultiClick && st.clickCount === 1) {
+    if (!hasMultiClick) {
+      // Zero-wait single click & short_press when no double/triple click is configured on this control
       st.clickCount = 0;
       st.clickDeadlineMs = 0;
+      if (!isEncoderBtn) {
+        out.push({ trigger: "short_press", control_id: controlId, steps: 1 });
+      }
       out.push({
         trigger: isEncoderBtn ? "enc_press" : "click",
         control_id: controlId,
         steps: 1,
       });
+      return out;
     }
+
+    // Multi-click disambiguation: defer short_press & click until multi-click window finishes,
+    // and resolve double_click immediately on 2nd release if no triple_click is configured.
+    st.clickCount += 1;
+    if (!hasTripleClick && st.clickCount === 2) {
+      st.clickCount = 0;
+      st.clickDeadlineMs = 0;
+      out.push({
+        trigger: isEncoderBtn ? "enc_double" : "double_click",
+        control_id: controlId,
+        steps: 1,
+      });
+      return out;
+    }
+
+    const winMs = st.clickCount >= 2 ? Math.max(th.doubleClickMs, th.tripleClickMs) : th.doubleClickMs;
+    st.clickDeadlineMs = nowMs + winMs;
 
     return out;
   }
@@ -335,6 +419,8 @@ export class InputTriggerProcessor {
       if (st.pressed) {
         if (!st.longFired && nowMs - st.pressMs >= th.longPressMs) {
           st.longFired = true;
+          st.clickCount = 0;
+          st.clickDeadlineMs = 0;
           st.lastRepeatMs = nowMs;
           out.push({
             trigger: isEncoderBtn ? "enc_long" : "long_press",
@@ -366,6 +452,13 @@ export class InputTriggerProcessor {
             steps: 1,
           });
         } else {
+          if (!isEncoderBtn) {
+            out.push({
+              trigger: "short_press",
+              control_id: control.id,
+              steps: 1,
+            });
+          }
           out.push({
             trigger: isEncoderBtn ? "enc_press" : "click",
             control_id: control.id,
@@ -747,20 +840,17 @@ export class MacroRuntimeCoordinator {
     }
   >();
   private multiToggleCursors = new Map<string, number>();
+  private selectionRevisions = new Map<string, number>();
+  private activeTargetTransport = new Map<string, "direct" | "smarthome">();
   private healthState = new Map<string, { state: MacropadLedHealthState; reason: string }>();
   private commandLifecycle: CommandLifecycleRecord[] = [];
   private seenCmdIds = new Set<string>();
   private historyLog: RuntimeLogEntry[] = [];
   private errorLog: RuntimeErrorEntry[] = [];
-  private runningMacros = new Map<
-    string,
-    {
-      status: MacroRunStatus;
-      stopRequested: boolean;
-      pauseRequested: boolean;
-      resumeResolvers: Array<() => void>;
-    }
-  >();
+  private runningMacros = new Map<string, ActiveRunHandle>();
+  private bindingRuns = new Map<string, Set<string>>();
+  private recentRuns: MacroRunStatus[] = [];
+  private eventListeners = new Set<(ev: RuntimeStreamEvent) => void>();
 
   private hooks: RuntimeDispatchHooks;
   private persistenceCallback?: (ctrl: MacropadController) => void;
@@ -775,6 +865,95 @@ export class MacroRuntimeCoordinator {
 
   setHooks(hooks: RuntimeDispatchHooks) {
     this.hooks = hooks;
+  }
+
+  public getSelectionRevision(controllerId: string): number {
+    return this.selectionRevisions.get(controllerId) || 0;
+  }
+
+  private bumpSelectionRevision(controllerId: string): number {
+    const next = (this.selectionRevisions.get(controllerId) || 0) + 1;
+    this.selectionRevisions.set(controllerId, next);
+    return next;
+  }
+
+  public resolveAllDirectTargetIds(ctrl: MacropadController): string[] {
+    const mode = ctrl.all_targets_mode === "connected" ? "connected" : "all";
+    const list = Array.isArray(ctrl.direct_targets) ? ctrl.direct_targets : [];
+    return list
+      .filter((t) => {
+        if (!t || !t.id) return false;
+        if (mode === "connected") {
+          const rec = t as unknown as { connected?: boolean; online?: boolean };
+          if (rec.connected === false || rec.online === false) return false;
+        }
+        return true;
+      })
+      .map((t) => t.id);
+  }
+
+  public resolveAllSmartHomeBundleIds(ctrl: MacropadController): number[] {
+    const mode = ctrl.all_targets_mode === "connected" ? "connected" : "all";
+    if (mode === "connected" && this.hooks.listSmartHomeConnectedBundleIds) {
+      return this.hooks.listSmartHomeConnectedBundleIds();
+    }
+    return this.hooks.listSmartHomeBundleIds ? this.hooks.listSmartHomeBundleIds() : [];
+  }
+
+  public selectActiveTarget(
+    ctrl: MacropadController,
+    opts: { kind: "direct" | "smarthome"; directId?: string | null; bundleId?: number | null },
+    dryRun = false,
+  ): { ok: boolean; label: string; revision: number } {
+    const revision = this.bumpSelectionRevision(ctrl.id);
+    if (opts.kind === "direct") {
+      ctrl.active_direct_target_id = opts.directId || null;
+      this.activeTargetTransport.set(ctrl.id, "direct");
+      if (!dryRun) {
+        ctrl.updated_at = new Date().toISOString();
+        this.persistenceCallback?.(ctrl);
+      }
+      const label =
+        opts.directId === "__all__"
+          ? ctrl.all_targets_mode === "connected"
+            ? "Alle verbundenen LEDs"
+            : "Alle LEDs"
+          : ctrl.direct_targets?.find((t) => t.id === opts.directId)?.name || String(opts.directId || "—");
+      return { ok: true, label, revision };
+    }
+    ctrl.active_smarthome_bundle_id = opts.bundleId ?? null;
+    this.activeTargetTransport.set(ctrl.id, "smarthome");
+    if (!dryRun) {
+      ctrl.updated_at = new Date().toISOString();
+      this.persistenceCallback?.(ctrl);
+    }
+    const label =
+      opts.bundleId === -1
+        ? ctrl.all_targets_mode === "connected"
+          ? "Alle verbundenen SmartHome-LEDs"
+          : "Alle SmartHome-LEDs"
+        : `SmartHome #${opts.bundleId}`;
+    return { ok: true, label, revision };
+  }
+
+  private getUnifiedTargetList(ctrl: MacropadController, includeAll: boolean): Array<{ kind: "direct" | "smarthome"; id: string | number; label: string }> {
+    const out: Array<{ kind: "direct" | "smarthome"; id: string | number; label: string }> = [];
+    for (const dt of ctrl.direct_targets || []) {
+      out.push({ kind: "direct", id: dt.id, label: dt.name || dt.id });
+    }
+    const shIds = this.hooks.listSmartHomeBundleIds ? this.hooks.listSmartHomeBundleIds() : [];
+    for (const bid of shIds) {
+      out.push({ kind: "smarthome", id: bid, label: `SmartHome #${bid}` });
+    }
+    if (includeAll && out.length > 1) {
+      const modeLabel = ctrl.all_targets_mode === "connected" ? "Alle verbundenen LEDs" : "Alle LEDs";
+      if ((ctrl.direct_targets || []).length > 0 && shIds.length === 0) {
+        out.push({ kind: "direct", id: "__all__", label: modeLabel });
+      } else {
+        out.push({ kind: "smarthome", id: -1, label: modeLabel });
+      }
+    }
+    return out;
   }
 
   syncControllers(list: MacropadController[]) {
@@ -852,6 +1031,26 @@ export class MacroRuntimeCoordinator {
 
   setHealth(controllerId: string, state: MacropadLedHealthState, reason = "") {
     this.healthState.set(controllerId, { state, reason });
+    this.emitEvent({ type: "health", controller_id: controllerId, message: reason, data: { state } });
+  }
+
+  subscribeEvents(listener: (ev: RuntimeStreamEvent) => void): () => void {
+    this.eventListeners.add(listener);
+    return () => {
+      this.eventListeners.delete(listener);
+    };
+  }
+
+  private emitEvent(ev: Omit<RuntimeStreamEvent, "at">) {
+    if (this.eventListeners.size === 0) return;
+    const payload: RuntimeStreamEvent = { at: new Date().toISOString(), ...ev };
+    for (const fn of this.eventListeners) {
+      try {
+        fn(payload);
+      } catch {
+        // Never break runtime loop because of a stream subscriber error
+      }
+    }
   }
 
   getVariable(ctrl: MacropadController, name: string): MacropadVariable | undefined {
@@ -968,6 +1167,9 @@ export class MacroRuntimeCoordinator {
       volume: 50,
       effect_speed: 50,
       value: 80,
+      target_temp: 21,
+      speed: 50,
+      position: 0,
     };
     this.getVirtualTargetStore(dryRun).set(targetKey, fresh);
     return fresh;
@@ -983,12 +1185,20 @@ export class MacroRuntimeCoordinator {
   }
 
   private recordError(entry: Omit<RuntimeErrorEntry, "id" | "at">) {
-    this.errorLog.unshift({
+    const rec: RuntimeErrorEntry = {
       id: `err_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
       at: new Date().toISOString(),
       ...entry,
-    });
+    };
+    this.errorLog.unshift(rec);
     if (this.errorLog.length > 150) this.errorLog.pop();
+    this.emitEvent({
+      type: "error",
+      controller_id: rec.controller_id,
+      control_id: rec.control_id,
+      message: rec.message,
+      data: { source: rec.source, simulated: rec.simulated },
+    });
   }
 
   createCommandRecord(params: {
@@ -1050,14 +1260,33 @@ export class MacroRuntimeCoordinator {
     return Array.from(this.runningMacros.values()).map((r) => r.status);
   }
 
+  listRecentRuns(limit = 30): MacroRunStatus[] {
+    return this.recentRuns.slice(0, limit);
+  }
+
+  getRunningMacroCount(): number {
+    return this.runningMacros.size;
+  }
+
+  private getEffectiveRestartMode(ctrl: MacropadController, binding: MacropadBinding): FlowRestartMode {
+    const m = binding.flow_restart_mode ?? ctrl.flow_restart_mode;
+    if (m === "ignore" || m === "cancel_restart" || m === "parallel") return m;
+    return "parallel";
+  }
+
   controlMacroRun(runId: string, command: "pause" | "resume" | "stop"): MacroRunStatus | null {
     const handle = this.runningMacros.get(runId);
     if (!handle) return null;
     if (command === "stop") {
       handle.stopRequested = true;
       handle.pauseRequested = false;
-      handle.status.status = "stopped";
-      handle.status.finished_at = new Date().toISOString();
+      if (handle.status.status === "running" || handle.status.status === "paused") {
+        handle.status.status = "stopped";
+        handle.status.finished_at = new Date().toISOString();
+      }
+      if (!handle.abortController.signal.aborted) {
+        handle.abortController.abort(new Error("Makro gestoppt"));
+      }
       handle.resumeResolvers.splice(0).forEach((fn) => fn());
     } else if (command === "pause" && handle.status.status === "running") {
       handle.pauseRequested = true;
@@ -1070,27 +1299,40 @@ export class MacroRuntimeCoordinator {
     return handle.status;
   }
 
-  private async waitGateAndDelay(
-    runHandle: { stopRequested: boolean; pauseRequested: boolean; resumeResolvers: Array<() => void> } | undefined,
-    ms: number,
-  ): Promise<boolean> {
-    if (runHandle?.stopRequested) return false;
-    if (runHandle?.pauseRequested) {
+  private async waitAbortablePause(runHandle: ActiveRunHandle | undefined): Promise<boolean> {
+    if (!runHandle) return true;
+    if (runHandle.stopRequested || runHandle.abortController.signal.aborted) return false;
+    if (runHandle.pauseRequested) {
       await new Promise<void>((resolve) => {
         runHandle.resumeResolvers.push(resolve);
       });
-      if (runHandle.stopRequested) return false;
+      if (runHandle.stopRequested || runHandle.abortController.signal.aborted) return false;
     }
+    return true;
+  }
+
+  private async waitGateAndDelay(
+    runHandle: ActiveRunHandle | undefined,
+    ms: number,
+  ): Promise<boolean> {
+    if (!(await this.waitAbortablePause(runHandle))) return false;
     if (ms > 0) {
       const clamped = Math.min(10_000, Math.round(ms));
-      await new Promise((r) => setTimeout(r, clamped));
-      if (runHandle?.stopRequested) return false;
-      if (runHandle?.pauseRequested) {
-        await new Promise<void>((resolve) => {
-          runHandle.resumeResolvers.push(resolve);
-        });
-        if (runHandle.stopRequested) return false;
-      }
+      const signal = runHandle?.abortController.signal;
+      if (signal?.aborted) return false;
+      const waitedOk = await new Promise<boolean>((resolve) => {
+        const timer = setTimeout(() => {
+          signal?.removeEventListener("abort", onAbort);
+          resolve(true);
+        }, clamped);
+        const onAbort = () => {
+          clearTimeout(timer);
+          resolve(false);
+        };
+        signal?.addEventListener("abort", onAbort, { once: true });
+      });
+      if (!waitedOk || runHandle?.stopRequested || signal?.aborted) return false;
+      if (!(await this.waitAbortablePause(runHandle))) return false;
     }
     return true;
   }
@@ -1100,10 +1342,11 @@ export class MacroRuntimeCoordinator {
     binding: MacropadBinding | undefined,
     dryRun: boolean,
     simVars?: Map<string, MacropadVariable>,
+    isolateVars = dryRun,
   ): ConditionEvalContext {
     return {
       activeLayers: this.activeLayers.get(ctrl.id) || new Set<string>(),
-      getVariable: (name) => (dryRun && simVars?.get(name)) || this.getVariable(ctrl, name),
+      getVariable: (name) => (isolateVars && simVars?.get(name)) || this.getVariable(ctrl, name),
       getTargetState: (tid) => {
         if (/^\d+$/.test(tid)) return this.readTargetState(`bundle:${tid}`, dryRun);
         return this.readTargetState(`direct:${tid}`, dryRun);
@@ -1123,15 +1366,52 @@ export class MacroRuntimeCoordinator {
     trigger: string,
     dryRun: boolean,
     simVars?: Map<string, MacropadVariable>,
+    control?: MacropadControl,
   ): boolean {
-    if (binding.disabled || binding.trigger !== trigger || binding.action === "none") return false;
+    if (binding.disabled || binding.action === "none") return false;
     const curProfIdx = ctrl.active_profile ?? 0;
-    if (binding.action !== "next_profile" && binding.action !== "set_profile") {
-      const profOk =
-        binding.profile_index === null ||
-        binding.profile_index === undefined ||
-        binding.profile_index === curProfIdx;
-      if (!profOk) return false;
+    let triggerMatches = binding.trigger === trigger;
+    if (!triggerMatches && binding.action === "encoder_function") {
+      const encCfg = normalizeEncoderConfig(binding.encoder_config);
+      if (trigger === "cw" || trigger === "ccw") {
+        triggerMatches = true;
+      } else if (trigger === "enc_press" && encCfg.press_action && encCfg.press_action !== "none") {
+        const hasExplicitPress = Boolean(
+          control &&
+            (control.bindings || []).some(
+              (other) =>
+                other.id !== binding.id &&
+                !other.disabled &&
+                other.action !== "none" &&
+                other.trigger === "enc_press" &&
+                (other.profile_index === null ||
+                  other.profile_index === undefined ||
+                  other.profile_index === curProfIdx),
+            ),
+        );
+        triggerMatches = !hasExplicitPress;
+      }
+    }
+    if (!triggerMatches) return false;
+    const hasCustomProf = binding.profile_index !== null && binding.profile_index !== undefined;
+    if (hasCustomProf) {
+      const siblingConflict =
+        binding.action === "next_profile" &&
+        control &&
+        (control.bindings || []).some(
+          (other) =>
+            other.id !== binding.id &&
+            !other.disabled &&
+            other.trigger === trigger &&
+            other.profile_index !== null &&
+            other.profile_index !== undefined &&
+            other.profile_index !== binding.profile_index,
+        );
+      // Keep standalone single-button next_profile rules working globally unless sibling profile-scoped rules exist;
+      // always honor profile_index for set_profile and regular rules.
+      if (binding.action !== "next_profile" || siblingConflict) {
+        if (binding.profile_index !== curProfIdx) return false;
+      }
     }
     if (binding.layer_index !== null && binding.layer_index !== undefined) {
       const activeIds = this.activeLayers.get(ctrl.id) || new Set<string>();
@@ -1155,13 +1435,352 @@ export class MacroRuntimeCoordinator {
     steps: number,
     dryRun: boolean,
     simVars?: Map<string, MacropadVariable>,
+    trigger?: string,
+    runHandle?: ActiveRunHandle,
   ): Promise<{ ok: boolean; message: string; eventsToFire?: Array<{ event: AutomationEventType; meta?: Record<string, unknown> }> }> {
+    const isolateVars = dryRun || Boolean(runHandle?.isolateVars);
     const effCtrl =
       st.target_controller_id && this.controllers.has(st.target_controller_id)
         ? this.controllers.get(st.target_controller_id)!
         : ctrl;
     const stepCount = Number.isFinite(steps) && steps !== 0 ? Math.trunc(steps) : 1;
     let eff = st.action;
+
+    if (eff === "encoder_function") {
+      const cfg = normalizeEncoderConfig((st as MacropadBinding).encoder_config);
+      const trig = trigger || (st as MacropadBinding).trigger || "cw";
+      const mult = Math.max(1, Math.abs(stepCount));
+      const dir: 1 | -1 = trig === "ccw" ? -1 : stepCount < 0 ? -1 : 1;
+      const isSmartHome = cfg.fn.startsWith("smarthome_");
+      const isDirectLed = cfg.fn.startsWith("direct_led_");
+      const isVariable = cfg.fn === "variable";
+      const isPc = !isSmartHome && !isDirectLed && !isVariable;
+
+      if (trig === "enc_press") {
+        const pa = cfg.press_action || "none";
+        if (pa === "none") {
+          return { ok: true, message: `${dryRun ? "[SIM] " : ""}Keine Druck-Aktion konfiguriert.` };
+        }
+        if (pa === "next_profile") {
+          const prevIdx = effCtrl.active_profile ?? 0;
+          const nextIdx = switchMacropadProfile(effCtrl, undefined, 1);
+          const activeSet = this.activeLayers.get(effCtrl.id) || new Set<string>();
+          activeSet.delete(`layer_${prevIdx}`);
+          if ((effCtrl.layers_config || []).some((l) => l.id === `layer_${nextIdx}`)) {
+            activeSet.add(`layer_${nextIdx}`);
+          }
+          this.activeLayers.set(effCtrl.id, activeSet);
+          if (!dryRun) {
+            effCtrl.updated_at = new Date().toISOString();
+            this.persistenceCallback?.(effCtrl);
+          }
+          return {
+            ok: true,
+            message: `${dryRun ? "[SIM] " : ""}Profil → ${effCtrl.profiles?.[nextIdx]?.name || `Profil ${nextIdx + 1}`}`,
+            eventsToFire: [{ event: "profile_change", meta: { profile_index: nextIdx } }],
+          };
+        }
+        if (cfg.fn === "app_volume" && pa === "mute") {
+          const appName = String(cfg.app_name || "").trim();
+          if (!appName) return { ok: false, message: "Kein App-Name für App-Lautstärke angegeben." };
+          if (dryRun || !this.hooks.executeAppVolume) {
+            return { ok: true, message: `${dryRun ? "[SIM] " : ""}App-Lautstärke „${appName}“: Stumm umgeschaltet.` };
+          }
+          return await this.hooks.executeAppVolume({ controller: effCtrl, appName, mute: true });
+        }
+        if (isPc || pa === "play_pause" || pa === "hotkey" || (pa === "mute" && cfg.fn === "pc_volume")) {
+          return {
+            ok: true,
+            message: `${dryRun ? "[SIM] " : ""}Drehgeber-Druck (${pa}) lokal ausgeführt.`,
+          };
+        }
+        if (isVariable && cfg.variable_name) {
+          const defVal = cfg.reset_value ?? 0;
+          if (pa === "reset") {
+            this.setVariable(effCtrl, cfg.variable_name, "set", defVal, isolateVars, simVars);
+            return {
+              ok: true,
+              message: `${dryRun ? "[SIM] " : ""}Variable „${cfg.variable_name}“ zurückgesetzt → ${defVal}`,
+              eventsToFire: [{ event: "variable_change", meta: { variable: cfg.variable_name, value: defVal } }],
+            };
+          }
+          const updated = this.setVariable(effCtrl, cfg.variable_name, "toggle", undefined, isolateVars, simVars);
+          return {
+            ok: true,
+            message: `${dryRun ? "[SIM] " : ""}Variable „${updated.name}“ = ${String(updated.value)}`,
+            eventsToFire: [{ event: "variable_change", meta: { variable: updated.name, value: updated.value } }],
+          };
+        }
+        const activeTransport = this.activeTargetTransport.get(effCtrl.id);
+        const explicitDirect = Boolean(cfg.direct_target_id);
+        const explicitSmart = cfg.bundle_id !== undefined && cfg.bundle_id !== null && Number(cfg.bundle_id) > 0;
+        const resolvedIsDirect =
+          explicitDirect ? true : explicitSmart ? false : activeTransport ? activeTransport === "direct" : isDirectLed;
+        if (resolvedIsDirect) {
+          const tid = cfg.direct_target_id || effCtrl.active_direct_target_id || effCtrl.direct_targets?.[0]?.id;
+          if (!tid) return { ok: false, message: "Kein Direkt-LED-Ziel konfiguriert." };
+          const targetIds = tid === "__all__" ? this.resolveAllDirectTargetIds(effCtrl) : [tid];
+          if (targetIds.length === 0) {
+            return { ok: false, message: effCtrl.all_targets_mode === "connected" ? "Keine verbundenen Direkt-LEDs verfügbar." : "Kein Direkt-LED-Ziel konfiguriert." };
+          }
+          const anyOn = targetIds.some((id) => this.readTargetState(`direct:${id}`, dryRun).on);
+          const msgs: string[] = [];
+          for (const targetId of targetIds) {
+            const state = this.readTargetState(`direct:${targetId}`, dryRun);
+            if (pa === "reset") {
+              const rv = cfg.reset_value ?? resolveEncoderConfigDefaults(cfg.fn).reset_value ?? 80;
+              if (cfg.fn === "direct_led_hue" || cfg.fn === "smarthome_hue") state.color = hslToHex(rv, 90, 50);
+              else if (cfg.fn === "direct_led_white" || cfg.fn === "smarthome_white") state.white = Math.round(rv);
+              else state.brightness = Math.round(rv);
+              state.on = rv > 0 || cfg.fn === "direct_led_hue" || cfg.fn === "smarthome_hue";
+            } else {
+              state.on = tid === "__all__" ? !anyOn : !state.on;
+            }
+            msgs.push(`${targetId}: ${state.on ? "EIN" : "AUS"}`);
+          }
+          return {
+            ok: true,
+            message: `${dryRun ? "[SIM] " : ""}Direkt-LED (${targetIds.length} Ziel${targetIds.length === 1 ? "" : "e"}): ${msgs.join(", ")}`,
+          };
+        }
+        // SmartHome press action
+        let bid = Number(cfg.bundle_id ?? st.bundle_id ?? effCtrl.active_smarthome_bundle_id ?? 0);
+        if (bid === -2 || bid === 0) {
+          bid = Number(effCtrl.active_smarthome_bundle_id ?? this.hooks.listSmartHomeBundleIds?.()[0] ?? 0);
+        }
+        const ids =
+          bid === -1
+            ? this.resolveAllSmartHomeBundleIds(effCtrl)
+            : Number.isInteger(bid) && bid > 0
+              ? [bid]
+              : [];
+        if (ids.length === 0) {
+          return { ok: false, message: effCtrl.all_targets_mode === "connected" ? "Keine verbundenen SmartHome-LEDs verfügbar." : "Kein SmartHome-Zielgerät für Drehgeber ausgewählt." };
+        }
+        const msgs: string[] = [];
+        for (const targetBid of ids) {
+          const vt = this.readTargetState(`bundle:${targetBid}`, dryRun);
+          const payload: Record<string, unknown> = {};
+          if (pa === "mute" && cfg.fn === "smarthome_volume") {
+            const rv = cfg.reset_value ?? 40;
+            vt.volume = vt.volume > 0 ? 0 : rv;
+            payload.volume = vt.volume;
+          } else if (pa === "reset") {
+            const rv = cfg.reset_value ?? resolveEncoderConfigDefaults(cfg.fn).reset_value ?? 50;
+            if (cfg.fn === "smarthome_temp") {
+              vt.target_temp = Math.round(rv * 2) / 2;
+              payload.target_temp = vt.target_temp;
+            } else if (cfg.fn === "smarthome_volume") {
+              vt.volume = Math.round(rv);
+              payload.volume = vt.volume;
+            } else if (cfg.fn === "smarthome_hue") {
+              vt.color = hslToHex(rv, vt.saturation || 90, 50);
+              vt.on = true;
+              payload.on = true;
+              payload.color = vt.color;
+            } else if (cfg.fn === "smarthome_white") {
+              vt.white = Math.round(rv);
+              vt.on = true;
+              payload.on = true;
+              payload.white = vt.white;
+            } else if (cfg.fn === "smarthome_speed") {
+              vt.speed = Math.round(rv);
+              vt.on = vt.speed > 0;
+              payload.on = vt.on;
+              payload.speed = vt.speed;
+            } else if (cfg.fn === "smarthome_position") {
+              vt.position = Math.round(rv);
+              vt.on = vt.position > 0;
+              payload.position = vt.position;
+            } else {
+              vt.brightness = Math.round(rv);
+              vt.on = vt.brightness > 0;
+              payload.on = vt.on;
+              payload.brightness = vt.brightness;
+            }
+          } else {
+            vt.on = !vt.on;
+            payload.on = vt.on;
+          }
+          if (!dryRun && this.hooks.executeSmartHomeBundle) {
+            const r = await this.hooks.executeSmartHomeBundle({
+              controller: effCtrl,
+              bundleId: targetBid,
+              value: payload,
+            });
+            if (!r.ok) return { ok: false, message: r.message };
+            msgs.push(r.message);
+          } else {
+            msgs.push(`${dryRun ? "[SIM] " : ""}SmartHome #${targetBid} (${pa})`);
+          }
+        }
+        return { ok: true, message: msgs.join(" | ") };
+      }
+
+      // Encoder turn (cw / ccw)
+      if (cfg.fn === "app_volume") {
+        const appName = String(cfg.app_name || "").trim();
+        const delta = Math.round((Number(cfg.step) || 5) * dir * mult);
+        if (!appName) return { ok: false, message: "Kein App-Name für App-Lautstärke angegeben." };
+        if (dryRun || !this.hooks.executeAppVolume) {
+          return {
+            ok: true,
+            message: `${dryRun ? "[SIM] " : ""}App-Lautstärke „${appName}“ ${delta >= 0 ? `+${delta}` : delta}%.`,
+          };
+        }
+        return await this.hooks.executeAppVolume({ controller: effCtrl, appName, delta });
+      }
+      if (isPc) {
+        return {
+          ok: true,
+          message: `${dryRun ? "[SIM] " : ""}PC-Drehgeber (${cfg.fn}, ${dir > 0 ? "↻" : "↺"} ×${mult}) ausgeführt.`,
+        };
+      }
+
+      const defs = resolveEncoderConfigDefaults(cfg.fn);
+      const stepCfg = {
+        mode: "relative" as const,
+        min: cfg.min ?? defs.min ?? 0,
+        max: cfg.max ?? defs.max ?? 100,
+        step: cfg.step ?? defs.step ?? 5,
+        direction: dir,
+        bounds: cfg.bounds || defs.bounds || "clamp",
+      };
+
+      if (isVariable) {
+        const varName = cfg.variable_name || "encoder_val";
+        const cur = Number((isolateVars ? simVars?.get(varName) : this.getVariable(effCtrl, varName))?.value ?? stepCfg.min);
+        const res = computeValueStep(cur, stepCfg, mult);
+        this.setVariable(effCtrl, varName, "set", res.value, isolateVars, simVars);
+        return {
+          ok: true,
+          message: `${dryRun ? "[SIM] " : ""}Variable „${varName}“ → ${res.value}`,
+          eventsToFire: [{ event: "variable_change", meta: { variable: varName, value: res.value } }],
+        };
+      }
+
+      const activeTurnTransport = this.activeTargetTransport.get(effCtrl.id);
+      const explicitTurnDirect = Boolean(cfg.direct_target_id);
+      const explicitTurnSmart = cfg.bundle_id !== undefined && cfg.bundle_id !== null && Number(cfg.bundle_id) > 0;
+      const turnIsDirect =
+        explicitTurnDirect ? true : explicitTurnSmart ? false : activeTurnTransport ? activeTurnTransport === "direct" : isDirectLed;
+      if (turnIsDirect) {
+        const tid = cfg.direct_target_id || effCtrl.active_direct_target_id || effCtrl.direct_targets?.[0]?.id;
+        if (!tid) return { ok: false, message: "Kein Direkt-LED-Ziel konfiguriert." };
+        const targetIds = tid === "__all__" ? this.resolveAllDirectTargetIds(effCtrl) : [tid];
+        if (targetIds.length === 0) {
+          return { ok: false, message: effCtrl.all_targets_mode === "connected" ? "Keine verbundenen Direkt-LEDs verfügbar." : "Kein Direkt-LED-Ziel konfiguriert." };
+        }
+        const msgs: string[] = [];
+        for (const targetId of targetIds) {
+          const state = this.readTargetState(`direct:${targetId}`, dryRun);
+          if (cfg.fn === "direct_led_hue" || cfg.fn === "smarthome_hue") {
+            const curH = hexToHsl(state.color).h;
+            const res = computeValueStep(curH, stepCfg, mult);
+            state.color = hslToHex(res.value, 90, 50);
+            state.on = true;
+            msgs.push(`${targetId}: Farbton ${Math.round(res.value)}° (${state.color})`);
+          } else if (cfg.fn === "direct_led_white" || cfg.fn === "smarthome_white") {
+            const res = computeValueStep(state.white ?? 0, stepCfg, mult);
+            state.white = Math.round(res.value);
+            state.on = true;
+            msgs.push(`${targetId}: Weiß ${state.white}%`);
+          } else {
+            const res = computeValueStep(state.brightness ?? 80, stepCfg, mult);
+            state.brightness = Math.round(res.value);
+            state.on = state.brightness > 0;
+            msgs.push(`${targetId}: Helligkeit ${state.brightness}%`);
+          }
+        }
+        return {
+          ok: true,
+          message: `${dryRun ? "[SIM] " : ""}Direkt-LED (${msgs.join(" | ")})`,
+        };
+      }
+
+      // SmartHome turn (unified with active target)
+      let bid = Number(cfg.bundle_id ?? st.bundle_id ?? effCtrl.active_smarthome_bundle_id ?? 0);
+      if (bid === -2 || bid === 0) {
+        bid = Number(effCtrl.active_smarthome_bundle_id ?? this.hooks.listSmartHomeBundleIds?.()[0] ?? 0);
+      }
+      const ids =
+        bid === -1
+          ? this.resolveAllSmartHomeBundleIds(effCtrl)
+          : Number.isInteger(bid) && bid > 0
+            ? [bid]
+            : [];
+      if (ids.length === 0) {
+        return { ok: false, message: effCtrl.all_targets_mode === "connected" ? "Keine verbundenen SmartHome-LEDs verfügbar." : "Kein SmartHome-Zielgerät für Drehgeber ausgewählt." };
+      }
+      const msgs: string[] = [];
+      for (const targetBid of ids) {
+        const vt = this.readTargetState(`bundle:${targetBid}`, dryRun);
+        const payload: Record<string, unknown> = {};
+        let desc = "";
+        if (cfg.fn === "smarthome_temp") {
+          const cur = Number.isFinite(Number(vt.target_temp)) ? Number(vt.target_temp) : 21;
+          const res = computeValueStep(cur, stepCfg, mult);
+          vt.target_temp = Math.max(5, Math.min(35, Math.round(res.value * 2) / 2));
+          payload.target_temp = vt.target_temp;
+          desc = `${vt.target_temp} °C`;
+        } else if (cfg.fn === "smarthome_volume") {
+          const cur = Number.isFinite(Number(vt.volume)) ? Number(vt.volume) : 50;
+          const res = computeValueStep(cur, stepCfg, mult);
+          vt.volume = Math.round(res.value);
+          payload.volume = vt.volume;
+          desc = `Lautstärke ${vt.volume}%`;
+        } else if (cfg.fn === "smarthome_hue") {
+          const curH = hexToHsl(vt.color).h;
+          const res = computeValueStep(curH, stepCfg, mult);
+          vt.color = hslToHex(res.value, vt.saturation || 90, 50);
+          vt.on = true;
+          payload.on = true;
+          payload.color = vt.color;
+          desc = `Farbe ${vt.color}`;
+        } else if (cfg.fn === "smarthome_white") {
+          const res = computeValueStep(vt.white ?? 0, stepCfg, mult);
+          vt.white = Math.round(res.value);
+          vt.on = true;
+          payload.on = true;
+          payload.white = vt.white;
+          desc = `Weiß ${vt.white}%`;
+        } else if (cfg.fn === "smarthome_speed") {
+          const cur = Number.isFinite(Number(vt.speed)) ? Number(vt.speed) : 50;
+          const res = computeValueStep(cur, stepCfg, mult);
+          vt.speed = Math.round(res.value);
+          vt.on = vt.speed > 0;
+          payload.on = vt.on;
+          payload.speed = vt.speed;
+          desc = `Geschwindigkeit ${vt.speed}%`;
+        } else if (cfg.fn === "smarthome_position") {
+          const cur = Number.isFinite(Number(vt.position)) ? Number(vt.position) : 0;
+          const res = computeValueStep(cur, stepCfg, mult);
+          vt.position = Math.round(res.value);
+          vt.on = vt.position > 0;
+          payload.position = vt.position;
+          desc = `Position ${vt.position}%`;
+        } else {
+          const res = computeValueStep(vt.brightness ?? 100, stepCfg, mult);
+          vt.brightness = Math.round(res.value);
+          vt.on = vt.brightness > 0;
+          payload.on = vt.on;
+          payload.brightness = vt.brightness;
+          desc = `Helligkeit ${vt.brightness}%`;
+        }
+        if (!dryRun && this.hooks.executeSmartHomeBundle) {
+          const r = await this.hooks.executeSmartHomeBundle({
+            controller: effCtrl,
+            bundleId: targetBid,
+            value: payload,
+          });
+          if (!r.ok) return { ok: false, message: r.message };
+          msgs.push(`${r.message} (${desc})`);
+        } else {
+          msgs.push(`${dryRun ? "[SIM] " : ""}SmartHome #${targetBid} → ${desc}`);
+        }
+      }
+      return { ok: true, message: msgs.join(" | ") };
+    }
 
     if (eff === "mode_step") {
       const mode = effCtrl.active_encoder_mode || "brightness";
@@ -1217,10 +1836,10 @@ export class MacroRuntimeCoordinator {
             : cfg;
 
       if (cfg.target_type === "variable" && cfg.variable_name) {
-        const cur = Number((dryRun ? simVars?.get(cfg.variable_name) : this.getVariable(effCtrl, cfg.variable_name))?.value ?? cfg.start_value ?? cfg.min ?? 0);
+        const cur = Number((isolateVars ? simVars?.get(cfg.variable_name) : this.getVariable(effCtrl, cfg.variable_name))?.value ?? cfg.start_value ?? cfg.min ?? 0);
         const res = computeValueStep(cur, effectiveCfg, mult);
         if (cfg.bounds === "bounce") cfg.direction = res.nextDirection;
-        this.setVariable(effCtrl, cfg.variable_name, "set", res.value, dryRun, simVars);
+        this.setVariable(effCtrl, cfg.variable_name, "set", res.value, isolateVars, simVars);
         return {
           ok: true,
           message: `Variable „${cfg.variable_name}“ → ${res.value}`,
@@ -1292,7 +1911,7 @@ export class MacroRuntimeCoordinator {
         st.variable_op.name,
         st.variable_op.op,
         st.variable_op.value,
-        dryRun,
+        isolateVars,
         simVars,
       );
       return {
@@ -1415,7 +2034,19 @@ export class MacroRuntimeCoordinator {
     }
 
     if (eff === "next_profile" || eff === "set_profile") {
-      const nextIdx = switchMacropadProfile(effCtrl, eff === "set_profile" ? st.target_profile_index : undefined);
+      const prevIdx = effCtrl.active_profile ?? 0;
+      const dir = Number(st.step) < 0 ? -1 : 1;
+      const nextIdx = switchMacropadProfile(
+        effCtrl,
+        eff === "set_profile" ? st.target_profile_index : undefined,
+        eff === "next_profile" ? dir : undefined,
+      );
+      const activeSet = this.activeLayers.get(effCtrl.id) || new Set<string>();
+      activeSet.delete(`layer_${prevIdx}`);
+      if ((effCtrl.layers_config || []).some((l) => l.id === `layer_${nextIdx}`)) {
+        activeSet.add(`layer_${nextIdx}`);
+      }
+      this.activeLayers.set(effCtrl.id, activeSet);
       if (!dryRun) {
         effCtrl.updated_at = new Date().toISOString();
         this.persistenceCallback?.(effCtrl);
@@ -1453,6 +2084,117 @@ export class MacroRuntimeCoordinator {
       };
     }
 
+    if (eff === "scene" || String(eff) === "scene_activate") {
+      const rec = st as unknown as Record<string, unknown>;
+      const sceneId = Number(rec.scene_id ?? 0);
+      const waitForScene = rec.wait_for_scene !== false;
+      if (!Number.isInteger(sceneId) || sceneId <= 0) {
+        return { ok: false, message: "Keine gültige Szenen-ID zugewiesen." };
+      }
+      if (dryRun || !this.hooks.executeScene) {
+        return {
+          ok: true,
+          message: `${dryRun ? "[SIM] " : ""}Szene #${sceneId} ${waitForScene ? "ausgelöst" : "im Hintergrund gestartet"}.`,
+        };
+      }
+      const signal = runHandle?.abortController.signal;
+      if (signal?.aborted) {
+        return { ok: false, message: `Szene #${sceneId} abgebrochen.` };
+      }
+      if (!waitForScene) {
+        const bgTask = this.hooks
+          .executeScene({ controller: effCtrl, sceneId, signal })
+          .then((res) => {
+            if (!res.ok && !signal?.aborted) {
+              this.recordError({
+                controller_id: effCtrl.id,
+                source: "scene_background",
+                message: res.message || `Szene #${sceneId} fehlgeschlagen.`,
+                simulated: false,
+              });
+            }
+          })
+          .catch((err) => {
+            if (signal?.aborted) return;
+            this.recordError({
+              controller_id: effCtrl.id,
+              source: "scene_background",
+              message: err instanceof Error ? err.message : `Szene #${sceneId} Fehler.`,
+              simulated: false,
+            });
+          });
+        if (runHandle) {
+          runHandle.backgroundTasks.push(bgTask);
+        }
+        return { ok: true, message: `Szene #${sceneId} im Hintergrund gestartet.` };
+      }
+      try {
+        const res = await this.hooks.executeScene({ controller: effCtrl, sceneId, signal });
+        if (signal?.aborted) return { ok: false, message: `Szene #${sceneId} abgebrochen.` };
+        return { ok: res.ok, message: res.message };
+      } catch (err) {
+        if (signal?.aborted) return { ok: false, message: `Szene #${sceneId} abgebrochen.` };
+        return { ok: false, message: err instanceof Error ? err.message : `Szene #${sceneId} fehlgeschlagen.` };
+      }
+    }
+
+    if (eff === "select_target") {
+      if (st.bundle_id !== undefined && st.bundle_id !== null && Number(st.bundle_id) !== 0) {
+        const res = this.selectActiveTarget(effCtrl, { kind: "smarthome", bundleId: Number(st.bundle_id) }, dryRun);
+        return { ok: res.ok, message: `${dryRun ? "[SIM] " : ""}Ziel gewählt: ${res.label} (Rev. ${res.revision})` };
+      }
+      const tid = st.direct_target_id || effCtrl.direct_targets?.[0]?.id;
+      if (!tid) return { ok: false, message: "Kein Ziel zum Auswählen angegeben." };
+      const res = this.selectActiveTarget(effCtrl, { kind: "direct", directId: tid }, dryRun);
+      return { ok: res.ok, message: `${dryRun ? "[SIM] " : ""}Ziel gewählt: ${res.label} (Rev. ${res.revision})` };
+    }
+
+    if (eff === "cycle_target") {
+      const includeAll = (st as unknown as Record<string, unknown>).include_all !== false;
+      const list = this.getUnifiedTargetList(effCtrl, includeAll);
+      if (list.length === 0) return { ok: false, message: "Keine LED-Ziele zum Durchschalten vorhanden." };
+      const curTransport = this.activeTargetTransport.get(effCtrl.id);
+      const curIdx = list.findIndex((item) => {
+        if (curTransport === "smarthome" && item.kind === "smarthome") return item.id === effCtrl.active_smarthome_bundle_id;
+        if (curTransport === "direct" && item.kind === "direct") return item.id === effCtrl.active_direct_target_id;
+        return (item.kind === "direct" && item.id === effCtrl.active_direct_target_id) ||
+          (item.kind === "smarthome" && item.id === effCtrl.active_smarthome_bundle_id);
+      });
+      const dir = Number(st.step ?? 1) < 0 ? -1 : 1;
+      const nextIdx = curIdx < 0 ? 0 : (curIdx + dir + list.length) % list.length;
+      const picked = list[nextIdx];
+      const res = this.selectActiveTarget(
+        effCtrl,
+        picked.kind === "direct"
+          ? { kind: "direct", directId: String(picked.id) }
+          : { kind: "smarthome", bundleId: Number(picked.id) },
+        dryRun,
+      );
+      return { ok: true, message: `${dryRun ? "[SIM] " : ""}Aktives Ziel: ${res.label} (Rev. ${res.revision})` };
+    }
+
+    if (eff === "app_volume") {
+      const rec = st as unknown as Record<string, unknown>;
+      const appName = String(rec.app_name || "").trim();
+      if (!appName) return { ok: false, message: "Kein App-Name für App-Lautstärke angegeben." };
+      const mute = rec.volume_mute === true ? true : undefined;
+      const percent = rec.volume_percent !== undefined && Number.isFinite(Number(rec.volume_percent))
+        ? Math.max(0, Math.min(100, Math.round(Number(rec.volume_percent))))
+        : undefined;
+      const delta = mute || percent !== undefined
+        ? undefined
+        : Number.isFinite(Number(rec.volume_delta))
+          ? Math.round(Number(rec.volume_delta))
+          : Number.isFinite(Number(st.step))
+            ? Math.round(Number(st.step))
+            : 5;
+      if (dryRun || !this.hooks.executeAppVolume) {
+        const desc = mute ? "Stumm umgeschaltet" : percent !== undefined ? `auf ${percent}%` : `${(delta ?? 0) >= 0 ? "+" : ""}${delta ?? 0}%`;
+        return { ok: true, message: `${dryRun ? "[SIM] " : ""}App-Lautstärke „${appName}“: ${desc}.` };
+      }
+      return await this.hooks.executeAppVolume({ controller: effCtrl, appName, delta, percent, mute });
+    }
+
     if (eff === "hotkey" || eff === "text" || eff === "media" || eff === "ble_command" || eff === "stop_repeat" || eff === "led_feedback" || eff === "esp_restart") {
       return {
         ok: true,
@@ -1460,37 +2202,52 @@ export class MacroRuntimeCoordinator {
       };
     }
 
-    // Direct LED / SmartHome target operations
+    // Direct LED / SmartHome target operations (supports "__all__" and all_targets_mode)
     if (st.target_kind === "direct_led" || (st.direct_target_id && !st.bundle_id)) {
       const tid = st.direct_target_id || effCtrl.active_direct_target_id || effCtrl.direct_targets?.[0]?.id;
       if (!tid) return { ok: false, message: "Kein Direkt-LED-Ziel konfiguriert." };
-      const state = this.readTargetState(`direct:${tid}`, dryRun);
-      if (eff === "toggle") state.on = !state.on;
-      else if (eff === "turn_on") {
-        state.on = true;
-        if (st.brightness !== undefined) state.brightness = st.brightness;
-      } else if (eff === "turn_off") {
-        state.on = false;
-      } else if (eff === "step_brightness") {
-        state.brightness = stepBrightness(state.brightness, Number(st.step ?? 10) * stepCount);
-        state.on = state.brightness > 0;
-      } else if (eff === "step_hue") {
-        state.color = stepHueHex(state.color, Number(st.step ?? 24) * stepCount);
-        state.on = true;
-      } else if (eff === "step_white") {
-        state.white = stepBrightness(state.white, Number(st.step ?? 10) * stepCount);
-        state.on = true;
-      } else if (eff === "set_color") {
-        state.color = st.color || "#ffffff";
-        state.on = true;
+      const targetIds = tid === "__all__" ? this.resolveAllDirectTargetIds(effCtrl) : [tid];
+      if (targetIds.length === 0) {
+        return {
+          ok: false,
+          message:
+            effCtrl.all_targets_mode === "connected"
+              ? "Keine verbundenen Direkt-LEDs für „Alle“ verfügbar."
+              : "Kein Direkt-LED-Ziel konfiguriert.",
+        };
+      }
+      const anyOn = targetIds.some((id) => this.readTargetState(`direct:${id}`, dryRun).on);
+      const msgs: string[] = [];
+      for (const targetId of targetIds) {
+        const state = this.readTargetState(`direct:${targetId}`, dryRun);
+        if (eff === "toggle") state.on = tid === "__all__" ? !anyOn : !state.on;
+        else if (eff === "turn_on") {
+          state.on = true;
+          if (st.brightness !== undefined) state.brightness = st.brightness;
+        } else if (eff === "turn_off") {
+          state.on = false;
+        } else if (eff === "step_brightness") {
+          state.brightness = stepBrightness(state.brightness, Number(st.step ?? 10) * stepCount);
+          state.on = state.brightness > 0;
+        } else if (eff === "step_hue") {
+          state.color = stepHueHex(state.color, Number(st.step ?? 24) * stepCount);
+          state.on = true;
+        } else if (eff === "step_white") {
+          state.white = stepBrightness(state.white, Number(st.step ?? 10) * stepCount);
+          state.on = true;
+        } else if (eff === "set_color") {
+          state.color = st.color || "#ffffff";
+          state.on = true;
+        }
+        msgs.push(`${targetId}: ${state.on ? "EIN" : "AUS"}, ${state.brightness}%`);
       }
       return {
         ok: true,
-        message: `${dryRun ? "[SIM] " : ""}Direkt-LED „${tid}“ (${eff}: ${state.on ? "EIN" : "AUS"}, ${state.brightness}%)`,
+        message: `${dryRun ? "[SIM] " : ""}Direkt-LED (${targetIds.length} Ziel${targetIds.length === 1 ? "" : "e"}): ${msgs.join(" | ")}`,
       };
     }
 
-    // SmartHome target
+    // SmartHome target (honors all_targets_mode for -1 / __all__)
     let bid = Number(st.bundle_id);
     if (bid === -2) {
       bid = Number(effCtrl.active_smarthome_bundle_id ?? this.hooks.listSmartHomeBundleIds?.()[0] ?? 0);
@@ -1501,12 +2258,16 @@ export class MacroRuntimeCoordinator {
 
     const ids =
       bid === -1
-        ? this.hooks.listSmartHomeBundleIds
-          ? this.hooks.listSmartHomeBundleIds()
-          : []
+        ? this.resolveAllSmartHomeBundleIds(effCtrl)
         : [bid];
     if (ids.length === 0) {
-      return { ok: false, message: "Kein steuerbares SmartHome-Bündel verfügbar." };
+      return {
+        ok: false,
+        message:
+          effCtrl.all_targets_mode === "connected"
+            ? "Keine verbundenen SmartHome-LEDs für „Alle“ verfügbar."
+            : "Kein steuerbares SmartHome-Bündel verfügbar.",
+      };
     }
 
     const msgs: string[] = [];
@@ -1574,14 +2335,15 @@ export class MacroRuntimeCoordinator {
     dryRun: boolean,
     simVars: Map<string, MacropadVariable>,
     trace: MacroRunTraceStep[],
-    runHandle?: { stopRequested: boolean; pauseRequested: boolean; resumeResolvers: Array<() => void> },
+    runHandle?: ActiveRunHandle,
   ): Promise<{ ok: boolean; events: Array<{ event: AutomationEventType; meta?: Record<string, unknown> }> }> {
     let allOk = true;
     const events: Array<{ event: AutomationEventType; meta?: Record<string, unknown> }> = [];
+    const isolateVars = dryRun || Boolean(runHandle?.isolateVars);
 
     for (const block of blocks) {
       if (block.disabled) continue;
-      if (runHandle?.stopRequested) break;
+      if (runHandle?.stopRequested || runHandle?.abortController.signal.aborted) break;
       const t0 = Date.now();
 
       try {
@@ -1608,7 +2370,7 @@ export class MacroRuntimeCoordinator {
             ctrl,
             block.condition,
             undefined,
-            this.buildConditionContext(ctrl, undefined, dryRun, simVars),
+            this.buildConditionContext(ctrl, undefined, dryRun, simVars, isolateVars),
           );
           trace.push({
             block_id: block.id,
@@ -1704,7 +2466,7 @@ export class MacroRuntimeCoordinator {
                   ? { action: "led_group_set", led_group_op: block.led_group_op }
                   : { action: "none" };
 
-        const res = await this.executeStepLike(ctrl, stepPayload, steps, dryRun, simVars);
+        const res = await this.executeStepLike(ctrl, stepPayload, steps, dryRun, simVars, undefined, runHandle);
         if (!res.ok) {
           allOk = false;
           if (block.on_error?.length) {
@@ -1748,12 +2510,69 @@ export class MacroRuntimeCoordinator {
     binding: MacropadBinding;
     steps?: number;
     dryRun?: boolean;
+    trigger?: string;
   }): Promise<MacroRunStatus> {
     const ctrl = this.controllers.get(params.controllerId);
     if (!ctrl) {
       throw new Error(`Controller '${params.controllerId}' nicht gefunden.`);
     }
     const dryRun = Boolean(params.dryRun);
+    const bindingKey = `${ctrl.id}::${params.controlId}::${params.binding.id}`;
+    const restartMode = this.getEffectiveRestartMode(ctrl, params.binding);
+
+    const existingIds = this.bindingRuns.get(bindingKey);
+    if (existingIds && existingIds.size > 0) {
+      if (restartMode === "ignore") {
+        const skippedStatus: MacroRunStatus = {
+          run_id: `run_skip_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+          controller_id: ctrl.id,
+          binding_id: params.binding.id,
+          label: params.binding.label || params.binding.action,
+          status: "stopped",
+          simulated: dryRun,
+          started_at: new Date().toISOString(),
+          finished_at: new Date().toISOString(),
+          steps_executed: 0,
+          trace: [
+            {
+              block_id: params.binding.id,
+              kind: "restart_mode_ignore",
+              label: "Bereits aktiv",
+              ok: true,
+              simulated: dryRun,
+              message: "Erneuter Start ignoriert (Flow läuft bereits).",
+              duration_ms: 0,
+            },
+          ],
+        };
+        this.recordLog({
+          controller_id: ctrl.id,
+          control_id: params.controlId,
+          trigger: params.binding.trigger,
+          action: params.binding.action,
+          simulated: dryRun,
+          ok: true,
+          summary: "Erneuter Start ignoriert (Flow läuft bereits)",
+        });
+        this.recentRuns.unshift(skippedStatus);
+        if (this.recentRuns.length > 40) this.recentRuns.pop();
+        return skippedStatus;
+      }
+      if (restartMode === "cancel_restart") {
+        const waiters: Promise<unknown>[] = [];
+        for (const id of Array.from(existingIds)) {
+          const prev = this.runningMacros.get(id);
+          if (prev) {
+            this.controlMacroRun(id, "stop");
+            if (prev.donePromise) waiters.push(prev.donePromise);
+          }
+        }
+        if (waiters.length > 0) {
+          await Promise.allSettled(waiters);
+        }
+      }
+    }
+
     const runId = `run_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
     const status: MacroRunStatus = {
       run_id: runId,
@@ -1766,8 +2585,42 @@ export class MacroRuntimeCoordinator {
       steps_executed: 0,
       trace: [],
     };
-    const handle = { status, stopRequested: false, pauseRequested: false, resumeResolvers: [] as Array<() => void> };
+    const isolateVars = dryRun || ctrl.flow_variable_scope === "local";
+    let resolveDone!: (s: MacroRunStatus) => void;
+    const donePromise = new Promise<MacroRunStatus>((resolve) => {
+      resolveDone = resolve;
+    });
+    const handle: ActiveRunHandle = {
+      status,
+      bindingKey,
+      stopRequested: false,
+      pauseRequested: false,
+      resumeResolvers: [],
+      abortController: new AbortController(),
+      backgroundTasks: [],
+      isolateVars,
+      donePromise,
+    };
+
     this.runningMacros.set(runId, handle);
+    let set = this.bindingRuns.get(bindingKey);
+    if (!set) {
+      set = new Set<string>();
+      this.bindingRuns.set(bindingKey, set);
+    }
+    set.add(runId);
+
+    this.emitEvent({
+      type: "run_start",
+      controller_id: ctrl.id,
+      control_id: params.controlId,
+      trigger: params.trigger || params.binding.trigger,
+      run_id: runId,
+      status: "running",
+      message: status.label,
+    });
+
+    const collectedEvents: Array<{ event: AutomationEventType; meta?: Record<string, unknown> }> = [];
     const simVars = new Map<string, MacropadVariable>();
     for (const v of ctrl.variables || []) simVars.set(v.name, structuredClone(v));
     for (const [k, v] of this.globalVariables.entries()) {
@@ -1776,94 +2629,148 @@ export class MacroRuntimeCoordinator {
 
     try {
       if (params.binding.delay_ms && params.binding.delay_ms > 0) {
-        await this.waitGateAndDelay(handle, params.binding.delay_ms);
+        const okWait = await this.waitGateAndDelay(handle, params.binding.delay_ms);
+        if (!okWait) status.status = "stopped";
       }
 
-      if (params.binding.action === "flow" && Array.isArray(params.binding.flow_blocks)) {
-        const res = await this.runFlowBlocks(
-          ctrl,
-          params.binding.flow_blocks,
-          params.steps ?? 1,
-          dryRun,
-          simVars,
-          status.trace,
-          handle,
-        );
-        status.steps_executed = status.trace.length;
-        if (!handle.stopRequested) {
-          status.status = res.ok ? "completed" : "failed";
-        }
-      } else if (params.binding.action === "sequence") {
-        const repeatCount = Math.max(1, Math.min(20, params.binding.repeat_count || 1));
-        let allOk = true;
-        for (let r = 0; r < repeatCount; r++) {
-          for (const st of params.binding.sequence_steps || []) {
-            if (handle.stopRequested) break;
-            if (st.delay_ms && st.delay_ms > 0) {
-              const okWait = await this.waitGateAndDelay(handle, st.delay_ms);
-              if (!okWait) break;
+      if (!handle.stopRequested) {
+        if (params.binding.action === "flow" && Array.isArray(params.binding.flow_blocks)) {
+          const res = await this.runFlowBlocks(
+            ctrl,
+            params.binding.flow_blocks,
+            params.steps ?? 1,
+            dryRun,
+            simVars,
+            status.trace,
+            handle,
+          );
+          collectedEvents.push(...res.events);
+          status.steps_executed = status.trace.length;
+          if (!handle.stopRequested) {
+            status.status = res.ok ? "completed" : "failed";
+          }
+        } else if (params.binding.action === "sequence") {
+          const repeatCount = Math.max(1, Math.min(20, params.binding.repeat_count || 1));
+          let allOk = true;
+          for (let r = 0; r < repeatCount; r++) {
+            for (const st of params.binding.sequence_steps || []) {
+              if (handle.stopRequested || handle.abortController.signal.aborted) break;
+              if (st.delay_ms && st.delay_ms > 0) {
+                const okWait = await this.waitGateAndDelay(handle, st.delay_ms);
+                if (!okWait) break;
+              }
+              const t0 = Date.now();
+              const res = await this.executeStepLike(ctrl, st, params.steps ?? 1, dryRun, simVars, undefined, handle);
+              if (!res.ok) allOk = false;
+              if (res.eventsToFire?.length) collectedEvents.push(...res.eventsToFire);
+              status.trace.push({
+                block_id: st.id || `seq_${r}_${status.trace.length}`,
+                kind: st.action,
+                label: st.label || st.action,
+                ok: res.ok,
+                simulated: dryRun,
+                message: res.message,
+                duration_ms: Date.now() - t0,
+              });
             }
+          }
+          status.steps_executed = status.trace.length;
+          if (!handle.stopRequested) {
+            status.status = allOk ? "completed" : "failed";
+          }
+        } else if (params.binding.action === "multi_toggle") {
+          const list = params.binding.sequence_steps || [];
+          if (list.length > 0) {
+            const key = `${ctrl.id}:${params.binding.id}`;
+            const cur = this.multiToggleCursors.get(key) ?? 0;
+            const picked = list[cur % list.length];
+            if (!dryRun) this.multiToggleCursors.set(key, (cur + 1) % list.length);
             const t0 = Date.now();
-            const res = await this.executeStepLike(ctrl, st, params.steps ?? 1, dryRun, simVars);
-            if (!res.ok) allOk = false;
+            const res = await this.executeStepLike(ctrl, picked, params.steps ?? 1, dryRun, simVars, undefined, handle);
+            if (res.eventsToFire?.length) collectedEvents.push(...res.eventsToFire);
             status.trace.push({
-              block_id: st.id || `seq_${r}_${status.trace.length}`,
-              kind: st.action,
-              label: st.label || st.action,
+              block_id: picked.id || "mt_0",
+              kind: picked.action,
+              label: picked.label || picked.action,
               ok: res.ok,
               simulated: dryRun,
               message: res.message,
               duration_ms: Date.now() - t0,
             });
+            status.steps_executed = 1;
+            if (!handle.stopRequested) {
+              status.status = res.ok ? "completed" : "failed";
+            }
+          } else {
+            status.status = "completed";
           }
-        }
-        status.steps_executed = status.trace.length;
-        if (!handle.stopRequested) {
-          status.status = allOk ? "completed" : "failed";
-        }
-      } else if (params.binding.action === "multi_toggle") {
-        const list = params.binding.sequence_steps || [];
-        if (list.length > 0) {
-          const key = `${ctrl.id}:${params.binding.id}`;
-          const cur = this.multiToggleCursors.get(key) ?? 0;
-          const picked = list[cur % list.length];
-          if (!dryRun) this.multiToggleCursors.set(key, (cur + 1) % list.length);
+        } else {
           const t0 = Date.now();
-          const res = await this.executeStepLike(ctrl, picked, params.steps ?? 1, dryRun, simVars);
+          const res = await this.executeStepLike(ctrl, params.binding, params.steps ?? 1, dryRun, simVars, params.trigger, handle);
+          if (res.eventsToFire?.length) collectedEvents.push(...res.eventsToFire);
           status.trace.push({
-            block_id: picked.id || "mt_0",
-            kind: picked.action,
-            label: picked.label || picked.action,
+            block_id: params.binding.id,
+            kind: params.binding.action,
+            label: params.binding.label || params.binding.action,
             ok: res.ok,
             simulated: dryRun,
             message: res.message,
             duration_ms: Date.now() - t0,
           });
           status.steps_executed = 1;
-          status.status = res.ok ? "completed" : "failed";
-        } else {
-          status.status = "completed";
+          if (!handle.stopRequested) {
+            status.status = res.ok ? "completed" : "failed";
+          }
         }
-      } else {
-        const t0 = Date.now();
-        const res = await this.executeStepLike(ctrl, params.binding, params.steps ?? 1, dryRun, simVars);
-        status.trace.push({
-          block_id: params.binding.id,
-          kind: params.binding.action,
-          label: params.binding.label || params.binding.action,
-          ok: res.ok,
-          simulated: dryRun,
-          message: res.message,
-          duration_ms: Date.now() - t0,
-        });
-        status.steps_executed = 1;
-        status.status = res.ok ? "completed" : "failed";
+      }
+      if (handle.stopRequested) {
+        status.status = "stopped";
       }
     } catch (err) {
-      status.status = "failed";
-      status.error = err instanceof Error ? err.message : "Makro-Fehler";
+      if (handle.stopRequested || handle.abortController.signal.aborted) {
+        status.status = "stopped";
+      } else {
+        status.status = "failed";
+        status.error = err instanceof Error ? err.message : "Makro-Fehler";
+      }
     } finally {
+      if (handle.stopRequested && handle.backgroundTasks.length > 0) {
+        await Promise.allSettled(handle.backgroundTasks);
+      }
+      // Guarantee single terminal state & cleanup from runningMacros/bindingRuns
+      if (status.status === "running" || status.status === "paused") {
+        status.status = handle.stopRequested ? "stopped" : "completed";
+      }
       status.finished_at = new Date().toISOString();
+      this.runningMacros.delete(runId);
+      const bSet = this.bindingRuns.get(bindingKey);
+      if (bSet) {
+        bSet.delete(runId);
+        if (bSet.size === 0) this.bindingRuns.delete(bindingKey);
+      }
+      this.recentRuns.unshift(status);
+      if (this.recentRuns.length > 40) this.recentRuns.pop();
+      resolveDone(status);
+    }
+
+    this.emitEvent({
+      type: "run_end",
+      controller_id: ctrl.id,
+      control_id: params.controlId,
+      trigger: params.trigger || params.binding.trigger,
+      run_id: runId,
+      status: status.status,
+      message: status.error || status.trace.map((t) => t.message).filter(Boolean).join(" | ") || status.status,
+    });
+
+    if (
+      status.status !== "stopped" &&
+      collectedEvents.length > 0 &&
+      !String(params.binding.id || "").startsWith("auto_")
+    ) {
+      for (const ev of collectedEvents) {
+        await this.fireAutomationEvent(ctrl.id, ev.event, { controlId: params.controlId, ...ev.meta }, dryRun, 1);
+      }
     }
 
     if (!dryRun && status.status === "failed") {
@@ -1886,7 +2793,7 @@ export class MacroRuntimeCoordinator {
       trigger: params.binding.trigger,
       action: params.binding.action,
       simulated: dryRun,
-      ok: status.status === "completed",
+      ok: status.status !== "failed",
       summary: status.trace.map((t) => t.message).filter(Boolean).join(" | ") || status.status,
     });
 
@@ -1973,7 +2880,7 @@ export class MacroRuntimeCoordinator {
     for (const v of ctrl.variables || []) simVars.set(v.name, structuredClone(v));
 
     const matching = [...(control.bindings || [])]
-      .filter((b) => this.isControlBindingActive(ctrl, b, params.trigger, dryRun, simVars))
+      .filter((b) => this.isControlBindingActive(ctrl, b, params.trigger, dryRun, simVars, control))
       .sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
 
     const runs: MacroRunStatus[] = [];
@@ -1984,6 +2891,7 @@ export class MacroRuntimeCoordinator {
         binding: b,
         steps: params.steps ?? 1,
         dryRun,
+        trigger: params.trigger,
       });
       runs.push(r);
     }
@@ -2006,7 +2914,15 @@ export class MacroRuntimeCoordinator {
       }
     }
 
-    const allOk = runs.every((r) => r.status === "completed");
+    this.emitEvent({
+      type: "input",
+      controller_id: ctrl.id,
+      control_id: control.id,
+      trigger: params.trigger,
+      message: `${control.label} (${params.trigger})`,
+    });
+
+    const allOk = runs.every((r) => r.status !== "failed");
     const msg =
       runs.map((r) => r.trace.map((t) => t.message).join(" | ")).filter(Boolean).join(" | ") ||
       `Keine aktive Bindung für ${control.label} (${params.trigger}).`;
@@ -2079,7 +2995,24 @@ export class MacroRuntimeCoordinator {
   async simulatePhysicalInput(params: {
     controllerId: string;
     controlId: string;
-    kind: "press" | "release" | "click" | "double_click" | "triple_click" | "short_press" | "long_press" | "hold_repeat" | "cw" | "ccw" | "enc_press" | "chord";
+    kind:
+      | "press"
+      | "release"
+      | "click"
+      | "double_click"
+      | "triple_click"
+      | "short_press"
+      | "long_press"
+      | "hold_repeat"
+      | "cw"
+      | "ccw"
+      | "enc_press"
+      | "enc_double"
+      | "enc_triple"
+      | "enc_long"
+      | "enc_hold_repeat"
+      | "enc_release"
+      | "chord";
     nowMs?: number;
     dryRun?: boolean;
   }) {
@@ -2132,18 +3065,28 @@ export class MacroRuntimeCoordinator {
     };
   }
 
-  async tickAll(nowMs: number, dryRun = false) {
-    for (const ctrl of this.controllers.values()) {
-      const trigEvents = this.input.tick(ctrl, nowMs);
-      for (const ev of trigEvents) {
+  async tickController(controllerId: string, nowMs: number, dryRun = false) {
+    const ctrl = this.controllers.get(controllerId);
+    if (!ctrl) return { detected: [] as Array<{ trigger: MacropadTrigger; control_id: string; steps: number }>, results: [] };
+    const trigEvents = this.input.tick(ctrl, nowMs);
+    const results = [];
+    for (const ev of trigEvents) {
+      results.push(
         await this.dispatchControlTrigger({
           controllerId: ctrl.id,
           controlId: ev.control_id,
           trigger: ev.trigger,
           steps: ev.steps,
           dryRun,
-        });
-      }
+        }),
+      );
+    }
+    return { detected: trigEvents, results };
+  }
+
+  async tickAll(nowMs: number, dryRun = false) {
+    for (const ctrl of this.controllers.values()) {
+      await this.tickController(ctrl.id, nowMs, dryRun);
     }
 
     for (const timer of this.timers.values()) {

@@ -239,8 +239,8 @@ test("Serial transport validates paths and refuses missing ports without faking 
     manufacturer: "Arduino",
     model: "Uno",
     connection_type: "serial",
-    address: "/dev/ttyUSB999_NONEXISTENT",
-    connection: { serial_port: "/dev/ttyUSB999_NONEXISTENT", baud_rate: 115200 },
+    address: "/dev/ttyUSB999",
+    connection: { serial_port: "/dev/ttyUSB999", baud_rate: 115200 },
     group_id: 1,
     online: false,
   };
@@ -266,4 +266,15 @@ test("Serial transport validates paths and refuses missing ports without faking 
   assert.equal(res.ok, false);
   assert.equal(res.code, "SERIAL_PORT_NOT_FOUND");
   assert.notEqual(res.ackReceived, true);
+
+  const badRes = await sendSerialDeviceCommand({
+    dev: { ...dev, address: "/etc/passwd", connection: { serial_port: "/etc/passwd", baud_rate: 115200 } },
+    bundle,
+    pins: { 4: 1 },
+    nextState: { on: true },
+    commandId: "cmd_test_2",
+    isTestInstance: false,
+  });
+  assert.equal(badRes.ok, false);
+  assert.equal(badRes.code, "SERIAL_PORT_INVALID");
 });

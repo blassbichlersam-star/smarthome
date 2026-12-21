@@ -28,6 +28,7 @@ import {
   LedStateEngine,
   MacroRuntimeCoordinator,
 } from "../server/macropad-engine.js";
+import { setPeWindowsGuiSubsystem } from "../macropad-app/build-exe.js";
 import { createMacropadApp, resolveMacropadPaths } from "../macropad-app/server.js";
 import {
   findIncompatibleEsp32DirNames,
@@ -648,24 +649,50 @@ test("macropad standalone desktop mode, PE binary check, and SmartHome download 
     };
     const winItem = dlList.downloads.find((d) => d.id === "win");
     const linuxItem = dlList.downloads.find((d) => d.id === "linux");
-    assert.ok(winItem?.available, "Macropad-Studio-win.exe should be built and available");
-    assert.ok(linuxItem?.available, "Macropad-Studio-linux should be built and available");
+    assert.ok(winItem && winItem.file === "Macropad-Studio-win.exe");
+    assert.ok(linuxItem && linuxItem.file === "Macropad-Studio-linux");
 
     // Path traversal / unknown file must fail with 404
     const badDl = await fetch(`${srv.baseUrl}/api/admin/macropad-app/download/package.json`, { headers: hdrs });
     assert.equal(badDl.status, 404);
 
-    // Downloading the .exe serves a real Windows PE GUI executable ("MZ", Subsystem = 2 -> no terminal window)
-    const winRes = await fetch(`${srv.baseUrl}${winItem!.url}`, { headers: hdrs });
-    assert.equal(winRes.status, 200);
-    const winBytes = new Uint8Array(await winRes.arrayBuffer());
-    assert.equal(winBytes[0], 0x4d); // 'M'
-    assert.equal(winBytes[1], 0x5a); // 'Z'
-    assert.ok(winBytes.byteLength > 10_000_000);
-    const winView = new DataView(winBytes.buffer, winBytes.byteOffset, winBytes.byteLength);
-    const peOffset = winView.getUint32(0x3c, true);
-    const subsystem = winView.getUint16(peOffset + 24 + 68, true);
-    assert.equal(subsystem, 2, "Windows exe must use GUI subsystem (2) so no terminal opens in background");
+    // Always verify PE GUI subsystem patching directly on a valid PE32+ header
+    const tmpExeDir = fs.mkdtempSync(path.join(os.tmpdir(), "mp-pe-"));
+    try {
+      const tmpExe = path.join(tmpExeDir, "test-studio.exe");
+      const peBuf = Buffer.alloc(512, 0);
+      peBuf.writeUInt16LE(0x5a4d, 0); // 'MZ'
+      peBuf.writeUInt32LE(0x80, 0x3c); // e_lfanew -> 0x80
+      peBuf.write("PE\0\0", 0x80, "ascii");
+      peBuf.writeUInt16LE(0x20b, 0x80 + 24); // PE32+ magic
+      peBuf.writeUInt16LE(3, 0x80 + 24 + 68); // Console subsystem initially
+      peBuf.writeUInt32LE(0x12345678, 0x80 + 24 + 64); // Non-zero checksum
+      fs.writeFileSync(tmpExe, peBuf);
+
+      setPeWindowsGuiSubsystem(tmpExe);
+      const patched = fs.readFileSync(tmpExe);
+      assert.equal(patched.readUInt16LE(0x80 + 24 + 68), 2, "setPeWindowsGuiSubsystem must patch subsystem 3 -> 2");
+      assert.equal(patched.readUInt32LE(0x80 + 24 + 64), 0, "PE checksum should be cleared after subsystem patch");
+    } finally {
+      fs.rmSync(tmpExeDir, { recursive: true, force: true });
+    }
+
+    if (winItem.available && linuxItem.available) {
+      // Downloading the .exe serves a real Windows PE GUI executable ("MZ", Subsystem = 2 -> no terminal window)
+      const winRes = await fetch(`${srv.baseUrl}${winItem.url}`, { headers: hdrs });
+      assert.equal(winRes.status, 200);
+      const winBytes = new Uint8Array(await winRes.arrayBuffer());
+      assert.equal(winBytes[0], 0x4d); // 'M'
+      assert.equal(winBytes[1], 0x5a); // 'Z'
+      assert.ok(winBytes.byteLength > 10_000_000);
+      const winView = new DataView(winBytes.buffer, winBytes.byteOffset, winBytes.byteLength);
+      const peOffset = winView.getUint32(0x3c, true);
+      const subsystem = winView.getUint16(peOffset + 24 + 68, true);
+      assert.equal(subsystem, 2, "Windows exe must use GUI subsystem (2) so no terminal opens in background");
+    } else {
+      const missingRes = await fetch(`${srv.baseUrl}${winItem.url}`, { headers: hdrs });
+      assert.equal(missingRes.status, 404, "Unbuilt executable must return clean 404 before build:macropad-exe");
+    }
   } finally {
     await new Promise<void>((resolve) => mpServer.close(() => resolve()));
     await srv.stop();
@@ -1117,9 +1144,9 @@ test("extended action engine firmware (triple-click, hold_repeat, release, seque
   assert.equal(/\bTaster\b/.test(appJs), false, "Unified terminology uses Taste, not Taster");
   assert.ok(/id="flashBtn"[\s\S]{0,80}class="primary cta-flash"/.test(indexHtml), "#flashBtn must be primary CTA");
   const saveIdx = indexHtml.indexOf('id="saveProjectBtn"');
-  const exitIdx = indexHtml.indexOf('id="exitAppBtn"');
-  assert.ok(saveIdx > 0 && exitIdx > saveIdx, "#exitAppBtn must be placed after #saveProjectBtn");
-  assert.ok(indexHtml.slice(saveIdx, exitIdx).includes('id="flashBtn"'), "#exitAppBtn must be separated from Save by Flash & separator");
+  const flashIdx = indexHtml.indexOf('id="flashBtn"');
+  assert.ok(saveIdx > 0 && flashIdx > saveIdx, "#flashBtn must be placed after #saveProjectBtn");
+  assert.equal(indexHtml.includes('id="exitAppBtn"'), false, "#exitAppBtn was intentionally removed in favor of closing the window/tray");
 
   // Interactive hotkey recorder invariants & normalization helper
   assert.equal(appJs.includes('data-hotkey-recorder": "1"'), true);
@@ -3052,5 +3079,741 @@ test("Paired BLE live RSSI signal strength classification, firmware telemetry, A
   }
 });
 
+test("ESP32-S3 GPIO 7 availability, configurable matrix scan direction, and modal scroll preservation", async () => {
+  const boards = loadBoards(path.resolve(process.cwd(), "boards"));
+  const esp32 = boards["esp32-devkit-30"];
+  const esp32s3 = boards["esp32s3-devkitc-1"];
+  assert.ok(esp32 && esp32s3);
+
+  // 1) ESP32-S3 DevKitC-1 & companion S3 boards expose GPIO 7 without flash lock
+  for (const id of ["esp32s3-devkitc-1", "esp32s3-xiao", "lolin-s3", "m5stack-atoms3", "arduino-nano-esp32"]) {
+    const b = boards[id];
+    assert.ok(b, `Board ${id} must exist`);
+    const pin7 = b.pins.find((p) => p.gpio === 7);
+    assert.ok(pin7, `Board ${id} must expose GPIO 7`);
+    assert.equal(pin7.flags.includes("flash"), false);
+  }
+  const s3WithGpio7 = normalizeMacropadController(
+    {
+      name: "S3 GPIO 7 Pad",
+      board_id: "esp32s3-devkitc-1",
+      variant: "a",
+      wiring_mode: "direct",
+      status_leds: { mode: "none", pins: [] },
+      controls: [{ id: "b1", label: "Key 1", kind: "button", row: 0, col: 0, pin: 7, bindings: [] }],
+    },
+    "mp_s3_gpio7",
+  );
+  const v7 = validateMacropadConfig(esp32s3, "a", s3WithGpio7);
+  assert.equal(v7.valid, true, `Expected valid GPIO 7 on esp32s3-devkitc-1: ${v7.errors.join("; ")}`);
+  assert.equal(v7.usedPins.includes(7), true);
+
+  // 2) Configurable matrix_scan_direction: cols_out_rows_in swaps digital_in/digital_out requirements
+  const colsOutInputOnlyCol = normalizeMacropadController(
+    {
+      name: "Matrix Reversed Invalid",
+      board_id: "esp32-devkit-30",
+      variant: "a",
+      cols: 1,
+      rows: 1,
+      wiring_mode: "matrix",
+      matrix_scan_direction: "cols_out_rows_in",
+      matrix_row_pins: [34], // input_only allowed as row when rows are inputs!
+      matrix_col_pins: [35], // input_only INVALID as col when cols are outputs!
+      status_leds: { mode: "none", pins: [] },
+      controls: [{ id: "b1", label: "K1", kind: "button", row: 0, col: 0, matrix_row: 0, matrix_col: 0, bindings: [] }],
+    },
+    "mp_mat_rev_bad",
+  );
+  assert.equal(colsOutInputOnlyCol.matrix_scan_direction, "cols_out_rows_in");
+  const badRevVal = validateMacropadConfig(esp32, "a", colsOutInputOnlyCol);
+  assert.equal(badRevVal.valid, false);
+  assert.equal(badRevVal.errors.some((e) => e.includes("GPIO 35") && e.includes("Matrix-Spalte")), true);
+
+  const colsOutValid = normalizeMacropadController(
+    {
+      ...colsOutInputOnlyCol,
+      matrix_row_pins: [34], // input_only is valid row (Input) when cols_out_rows_in
+      matrix_col_pins: [18], // digital_out col (Output)
+    },
+    "mp_mat_rev_ok",
+  );
+  const okRevVal = validateMacropadConfig(esp32, "a", colsOutValid);
+  assert.equal(okRevVal.valid, true, `Expected valid cols_out_rows_in config: ${okRevVal.errors.join("; ")}`);
+
+  const autoRev = autoAssignMacropadPins(esp32, "a", {
+    ...colsOutInputOnlyCol,
+    matrix_row_pins: [34],
+    matrix_col_pins: [35],
+  });
+  assert.equal(autoRev.controller.matrix_scan_direction, "cols_out_rows_in");
+  assert.equal(autoRev.validation.valid, true);
+  assert.notEqual(autoRev.controller.matrix_col_pins[0], 35);
+
+  const fwRev = buildMacropadFirmwareFiles(colsOutValid, { board: esp32 });
+  assert.equal(fwRev.sketchIno.includes("static const bool MATRIX_COLS_OUT_ROWS_IN = true;"), true);
+  assert.equal(fwRev.sketchIno.includes("pinMode(MATRIX_COL_PINS[c], OUTPUT);"), true);
+  assert.equal(fwRev.sketchIno.includes("pinMode(MATRIX_ROW_PINS[r], INPUT_PULLUP);"), true);
+  assert.equal(fwRev.sketchIno.includes("digitalRead(MATRIX_ROW_PINS[matrixBtns[i].row]) == LOW"), true);
+
+  // 3) UI checks for matrix direction, scroll preservation, and board pin availability hints
+  const appJs = fs.readFileSync(path.resolve(process.cwd(), "macropad-app", "public", "app.js"), "utf8");
+  assert.equal(appJs.includes('aria-label": "Matrix Scan-Richtung"') || appJs.includes("Matrix Scan-Richtung"), true);
+  assert.equal(appJs.includes("lastModalScrollKey"), true);
+  assert.equal(appJs.includes("prevBodyScroll"), true);
+  assert.equal(appJs.includes("buildBoardPinAvailabilityNote"), true);
+});
+
+test("Double-click exclusivity across InputTriggerProcessor, firmware builder, and simulator tick API", async () => {
+  const proc = new InputTriggerProcessor();
+  const ctrl = normalizeMacropadController(
+    {
+      id: "mp_dbl_excl",
+      name: "Double Click Exclusivity Pad",
+      board_id: "esp32-devkit-30",
+      cols: 2,
+      rows: 1,
+      active_profile: 0,
+      profiles: [{ id: "p0", index: 0, name: "P0", mode: "macro", color: "#0284c7", led_slot: 0 }],
+      timing: {
+        debounce_ms: 20,
+        double_click_ms: 360,
+        triple_click_ms: 440,
+        long_press_ms: 650,
+        hold_repeat_ms: 180,
+        chord_window_ms: 90,
+      },
+      controls: [
+        {
+          id: "b_dbl",
+          label: "DblKey",
+          kind: "button",
+          row: 0,
+          col: 0,
+          pin: 13,
+          layers: {
+            "0": { macro: { kind: "hotkey", keys: ["Ctrl", "Alt", "1"] } },
+          },
+          bindings: [
+            { id: "r_click", trigger: "click", action: "toggle_flag", flag_index: 0 },
+            { id: "r_short", trigger: "short_press", action: "toggle_flag", flag_index: 2 },
+            { id: "r_dbl", trigger: "double_click", action: "toggle_flag", flag_index: 1 },
+          ],
+        },
+        {
+          id: "enc_sw",
+          label: "EncDbl",
+          kind: "encoder",
+          row: 0,
+          col: 1,
+          pin_a: 25,
+          pin_b: 26,
+          pin_sw: 27,
+          layers: {},
+          bindings: [
+            { id: "e_click", trigger: "enc_press", action: "toggle_flag", flag_index: 3 },
+            { id: "e_dbl", trigger: "enc_double", action: "toggle_flag", flag_index: 4 },
+          ],
+        },
+      ],
+    },
+    "mp_dbl_excl",
+  );
+
+  // 1) Double click on b_dbl (NO triple_click bound):
+  // First tap must NOT emit click or short_press immediately
+  const p1 = proc.feedKeyState(ctrl, "b_dbl", true, 1000);
+  assert.deepEqual(p1.map((x) => x.trigger), ["press"]);
+  const r1 = proc.feedKeyState(ctrl, "b_dbl", false, 1050);
+  assert.deepEqual(r1.map((x) => x.trigger), ["release"]);
+  // Mechanical bounce 8ms after release (< debounce_ms 20ms) is ignored
+  const bounce = proc.feedKeyState(ctrl, "b_dbl", true, 1058);
+  assert.deepEqual(bounce, []);
+  // Second tap within 360ms resolves double_click IMMEDIATELY on 2nd release, never firing click/short_press
+  const p2 = proc.feedKeyState(ctrl, "b_dbl", true, 1180);
+  assert.deepEqual(p2.map((x) => x.trigger), ["press"]);
+  const r2 = proc.feedKeyState(ctrl, "b_dbl", false, 1230);
+  assert.deepEqual(r2.map((x) => x.trigger), ["release", "double_click"]);
+  // Subsequent tick must NOT emit single click or extra double click
+  assert.deepEqual(proc.tick(ctrl, 2000), []);
+
+  // 2) Single click on b_dbl waits double_click_ms, then emits short_press + click ONCE
+  proc.feedKeyState(ctrl, "b_dbl", true, 3000);
+  const sRel = proc.feedKeyState(ctrl, "b_dbl", false, 3060);
+  assert.deepEqual(sRel.map((x) => x.trigger), ["release"]);
+  assert.deepEqual(proc.tick(ctrl, 3300), []);
+  const sResolved = proc.tick(ctrl, 3450);
+  assert.deepEqual(sResolved.map((x) => x.trigger), ["short_press", "click"]);
+
+  // 3) Encoder switch double click resolves enc_double immediately without enc_press
+  proc.feedKeyState(ctrl, "enc_sw", true, 4000);
+  assert.deepEqual(proc.feedKeyState(ctrl, "enc_sw", false, 4040).map((x) => x.trigger), ["enc_release"]);
+  proc.feedKeyState(ctrl, "enc_sw", true, 4150);
+  assert.deepEqual(proc.feedKeyState(ctrl, "enc_sw", false, 4190).map((x) => x.trigger), ["enc_release", "enc_double"]);
+  assert.deepEqual(proc.tick(ctrl, 4700), []);
+
+  // 4) Firmware builder assertions: per-control multi-click timing, deferred short_press, no duplicate executeLocalMacro
+  const esp32 = loadBoards(path.resolve(process.cwd(), "boards"))["esp32-devkit-30"];
+  const fw = buildMacropadFirmwareFiles(ctrl, { board: esp32 });
+  assert.equal(fw.sketchIno.includes("hasTripleClick"), true);
+  assert.equal(fw.sketchIno.includes("b.doubleClickMs"), true);
+  assert.equal(fw.sketchIno.includes("enc.debounceMs"), true);
+  assert.equal(fw.sketchIno.includes("if (!b.hasTripleClick && b.clickCount == 2)"), true);
+  assert.equal(fw.sketchIno.includes("if (!enc.hasTripleClick && enc.swClicks == 2)"), true);
+  assert.equal(fw.sketchIno.includes("} else if (profiles[activeProfile].mode == PMODE_MACRO)"), false);
+
+  // 5) Macropad App /simulate/input + /simulate/tick end-to-end double-click exclusivity
+  const mpApp = createMacropadApp({ desktop: false });
+  const mpServer = mpApp.listen(0, "127.0.0.1");
+  await new Promise<void>((resolve) => mpServer.once("listening", () => resolve()));
+  const port = (mpServer.address() as { port: number }).port;
+  const baseUrl = `http://127.0.0.1:${port}`;
+  try {
+    const createRes = await fetch(`${baseUrl}/api/macropads`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(ctrl),
+    });
+    assert.equal(createRes.status, 201);
+
+    // Double click via press/release sequence -> flag[1] becomes true, flag[0] & flag[2] stay false
+    await fetch(`${baseUrl}/api/macropads/${ctrl.id}/simulate/input`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ control_id: "b_dbl", kind: "press", now_ms: 10_000, dry_run: true }),
+    });
+    const rel1 = (await (
+      await fetch(`${baseUrl}/api/macropads/${ctrl.id}/simulate/input`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ control_id: "b_dbl", kind: "release", now_ms: 10_050, dry_run: true }),
+      })
+    ).json()) as { detected: Array<{ trigger: string }> };
+    assert.deepEqual(rel1.detected.map((d) => d.trigger), ["release"]);
+
+    await fetch(`${baseUrl}/api/macropads/${ctrl.id}/simulate/input`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ control_id: "b_dbl", kind: "press", now_ms: 10_180, dry_run: true }),
+    });
+    const rel2 = (await (
+      await fetch(`${baseUrl}/api/macropads/${ctrl.id}/simulate/input`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ control_id: "b_dbl", kind: "release", now_ms: 10_230, dry_run: true }),
+      })
+    ).json()) as { detected: Array<{ trigger: string }>; results: Array<{ runs: Array<{ binding_id: string }> }> };
+    assert.deepEqual(rel2.detected.map((d) => d.trigger), ["release", "double_click"]);
+    const executedBindingsAfterDbl = rel2.results.flatMap((r) => r.runs.map((run) => run.binding_id));
+    assert.deepEqual(executedBindingsAfterDbl, ["r_dbl"]);
+
+    // Tick after double-click should emit nothing
+    const tickAfterDbl = (await (
+      await fetch(`${baseUrl}/api/macropads/${ctrl.id}/simulate/tick`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ now_ms: 11_000, dry_run: true }),
+      })
+    ).json()) as { detected: Array<{ trigger: string }> };
+    assert.deepEqual(tickAfterDbl.detected, []);
+
+    // Single tap followed by /simulate/tick after 360ms resolves short_press + click
+    await fetch(`${baseUrl}/api/macropads/${ctrl.id}/simulate/input`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ control_id: "b_dbl", kind: "press", now_ms: 12_000, dry_run: true }),
+    });
+    await fetch(`${baseUrl}/api/macropads/${ctrl.id}/simulate/input`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ control_id: "b_dbl", kind: "release", now_ms: 12_050, dry_run: true }),
+    });
+    const tickSingle = (await (
+      await fetch(`${baseUrl}/api/macropads/${ctrl.id}/simulate/tick`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ now_ms: 12_500, dry_run: true }),
+      })
+    ).json()) as { detected: Array<{ trigger: string }> };
+    assert.deepEqual(tickSingle.detected.map((d) => d.trigger), ["short_press", "click"]);
+  } finally {
+    await new Promise<void>((resolve) => mpServer.close(() => resolve()));
+  }
+});
+
+test("Macropad profile switching: forward/backward cycling, profile_is conditions, firmware snapshot, and Studio runtime preservation", async () => {
+  const id = `mp_prof_${Date.now()}`;
+  const ctrl = normalizeMacropadController(
+    {
+      id,
+      name: "Profile Switch Test Pad",
+      board_id: "esp32-devkit-30",
+      active_profile: 0,
+      profiles: [
+        { id: "prof_0", name: "Licht", mode: "led", color: "#38bdf8", led_slot: 0 },
+        { id: "prof_1", name: "Szenen", mode: "mixed", color: "#22c55e", led_slot: 1 },
+        { id: "prof_2", name: "Makros", mode: "macro", color: "#f59e0b", led_slot: 2 },
+        { id: "prof_3", name: "Audio", mode: "macro", color: "#a855f7", led_slot: 3 },
+      ],
+      layers_config: [
+        { id: "layer_0", index: 0, name: "Licht", mode: "permanent", color: "#38bdf8", priority: 0, active: true },
+        { id: "layer_1", index: 1, name: "Szenen", mode: "permanent", color: "#22c55e", priority: 0, active: false },
+        { id: "layer_2", index: 2, name: "Makros", mode: "permanent", color: "#f59e0b", priority: 0, active: false },
+        { id: "layer_3", index: 3, name: "Audio", mode: "permanent", color: "#a855f7", priority: 0, active: false },
+      ],
+      controls: [
+        {
+          id: "k_next",
+          label: "NextProf",
+          kind: "button",
+          row: 0,
+          col: 0,
+          pin: 13,
+          layers: {},
+          bindings: [
+            { id: "b_next", trigger: "click", action: "next_profile", step: 1, profile_index: 0 },
+          ],
+        },
+        {
+          id: "k_prev",
+          label: "PrevProf",
+          kind: "button",
+          row: 0,
+          col: 1,
+          pin: 14,
+          layers: {},
+          bindings: [
+            { id: "b_prev", trigger: "click", action: "next_profile", step: -1 },
+          ],
+        },
+        {
+          id: "k_chain",
+          label: "ChainProf",
+          kind: "button",
+          row: 0,
+          col: 2,
+          pin: 15,
+          layers: {},
+          bindings: [
+            { id: "b_c0", trigger: "click", action: "set_profile", target_profile_index: 2, profile_index: 0 },
+            { id: "b_c2", trigger: "click", action: "set_profile", target_profile_index: 0, profile_index: 2 },
+          ],
+        },
+        {
+          id: "k_cond",
+          label: "CondProf",
+          kind: "button",
+          row: 1,
+          col: 0,
+          pin: 16,
+          layers: {},
+          bindings: [
+            {
+              id: "b_cond",
+              trigger: "click",
+              action: "toggle_flag",
+              flag_index: 2,
+              condition: { kind: "profile_is", profile_index: 2 },
+            },
+          ],
+        },
+      ],
+      automations: [
+        {
+          id: "auto_prof_change",
+          name: "On Profile Change",
+          enabled: true,
+          event: "profile_change",
+          actions: [
+            {
+              id: "fb_var",
+              kind: "variable",
+              variable_op: { name: "prof_changes", op: "add", value: 1 },
+            },
+          ],
+        },
+      ],
+    },
+    id,
+  );
+
+  // 1) switchMacropadProfile forward/backward wrap-around + layers_config active sync
+  assert.equal(switchMacropadProfile(ctrl, undefined, 1), 1);
+  assert.equal(ctrl.layers_config?.[0]?.active, false);
+  assert.equal(ctrl.layers_config?.[1]?.active, true);
+  assert.equal(switchMacropadProfile(ctrl, undefined, -1), 0);
+  assert.equal(switchMacropadProfile(ctrl, undefined, -1), 3);
+  assert.equal(ctrl.layers_config?.[3]?.active, true);
+  assert.equal(switchMacropadProfile(ctrl, 0), 0);
+
+  // 2) MacroRuntimeCoordinator: standalone next_profile stays global, set_profile honors profile_index, profile_change automation & profile_is condition work
+  const runtime = new MacroRuntimeCoordinator();
+  runtime.registerController(ctrl);
+
+  // Trigger standalone next_profile on k_next from profile 0 -> 1, and again from profile 1 -> 2 (ignores stale profile_index: 0 because standalone)
+  await runtime.dispatchControlTrigger({ controllerId: id, controlId: "k_next", trigger: "click", dryRun: false });
+  assert.equal(runtime.getController(id)?.active_profile, 1);
+  await runtime.dispatchControlTrigger({ controllerId: id, controlId: "k_next", trigger: "click", dryRun: false });
+  assert.equal(runtime.getController(id)?.active_profile, 2);
+
+  // profile_is == 2 condition on k_cond runs on profile 2 (toggles flag 2 -> true)
+  const condPass = await runtime.dispatchControlTrigger({ controllerId: id, controlId: "k_cond", trigger: "click", dryRun: false });
+  assert.equal(condPass.runs.length, 1);
+  assert.equal(runtime.getController(id)?.runtime_flags?.[2], true);
+
+  // Trigger backward step -1 on k_prev: 2 -> 1
+  await runtime.dispatchControlTrigger({ controllerId: id, controlId: "k_prev", trigger: "click", dryRun: false });
+  assert.equal(runtime.getController(id)?.active_profile, 1);
+
+  // profile_is == 2 condition does NOT trigger on profile 1
+  const condSkip = await runtime.dispatchControlTrigger({ controllerId: id, controlId: "k_cond", trigger: "click", dryRun: false });
+  assert.equal(condSkip.runs.length, 0);
+  assert.equal(runtime.getController(id)?.runtime_flags?.[2], true);
+
+  // Trigger sibling profile-scoped set_profile on k_chain: first switch to 0, then click -> 2 (must NOT chain to 0 in same click!), next click -> 0
+  switchMacropadProfile(runtime.getController(id)!, 0);
+  await runtime.dispatchControlTrigger({ controllerId: id, controlId: "k_chain", trigger: "click", dryRun: false });
+  assert.equal(runtime.getController(id)?.active_profile, 2);
+  await runtime.dispatchControlTrigger({ controllerId: id, controlId: "k_chain", trigger: "click", dryRun: false });
+  assert.equal(runtime.getController(id)?.active_profile, 0);
+
+  // Verify profile_change automation ran for the profile transitions (>= 5 transitions)
+  const profChangesVar = runtime.getController(id)?.variables?.find((v) => v.name === "prof_changes");
+  assert.equal(Number(profChangesVar?.value ?? 0) >= 5, true);
+
+  // 3) Firmware builder assertions: next_profile forward=-1 / back=-2 (never 15), COND_PROFILE_IS, profileBeforeTrigger, serial & WS set_profile
+  const esp32 = loadBoards(path.resolve(process.cwd(), "boards"))["esp32-devkit-30"];
+  const fw = buildMacropadFirmwareFiles(
+    { ...ctrl, plugin_connected: true },
+    { board: esp32, wifiSsid: "HomeNet", serverHost: "192.168.1.20", serverPort: 3000, deviceToken: "5.secret123" },
+  );
+  assert.equal(fw.sketchIno.includes("COND_PROFILE_IS"), true);
+  assert.equal(fw.sketchIno.includes("uint8_t profileBeforeTrigger = activeProfile;"), true);
+  assert.equal(fw.sketchIno.includes('doc["profile_index"] = profileBeforeTrigger;'), true);
+  assert.equal(fw.sketchIno.includes("switchProfile(st.step)"), true);
+  assert.equal(fw.sketchIno.includes("switchProfile(-2)"), true);
+  assert.equal(fw.sketchIno.includes('strcmp(t, "set_profile") == 0'), true);
+  assert.equal(fw.sketchIno.includes('mpSerialLine == "PREV_PROFILE"'), true);
+  assert.equal(fw.sketchIno.includes("step: 15"), false);
+
+  // Verify C++ declaration order: MAX_SCHED_TASKS & schedTasks must appear once and BEFORE switchProfile()
+  const maxSchedDef = "#define MAX_SCHED_TASKS 24";
+  const schedArrDef = "ScheduledActionTask schedTasks[MAX_SCHED_TASKS]";
+  const switchFnPos = fw.sketchIno.indexOf("void switchProfile(");
+  const maxSchedPos = fw.sketchIno.indexOf(maxSchedDef);
+  const schedArrPos = fw.sketchIno.indexOf(schedArrDef);
+  assert.equal(maxSchedPos > 0 && maxSchedPos < switchFnPos, true);
+  assert.equal(schedArrPos > maxSchedPos && schedArrPos < switchFnPos, true);
+  assert.equal(fw.sketchIno.split(maxSchedDef).length - 1, 1);
+  assert.equal(fw.sketchIno.split(schedArrDef).length - 1, 1);
+
+  // Check DACT_PROFILE rules in generated sketch: step must be -1 / -2, never 15
+  const dactProfileLines = fw.sketchIno.split("\n").filter((line) => line.includes("DACT_PROFILE"));
+  assert.equal(dactProfileLines.some((line) => line.includes(", -1,") || line.includes(", -1 }")), true);
+  assert.equal(dactProfileLines.some((line) => line.includes(", -2,") || line.includes(", -2 }")), true);
+  assert.equal(dactProfileLines.some((line) => line.includes(", 15,")), false);
+
+  // 4) Macropad Studio server: preserve_runtime_state retains switched profile across repeated inputs/ticks, /active-profile switches & /simulate/reset restores baseline
+  const mpApp = createMacropadApp({ desktop: false });
+  const mpServer = mpApp.listen(0, "127.0.0.1");
+  await new Promise<void>((resolve) => mpServer.once("listening", () => resolve()));
+  const port = (mpServer.address() as { port: number }).port;
+  const baseUrl = `http://127.0.0.1:${port}`;
+  try {
+    const createRes = await fetch(`${baseUrl}/api/macropads`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(ctrl),
+    });
+    assert.equal(createRes.status, 201);
+
+    // Click k_next with stale controller active_profile:0 + preserve_runtime_state:true -> advances 0 -> 1
+    const step1 = (await (
+      await fetch(`${baseUrl}/api/macropads/${id}/simulate/input`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ control_id: "k_next", kind: "click", controller: ctrl, preserve_runtime_state: true, dry_run: true }),
+      })
+    ).json()) as { active_profile: number };
+    assert.equal(step1.active_profile, 1);
+
+    // Second click passing stale ctrl (still active_profile: 0) + preserve_runtime_state:true -> advances 1 -> 2!
+    const step2 = (await (
+      await fetch(`${baseUrl}/api/macropads/${id}/simulate/input`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ control_id: "k_next", kind: "click", controller: ctrl, preserve_runtime_state: true, dry_run: true }),
+      })
+    ).json()) as { active_profile: number };
+    assert.equal(step2.active_profile, 2);
+
+    // Tick passing stale ctrl + preserve_runtime_state:true -> keeps profile 2
+    const tickKeep = (await (
+      await fetch(`${baseUrl}/api/macropads/${id}/simulate/tick`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ controller: ctrl, preserve_runtime_state: true, dry_run: true }),
+      })
+    ).json()) as { active_profile: number };
+    assert.equal(tickKeep.active_profile, 2);
+
+    // Direct /active-profile endpoint step -1 moves 2 -> 1
+    const directStep = (await (
+      await fetch(`${baseUrl}/api/macropads/${id}/active-profile`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ step: -1 }),
+      })
+    ).json()) as { ok: boolean; active_profile: number };
+    assert.equal(directStep.ok, true);
+    assert.equal(directStep.active_profile, 1);
+
+    // Explicitly set back to 0 via /active-profile, advance via simulate, then reset back to 0
+    await fetch(`${baseUrl}/api/macropads/${id}/active-profile`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ profile_index: 0 }),
+    });
+    await fetch(`${baseUrl}/api/macropads/${id}/simulate/input`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ control_id: "k_next", kind: "click", preserve_runtime_state: true, dry_run: true }),
+    });
+    const resetRes = (await (
+      await fetch(`${baseUrl}/api/macropads/${id}/simulate/reset`, { method: "POST" })
+    ).json()) as { ok: boolean; active_profile: number };
+    assert.equal(resetRes.ok, true);
+    assert.equal(resetRes.active_profile, 0);
+  } finally {
+    await new Promise<void>((resolve) => mpServer.close(() => resolve()));
+  }
+});
+
+test("Firmware WebSocket setup order/SSL/tokenless pairing, Studio sync/preservation, and SmartHome /ws/device online flow", async () => {
+  const boards = loadBoards(path.resolve(process.cwd(), "boards"));
+  const esp32 = boards["esp32-devkit-30"];
+  assert.ok(esp32);
+
+  // 1) Firmware output: onEvent before begin/beginSSL, heartbeat, global wsAuthHeader, TLS for https, tokenless approval support, WiFi reconnect
+  const ctrlHttps = normalizeMacropadController({
+    id: "mp_ws_diag_1",
+    name: "WS Diag Pad",
+    board_id: esp32.id,
+    variant: "a",
+    wiring_mode: "direct",
+    plugin_connected: true,
+    smarthome_url: "https://smarthome.local:8443",
+    device_token: "",
+    controls: [{ id: "k1", label: "K1", kind: "button", row: 0, col: 0, pin: 13, bindings: [] }],
+  });
+
+  const fwTls = buildMacropadFirmwareFiles(ctrlHttps, {
+    board: esp32,
+    wifiSsid: "HomeWifi",
+    wifiPass: "HomePass",
+    serverHost: "192.168.1.50",
+    serverPort: 8443,
+    deviceToken: "",
+  });
+  const ino = fwTls.sketchIno;
+  const onEventPos = ino.indexOf("ws.onEvent(onWsEvent);");
+  const beginSslPos = ino.indexOf("ws.beginSSL(SH_HOST, SH_PORT,");
+  assert.equal(onEventPos > 0 && beginSslPos > onEventPos, true);
+  assert.equal(ino.includes("const bool SH_USE_TLS = true;"), true);
+  assert.equal(ino.includes("ws.enableHeartbeat(15000, 3000, 2);"), true);
+  assert.equal(ino.includes("String wsAuthHeader = \"\";"), true);
+  assert.equal(ino.includes("pending_approval"), true);
+  assert.equal(ino.includes("saveSmartHomeToken"), true);
+  assert.equal(ino.includes("wsTokenValid"), false, "Firmware must not block WebSocket when DEVICE_TOKEN is empty");
+  assert.equal(ino.includes("maintainSmartHomeWs(now);"), true);
+  assert.equal(ino.includes("WStype_ERROR"), true);
+  assert.equal(ino.includes("wsEverConnected || wsDisconnectCount >= 2"), true);
+  assert.equal(ino.includes("WiFi.reconnect();"), true);
+
+  // 2) SmartHome + Macropad Studio end-to-end pairing approval, token preservation, and /ws/device online status
+  const srv = await startSmartHomeTestServer();
+  const prevMem = process.env.MACROPAD_MEMORY_ONLY;
+  process.env.MACROPAD_MEMORY_ONLY = "1";
+  const mpApp = createMacropadApp({ desktop: false });
+  const mpServer = mpApp.listen(0, "127.0.0.1");
+  await new Promise<void>((resolve) => mpServer.once("listening", () => resolve()));
+  const mpUrl = `http://127.0.0.1:${(mpServer.address() as { port: number }).port}`;
+
+  try {
+    const hdrs = await loginAdmin(srv.baseUrl);
+    const enableRes = await fetch(`${srv.baseUrl}/api/admin/settings`, {
+      method: "PUT",
+      headers: hdrs,
+      body: JSON.stringify({ macropad_plugin_enabled: true }),
+    });
+    const enableJson = (await enableRes.json()) as { macropad_plugin_key: string };
+
+    // Firmware build without token notes website admin approval while returning HTTP 200
+    const noTokFwRes = await fetch(`${mpUrl}/api/macropads/mp_ws_e2e/firmware`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        controller: {
+          id: "mp_ws_e2e",
+          name: "E2E Pad",
+          board_id: esp32.id,
+          variant: "a",
+          plugin_connected: true,
+          smarthome_url: "https://smarthome.local:443",
+          controls: [{ id: "k1", label: "K1", kind: "button", row: 0, col: 0, pin: 13, bindings: [] }],
+        },
+      }),
+    });
+    assert.equal(noTokFwRes.status, 200);
+    const noTokFwJson = (await noTokFwRes.json()) as {
+      missingDeviceToken: boolean;
+      useTls: boolean;
+      validation: { warnings: string[] };
+    };
+    assert.equal(noTokFwJson.missingDeviceToken, true);
+    assert.equal(noTokFwJson.useTls, true);
+    assert.equal(
+      noTokFwJson.validation.warnings.some((w) => w.includes("Administrator")),
+      true,
+    );
+
+    // Create project in Studio
+    const createRes = await fetch(`${mpUrl}/api/macropads`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        id: "mp_ws_e2e",
+        name: "E2E Pad",
+        board_id: esp32.id,
+        variant: "a",
+        plugin_connected: true,
+        smarthome_url: srv.baseUrl,
+        controls: [{ id: "k1", label: "K1", kind: "button", row: 0, col: 0, pin: 13, bindings: [] }],
+      }),
+    });
+    assert.equal(createRes.status, 201);
+    const createdCtrl = (await createRes.json()) as Record<string, unknown>;
+
+    // First sync creates SmartHome device & issues token
+    const sync1Res = await fetch(`${mpUrl}/api/smarthome/sync`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        url: srv.baseUrl,
+        pluginKey: enableJson.macropad_plugin_key,
+        controller: createdCtrl,
+      }),
+    });
+    assert.equal(sync1Res.status, 200);
+    const sync1Json = (await sync1Res.json()) as {
+      device_token: string | null;
+      local_controller: { device_token: string | null; smarthome_device_id: number };
+    };
+    assert.ok(sync1Json.device_token && sync1Json.device_token.includes("."));
+
+    // Preserves stored token across stale null payload
+    const sync2Res = await fetch(`${mpUrl}/api/smarthome/sync`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        url: srv.baseUrl,
+        pluginKey: enableJson.macropad_plugin_key,
+        controller: { ...createdCtrl, device_token: null },
+      }),
+    });
+    assert.equal(sync2Res.status, 200);
+    const sync2Json = (await sync2Res.json()) as {
+      local_controller: { device_token: string | null };
+    };
+    assert.ok(sync2Json.local_controller.device_token && sync2Json.local_controller.device_token.includes("."));
+
+    // PUT /api/macropads/:id with stale device_token: null must not wipe existing valid token
+    const putRes = await fetch(`${mpUrl}/api/macropads/mp_ws_e2e`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...createdCtrl, device_token: null, plugin_connected: true }),
+    });
+    assert.equal(putRes.status, 200);
+    const putJson = (await putRes.json()) as { device_token: string | null };
+    assert.equal(putJson.device_token, sync2Json.local_controller.device_token);
+
+    // Placeholder / mismatched token on /ws/device enters pending_approval instead of 403
+    const pendingWs = new WebSocket(srv.baseUrl.replace("http://", "ws://") + "/ws/device", {
+      headers: { Authorization: "Bearer DEVICE_ID.SECRET_HIER_EINSETZEN" },
+    });
+    const pendingMsg = await new Promise<Record<string, unknown>>((resolve, reject) => {
+      pendingWs.once("open", () => {
+        pendingWs.send(
+          JSON.stringify({
+            t: "hello",
+            proto: 2,
+            chip: "esp32",
+            controller_id: "mp_ws_e2e",
+            fw: "macropad-3.1.0",
+            mac: "11:22:33:44:55:66",
+          }),
+        );
+      });
+      pendingWs.on("message", (buf) => {
+        const msg = JSON.parse(buf.toString()) as Record<string, unknown>;
+        if (msg.t === "pending_approval") resolve(msg);
+      });
+      pendingWs.once("error", reject);
+    });
+    assert.equal(pendingMsg.t, "pending_approval");
+    assert.ok(pendingMsg.request_id);
+
+    // Admin sees pairing request suggested for E2E Pad and approves linking it
+    const listPendingRes = await fetch(`${srv.baseUrl}/api/admin/pairing-requests`, { headers: hdrs });
+    assert.equal(listPendingRes.status, 200);
+    const listPendingJson = (await listPendingRes.json()) as {
+      requests: Array<{ id: string; matched_device_id: number | null }>;
+    };
+    const foundReq = listPendingJson.requests.find((r) => r.id === pendingMsg.request_id);
+    assert.ok(foundReq);
+    assert.equal(foundReq.matched_device_id, sync1Json.local_controller.smarthome_device_id);
+
+    const approvedPromise = new Promise<Record<string, unknown>>((resolve) => {
+      pendingWs.on("message", (buf) => {
+        const msg = JSON.parse(buf.toString()) as Record<string, unknown>;
+        if (msg.t === "approved") resolve(msg);
+      });
+    });
+    const approveRes = await fetch(`${srv.baseUrl}/api/admin/pairing-requests/${foundReq.id}/approve`, {
+      method: "POST",
+      headers: hdrs,
+      body: JSON.stringify({ action: "link", device_id: sync1Json.local_controller.smarthome_device_id }),
+    });
+    assert.equal(approveRes.status, 200);
+    const approvedMsg = await approvedPromise;
+    assert.equal(approvedMsg.t, "approved");
+    assert.equal(approvedMsg.device_id, sync1Json.local_controller.smarthome_device_id);
+    pendingWs.close();
+    await new Promise((r) => setTimeout(r, 80));
+
+    // Connect valid token (even with extra whitespace in Bearer header) and verify device goes online
+    const ws = new WebSocket(srv.baseUrl.replace("http://", "ws://") + "/ws/device", {
+      headers: { Authorization: `Bearer  ${putJson.device_token}` },
+    });
+    await new Promise<void>((resolve, reject) => {
+      ws.once("open", () => resolve());
+      ws.once("error", reject);
+    });
+    ws.send(JSON.stringify({ t: "hello", proto: 2, chip: "esp32", fw: "macropad-2.1.0", mac: "11:22:33:44:55:66" }));
+    await new Promise((r) => setTimeout(r, 150));
+
+    const devsRes = await fetch(`${srv.baseUrl}/api/admin/devices`, { headers: hdrs });
+    assert.equal(devsRes.status, 200);
+    const devsJson = (await devsRes.json()) as Array<{ id: number; online: boolean }>;
+    const myDev = devsJson.find((d) => d.id === sync1Json.local_controller.smarthome_device_id);
+    assert.ok(myDev);
+    assert.equal(myDev.online, true);
+    ws.close();
+  } finally {
+    process.env.MACROPAD_MEMORY_ONLY = prevMem;
+    await new Promise<void>((resolve) => mpServer.close(() => resolve()));
+    await srv.stop();
+  }
+});
 
 

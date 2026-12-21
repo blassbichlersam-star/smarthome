@@ -45,7 +45,9 @@ Board-Dateien besitzen das Feld `verified` (`true` = verifiziertes Pinout gegen 
 - **Beta / Unverifizierte Layouts (8)**:
   `esp32-devkit-30`, `esp32-devkit-38`, `esp32c3-devkitm`, `esp32c3-supermini`, `esp32c6-devkitc-1`, `esp32s2-mini`, `esp32s3-devkitc-1`, `waveshare-esp32c6-lcd-147`
 
-## 4. Firmware-Generator & OTA (`server/firmware.ts`, `server/ota.ts`)
+## 4. Firmware-Generator, OTA & Macropad-Studio (`server/firmware.ts`, `server/ota.ts`, `server/macropad.ts`)
 
-- Generiert Board-angepassten C++/Arduino-Quellcode für WebSocket/HTTP, optionales MQTT mit Home-Assistant-Discovery, eingebundene Sensortreiber, Deep-Sleep-Modus sowie HTTP-OTA-Updates über `/api/ota/check` und `/api/ota/download/:id` (inkl. `X-Firmware-SHA256`-Header).
-- **Wichtiger Hinweis zu Hardware-Tests**: Protokolle, Datenbank, API, Firmware-Codegen und Web-UI wurden automatisiert getestet (inkl. lokaler Mock-TCP-MQTT-Broker- und Mock-HTTP-Tests). Physisches Flashen über Web Serial / `arduino-cli`, echte BLE-Geräte am Linux-Adapter, Zigbee-USB-Dongles sowie mobile OS-Installationsdialoge hängen von echter Ziel-Hardware ab und müssen vor Ort am Gerät geprüft werden.
+- Generiert Board-angepassten C++/Arduino-Quellcode für WebSocket/HTTP, optionales MQTT mit Home-Assistant-Discovery, eingebundene Sensortreiber, Deep-Sleep-Modus sowie HTTP-OTA-Updates über `/api/ota/check`, `/api/ota/download/:id` und `/api/ota/status`.
+- **OTA-Integrität & Kompatibilität**: Upload prüft Base64 und optionale `expected_sha256`; Deployment und Download verifizieren Chip-/Board-Kompatibilität, Dateigröße sowie aktuelle SHA-256-Prüfsumme auf der Festplatte und binden OTA-Status-Updates strikt an das jeweilige Gerät (`job.device_id === dev.id`).
+- **Macropad Studio**: Unterstützt direkte GPIO-Taster sowie konfigurierbare Schalter-Matrix-Scanrichtungen (`rows_out_cols_in` und `cols_out_rows_in`) inkl. automatischer Pin-Zuweisung und board-/variantenspezifischer Pin-Verfügbarkeit (z. B. ESP32-S3-DevKitC-1 vs. LilyGO T-Display S3 / klassischer ESP32).
+- **Wichtiger Hinweis zu Hardware-Tests**: Protokolle, Datenbank, API, Firmware-Codegen und Web-UI wurden automatisiert getestet (inkl. lokaler Mock-TCP-MQTT-Broker-, Mock-HTTP- und Playwright-Browser-Tests). Physisches Flashen über Web Serial / `arduino-cli`, echte BLE-Geräte am Linux-Adapter, Zigbee-USB-Dongles sowie mobile OS-Installationsdialoge hängen von echter Ziel-Hardware ab und müssen vor Ort am Gerät geprüft werden.

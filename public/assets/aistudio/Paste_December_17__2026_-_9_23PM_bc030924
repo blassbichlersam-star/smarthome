@@ -1,0 +1,1524 @@
+/*
+ * SmartHome Macropad Firmware (Modular generiert durch Macropad Studio)
+ * Controller: Macropad 2 (mp_studio_1)
+ * Board: ESP32-S3-DevKitC-1 (ESP32S3)
+ * Verdrahtung: Schalter-Matrix
+ * Protokoll: SmartHome v2
+ * Profile: Profil 1 · LED & Geräte | Profil 2 · Normales Macropad
+ * Gebündelte Module: 3× WS2812 Status-LEDs, SmartHome /ws/device WebSocket-Plugin (Protokoll v2), USB-HID Tastatur & Hotkeys, USB-HID Medien-Steuerung (Vol/Mute/Play), Aktions-Engine (25 Regeln · Sequenzen/Bedingungen)
+ * Arduino IDE Hinweise: Board-Paket 'esp32' Version 3.x
+ * Benoetigte Bibliotheken (Bibliotheksverwalter): Adafruit NeoPixel [Adafruit], WebSockets [Markus Sattler (Links2004)], ArduinoJson [Benoit Blanchon]
+ */
+#include <Arduino.h>
+#if defined(__has_include) && !__has_include(<Adafruit_NeoPixel.h>)
+#error "Fehlende Bibliothek 'Adafruit NeoPixel' (Adafruit): Bitte im Arduino Bibliotheksverwalter installieren oder direkt ueber Macropad Studio flashen."
+#endif
+#if defined(__has_include) && !__has_include(<WebSocketsClient.h>)
+#error "Fehlende Bibliothek 'WebSockets' (Markus Sattler (Links2004)): Bitte im Arduino Bibliotheksverwalter installieren oder direkt ueber Macropad Studio flashen."
+#endif
+#if defined(__has_include) && !__has_include(<ArduinoJson.h>)
+#error "Fehlende Bibliothek 'ArduinoJson' (Benoit Blanchon): Bitte im Arduino Bibliotheksverwalter installieren oder direkt ueber Macropad Studio flashen."
+#endif
+#include <WiFi.h>
+#include <WebSocketsClient.h>
+#include <ArduinoJson.h>
+
+#include <Preferences.h>
+#include <Adafruit_NeoPixel.h>
+#include "USB.h"
+#include "USBHIDKeyboard.h"
+USBHIDKeyboard Keyboard;
+#include "USBHIDConsumerControl.h"
+USBHIDConsumerControl ConsumerControl;
+
+// Modulare Hardware-Abstraktion (hal_config.h)
+#define CONTROLLER_ID "mp_studio_1"
+#define CONTROLLER_NAME "Macropad 2"
+#define SMARTHOME_PROTOCOL_VERSION 2
+#define SMARTHOME_PLUGIN_ENABLED 1
+#define DIRECT_BLE_ENABLED 0
+#define DIRECT_BLE_PROTO_GOVEE 0
+#define DIRECT_BLE_PROTO_DUOCO 0
+#define DIRECT_BLE_PROTO_MAGIC_LANTERN 0
+#define DIRECT_BLE_PROTO_SWITCHBOT 0
+#define DIRECT_BLE_PROTO_GENERIC 0
+#define DIRECT_HTTP_ENABLED 0
+#define STATUS_LED_MODE_TRIPLE_WS2812 1
+#define STATUS_WS2812_PIN 48
+#define STATUS_ERROR_BEHAVIOR_ALL_RED 1
+#define DOUBLE_CLICK_MS 300
+#define LONG_PRESS_MS 650
+
+const int8_t STATUS_GPIO_PINS[3] = { 4, 22, 23 };
+Adafruit_NeoPixel statusStrip(3, STATUS_WS2812_PIN, NEO_GRB + NEO_KHZ800);
+
+const uint8_t LED_OK = 0;
+const uint8_t LED_CONNECTING = 1;
+const uint8_t LED_TX_OK = 2;
+const uint8_t LED_ERROR = 3;
+uint8_t currentHealth = LED_OK;
+uint32_t txFlashUntilMs = 0;
+uint32_t lastLedBlinkMs = 0;
+bool ledBlinkPhase = false;
+String lastErrorMsg = "";
+uint8_t directEncoderMode = 0; // 0 = Helligkeit, 1 = Farbe (Hue), 2 = Weiß
+int8_t activeDirectTargetIdx = 0; // 0..N-1 = einzelne LED, -2 = alle LEDs
+bool userFlags[8] = { false, false, false, false, false, false, false, false };
+uint16_t activeLayerMask = 1; // Bitmaske aktiver Ebenen
+
+enum ProfileMode { PMODE_LED, PMODE_MACRO, PMODE_MIXED };
+struct MacropadProfileCfg {
+  const char* id;
+  const char* name;
+  ProfileMode mode;
+  uint8_t ledSlot;
+  uint8_t r;
+  uint8_t g;
+  uint8_t b;
+};
+
+MacropadProfileCfg profiles[] = {
+  { "prof_led", "Profil 1 · LED & Geräte", PMODE_LED, 0, 2, 132, 199 },
+  { "prof_macro", "Profil 2 · Normales Macropad", PMODE_MACRO, 1, 16, 185, 129 }
+};
+const size_t PROFILE_COUNT = sizeof(profiles) / sizeof(profiles[0]);
+uint8_t activeProfile = 1;
+
+const char* WIFI_SSID = "FRITZ!Box 5490 QZ";
+const char* WIFI_PASS = "";
+const char* SH_HOST = "smarthome.samblasbichler.win";
+const uint16_t SH_PORT = 443;
+const bool SH_USE_TLS = true;
+const char* DEVICE_TOKEN = "35.y2oRyi8Cc7B97O3900-vaqgijLDQPAD3"; // Optional – ohne gueltiges Token erfolgt Freigabe ueber Admin-Meldung auf der Website
+WebSocketsClient ws;
+bool wsReady = false;
+String wsActiveToken = "";
+String wsAuthHeader = "";
+uint32_t lastWifiRetryMs = 0;
+
+enum WiringMode { WIRING_DIRECT, WIRING_MATRIX };
+static const WiringMode ACTIVE_WIRING = WIRING_MATRIX;
+static const bool MATRIX_COLS_OUT_ROWS_IN = false;
+
+struct DirectBtn {
+  const char* id;
+  const char* label;
+  int8_t pin;
+  uint16_t debounceMs;
+  uint16_t doubleClickMs;
+  uint16_t tripleClickMs;
+  uint16_t holdMs;
+  uint16_t repeatMs;
+  bool hasMultiClick;
+  bool hasTripleClick;
+  bool hasHoldOrLong;
+  bool hasShortPress;
+  bool lastRaw;
+  bool stable;
+  uint32_t lastChangeMs;
+  uint32_t pressStartMs;
+  bool longFired;
+  uint8_t clickCount;
+  uint32_t lastReleaseMs;
+  uint32_t lastRepeatMs;
+};
+
+DirectBtn directBtns[1] = {};
+const size_t DIRECT_BTN_COUNT = 0;
+
+const int8_t MATRIX_ROW_PINS[] = { 7, 6, 5 };
+const int8_t MATRIX_COL_PINS[] = { 4, 2, 1 };
+const size_t MATRIX_ROWS = 3;
+const size_t MATRIX_COLS = 3;
+
+struct MatrixBtn {
+  const char* id;
+  const char* label;
+  uint8_t row;
+  uint8_t col;
+  uint16_t debounceMs;
+  uint16_t doubleClickMs;
+  uint16_t tripleClickMs;
+  uint16_t holdMs;
+  uint16_t repeatMs;
+  bool hasMultiClick;
+  bool hasTripleClick;
+  bool hasHoldOrLong;
+  bool hasShortPress;
+  bool lastRaw;
+  bool stable;
+  uint32_t lastChangeMs;
+  uint32_t pressStartMs;
+  bool longFired;
+  uint8_t clickCount;
+  uint32_t lastReleaseMs;
+  uint32_t lastRepeatMs;
+};
+
+MatrixBtn matrixBtns[] = {
+  { "btn_0_0", "Taste 1", 0, 0, 25, 300, 340, 650, 180, true, false, false, false, false, false, 0, 0, false, 0, 0, 0 },
+  { "btn_0_1", "Taste 2", 0, 1, 25, 300, 340, 650, 180, true, false, false, false, false, false, 0, 0, false, 0, 0, 0 },
+  { "btn_1_0", "Taste 4", 1, 0, 25, 300, 340, 650, 180, false, false, false, false, false, false, 0, 0, false, 0, 0, 0 },
+  { "btn_1_1", "Taste 5", 1, 1, 25, 300, 340, 650, 180, false, false, false, false, false, false, 0, 0, false, 0, 0, 0 },
+  { "btn_1_2", "Taste 6", 1, 2, 25, 300, 340, 650, 180, true, false, false, false, false, false, 0, 0, false, 0, 0, 0 },
+  { "btn_2_0", "Taste 7", 2, 0, 25, 300, 340, 650, 180, false, false, false, false, false, false, 0, 0, false, 0, 0, 0 },
+  { "btn_2_1", "Taste 8", 2, 1, 25, 300, 340, 650, 180, false, false, false, false, false, false, 0, 0, false, 0, 0, 0 },
+  { "btn_2_2", "Taste 9", 2, 2, 25, 300, 340, 650, 180, false, false, false, false, false, false, 0, 0, false, 0, 0, 0 }
+};
+const size_t MATRIX_BTN_COUNT = sizeof(matrixBtns) / sizeof(matrixBtns[0]);
+
+struct EncoderCfg {
+  const char* id;
+  const char* label;
+  int8_t pinA;
+  int8_t pinB;
+  int8_t pinSw;
+  uint16_t debounceMs;
+  uint16_t doubleClickMs;
+  uint16_t tripleClickMs;
+  uint16_t holdMs;
+  uint16_t repeatMs;
+  bool hasMultiClick;
+  bool hasTripleClick;
+  bool hasHoldOrLong;
+  bool accelEnabled;
+  uint16_t accelFastMs;
+  uint8_t accelMult;
+  uint32_t lastDetentMs;
+  uint8_t prevAb;
+  int8_t accum;
+  bool swLastRaw;
+  bool swStable;
+  uint32_t swChangeMs;
+  uint32_t swPressMs;
+  bool swLongFired;
+  uint8_t swClicks;
+  uint32_t swReleaseMs;
+  uint32_t swRepeatMs;
+};
+
+EncoderCfg encoders[] = {
+  { "enc_1", "Drehgeber", 9, 10, 8, 25, 300, 340, 650, 180, true, false, false, true, 65, 4, 0, 0, 0, false, false, 0, 0, false, 0, 0, 0 }
+};
+const size_t ENCODER_COUNT = sizeof(encoders) / sizeof(encoders[0]);
+
+// --- Scheduler (muss vor switchProfile() stehen) ---
+#define MAX_SCHED_TASKS 24
+struct ScheduledActionTask {
+  bool active;
+  uint32_t runAtMs;
+  uint16_t stepIdx;
+  int16_t steps;
+  const char* controlId;
+};
+ScheduledActionTask schedTasks[MAX_SCHED_TASKS] = {};
+
+// --- 3 Status-LED Engine ---
+void refreshStatusLeds(uint32_t now) {
+  if (currentHealth == LED_TX_OK && now > txFlashUntilMs) {
+    currentHealth = LED_OK;
+  }
+  if (now - lastLedBlinkMs >= 320) {
+    lastLedBlinkMs = now;
+    ledBlinkPhase = !ledBlinkPhase;
+  }
+  uint8_t activeSlot = profiles[activeProfile].ledSlot % 3;
+
+#if defined(STATUS_LED_MODE_TRIPLE_WS2812)
+  if (STATUS_WS2812_PIN >= 0) {
+    for (uint8_t i = 0; i < 3; i++) {
+      if (currentHealth == LED_ERROR) {
+#if defined(STATUS_ERROR_BEHAVIOR_LED3_STEADY) || defined(STATUS_ERROR_BEHAVIOR_LED3_RED_BLINK)
+        if (i == 2) {
+          bool errOn =
+#if defined(STATUS_ERROR_BEHAVIOR_LED3_STEADY)
+            true;
+#else
+            ledBlinkPhase;
+#endif
+          statusStrip.setPixelColor(i, errOn ? statusStrip.Color(239, 68, 68) : statusStrip.Color(55, 0, 0));
+        } else if (i == activeSlot) {
+          statusStrip.setPixelColor(i, statusStrip.Color(profiles[activeProfile].r, profiles[activeProfile].g, profiles[activeProfile].b));
+        } else {
+          statusStrip.setPixelColor(i, 0);
+        }
+#else
+        if (ledBlinkPhase) statusStrip.setPixelColor(i, statusStrip.Color(239, 68, 68));
+        else statusStrip.setPixelColor(i, statusStrip.Color(55, 0, 0));
+#endif
+      } else if (currentHealth == LED_CONNECTING) {
+        bool lit = (i == activeSlot || i == 2) && ledBlinkPhase;
+        statusStrip.setPixelColor(i, lit ? statusStrip.Color(245, 158, 11) : 0);
+      } else if (currentHealth == LED_TX_OK && i == 2) {
+        statusStrip.setPixelColor(i, statusStrip.Color(34, 197, 94));
+      } else if (i == activeSlot) {
+        statusStrip.setPixelColor(i, statusStrip.Color(profiles[activeProfile].r, profiles[activeProfile].g, profiles[activeProfile].b));
+      } else {
+        statusStrip.setPixelColor(i, 0);
+      }
+    }
+    statusStrip.show();
+  }
+#elif defined(STATUS_LED_MODE_TRIPLE_GPIO)
+  for (uint8_t i = 0; i < 3; i++) {
+    if (STATUS_GPIO_PINS[i] < 0) continue;
+    bool on = false;
+    if (currentHealth == LED_ERROR) {
+#if defined(STATUS_ERROR_BEHAVIOR_LED3_STEADY)
+      on = (i == 2) ? true : (i == activeSlot);
+#elif defined(STATUS_ERROR_BEHAVIOR_ALL_RED)
+      on = ledBlinkPhase;
+#else
+      on = (i == 2) ? ledBlinkPhase : (i == activeSlot);
+#endif
+    } else if (currentHealth == LED_CONNECTING) {
+      on = (i == activeSlot) && ledBlinkPhase;
+    } else {
+      on = (i == activeSlot) || (currentHealth == LED_TX_OK && i == 2);
+    }
+    digitalWrite(STATUS_GPIO_PINS[i], on ? HIGH : LOW);
+  }
+#elif defined(STATUS_LED_MODE_SINGLE)
+  if (STATUS_GPIO_PINS[0] >= 0) {
+    bool on = (currentHealth == LED_ERROR) ? ledBlinkPhase : (currentHealth != LED_CONNECTING);
+    digitalWrite(STATUS_GPIO_PINS[0], on ? HIGH : LOW);
+  }
+#endif
+}
+
+void setLedHealth(uint8_t st, const char* msg = "") {
+  currentHealth = st;
+  if (st == LED_TX_OK) txFlashUntilMs = millis() + 450;
+  if (st == LED_ERROR && msg && strlen(msg) > 0) {
+    lastErrorMsg = msg;
+    Serial.printf("[LED-FEHLER ROT] %s\n", msg);
+  }
+  refreshStatusLeds(millis());
+}
+
+void switchProfile(int targetIdx) {
+  if (PROFILE_COUNT == 0) return;
+  if (targetIdx == -1) {
+    activeProfile = (uint8_t)((activeProfile + 1) % PROFILE_COUNT);
+  } else if (targetIdx <= -2) {
+    activeProfile = (uint8_t)((activeProfile + PROFILE_COUNT - 1) % PROFILE_COUNT);
+  } else {
+    activeProfile = (uint8_t)(targetIdx % PROFILE_COUNT);
+  }
+  activeLayerMask = (uint16_t)(1u << (activeProfile % 16));
+  for (size_t i = 0; i < MAX_SCHED_TASKS; i++) {
+    schedTasks[i].active = false;
+  }
+  Serial.printf("{\"t\":\"profile_changed\",\"profile\":%u,\"name\":\"%s\"}\n",
+                activeProfile, profiles[activeProfile].name);
+  if (currentHealth == LED_ERROR) currentHealth = LED_OK;
+  setLedHealth(LED_TX_OK);
+}
+
+// --- Direkte LED-Steuerung & Erweiterte Aktions-Engine ---
+enum DirectTransport { DTRANS_BLE, DTRANS_HTTP, DTRANS_PWM, DTRANS_NEOPIXEL };
+enum DirectActionCode {
+  DACT_TOGGLE,
+  DACT_ON,
+  DACT_OFF,
+  DACT_STEP_BRIGHT,
+  DACT_STEP_HUE,
+  DACT_SET_COLOR,
+  DACT_CYCLE_MODE,
+  DACT_MODE_STEP,
+  DACT_STEP_WHITE,
+  DACT_HID_HOTKEY,
+  DACT_HID_TEXT,
+  DACT_HID_MEDIA,
+  DACT_BLE_HEX,
+  DACT_PROFILE,
+  DACT_TOGGLE_FLAG,
+  DACT_STOP_REPEAT,
+  DACT_LED_FEEDBACK,
+  DACT_ESP_RESTART,
+  DACT_CYCLE_TARGET,
+  DACT_SELECT_TARGET,
+  DACT_SMARTHOME
+};
+
+enum UnifiedRuleKind { URULE_SINGLE, URULE_SEQUENCE, URULE_MULTI_TOGGLE };
+enum ConditionCode {
+  COND_ALWAYS,
+  COND_TARGET_ON,
+  COND_TARGET_OFF,
+  COND_ENC_MODE,
+  COND_FLAG_ON,
+  COND_FLAG_OFF,
+  COND_SH_CONN,
+  COND_PROFILE_IS
+};
+
+struct DirectLedTargetCfg {
+  const char* id;
+  const char* name;
+  DirectTransport transport;
+  const char* bleMac;
+  uint8_t bleProto; // 1=Govee H617A, 2=ELK-BLEDOM/duoCo, 3=SwitchBot, 4=Generic, 5=Magic Lantern GRB
+  const char* bleSvc;
+  const char* bleChr;
+  const char* httpUrl;
+  int8_t pinR;
+  int8_t pinG;
+  int8_t pinB;
+  int8_t pinW;
+  int8_t neoPin;
+  uint16_t neoCount;
+  bool on;
+  uint8_t brightness;
+  uint16_t hue;
+  uint8_t r;
+  uint8_t g;
+  uint8_t b;
+  uint8_t white;
+};
+
+DirectLedTargetCfg directTargets[1] = {};
+const size_t DIRECT_TARGET_COUNT = 0;
+
+struct ProfileSwitchRule {
+  const char* controlId;
+  const char* trigger;
+  int8_t targetProfile;
+};
+
+ProfileSwitchRule profileSwitchRules[1] = {};
+const size_t PROFILE_SWITCH_COUNT = 0;
+
+struct DirectActionRule {
+  const char* controlId;
+  const char* trigger;
+  int8_t profileFilter;
+  int8_t targetIdx;
+  DirectActionCode action;
+  int16_t step;
+  uint8_t r;
+  uint8_t g;
+  uint8_t b;
+};
+
+DirectActionRule directActionRules[] = {
+  { "enc_1", "enc_press", 0, -3, DACT_CYCLE_MODE, 15, 59, 130, 246 }
+};
+const size_t DIRECT_ACTION_COUNT = sizeof(directActionRules) / sizeof(directActionRules[0]);
+
+struct UnifiedStep {
+  DirectActionCode action;
+  int8_t targetIdx;
+  int16_t step;
+  uint8_t r;
+  uint8_t g;
+  uint8_t b;
+  int8_t brightness;
+  int8_t flagVal;
+  uint16_t delayMs;
+  const char* payload;
+};
+
+UnifiedStep unifiedSteps[] = {
+  { DACT_PROFILE, -1, -1, 59, 130, 246, -1, -1, 0, "" },
+  { DACT_LED_FEEDBACK, -1, 15, 59, 130, 246, -1, -1, 0, "" },
+  { DACT_SMARTHOME, -3, 15, 255, 155, 61, -1, -1, 0, "" },
+  { DACT_HID_HOTKEY, -1, 15, 59, 130, 246, -1, -1, 0, "Ctrl+Shift+M" },
+  { DACT_HID_HOTKEY, -1, 15, 59, 130, 246, -1, -1, 0, "Alt+F4" },
+  { DACT_MODE_STEP, -3, 15, 59, 130, 246, -1, -1, 0, "" },
+  { DACT_MODE_STEP, -3, -15, 59, 130, 246, -1, -1, 0, "" },
+  { DACT_CYCLE_MODE, -3, 15, 59, 130, 246, -1, -1, 0, "" },
+  { DACT_CYCLE_TARGET, -1, 1, 59, 130, 246, -1, 1, 0, "" },
+  { DACT_HID_MEDIA, -1, 15, 59, 130, 246, -1, -1, 0, "vol_up" },
+  { DACT_HID_MEDIA, -1, 15, 59, 130, 246, -1, -1, 0, "vol_down" },
+  { DACT_HID_MEDIA, -1, 15, 59, 130, 246, -1, -1, 0, "mute" },
+  { DACT_SMARTHOME, -3, 15, 59, 130, 246, -1, -1, 0, "" },
+  { DACT_HID_HOTKEY, -1, 15, 59, 130, 246, -1, -1, 0, "Ctrl+C" },
+  { DACT_SMARTHOME, -3, 15, 59, 130, 246, -1, -1, 0, "" },
+  { DACT_HID_HOTKEY, -1, 15, 59, 130, 246, -1, -1, 0, "Ctrl+V" },
+  { DACT_HID_HOTKEY, -1, 15, 59, 130, 246, -1, -1, 0, "Win+V" },
+  { DACT_SMARTHOME, -1, 15, 59, 130, 246, -1, -1, 0, "" },
+  { DACT_HID_HOTKEY, -1, 15, 59, 130, 246, -1, -1, 0, "Alt+Tab" },
+  { DACT_TOGGLE, -3, 15, 59, 130, 246, -1, -1, 0, "" },
+  { DACT_HID_MEDIA, -1, 15, 59, 130, 246, -1, -1, 0, "prev" },
+  { DACT_SET_COLOR, -3, 15, 0, 0, 255, 100, -1, 0, "" },
+  { DACT_HID_MEDIA, -1, 15, 59, 130, 246, -1, -1, 0, "play_pause" },
+  { DACT_SET_COLOR, -3, 15, 255, 0, 0, -1, -1, 0, "" },
+  { DACT_HID_MEDIA, -1, 15, 59, 130, 246, -1, -1, 0, "next" }
+};
+const size_t UNIFIED_STEP_COUNT = sizeof(unifiedSteps) / sizeof(unifiedSteps[0]);
+
+struct UnifiedRule {
+  const char* controlId;
+  const char* trigger;
+  int8_t profileFilter;
+  UnifiedRuleKind ruleKind;
+  uint16_t stepStart;
+  uint16_t stepCount;
+  uint16_t delayMs;
+  ConditionCode cond;
+  int8_t condTargetIdx;
+  uint8_t condParam;
+  uint8_t multiCursor;
+};
+
+UnifiedRule unifiedRules[] = {
+  { "btn_0_0", "click", -1, URULE_SINGLE, 0, 1, 0, COND_ALWAYS, -1, 0, 0 },
+  { "btn_0_0", "double_click", 1, URULE_SINGLE, 1, 1, 0, COND_ALWAYS, -1, 0, 0 },
+  { "btn_0_1", "click", 0, URULE_SINGLE, 2, 1, 0, COND_ALWAYS, -1, 0, 0 },
+  { "btn_0_1", "click", 1, URULE_SINGLE, 3, 1, 0, COND_ALWAYS, -1, 0, 0 },
+  { "btn_0_1", "double_click", 1, URULE_SINGLE, 4, 1, 0, COND_ALWAYS, -1, 0, 0 },
+  { "enc_1", "cw", 0, URULE_SINGLE, 5, 1, 0, COND_ALWAYS, -1, 0, 0 },
+  { "enc_1", "ccw", 0, URULE_SINGLE, 6, 1, 0, COND_ALWAYS, -1, 0, 0 },
+  { "enc_1", "enc_press", 0, URULE_SINGLE, 7, 1, 0, COND_ALWAYS, -1, 0, 0 },
+  { "enc_1", "enc_double", 0, URULE_SINGLE, 8, 1, 0, COND_ALWAYS, -1, 0, 0 },
+  { "enc_1", "cw", 1, URULE_SINGLE, 9, 1, 0, COND_ALWAYS, -1, 0, 0 },
+  { "enc_1", "ccw", 1, URULE_SINGLE, 10, 1, 0, COND_ALWAYS, -1, 0, 0 },
+  { "enc_1", "enc_press", 1, URULE_SINGLE, 11, 1, 0, COND_ALWAYS, -1, 0, 0 },
+  { "btn_1_0", "click", 0, URULE_SINGLE, 12, 1, 0, COND_ALWAYS, -1, 0, 0 },
+  { "btn_1_0", "click", 1, URULE_SINGLE, 13, 1, 0, COND_ALWAYS, -1, 0, 0 },
+  { "btn_1_1", "click", 0, URULE_SINGLE, 14, 1, 0, COND_ALWAYS, -1, 0, 0 },
+  { "btn_1_1", "click", 1, URULE_SINGLE, 15, 1, 0, COND_ALWAYS, -1, 0, 0 },
+  { "btn_1_2", "double_click", 1, URULE_SINGLE, 16, 1, 0, COND_ALWAYS, -1, 0, 0 },
+  { "btn_1_2", "click", 0, URULE_SINGLE, 17, 1, 0, COND_ALWAYS, -1, 0, 0 },
+  { "btn_1_2", "click", 1, URULE_SINGLE, 18, 1, 0, COND_ALWAYS, -1, 0, 0 },
+  { "btn_2_0", "click", 0, URULE_SINGLE, 19, 1, 0, COND_ALWAYS, -1, 0, 0 },
+  { "btn_2_0", "click", 1, URULE_SINGLE, 20, 1, 0, COND_ALWAYS, -1, 0, 0 },
+  { "btn_2_1", "click", 0, URULE_SINGLE, 21, 1, 0, COND_ALWAYS, -1, 0, 0 },
+  { "btn_2_1", "click", 1, URULE_SINGLE, 22, 1, 0, COND_ALWAYS, -1, 0, 0 },
+  { "btn_2_2", "click", 0, URULE_SINGLE, 23, 1, 0, COND_ALWAYS, -1, 0, 0 },
+  { "btn_2_2", "click", 1, URULE_SINGLE, 24, 1, 0, COND_ALWAYS, -1, 0, 0 }
+};
+const size_t UNIFIED_RULE_COUNT = sizeof(unifiedRules) / sizeof(unifiedRules[0]);
+
+struct LocalMacroRule {
+  const char* controlId;
+  const char* trigger;
+  uint8_t profileIdx;
+  const char* kind;
+  const char* payload;
+};
+
+LocalMacroRule localMacroRules[1] = {};
+const size_t LOCAL_MACRO_COUNT = 0;
+
+void hueToRgb(uint16_t hue, uint8_t& r, uint8_t& g, uint8_t& b) {
+  uint16_t h = hue % 360;
+  uint8_t x = (uint8_t)(255 - abs((int)((h % 120) - 60)) * 255 / 60);
+  if (h < 60) { r = 255; g = x; b = 0; }
+  else if (h < 120) { r = x; g = 255; b = 0; }
+  else if (h < 180) { r = 0; g = 255; b = x; }
+  else if (h < 240) { r = 0; g = x; b = 255; }
+  else if (h < 300) { r = x; g = 0; b = 255; }
+  else { r = 255; g = 0; b = x; }
+}
+
+
+
+bool applyDirectTarget(size_t targetIdx) {
+  if (targetIdx >= DIRECT_TARGET_COUNT) return false;
+  DirectLedTargetCfg& t = directTargets[targetIdx];
+  uint8_t outR = t.on ? (uint8_t)((uint16_t)t.r * t.brightness / 100) : 0;
+  uint8_t outG = t.on ? (uint8_t)((uint16_t)t.g * t.brightness / 100) : 0;
+  uint8_t outB = t.on ? (uint8_t)((uint16_t)t.b * t.brightness / 100) : 0;
+
+  if (t.transport == DTRANS_PWM) {
+    if (t.pinR >= 0) analogWrite(t.pinR, outR);
+    if (t.pinG >= 0) analogWrite(t.pinG, outG);
+    if (t.pinB >= 0) analogWrite(t.pinB, outB);
+    if (t.pinW >= 0) analogWrite(t.pinW, t.on ? (uint8_t)(t.white > 0 ? t.white * 255 / 100 : t.brightness * 255 / 100) : 0);
+    setLedHealth(LED_TX_OK);
+    return true;
+  }
+
+#if 0
+  if (t.transport == DTRANS_NEOPIXEL && t.neoPin >= 0) {
+    Adafruit_NeoPixel strip(t.neoCount, t.neoPin, NEO_GRB + NEO_KHZ800);
+    strip.begin();
+    for (uint16_t p = 0; p < t.neoCount; p++) strip.setPixelColor(p, strip.Color(outR, outG, outB));
+    strip.show();
+    setLedHealth(LED_TX_OK);
+    return true;
+  }
+#endif
+
+#if DIRECT_BLE_ENABLED
+  if (t.transport == DTRANS_BLE && (strlen(t.bleMac) >= 11 || strlen(t.name) > 0 || strlen(t.bleSvc) > 4)) {
+    BLERemoteCharacteristic* chr = ensureBleTargetCharacteristic(targetIdx);
+    if (!chr) {
+      return false;
+    }
+    bool wrResp = !chr->canWriteNoResponse() && chr->canWrite();
+
+#if DIRECT_BLE_PROTO_GOVEE
+    if (t.bleProto == 1) { // Govee H617A / H167 (20-Byte XOR + 2s Keep-Alive)
+      uint8_t pwr[20] = { 0x33, 0x01, (uint8_t)(t.on ? 0x01 : 0x00) };
+      uint8_t x = 0; for (int i = 0; i < 19; i++) x ^= pwr[i]; pwr[19] = x;
+      chr->writeValue(pwr, 20, wrResp);
+      if (!bleClients[targetIdx] || !bleClients[targetIdx]->isConnected()) { invalidateBleTargetConnection(targetIdx, true); setLedHealth(LED_ERROR, "BLE Verbindung unterbrochen"); return false; }
+      if (t.on) {
+        delay(20);
+        uint8_t govBri = (uint8_t)max(1, min(100, (int)t.brightness));
+        uint8_t bri[20] = { 0x33, 0x04, govBri };
+        x = 0; for (int i = 0; i < 19; i++) x ^= bri[i]; bri[19] = x;
+        chr->writeValue(bri, 20, wrResp);
+        delay(20);
+        uint8_t col[20] = { 0x33, 0x05, 0x15, 0x01, t.r, t.g, t.b, 0,0,0,0,0, 0xFF, 0x7F };
+        x = 0; for (int i = 0; i < 19; i++) x ^= col[i]; col[19] = x;
+        chr->writeValue(col, 20, wrResp);
+      }
+      bleGoveeKeepAliveMs[targetIdx] = millis() + 2000UL;
+      blePendingResync[targetIdx] = false;
+      setLedHealth(LED_TX_OK);
+      return true;
+    }
+#endif
+#if DIRECT_BLE_PROTO_DUOCO
+    if (t.bleProto == 2) { // duoCo Strip / ELK-BLEDOM (RGB, verifizierte Hardware-Pakete)
+      uint8_t pwrOn[9]  = { 0x7E, 0x07, 0x04, 0xFF, 0x00, 0x01, 0x02, 0x01, 0xEF };
+      uint8_t pwrOff[9] = { 0x7E, 0x07, 0x04, 0x00, 0x00, 0x00, 0x02, 0x01, 0xEF };
+      chr->writeValue(t.on ? pwrOn : pwrOff, 9, wrResp);
+      if (!bleClients[targetIdx] || !bleClients[targetIdx]->isConnected()) { invalidateBleTargetConnection(targetIdx, true); setLedHealth(LED_ERROR, "BLE Verbindung unterbrochen"); return false; }
+      if (t.on) {
+        delay(20);
+        uint8_t dBri = (uint8_t)max(0, min(100, (int)t.brightness));
+        uint8_t bri[8] = { 0x7E, 0x04, 0x01, dBri, 0xFF, 0xFF, 0x00, 0xEF };
+        chr->writeValue(bri, 8, wrResp);
+        delay(20);
+        uint8_t col[9] = { 0x7E, 0x07, 0x05, 0x03, t.r, t.g, t.b, 0x10, 0xEF };
+        chr->writeValue(col, 9, wrResp);
+      }
+      blePendingResync[targetIdx] = false;
+      setLedHealth(LED_TX_OK);
+      return true;
+    }
+#endif
+#if DIRECT_BLE_PROTO_MAGIC_LANTERN
+    if (t.bleProto == 5) { // Magic Lantern / MELK-OA21 (GRB-Reihenfolge!)
+      uint8_t pwrOn[9]  = { 0x7E, 0x04, 0x04, 0xF0, 0x00, 0x01, 0xFF, 0x00, 0xEF };
+      uint8_t pwrOff[9] = { 0x7E, 0x04, 0x04, 0x00, 0x00, 0x00, 0xFF, 0x00, 0xEF };
+      chr->writeValue(t.on ? pwrOn : pwrOff, 9, wrResp);
+      if (!bleClients[targetIdx] || !bleClients[targetIdx]->isConnected()) { invalidateBleTargetConnection(targetIdx, true); setLedHealth(LED_ERROR, "BLE Verbindung unterbrochen"); return false; }
+      if (t.on) {
+        delay(20);
+        uint8_t mBri = (uint8_t)max(0, min(100, (int)t.brightness));
+        uint8_t bri[9] = { 0x7E, 0x04, 0x01, mBri, 0x01, 0xFF, 0xFF, 0x00, 0xEF };
+        chr->writeValue(bri, 9, wrResp);
+        delay(20);
+        // Farbreihenfolge ist explizit GRB: GG RR BB
+        uint8_t col[9] = { 0x7E, 0x07, 0x05, 0x03, t.g, t.r, t.b, 0x10, 0xEF };
+        chr->writeValue(col, 9, wrResp);
+      }
+      blePendingResync[targetIdx] = false;
+      setLedHealth(LED_TX_OK);
+      return true;
+    }
+#endif
+#if DIRECT_BLE_PROTO_SWITCHBOT || DIRECT_BLE_PROTO_GENERIC
+    {
+      uint8_t val[1] = { (uint8_t)(t.on ? 1 : 0) };
+      chr->writeValue(val, 1, wrResp);
+      if (!bleClients[targetIdx] || !bleClients[targetIdx]->isConnected()) { invalidateBleTargetConnection(targetIdx, true); setLedHealth(LED_ERROR, "BLE Verbindung unterbrochen"); return false; }
+    }
+#endif
+    blePendingResync[targetIdx] = false;
+    setLedHealth(LED_TX_OK);
+    return true;
+  }
+#endif
+
+#if DIRECT_HTTP_ENABLED
+  if (t.transport == DTRANS_HTTP && strlen(t.httpUrl) > 0) {
+    if (WiFi.status() != WL_CONNECTED) {
+      setLedHealth(LED_ERROR, "WLAN getrennt für Direkt-HTTP");
+      return false;
+    }
+    HTTPClient http;
+    http.begin(t.httpUrl);
+    http.addHeader("Content-Type", "application/json");
+    char jsonBody[160];
+    snprintf(jsonBody, sizeof(jsonBody), "{\"on\":%s,\"bri\":%u,\"seg\":[{\"col\":[[%u,%u,%u]]}]}",
+             t.on ? "true" : "false", (uint8_t)(t.brightness * 255 / 100), t.r, t.g, t.b);
+    int code = http.POST(jsonBody);
+    http.end();
+    if (code < 200 || code >= 300) {
+      setLedHealth(LED_ERROR, "HTTP Direkt-LED Fehler");
+      return false;
+    }
+    setLedHealth(LED_TX_OK);
+    return true;
+  }
+#endif
+
+  setLedHealth(LED_ERROR, "Direkt-LED Transport auf diesem Board nicht unterstützt");
+  return false;
+}
+
+bool writeRawBleHex(size_t targetIdx, const char* hexStr) {
+#if DIRECT_BLE_ENABLED
+  if (targetIdx >= DIRECT_TARGET_COUNT || !hexStr) return false;
+  DirectLedTargetCfg& t = directTargets[targetIdx];
+  if (t.transport != DTRANS_BLE || (strlen(t.bleMac) < 11 && strlen(t.name) == 0 && strlen(t.bleSvc) <= 4)) {
+    setLedHealth(LED_ERROR, "Ungültiges BLE-GATT-Ziel für Rohbefehl");
+    return false;
+  }
+  uint8_t buf[32];
+  size_t len = 0;
+  size_t slen = strlen(hexStr);
+  for (size_t i = 0; i + 1 < slen && len < sizeof(buf); i += 2) {
+    char hi = hexStr[i];
+    char lo = hexStr[i + 1];
+    auto hexVal = [](char c) -> int {
+      if (c >= '0' && c <= '9') return c - '0';
+      if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+      if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+      return -1;
+    };
+    int h = hexVal(hi), l = hexVal(lo);
+    if (h < 0 || l < 0) break;
+    buf[len++] = (uint8_t)((h << 4) | l);
+  }
+  if (len == 0) return false;
+  BLERemoteCharacteristic* chr = ensureBleTargetCharacteristic(targetIdx);
+  if (!chr) {
+    return false;
+  }
+  bool wrResp = !chr->canWriteNoResponse() && chr->canWrite();
+  chr->writeValue(buf, len, wrResp);
+  if (!bleClients[targetIdx] || !bleClients[targetIdx]->isConnected()) {
+    invalidateBleTargetConnection(targetIdx, false);
+    setLedHealth(LED_ERROR, "BLE Verbindung unterbrochen");
+    return false;
+  }
+  setLedHealth(LED_TX_OK);
+  return true;
+#else
+  (void)targetIdx;
+  (void)hexStr;
+  setLedHealth(LED_ERROR, "BLE wird auf diesem ESP32-Modell nicht unterstützt");
+  return false;
+#endif
+}
+
+void triggerHidHotkey(const char* combo) {
+  String s = String(combo);
+  int start = 0;
+  while (start < (int)s.length()) {
+    int plus = s.indexOf('+', start);
+    String tok = (plus >= 0 ? s.substring(start, plus) : s.substring(start));
+    tok.trim();
+    tok.toUpperCase();
+    if (tok == "CTRL" || tok == "CONTROL" || tok == "STRG") Keyboard.press(KEY_LEFT_CTRL);
+    else if (tok == "SHIFT") Keyboard.press(KEY_LEFT_SHIFT);
+    else if (tok == "ALT") Keyboard.press(KEY_LEFT_ALT);
+    else if (tok == "GUI" || tok == "WIN" || tok == "CMD") Keyboard.press(KEY_LEFT_GUI);
+    else if (tok == "ENTER" || tok == "RETURN") Keyboard.press(KEY_RETURN);
+    else if (tok == "TAB") Keyboard.press(KEY_TAB);
+    else if (tok == "ESC" || tok == "ESCAPE") Keyboard.press(KEY_ESC);
+    else if (tok == "SPACE") Keyboard.press(' ');
+    else if (tok == "UP") Keyboard.press(KEY_UP_ARROW);
+    else if (tok == "DOWN") Keyboard.press(KEY_DOWN_ARROW);
+    else if (tok == "LEFT") Keyboard.press(KEY_LEFT_ARROW);
+    else if (tok == "RIGHT") Keyboard.press(KEY_RIGHT_ARROW);
+    else if (tok == "BACKSPACE") Keyboard.press(KEY_BACKSPACE);
+    else if (tok == "DELETE" || tok == "DEL") Keyboard.press(KEY_DELETE);
+    else if (tok == "HOME" || tok == "POS1") Keyboard.press(KEY_HOME);
+    else if (tok == "END" || tok == "ENDE") Keyboard.press(KEY_END);
+    else if (tok == "PAGEUP" || tok == "PGUP") Keyboard.press(KEY_PAGE_UP);
+    else if (tok == "PAGEDOWN" || tok == "PGDN") Keyboard.press(KEY_PAGE_DOWN);
+    else if (tok == "INSERT" || tok == "INS") Keyboard.press(KEY_INSERT);
+    else if (tok.startsWith("F") && tok.length() >= 2 && isDigit(tok.charAt(1))) {
+      int fnum = tok.substring(1).toInt();
+      if (fnum >= 1 && fnum <= 12) Keyboard.press(KEY_F1 + (fnum - 1));
+      else if (fnum >= 13 && fnum <= 24) Keyboard.press(KEY_F13 + (fnum - 13));
+    } else if (tok.length() == 1) {
+      Keyboard.press((uint8_t)tolower(tok.charAt(0)));
+    }
+    if (plus < 0) break;
+    start = plus + 1;
+  }
+  delay(12);
+  Keyboard.releaseAll();
+}
+void triggerHidMedia(const char* mediaCmd) {
+  if (strcmp(mediaCmd, "play_pause") == 0) ConsumerControl.press(CONSUMER_CONTROL_PLAY_PAUSE);
+  else if (strcmp(mediaCmd, "next") == 0) ConsumerControl.press(CONSUMER_CONTROL_SCAN_NEXT);
+  else if (strcmp(mediaCmd, "prev") == 0) ConsumerControl.press(CONSUMER_CONTROL_SCAN_PREVIOUS);
+  else if (strcmp(mediaCmd, "vol_up") == 0) ConsumerControl.press(CONSUMER_CONTROL_VOLUME_INCREMENT);
+  else if (strcmp(mediaCmd, "vol_down") == 0) ConsumerControl.press(CONSUMER_CONTROL_VOLUME_DECREMENT);
+  else if (strcmp(mediaCmd, "mute") == 0) ConsumerControl.press(CONSUMER_CONTROL_MUTE);
+  delay(12);
+  ConsumerControl.release();
+}
+
+
+void cancelScheduledTasksForControl(const char* controlId) {
+  if (!controlId) return;
+  for (size_t i = 0; i < MAX_SCHED_TASKS; i++) {
+    if (schedTasks[i].active && schedTasks[i].controlId && strcmp(schedTasks[i].controlId, controlId) == 0) {
+      schedTasks[i].active = false;
+    }
+  }
+}
+
+void scheduleStepExecution(uint16_t stepIdx, int16_t steps, uint32_t delayMs, const char* controlId) {
+  for (size_t i = 0; i < MAX_SCHED_TASKS; i++) {
+    if (!schedTasks[i].active) {
+      schedTasks[i].active = true;
+      schedTasks[i].runAtMs = millis() + delayMs;
+      schedTasks[i].stepIdx = stepIdx;
+      schedTasks[i].steps = steps;
+      schedTasks[i].controlId = controlId;
+      return;
+    }
+  }
+}
+
+bool evalRuleCondition(size_t ruleIdx, uint8_t profSnapshot) {
+  if (ruleIdx >= UNIFIED_RULE_COUNT) return false;
+  UnifiedRule& r = unifiedRules[ruleIdx];
+  if (r.cond == COND_ALWAYS) return true;
+  if (r.cond == COND_TARGET_ON || r.cond == COND_TARGET_OFF) {
+    int8_t tIdx = r.condTargetIdx == -3 ? activeDirectTargetIdx : r.condTargetIdx;
+    bool isOn = false;
+    if (tIdx == -2) {
+      for (size_t k = 0; k < DIRECT_TARGET_COUNT; k++) {
+        if (directTargets[k].on) { isOn = true; break; }
+      }
+    } else if (tIdx >= 0 && (size_t)tIdx < DIRECT_TARGET_COUNT) {
+      isOn = directTargets[tIdx].on;
+    }
+    return r.cond == COND_TARGET_ON ? isOn : !isOn;
+  }
+  if (r.cond == COND_ENC_MODE) {
+    return directEncoderMode == r.condParam;
+  }
+  if (r.cond == COND_FLAG_ON) {
+    return r.condParam < 8 && userFlags[r.condParam];
+  }
+  if (r.cond == COND_FLAG_OFF) {
+    return r.condParam < 8 && !userFlags[r.condParam];
+  }
+  if (r.cond == COND_SH_CONN) {
+#if SMARTHOME_PLUGIN_ENABLED
+    return wsReady;
+#else
+    return false;
+#endif
+  }
+  if (r.cond == COND_PROFILE_IS) {
+    return profSnapshot == r.condParam;
+  }
+  return true;
+}
+
+void applyDirectStepToIndex(size_t targetIdx, uint8_t actionCode, int16_t steps, int16_t stepVal, uint8_t r, uint8_t g, uint8_t b, int8_t brightness) {
+  if (targetIdx >= DIRECT_TARGET_COUNT) return;
+  DirectLedTargetCfg& t = directTargets[targetIdx];
+  if (actionCode == DACT_TOGGLE) t.on = !t.on;
+  else if (actionCode == DACT_ON) {
+    t.on = true;
+    if (brightness >= 0) t.brightness = (uint8_t)brightness;
+  } else if (actionCode == DACT_OFF) t.on = false;
+  else if (actionCode == DACT_STEP_BRIGHT || (actionCode == DACT_MODE_STEP && directEncoderMode == 0)) {
+    int nb = (int)t.brightness + (int)stepVal * steps;
+    t.brightness = (uint8_t)max(0, min(100, nb));
+    if (t.brightness > 0) t.on = true;
+  } else if (actionCode == DACT_STEP_HUE || (actionCode == DACT_MODE_STEP && directEncoderMode == 1)) {
+    int hStep = (actionCode == DACT_MODE_STEP) ? (stepVal >= 0 ? 24 : -24) : (int)stepVal;
+    int nh = ((int)t.hue + hStep * steps) % 360;
+    if (nh < 0) nh += 360;
+    t.hue = (uint16_t)nh;
+    hueToRgb(t.hue, t.r, t.g, t.b);
+    t.on = true;
+  } else if (actionCode == DACT_STEP_WHITE || (actionCode == DACT_MODE_STEP && directEncoderMode == 2)) {
+    int nw = (int)t.white + (int)stepVal * steps;
+    t.white = (uint8_t)max(0, min(100, nw));
+    if (t.white > 0) t.on = true;
+  } else if (actionCode == DACT_SET_COLOR) {
+    t.r = r; t.g = g; t.b = b; t.on = true;
+    if (brightness >= 0) t.brightness = (uint8_t)brightness;
+  }
+  applyDirectTarget(targetIdx);
+}
+
+void executeUnifiedStep(size_t stepIdx, int16_t steps, const char* controlId) {
+  if (stepIdx >= UNIFIED_STEP_COUNT) return;
+  UnifiedStep& st = unifiedSteps[stepIdx];
+  if (st.action == DACT_STOP_REPEAT) {
+    cancelScheduledTasksForControl(controlId);
+    setLedHealth(LED_TX_OK);
+    return;
+  }
+  if (st.action == DACT_PROFILE) {
+    switchProfile(st.step);
+    return;
+  }
+  if (st.action == DACT_CYCLE_MODE) {
+    directEncoderMode = (directEncoderMode + 1) % 3;
+    Serial.printf("{\"t\":\"encoder_mode\",\"mode\":\"%s\"}\n",
+                  directEncoderMode == 0 ? "brightness" : directEncoderMode == 1 ? "hue" : "white");
+    setLedHealth(LED_TX_OK);
+    return;
+  }
+  if (st.action == DACT_CYCLE_TARGET) {
+    if (DIRECT_TARGET_COUNT == 0) return;
+    bool includeAll = (st.flagVal != 0) && (DIRECT_TARGET_COUNT > 1);
+    int dir = st.step < 0 ? -1 : 1;
+    if (dir > 0) {
+      if (activeDirectTargetIdx == -2) activeDirectTargetIdx = 0;
+      else if (activeDirectTargetIdx + 1 < (int)DIRECT_TARGET_COUNT) activeDirectTargetIdx++;
+      else activeDirectTargetIdx = includeAll ? -2 : 0;
+    } else {
+      if (activeDirectTargetIdx == -2) activeDirectTargetIdx = (int8_t)(DIRECT_TARGET_COUNT - 1);
+      else if (activeDirectTargetIdx > 0) activeDirectTargetIdx--;
+      else activeDirectTargetIdx = includeAll ? -2 : (int8_t)(DIRECT_TARGET_COUNT - 1);
+    }
+    const char* tName = activeDirectTargetIdx == -2 ? "Alle LEDs" : directTargets[activeDirectTargetIdx].name;
+    Serial.printf("{\"t\":\"target_selected\",\"target_index\":%d,\"all\":%s,\"name\":\"%s\"}\n",
+                  activeDirectTargetIdx, activeDirectTargetIdx == -2 ? "true" : "false", tName);
+    setLedHealth(LED_TX_OK);
+    return;
+  }
+  if (st.action == DACT_SELECT_TARGET) {
+    if (st.targetIdx == -2 || (st.targetIdx >= 0 && (size_t)st.targetIdx < DIRECT_TARGET_COUNT)) {
+      activeDirectTargetIdx = st.targetIdx;
+      const char* tName = activeDirectTargetIdx == -2 ? "Alle LEDs" : directTargets[activeDirectTargetIdx].name;
+      Serial.printf("{\"t\":\"target_selected\",\"target_index\":%d,\"all\":%s,\"name\":\"%s\"}\n",
+                    activeDirectTargetIdx, activeDirectTargetIdx == -2 ? "true" : "false", tName);
+      setLedHealth(LED_TX_OK);
+    }
+    return;
+  }
+  if (st.action == DACT_TOGGLE_FLAG) {
+    uint8_t fIdx = (uint8_t)(st.step >= 0 && st.step < 8 ? st.step : 0);
+    if (st.flagVal == 1) userFlags[fIdx] = true;
+    else if (st.flagVal == 0) userFlags[fIdx] = false;
+    else userFlags[fIdx] = !userFlags[fIdx];
+    Serial.printf("{\"t\":\"flag_changed\",\"flag\":%u,\"value\":%s}\n",
+                  fIdx, userFlags[fIdx] ? "true" : "false");
+    setLedHealth(LED_TX_OK);
+    return;
+  }
+  if (st.action == DACT_LED_FEEDBACK) {
+    setLedHealth(LED_TX_OK);
+    return;
+  }
+  if (st.action == DACT_ESP_RESTART) {
+    Serial.println("{\"t\":\"system_restart\"}");
+    delay(80);
+    ESP.restart();
+    return;
+  }
+  if (st.action == DACT_HID_HOTKEY) {
+    Serial.printf("{\"t\":\"macro\",\"control_id\":\"%s\",\"kind\":\"hotkey\",\"payload\":\"%s\"}\n",
+                  controlId ? controlId : "", st.payload);
+    triggerHidHotkey(st.payload);
+    setLedHealth(LED_TX_OK);
+    return;
+  }
+  if (st.action == DACT_HID_TEXT) {
+    Serial.printf("{\"t\":\"macro\",\"control_id\":\"%s\",\"kind\":\"text\",\"payload\":\"%s\"}\n",
+                  controlId ? controlId : "", st.payload);
+    Keyboard.print(st.payload);
+    setLedHealth(LED_TX_OK);
+    return;
+  }
+  if (st.action == DACT_HID_MEDIA) {
+    Serial.printf("{\"t\":\"macro\",\"control_id\":\"%s\",\"kind\":\"media\",\"payload\":\"%s\"}\n",
+                  controlId ? controlId : "", st.payload);
+    triggerHidMedia(st.payload);
+    setLedHealth(LED_TX_OK);
+    return;
+  }
+  if (st.action == DACT_BLE_HEX) {
+    int8_t resolved = (st.targetIdx == -3) ? activeDirectTargetIdx : st.targetIdx;
+    if (resolved == -2) {
+      for (size_t k = 0; k < DIRECT_TARGET_COUNT; k++) writeRawBleHex(k, st.payload);
+    } else if (resolved >= 0 && (size_t)resolved < DIRECT_TARGET_COUNT) {
+      writeRawBleHex((size_t)resolved, st.payload);
+    }
+    return;
+  }
+  if (st.action == DACT_SMARTHOME) {
+    return;
+  }
+  int8_t resolved = (st.targetIdx == -3) ? activeDirectTargetIdx : st.targetIdx;
+  if (resolved == -2) {
+    if (DIRECT_TARGET_COUNT == 0) return;
+    uint8_t effAct = (uint8_t)st.action;
+    if (st.action == DACT_TOGGLE) {
+      bool anyOn = false;
+      for (size_t k = 0; k < DIRECT_TARGET_COUNT; k++) {
+        if (directTargets[k].on) { anyOn = true; break; }
+      }
+      effAct = anyOn ? DACT_OFF : DACT_ON;
+    }
+    for (size_t k = 0; k < DIRECT_TARGET_COUNT; k++) {
+      applyDirectStepToIndex(k, effAct, steps, st.step, st.r, st.g, st.b, st.brightness);
+    }
+    return;
+  }
+  if (resolved >= 0 && (size_t)resolved < DIRECT_TARGET_COUNT) {
+    applyDirectStepToIndex((size_t)resolved, (uint8_t)st.action, steps, st.step, st.r, st.g, st.b, st.brightness);
+  }
+}
+
+void processScheduledTasks(uint32_t now) {
+  for (size_t i = 0; i < MAX_SCHED_TASKS; i++) {
+    if (schedTasks[i].active && (int32_t)(now - schedTasks[i].runAtMs) >= 0) {
+      schedTasks[i].active = false;
+      executeUnifiedStep(schedTasks[i].stepIdx, schedTasks[i].steps, schedTasks[i].controlId);
+    }
+  }
+}
+
+void executeLocalMacro(const char* controlId, const char* trigger) {
+  for (size_t i = 0; i < LOCAL_MACRO_COUNT; i++) {
+    if (localMacroRules[i].profileIdx != activeProfile || strcmp(localMacroRules[i].controlId, controlId) != 0) continue;
+    bool trigMatch = (strlen(localMacroRules[i].trigger) == 0 && (strcmp(trigger, "click") == 0 || strcmp(trigger, "enc_press") == 0)) ||
+                     strcmp(localMacroRules[i].trigger, trigger) == 0;
+    if (!trigMatch) continue;
+    Serial.printf("{\"t\":\"macro\",\"profile\":%u,\"control_id\":\"%s\",\"trigger\":\"%s\",\"kind\":\"%s\",\"payload\":\"%s\"}\n",
+                  activeProfile, controlId, trigger, localMacroRules[i].kind, localMacroRules[i].payload);
+    if (strcmp(localMacroRules[i].kind, "text") == 0) Keyboard.print(localMacroRules[i].payload);
+    else if (strcmp(localMacroRules[i].kind, "hotkey") == 0) triggerHidHotkey(localMacroRules[i].payload);
+    else if (strcmp(localMacroRules[i].kind, "media") == 0) triggerHidMedia(localMacroRules[i].payload);
+    setLedHealth(LED_TX_OK);
+  }
+}
+
+void emitMacropadTrigger(const char* controlId, const char* trigger, int steps = 1) {
+  uint8_t profileBeforeTrigger = activeProfile;
+  Serial.printf("{\"t\":\"macropad_event\",\"proto\":2,\"controller_id\":\"%s\",\"profile\":%u,\"control_id\":\"%s\",\"trigger\":\"%s\",\"steps\":%d}\n",
+                CONTROLLER_ID, profileBeforeTrigger, controlId, trigger, steps);
+
+  if (strcmp(trigger, "release") == 0 || strcmp(trigger, "enc_release") == 0) {
+    cancelScheduledTasksForControl(controlId);
+  }
+
+  bool anyUnifiedMatched = false;
+  bool needsSmartHome = false;
+  for (size_t i = 0; i < UNIFIED_RULE_COUNT; i++) {
+    UnifiedRule& r = unifiedRules[i];
+    if (strcmp(r.controlId, controlId) != 0 || strcmp(r.trigger, trigger) != 0) continue;
+    if (r.profileFilter >= 0 && r.profileFilter != (int8_t)profileBeforeTrigger) continue;
+    if (!evalRuleCondition(i, profileBeforeTrigger)) continue;
+    anyUnifiedMatched = true;
+    if (r.ruleKind == URULE_MULTI_TOGGLE && r.stepCount > 0) {
+      size_t pick = (size_t)(r.stepStart + (r.multiCursor % r.stepCount));
+      r.multiCursor = (uint8_t)((r.multiCursor + 1) % r.stepCount);
+      if (r.delayMs > 0) scheduleStepExecution((uint16_t)pick, (int16_t)steps, r.delayMs, controlId);
+      else executeUnifiedStep(pick, (int16_t)steps, controlId);
+    } else if (r.ruleKind == URULE_SEQUENCE) {
+      uint32_t accDelay = r.delayMs;
+      for (uint16_t k = 0; k < r.stepCount; k++) {
+        size_t sIdx = (size_t)(r.stepStart + k);
+        if (sIdx >= UNIFIED_STEP_COUNT) break;
+        if (unifiedSteps[sIdx].action == DACT_SMARTHOME) needsSmartHome = true;
+        accDelay += unifiedSteps[sIdx].delayMs;
+        if (accDelay > 0) scheduleStepExecution((uint16_t)sIdx, (int16_t)steps, accDelay, controlId);
+        else executeUnifiedStep(sIdx, (int16_t)steps, controlId);
+      }
+    } else if (r.stepStart < UNIFIED_STEP_COUNT) {
+      if (unifiedSteps[r.stepStart].action == DACT_SMARTHOME) needsSmartHome = true;
+      if (r.delayMs > 0) scheduleStepExecution(r.stepStart, (int16_t)steps, r.delayMs, controlId);
+      else executeUnifiedStep(r.stepStart, (int16_t)steps, controlId);
+    }
+  }
+
+  if (!anyUnifiedMatched) {
+    bool profileSwitched = false;
+    for (size_t i = 0; i < PROFILE_SWITCH_COUNT; i++) {
+      if (strcmp(profileSwitchRules[i].controlId, controlId) == 0 && strcmp(profileSwitchRules[i].trigger, trigger) == 0) {
+        switchProfile(profileSwitchRules[i].targetProfile);
+        profileSwitched = true;
+        break;
+      }
+    }
+    if (!profileSwitched && profiles[profileBeforeTrigger].mode == PMODE_MACRO) {
+      executeLocalMacro(controlId, trigger);
+    } else if (!profileSwitched) {
+      for (size_t i = 0; i < DIRECT_ACTION_COUNT; i++) {
+        DirectActionRule& rule = directActionRules[i];
+        if (strcmp(rule.controlId, controlId) != 0 || strcmp(rule.trigger, trigger) != 0) continue;
+        if (rule.profileFilter >= 0 && rule.profileFilter != (int8_t)profileBeforeTrigger) continue;
+        if (rule.action == DACT_CYCLE_MODE) {
+          directEncoderMode = (directEncoderMode == 0) ? 1 : 0;
+          setLedHealth(LED_TX_OK);
+          continue;
+        }
+        if (rule.targetIdx < 0 || (size_t)rule.targetIdx >= DIRECT_TARGET_COUNT) continue;
+        DirectLedTargetCfg& t = directTargets[rule.targetIdx];
+        if (rule.action == DACT_TOGGLE) t.on = !t.on;
+        else if (rule.action == DACT_ON) t.on = true;
+        else if (rule.action == DACT_OFF) t.on = false;
+        else if (rule.action == DACT_STEP_BRIGHT || (rule.action == DACT_MODE_STEP && directEncoderMode == 0)) {
+          int nb = (int)t.brightness + (int)rule.step * steps;
+          t.brightness = (uint8_t)max(0, min(100, nb));
+          if (t.brightness > 0) t.on = true;
+        } else if (rule.action == DACT_STEP_HUE || (rule.action == DACT_MODE_STEP && directEncoderMode == 1)) {
+          int hStep = (rule.action == DACT_MODE_STEP) ? ((rule.step >= 0 ? 24 : -24)) : (int)rule.step;
+          int nh = ((int)t.hue + hStep * steps) % 360;
+          if (nh < 0) nh += 360;
+          t.hue = (uint16_t)nh;
+          hueToRgb(t.hue, t.r, t.g, t.b);
+          t.on = true;
+        } else if (rule.action == DACT_SET_COLOR) {
+          t.r = rule.r; t.g = rule.g; t.b = rule.b; t.on = true;
+        }
+        applyDirectTarget((size_t)rule.targetIdx);
+      }
+    }
+  }
+
+#if SMARTHOME_PLUGIN_ENABLED
+  if (wsReady) {
+    JsonDocument doc;
+    doc["t"] = "macropad_event";
+    doc["proto"] = 2;
+    doc["controller_id"] = CONTROLLER_ID;
+    doc["control_id"] = controlId;
+    doc["trigger"] = trigger;
+    doc["steps"] = steps;
+    doc["profile_index"] = profileBeforeTrigger;
+    String out;
+    serializeJson(doc, out);
+    ws.sendTXT(out);
+  } else if (needsSmartHome || !anyUnifiedMatched) {
+    setLedHealth(LED_ERROR, "SmartHome-WebSocket nicht verbunden");
+  }
+#else
+  (void)needsSmartHome;
+#endif
+}
+
+bool wsEverConnected = false;
+bool wsPendingApproval = false;
+uint16_t wsDisconnectCount = 0;
+uint32_t lastWsPingSentMs = 0;
+
+void saveSmartHomeToken(const String& tok) {
+  if (tok.length() == 0) return;
+  wsActiveToken = tok;
+  wsAuthHeader = String("Authorization: Bearer ") + tok;
+  ws.setExtraHeaders(wsAuthHeader.c_str());
+  Preferences prefs;
+  if (prefs.begin("smarthome", false)) {
+    prefs.putString("token", tok);
+    prefs.end();
+  }
+}
+
+void maintainSmartHomeWs(uint32_t now) {
+  if (!wsReady) return;
+  if ((uint32_t)(now - lastWsPingSentMs) >= 25000UL) {
+    lastWsPingSentMs = now;
+    JsonDocument ping;
+    ping["t"] = "ping";
+    ping["ts"] = now;
+    String out;
+    serializeJson(ping, out);
+    ws.sendTXT(out);
+  }
+}
+
+void onWsEvent(WStype_t type, uint8_t* payload, size_t len) {
+  if (type == WStype_CONNECTED) {
+    wsReady = true;
+    wsEverConnected = true;
+    wsPendingApproval = false;
+    wsDisconnectCount = 0;
+    lastWsPingSentMs = millis();
+    Serial.printf("[SmartHome-WS] Verbunden mit %s:%u/ws/device\n", SH_HOST, SH_PORT);
+    JsonDocument hello;
+    hello["t"] = "hello";
+    hello["proto"] = 2;
+    hello["chip"] = "esp32s3";
+    hello["controller_id"] = "mp_studio_1";
+    hello["name"] = CONTROLLER_NAME;
+    hello["fw"] = "macropad-3.1.0";
+    hello["mac"] = WiFi.macAddress();
+    String out;
+    serializeJson(hello, out);
+    ws.sendTXT(out);
+    setLedHealth(LED_TX_OK);
+  } else if (type == WStype_DISCONNECTED) {
+    wsReady = false;
+    wsPendingApproval = false;
+    wsDisconnectCount++;
+    Serial.printf("[SmartHome-WS] Getrennt von %s:%u/ws/device (Versuch #%u)\n",
+                  SH_HOST, SH_PORT, (unsigned)wsDisconnectCount);
+    if (wsEverConnected || wsDisconnectCount >= 2) {
+      setLedHealth(LED_ERROR, "Verbindung zum SmartHome-Server verloren");
+    } else if (currentHealth != LED_ERROR) {
+      setLedHealth(LED_CONNECTING);
+    }
+  } else if (type == WStype_ERROR) {
+    Serial.printf("[SmartHome-WS FEHLER] %s:%u -> %.*s\n",
+                  SH_HOST, SH_PORT, (int)len, payload ? (const char*)payload : "");
+  } else if (type == WStype_TEXT) {
+    JsonDocument doc;
+    if (deserializeJson(doc, payload, len) == DeserializationError::Ok) {
+      const char* t = doc["t"] | "";
+      if (strcmp(t, "ping") == 0) {
+        lastWsPingSentMs = millis();
+        JsonDocument pong;
+        pong["t"] = "pong";
+        pong["ts"] = doc["ts"];
+        String out;
+        serializeJson(pong, out);
+        ws.sendTXT(out);
+      } else if (strcmp(t, "pending_approval") == 0) {
+        wsPendingApproval = true;
+        setLedHealth(LED_CONNECTING, doc["message"] | "Warte auf Administrator-Bestätigung");
+        Serial.println("[SmartHome-WS] Verbindung wartet auf Administrator-Freigabe auf der Website.");
+      } else if (strcmp(t, "approved") == 0) {
+        wsPendingApproval = false;
+        const char* tok = doc["token"] | "";
+        if (strlen(tok) > 0) {
+          saveSmartHomeToken(String(tok));
+        }
+        setLedHealth(LED_TX_OK);
+        Serial.printf("[SmartHome-WS] Von Administrator freigegeben (Gerät #%d).\n", doc["device_id"] | 0);
+      } else if (strcmp(t, "rejected") == 0) {
+        wsPendingApproval = false;
+        setLedHealth(LED_ERROR, doc["message"] | "Verbindung vom Administrator abgelehnt");
+        Serial.println("[SmartHome-WS] Verbindung vom Administrator abgelehnt.");
+      } else if (strcmp(t, "macropad_ack") == 0) {
+        bool ok = doc["ok"] | false;
+        if (doc["active_profile"].is<int>()) {
+          uint8_t srvProf = (uint8_t)(doc["active_profile"].as<int>() % PROFILE_COUNT);
+          if (srvProf != activeProfile) {
+            activeProfile = srvProf;
+            activeLayerMask = (uint16_t)(1u << (activeProfile % 16));
+            Serial.printf("{\"t\":\"profile_changed\",\"profile\":%u,\"name\":\"%s\"}\n",
+                          activeProfile, profiles[activeProfile].name);
+          }
+        }
+        setLedHealth(ok ? LED_TX_OK : LED_ERROR, doc["message"] | "Befehlsfehler");
+      } else if (strcmp(t, "set_profile") == 0 && doc["profile_index"].is<int>()) {
+        switchProfile(doc["profile_index"].as<int>());
+      }
+    }
+  }
+}
+String mpSerialLine = "";
+void pollMacropadSerial() {
+  while (Serial.available()) {
+    char c = (char)Serial.read();
+    if (c == '\n') {
+      mpSerialLine.trim();
+      if (mpSerialLine == "SMARTHOME_INFO") {
+        Serial.printf("SMARTHOME_INFO {\"proto\":2,\"kind\":\"macropad\",\"chip\":\"esp32s3\",\"controller_id\":\"%s\",\"fw\":\"macropad-3.1.0\",\"wifi\":%s,\"profile\":%u}\n",
+                      CONTROLLER_ID, (WiFi.status() == WL_CONNECTED ? "true" : "false"), activeProfile);
+      } else if (mpSerialLine == "NEXT_PROFILE") {
+        switchProfile(-1);
+      } else if (mpSerialLine == "PREV_PROFILE") {
+        switchProfile(-2);
+      } else if (mpSerialLine.startsWith("SET_PROFILE ")) {
+        int idx = mpSerialLine.substring(12).toInt();
+        switchProfile(idx);
+      }
+      mpSerialLine = "";
+    } else if (c != '\r') {
+      mpSerialLine += c;
+    }
+  }
+}
+
+template <typename T>
+void updateButtonState(T& b, bool pressedNow, uint32_t now) {
+  if (pressedNow != b.lastRaw) {
+    b.lastRaw = pressedNow;
+    b.lastChangeMs = now;
+  }
+  if ((now - b.lastChangeMs) >= b.debounceMs && pressedNow != b.stable) {
+    b.stable = pressedNow;
+    if (b.stable) {
+      b.pressStartMs = now;
+      b.lastRepeatMs = now;
+      b.longFired = false;
+      emitMacropadTrigger(b.id, "press", 1);
+      if (!b.hasMultiClick && !b.hasHoldOrLong) {
+        emitMacropadTrigger(b.id, "click", 1);
+      }
+    } else {
+      emitMacropadTrigger(b.id, "release", 1);
+      if (!b.longFired) {
+        if (!b.hasMultiClick) {
+          if (b.hasShortPress) emitMacropadTrigger(b.id, "short_press", 1);
+          if (b.hasHoldOrLong) emitMacropadTrigger(b.id, "click", 1);
+        } else {
+          b.clickCount++;
+          b.lastReleaseMs = now;
+          if (!b.hasTripleClick && b.clickCount == 2) {
+            emitMacropadTrigger(b.id, "double_click", 1);
+            b.clickCount = 0;
+          } else if (b.hasTripleClick && b.clickCount >= 3) {
+            emitMacropadTrigger(b.id, "triple_click", 1);
+            b.clickCount = 0;
+          }
+        }
+      }
+    }
+  }
+  if (b.stable && !b.longFired && (now - b.pressStartMs) >= b.holdMs) {
+    b.longFired = true;
+    b.clickCount = 0;
+    b.lastRepeatMs = now;
+    emitMacropadTrigger(b.id, "long_press", 1);
+    emitMacropadTrigger(b.id, "hold_repeat", 1);
+  } else if (b.stable && b.longFired && (now - b.lastRepeatMs) >= b.repeatMs) {
+    b.lastRepeatMs = now;
+    emitMacropadTrigger(b.id, "hold_repeat", 1);
+  }
+  uint16_t activeWinMs = (b.clickCount >= 2 && b.tripleClickMs > b.doubleClickMs) ? b.tripleClickMs : b.doubleClickMs;
+  if (b.hasMultiClick && !b.stable && b.clickCount > 0 && (now - b.lastReleaseMs) >= activeWinMs) {
+    if (b.clickCount >= 3) {
+      emitMacropadTrigger(b.id, "triple_click", 1);
+    } else if (b.clickCount == 2) {
+      emitMacropadTrigger(b.id, "double_click", 1);
+    } else {
+      if (b.hasShortPress) emitMacropadTrigger(b.id, "short_press", 1);
+      emitMacropadTrigger(b.id, "click", 1);
+    }
+    b.clickCount = 0;
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+#if defined(STATUS_LED_MODE_TRIPLE_WS2812)
+  if (STATUS_WS2812_PIN >= 0) {
+    statusStrip.begin();
+    statusStrip.setBrightness(90);
+    statusStrip.show();
+  }
+#else
+  for (uint8_t i = 0; i < 3; i++) {
+    if (STATUS_GPIO_PINS[i] >= 0) {
+      pinMode(STATUS_GPIO_PINS[i], OUTPUT);
+      digitalWrite(STATUS_GPIO_PINS[i], LOW);
+    }
+  }
+#endif
+  for (size_t i = 0; i < DIRECT_TARGET_COUNT; i++) {
+    if (directTargets[i].transport == DTRANS_PWM) {
+      if (directTargets[i].pinR >= 0) pinMode(directTargets[i].pinR, OUTPUT);
+      if (directTargets[i].pinG >= 0) pinMode(directTargets[i].pinG, OUTPUT);
+      if (directTargets[i].pinB >= 0) pinMode(directTargets[i].pinB, OUTPUT);
+      if (directTargets[i].pinW >= 0) pinMode(directTargets[i].pinW, OUTPUT);
+    }
+  }
+  USB.begin();
+  Keyboard.begin();
+  ConsumerControl.begin();
+
+
+
+
+  if (ACTIVE_WIRING == WIRING_DIRECT) {
+    for (size_t i = 0; i < DIRECT_BTN_COUNT; i++) {
+      if (directBtns[i].pin >= 0) {
+        pinMode(directBtns[i].pin, INPUT_PULLUP);
+        directBtns[i].stable = false;
+        directBtns[i].lastRaw = false;
+      }
+    }
+  } else if (MATRIX_COLS_OUT_ROWS_IN) {
+    for (size_t c = 0; c < MATRIX_COLS; c++) {
+      pinMode(MATRIX_COL_PINS[c], OUTPUT);
+      digitalWrite(MATRIX_COL_PINS[c], HIGH);
+    }
+    for (size_t r = 0; r < MATRIX_ROWS; r++) {
+      pinMode(MATRIX_ROW_PINS[r], INPUT_PULLUP);
+    }
+  } else {
+    for (size_t r = 0; r < MATRIX_ROWS; r++) {
+      pinMode(MATRIX_ROW_PINS[r], OUTPUT);
+      digitalWrite(MATRIX_ROW_PINS[r], HIGH);
+    }
+    for (size_t c = 0; c < MATRIX_COLS; c++) {
+      pinMode(MATRIX_COL_PINS[c], INPUT_PULLUP);
+    }
+  }
+
+  for (size_t i = 0; i < ENCODER_COUNT; i++) {
+    if (encoders[i].pinA >= 0) pinMode(encoders[i].pinA, INPUT_PULLUP);
+    if (encoders[i].pinB >= 0) pinMode(encoders[i].pinB, INPUT_PULLUP);
+    if (encoders[i].pinSw >= 0) pinMode(encoders[i].pinSw, INPUT_PULLUP);
+    uint8_t a = encoders[i].pinA >= 0 ? digitalRead(encoders[i].pinA) : 1;
+    uint8_t b = encoders[i].pinB >= 0 ? digitalRead(encoders[i].pinB) : 1;
+    encoders[i].prevAb = (a << 1) | b;
+  }
+
+  setLedHealth(LED_CONNECTING);
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  uint32_t waitStart = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - waitStart < 15000) {
+    refreshStatusLeds(millis());
+    delay(150);
+  }
+  if (WiFi.status() != WL_CONNECTED) {
+    setLedHealth(LED_ERROR, "WLAN-Verbindung fehlgeschlagen");
+  } else {
+    Serial.print("[WiFi] Verbunden, IP: ");
+    Serial.println(WiFi.localIP());
+    setLedHealth(LED_CONNECTING);
+  }
+#if SMARTHOME_PLUGIN_ENABLED
+  {
+    String initialToken = String(DEVICE_TOKEN);
+    initialToken.trim();
+    if (initialToken == "DEVICE_ID.SECRET_HIER_EINSETZEN") initialToken = "";
+    Preferences shPrefs;
+    if (shPrefs.begin("smarthome", true)) {
+      String savedTok = shPrefs.getString("token", "");
+      shPrefs.end();
+      savedTok.trim();
+      if (savedTok.length() > 0) initialToken = savedTok;
+    }
+    wsActiveToken = initialToken;
+    ws.onEvent(onWsEvent);
+    if (wsActiveToken.length() > 0) {
+      wsAuthHeader = String("Authorization: Bearer ") + wsActiveToken;
+      ws.setExtraHeaders(wsAuthHeader.c_str());
+    }
+    ws.setReconnectInterval(3000);
+    ws.enableHeartbeat(15000, 3000, 2);
+    Serial.printf("[SmartHome-WS] Verbinde mit %s://%s:%u/ws/device ...\n",
+                  SH_USE_TLS ? "wss" : "ws", SH_HOST, SH_PORT);
+    if (SH_USE_TLS) {
+      ws.beginSSL(SH_HOST, SH_PORT, "/ws/device");
+    } else {
+      ws.begin(SH_HOST, SH_PORT, "/ws/device");
+    }
+  }
+#endif
+}
+
+void loop() {
+  uint32_t now = millis();
+  if (WiFi.status() != WL_CONNECTED && (uint32_t)(now - lastWifiRetryMs) >= 10000UL) {
+    lastWifiRetryMs = now;
+    WiFi.reconnect();
+  }
+#if SMARTHOME_PLUGIN_ENABLED
+  if (WiFi.status() == WL_CONNECTED) {
+    ws.loop();
+    maintainSmartHomeWs(now);
+  }
+#endif
+  pollMacropadSerial();
+  processScheduledTasks(now);
+  refreshStatusLeds(now);
+
+
+  if (ACTIVE_WIRING == WIRING_DIRECT) {
+    for (size_t i = 0; i < DIRECT_BTN_COUNT; i++) {
+      if (directBtns[i].pin < 0) continue;
+      bool pressed = digitalRead(directBtns[i].pin) == LOW;
+      updateButtonState(directBtns[i], pressed, now);
+    }
+  } else if (MATRIX_COLS_OUT_ROWS_IN) {
+    for (size_t c = 0; c < MATRIX_COLS; c++) {
+      digitalWrite(MATRIX_COL_PINS[c], LOW);
+      delayMicroseconds(30);
+      for (size_t i = 0; i < MATRIX_BTN_COUNT; i++) {
+        if (matrixBtns[i].col == c && matrixBtns[i].row < MATRIX_ROWS) {
+          bool pressed = digitalRead(MATRIX_ROW_PINS[matrixBtns[i].row]) == LOW;
+          updateButtonState(matrixBtns[i], pressed, now);
+        }
+      }
+      digitalWrite(MATRIX_COL_PINS[c], HIGH);
+    }
+  } else {
+    for (size_t r = 0; r < MATRIX_ROWS; r++) {
+      digitalWrite(MATRIX_ROW_PINS[r], LOW);
+      delayMicroseconds(30);
+      for (size_t i = 0; i < MATRIX_BTN_COUNT; i++) {
+        if (matrixBtns[i].row == r && matrixBtns[i].col < MATRIX_COLS) {
+          bool pressed = digitalRead(MATRIX_COL_PINS[matrixBtns[i].col]) == LOW;
+          updateButtonState(matrixBtns[i], pressed, now);
+        }
+      }
+      digitalWrite(MATRIX_ROW_PINS[r], HIGH);
+    }
+  }
+
+  static const int8_t QDEC_TABLE[16] = { 0, -1, 1, 0, 1, 0, 0, -1, -1, 0, 0, 1, 0, 1, -1, 0 };
+  for (size_t i = 0; i < ENCODER_COUNT; i++) {
+    EncoderCfg& enc = encoders[i];
+    if (enc.pinA >= 0 && enc.pinB >= 0) {
+      uint8_t curAb = ((digitalRead(enc.pinA) ? 1 : 0) << 1) | (digitalRead(enc.pinB) ? 1 : 0);
+      if (curAb != enc.prevAb) {
+        enc.accum += QDEC_TABLE[(enc.prevAb << 2) | curAb];
+        enc.prevAb = curAb;
+        if (enc.accum >= 4) {
+          enc.accum = 0;
+          int mult = (enc.accelEnabled && enc.lastDetentMs > 0 && (now - enc.lastDetentMs) <= enc.accelFastMs) ? enc.accelMult : 1;
+          enc.lastDetentMs = now;
+          emitMacropadTrigger(enc.id, "cw", mult);
+        } else if (enc.accum <= -4) {
+          enc.accum = 0;
+          int mult = (enc.accelEnabled && enc.lastDetentMs > 0 && (now - enc.lastDetentMs) <= enc.accelFastMs) ? enc.accelMult : 1;
+          enc.lastDetentMs = now;
+          emitMacropadTrigger(enc.id, "ccw", mult);
+        }
+      }
+    }
+    if (enc.pinSw >= 0) {
+      bool swPressed = digitalRead(enc.pinSw) == LOW;
+      if (swPressed != enc.swLastRaw) {
+        enc.swLastRaw = swPressed;
+        enc.swChangeMs = now;
+      }
+      if ((now - enc.swChangeMs) >= enc.debounceMs && swPressed != enc.swStable) {
+        enc.swStable = swPressed;
+        if (enc.swStable) {
+          enc.swPressMs = now;
+          enc.swRepeatMs = now;
+          enc.swLongFired = false;
+          if (!enc.hasMultiClick && !enc.hasHoldOrLong) {
+            emitMacropadTrigger(enc.id, "enc_press", 1);
+          }
+        } else {
+          emitMacropadTrigger(enc.id, "enc_release", 1);
+          if (!enc.swLongFired) {
+            if (!enc.hasMultiClick) {
+              if (enc.hasHoldOrLong) emitMacropadTrigger(enc.id, "enc_press", 1);
+            } else {
+              enc.swClicks++;
+              enc.swReleaseMs = now;
+              if (!enc.hasTripleClick && enc.swClicks == 2) {
+                emitMacropadTrigger(enc.id, "enc_double", 1);
+                enc.swClicks = 0;
+              } else if (enc.hasTripleClick && enc.swClicks >= 3) {
+                emitMacropadTrigger(enc.id, "enc_triple", 1);
+                enc.swClicks = 0;
+              }
+            }
+          }
+        }
+      }
+      if (enc.swStable && !enc.swLongFired && (now - enc.swPressMs) >= enc.holdMs) {
+        enc.swLongFired = true;
+        enc.swClicks = 0;
+        enc.swRepeatMs = now;
+        emitMacropadTrigger(enc.id, "enc_long", 1);
+        emitMacropadTrigger(enc.id, "enc_hold_repeat", 1);
+      } else if (enc.swStable && enc.swLongFired && (now - enc.swRepeatMs) >= enc.repeatMs) {
+        enc.swRepeatMs = now;
+        emitMacropadTrigger(enc.id, "enc_hold_repeat", 1);
+      }
+      uint16_t encWinMs = (enc.swClicks >= 2 && enc.tripleClickMs > enc.doubleClickMs) ? enc.tripleClickMs : enc.doubleClickMs;
+      if (enc.hasMultiClick && !enc.swStable && enc.swClicks > 0 && (now - enc.swReleaseMs) >= encWinMs) {
+        const char* trig = enc.swClicks >= 3 ? "enc_triple" : enc.swClicks == 2 ? "enc_double" : "enc_press";
+        emitMacropadTrigger(enc.id, trig, 1);
+        enc.swClicks = 0;
+      }
+    }
+  }
+}

@@ -4,6 +4,7 @@ import http from "node:http";
 import path from "node:path";
 import { getMacropadBuildId } from "./firmware-helper.js";
 import { createMacropadApp, resolveMacropadPaths } from "./server.js";
+import { startWindowsTray } from "./tray-windows.js";
 
 const DESIRED_PORT = Number(process.env.MACROPAD_PORT || 3010);
 const BIND_HOST = process.env.MACROPAD_HOST || "127.0.0.1";
@@ -43,14 +44,15 @@ function findBrowserExecutable(): { bin: string; appFlag: boolean } | null {
   return null;
 }
 
-function openAppWindow(url: string): void {
+function openAppWindow(url: string, opts: { compact?: boolean } = {}): void {
   if (process.env.MACROPAD_NO_OPEN === "1") return;
+  const sizeFlag = opts.compact ? "--window-size=480,760" : "--window-size=1380,880";
   try {
     const browser = findBrowserExecutable();
     if (browser && browser.appFlag) {
       const child = spawn(
         browser.bin,
-        [`--app=${url}`, "--window-size=1380,880", "--new-window"],
+        [`--app=${url}`, sizeFlag, "--new-window"],
         { detached: true, stdio: "ignore", windowsHide: true },
       );
       child.unref();
@@ -114,21 +116,52 @@ async function boot() {
     }
   };
 
+  let trayStop = () => {};
+  let toggleBackgroundService = () => {};
+  let appCleanup: () => Promise<void> = async () => {};
+  let shuttingDown = false;
+  const doShutdown = () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    writeLog("Macropad Studio wird beendet (alle Hintergrunddienste werden gestoppt).");
+    trayStop();
+    const forceExit = setTimeout(() => process.exit(0), 2500);
+    forceExit.unref?.();
+    void Promise.resolve()
+      .then(() => appCleanup())
+      .catch(() => undefined)
+      .finally(() => {
+        if (httpServer) {
+          try {
+            httpServer.closeAllConnections?.();
+          } catch {
+            // ignore
+          }
+          httpServer.close(() => process.exit(0));
+        } else {
+          process.exit(0);
+        }
+      });
+  };
+
   const app = createMacropadApp({
     desktop: true,
-    onShutdown: () => {
-      writeLog("Macropad Studio wird beendet.");
-      if (httpServer) {
-        httpServer.close(() => process.exit(0));
-      }
-      setTimeout(() => process.exit(0), 250).unref();
+    onShutdown: doShutdown,
+    onCleanupReady: (fn) => {
+      appCleanup = fn;
+    },
+    onServiceControllerReady: (ctrl) => {
+      toggleBackgroundService = () => {
+        if (ctrl.isRunning()) ctrl.stop();
+        else ctrl.start();
+      };
     },
   });
 
   const listenOnPort = (port: number): Promise<number> =>
     new Promise((resolve, reject) => {
       const srv = http.createServer(app);
-      srv.requestTimeout = 10 * 60 * 1000;
+      srv.requestTimeout = 30 * 60 * 1000;
       srv.headersTimeout = 60 * 1000;
       srv.once("error", (err: NodeJS.ErrnoException) => reject(err));
       srv.listen(port, BIND_HOST, () => {
@@ -181,10 +214,23 @@ async function boot() {
   }
 
   const appUrl = `http://127.0.0.1:${activePort}`;
-  writeLog(`Macropad Studio gestartet (${CURRENT_BUILD_ID}): ${appUrl} (Daten: ${paths.dataDir})`);
+
+  const trayHandle = startWindowsTray({
+    onOpenService: () => openAppWindow(`${appUrl}/service`, { compact: true }),
+    onOpenStudio: () => openAppWindow(appUrl, { compact: false }),
+    onToggleService: () => toggleBackgroundService(),
+    onExitApp: doShutdown,
+    onLog: writeLog,
+  });
+  trayStop = () => trayHandle.stop();
+  process.once("exit", trayStop);
+  process.once("SIGINT", doShutdown);
+  process.once("SIGTERM", doShutdown);
+
+  writeLog(`Macropad Studio gestartet (${CURRENT_BUILD_ID}): ${appUrl} (Daten: ${paths.dataDir}, Tray: ${trayHandle.supported ? "aktiv" : "nicht verfügbar"})`);
   console.log(`Macropad Studio gestartet (${CURRENT_BUILD_ID}): ${appUrl}`);
   console.log(`Datenverzeichnis: ${paths.dataDir}`);
-  openAppWindow(appUrl);
+  openAppWindow(appUrl, { compact: false });
 }
 
 boot().catch((err) => {

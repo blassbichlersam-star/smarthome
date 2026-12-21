@@ -1,5 +1,6 @@
 # Beispiel-Konfiguration für Nginx als HTTPS-Reverse-Proxy vor Smarthome
 # Unterstützt HTTP, WebSockets (/ws/ui, /ws/device) und Server-Sent Events (/api/admin/stream).
+# Hinweis: Innerhalb von Docker Compose `http://smarthome:3000` statt `http://127.0.0.1:3000` verwenden.
 
 map $http_upgrade $connection_upgrade {
     default upgrade;
@@ -13,7 +14,8 @@ server {
 }
 
 server {
-    listen 443 ssl http2;
+    listen 443 ssl;
+    http2 on;
     server_name smarthome.example.local;
 
     ssl_certificate     /etc/ssl/certs/smarthome.crt;
@@ -26,6 +28,7 @@ server {
         proxy_pass http://127.0.0.1:3000;
         proxy_http_version 1.1;
         proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;

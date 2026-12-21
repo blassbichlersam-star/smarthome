@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="de">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Macropad Schnellmenü</title>
+    <meta
+      name="description"
+      content="Kompaktes Macropad-Schnellmenü für Tasten, Profile, Drehgeber-Presets und den Hintergrundservice."
+    />
+    <link rel="stylesheet" href="/tokens.css" />
+    <link rel="stylesheet" href="/service.css" />
+  </head>
+  <body>
+    <div id="svcLive" class="sr-only" aria-live="polite"></div>
+
+    <div class="svc-shell">
+      <header class="svc-header" role="banner">
+        <div class="svc-brand">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true">
+            <rect x="3" y="4" width="18" height="16" rx="3" />
+            <rect x="6.5" y="7.5" width="3" height="3" rx="0.5" />
+            <rect x="10.5" y="7.5" width="3" height="3" rx="0.5" />
+            <rect x="14.5" y="7.5" width="3" height="3" rx="0.5" />
+            <rect x="6.5" y="12.5" width="3" height="3" rx="0.5" />
+            <rect x="10.5" y="12.5" width="3" height="3" rx="0.5" />
+            <circle cx="16" cy="14" r="1.7" />
+          </svg>
+          <div>
+            <h1 class="svc-title">Macropad Schnellmenü</h1>
+            <p id="svcSubtitle" class="svc-subtitle">Lädt Konfiguration …</p>
+          </div>
+        </div>
+
+        <div class="svc-header-actions">
+          <button
+            type="button"
+            id="svcToggleBtn"
+            class="svc-btn svc-btn-toggle"
+            aria-pressed="true"
+            title="Hintergrundservice starten oder pausieren"
+          >
+            Service aktiv
+          </button>
+          <button
+            type="button"
+            id="svcThemeBtn"
+            class="svc-btn svc-btn-icon"
+            aria-label="Design umschalten"
+            title="Hell-/Dunkel-Design umschalten"
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+            </svg>
+          </button>
+          <a href="/" class="svc-btn svc-btn-link" title="Vollständiges Macropad Studio öffnen">
+            Studio
+          </a>
+        </div>
+      </header>
+
+      <main class="svc-main">
+        <div id="svcProjectRow" class="svc-row" hidden>
+          <label class="svc-field" for="svcProjectSelect">
+            <span>Gerät</span>
+            <select id="svcProjectSelect"></select>
+          </label>
+        </div>
+
+        <section class="svc-section" aria-label="Profile">
+          <div class="svc-section-head">
+            <h2 class="svc-section-title">Profil</h2>
+            <span id="svcModeHint" class="svc-meta">Direkt auf Gerät</span>
+          </div>
+          <div id="svcProfileTabs" class="svc-profile-tabs" role="tablist" aria-label="Macropad-Profile"></div>
+
+          <div class="svc-profile-mode-row">
+            <label class="svc-field svc-field-grow" for="svcProfileModeSelect">
+              <span>Ausführungsmodus für dieses Profil</span>
+              <select id="svcProfileModeSelect">
+                <option value="mcu_local">Direkt auf Microcontroller / Hardcoded (Option 1)</option>
+                <option value="server_direct">Direkt zum SmartHome-Server (ohne Laptop-Service)</option>
+                <option value="raw_events">Über Hintergrundservice (Live &amp; PC/App-Funktionen)</option>
+              </select>
+            </label>
+          </div>
+          <label class="svc-field" style="flex-direction:row;align-items:center;gap:8px;margin-top:8px;cursor:pointer;" for="svcServerTransferToggle">
+            <input type="checkbox" id="svcServerTransferToggle" checked />
+            <span>Datenübertragung an SmartHome-Server erlauben</span>
+          </label>
+          <p id="svcProfileModeNote" class="svc-note"></p>
+        </section>
+
+        <section class="svc-section" aria-label="Macropad-Layout">
+          <div class="svc-section-head">
+            <h2 class="svc-section-title">Layout</h2>
+            <span class="svc-meta">Taste oder Drehgeber anklicken</span>
+          </div>
+          <div id="svcPadGrid" class="svc-pad-grid" role="grid" aria-label="Macropad-Tasten"></div>
+        </section>
+
+        <section id="svcEditorSection" class="svc-section svc-editor" aria-label="Schnelleditor">
+          <div class="svc-section-head">
+            <h2 id="svcEditorTitle" class="svc-section-title">Ausgewählte Taste</h2>
+            <span id="svcEditorKind" class="svc-meta"></span>
+          </div>
+          <div id="svcEditorBody" class="svc-editor-body"></div>
+        </section>
+      </main>
+
+      <footer class="svc-footer">
+        <span id="svcSaveState" class="svc-save-state" role="status" aria-live="polite">✓ Im Service aktiv</span>
+        <div class="svc-footer-actions">
+          <button type="button" id="svcDiscardBtn" class="svc-btn svc-btn-ghost" hidden>Verwerfen</button>
+          <button type="button" id="svcSaveBtn" class="svc-btn svc-btn-primary">Speichern &amp; aktivieren</button>
+        </div>
+      </footer>
+    </div>
+
+    <div id="svcModalRoot" class="svc-modal-backdrop" hidden>
+      <div
+        id="svcModalDialog"
+        class="svc-modal"
+        role="alertdialog"
+        aria-modal="true"
+        aria-labelledby="svcModalTitle"
+        aria-describedby="svcModalDesc"
+      >
+        <h2 id="svcModalTitle" class="svc-modal-title">Hintergrundservice benötigt</h2>
+        <p id="svcModalDesc" class="svc-modal-desc"></p>
+        <div class="svc-modal-actions">
+          <button type="button" id="svcModalDecline" class="svc-btn svc-btn-ghost">Ablehnen</button>
+          <button type="button" id="svcModalAccept" class="svc-btn svc-btn-primary">Hintergrundservice aktivieren</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="svcToast" class="svc-toast" role="status" aria-live="polite" hidden></div>
+
+    <script src="/service.js"></script>
+  </body>
+</html>

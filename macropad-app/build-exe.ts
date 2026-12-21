@@ -1,11 +1,12 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import * as esbuild from "esbuild";
 
 const ROOT = process.cwd();
 const OUT_DIR = path.resolve(ROOT, "dist-macropad");
-const STAGE_DIR = path.join(OUT_DIR, ".stage");
+const STAGE_DIR = path.join(OUT_DIR, "stage");
 
 function resetDir(dir: string) {
   fs.rmSync(dir, { recursive: true, force: true });
@@ -93,7 +94,7 @@ async function build() {
   console.log(`Fertig (ohne Hintergrund-Terminal):\n  - ${winOut} (${winMb} MB)\n  - ${linuxOut} (${linuxMb} MB)`);
 }
 
-function setPeWindowsGuiSubsystem(exePath: string): void {
+export function setPeWindowsGuiSubsystem(exePath: string): void {
   const fd = fs.openSync(exePath, "r+");
   try {
     const hdr = Buffer.alloc(1024);
@@ -118,7 +119,12 @@ function setPeWindowsGuiSubsystem(exePath: string): void {
   }
 }
 
-build().catch((err) => {
-  console.error("Build fehlgeschlagen:", err);
-  process.exit(1);
-});
+const isCliEntry =
+  Boolean(process.argv[1]) && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
+
+if (isCliEntry) {
+  build().catch((err) => {
+    console.error("Build fehlgeschlagen:", err);
+    process.exit(1);
+  });
+}

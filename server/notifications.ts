@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import net from "node:net";
 import tls from "node:tls";
-import { validateOutboundUrl } from "./protocols/net-guard.js";
+import { resolveAndValidateOutboundUrl, safeOutboundFetch } from "./protocols/net-guard.js";
 import { Store } from "./store.js";
 
 export interface NotificationSettings {
@@ -120,6 +120,17 @@ async function sendRawSmtpMail(opts: {
   subject: string;
   body: string;
 }): Promise<{ ok: boolean; error?: string }> {
+  const hasCtl = (v: string) => /[\r\n\x00]/.test(v);
+  if (hasCtl(opts.from) || hasCtl(opts.to) || hasCtl(opts.host)) {
+    return { ok: false, error: "Ungültige Steuerzeichen in SMTP-Adress- oder Host-Angabe." };
+  }
+  const safeFrom = opts.from.trim().replace(/[<>]/g, "");
+  const safeTo = opts.to.trim().replace(/[<>]/g, "");
+  const safeSubject = opts.subject.replace(/[\r\n\x00]+/g, " ").trim();
+  if (!safeFrom || !safeTo) {
+    return { ok: false, error: "SMTP-Absender oder Empfänger ist leer." };
+  }
+
   return new Promise((resolve) => {
     let socket: net.Socket | tls.TLSSocket = opts.secure
       ? tls.connect({ host: opts.host, port: opts.port, servername: opts.host })
@@ -139,35 +150,47 @@ async function sendRawSmtpMail(opts: {
       resolve({ ok, error });
     };
 
+    socket.on("error", (err) => {
+      finish(false, err instanceof Error ? err.message : "SMTP-Socket-Fehler");
+    });
+
     const timer = setTimeout(() => finish(false, "SMTP Timeout"), 8000);
 
     const readLine = (): Promise<{ code: number; text: string }> =>
       new Promise((resLine, rejLine) => {
+        const activeSock = socket;
         const onData = (chunk: Buffer) => {
           buf += chunk.toString("utf8");
-          const lines = buf.split(/\r?\n/);
-          for (let i = 0; i < lines.length - 1; i++) {
-            const line = lines[i];
+          let nlIdx = buf.indexOf("\n");
+          while (nlIdx !== -1) {
+            const rawLine = buf.slice(0, nlIdx);
+            buf = buf.slice(nlIdx + 1);
+            const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
             if (/^\d{3} /.test(line)) {
               const code = Number(line.slice(0, 3));
-              const consumed = lines.slice(0, i + 1).join("\n").length + 1;
-              buf = buf.slice(consumed);
               cleanup();
               resLine({ code, text: line });
               return;
             }
+            nlIdx = buf.indexOf("\n");
           }
         };
         const onErr = (e: Error) => {
           cleanup();
           rejLine(e);
         };
-        const cleanup = () => {
-          socket.off("data", onData);
-          socket.off("error", onErr);
+        const onClose = () => {
+          cleanup();
+          rejLine(new Error("SMTP-Verbindung unerwartet geschlossen."));
         };
-        socket.on("data", onData);
-        socket.on("error", onErr);
+        const cleanup = () => {
+          activeSock.off("data", onData);
+          activeSock.off("error", onErr);
+          activeSock.off("close", onClose);
+        };
+        activeSock.on("data", onData);
+        activeSock.on("error", onErr);
+        activeSock.on("close", onClose);
       });
 
     const cmd = async (line: string, expectedCodes: number[]) => {
@@ -186,7 +209,20 @@ async function sendRawSmtpMail(opts: {
 
       if (!opts.secure && opts.port === 587) {
         await cmd("STARTTLS", [220]);
-        socket = tls.connect({ socket, servername: opts.host });
+        const plainSock = socket;
+        plainSock.removeAllListeners("data");
+        plainSock.removeAllListeners("error");
+        plainSock.removeAllListeners("close");
+        const tlsSock = tls.connect({ socket: plainSock, servername: opts.host });
+        tlsSock.on("error", (err) => {
+          finish(false, err instanceof Error ? err.message : "SMTP-TLS-Fehler");
+        });
+        await new Promise<void>((resTls, rejTls) => {
+          tlsSock.once("secureConnect", () => resTls());
+          tlsSock.once("error", rejTls);
+        });
+        socket = tlsSock;
+        buf = "";
         await cmd(`EHLO smarthome.local`, [250]);
       }
 
@@ -195,17 +231,17 @@ async function sendRawSmtpMail(opts: {
         await cmd(`AUTH PLAIN ${authPlain}`, [235]);
       }
 
-      await cmd(`MAIL FROM:<${opts.from}>`, [250]);
-      await cmd(`RCPT TO:<${opts.to}>`, [250, 251]);
+      await cmd(`MAIL FROM:<${safeFrom}>`, [250]);
+      await cmd(`RCPT TO:<${safeTo}>`, [250, 251]);
       await cmd("DATA", [354]);
       const msg = [
-        `From: <${opts.from}>`,
-        `To: <${opts.to}>`,
-        `Subject: ${opts.subject.replace(/\r|\n/g, " ")}`,
+        `From: <${safeFrom}>`,
+        `To: <${safeTo}>`,
+        `Subject: ${safeSubject}`,
         `MIME-Version: 1.0`,
         `Content-Type: text/plain; charset=utf-8`,
         ``,
-        opts.body.replace(/^\./gm, ".."),
+        opts.body.replace(/\r?\n/g, "\r\n").replace(/^\./gm, ".."),
         `.`,
       ].join("\r\n");
       await cmd(msg, [250]);
@@ -229,11 +265,6 @@ export class NotificationManager {
     let priv = this.store.getSecretSetting("vapid_private_key") || "";
     const subject = process.env.SMARTHOME_VAPID_SUBJECT || this.store.settings.get("vapid_subject") || "mailto:admin@smarthome.local";
     if (!pub || !priv) {
-      const ecdh = crypto.createECDH("prime256v1");
-      ecdh.generateKeys();
-      const pubRaw = ecdh.getPublicKey(undefined, "uncompressed");
-      pub = base64Url(pubRaw);
-
       const { privateKey } = crypto.generateKeyPairSync("ec", { namedCurve: "prime256v1" });
       const jwk = privateKey.export({ format: "jwk" }) as { x: string; y: string; d: string };
       const pubBuf = concatBuffers(Buffer.from([0x04]), base64UrlDecode(jwk.x), base64UrlDecode(jwk.y));
@@ -348,85 +379,112 @@ export class NotificationManager {
 
     // 1) Web Push
     if ((targetChannel === "all" || targetChannel === "push") && cfg.push_enabled) {
-      const subs = this.store.db.listPushSubscriptions();
-      if (subs.length > 0) {
-        const vapid = this.ensureVapidKeys();
-        const bodyJson = JSON.stringify({
-          title: opts.title,
-          body: opts.message,
-          event_type: opts.eventType,
-          ts: new Date().toISOString(),
-        });
-        for (const sub of subs) {
-          const check = validateOutboundUrl(sub.endpoint, { allowLan: false, allowedProtocols: ["https:"] });
-          if (!check.ok) {
-            this.store.db.logNotification({
-              channel: "push",
-              event_type: opts.eventType,
-              title: opts.title,
-              message: opts.message,
-              ok: false,
-              error: check.error,
-            });
-            results.push({ channel: "push", ok: false, error: check.error });
-            continue;
-          }
-          try {
-            const keys = JSON.parse(sub.keys_json) as { p256dh: string; auth: string };
-            const encrypted = encryptWebPushPayload(keys.p256dh, keys.auth, bodyJson);
-            const auth = buildVapidAuthHeader(sub.endpoint, vapid);
-            const resp = await fetch(sub.endpoint, {
-              method: "POST",
-              headers: {
-                "Content-Type": "application/octet-stream",
-                "Content-Encoding": "aes128gcm",
-                TTL: "120",
-                Authorization: auth.authorization,
-              },
-              body: new Uint8Array(encrypted),
-            });
-            if (resp.status === 404 || resp.status === 410) {
-              this.store.db.removePushSubscription(sub.endpoint);
+      try {
+        const subs = this.store.db.listPushSubscriptions();
+        if (subs.length > 0) {
+          const vapid = this.ensureVapidKeys();
+          const eventUrlMap: Record<string, string> = {
+            "device.offline": "/#devices",
+            "device.online": "/#devices",
+            "ota.error": "/#devices",
+            water_leak: "/#dashboard",
+            alarm: "/#dashboard",
+            "sensor.threshold": "/#dashboard",
+          };
+          const bodyJson = JSON.stringify({
+            title: opts.title,
+            body: opts.message,
+            event_type: opts.eventType,
+            url: eventUrlMap[opts.eventType] || "/",
+            ts: new Date().toISOString(),
+          });
+          for (const sub of subs) {
+            const check = await resolveAndValidateOutboundUrl(sub.endpoint, { allowLan: false, allowedProtocols: ["https:"] });
+            if (!check.ok) {
+              this.store.db.logNotification({
+                channel: "push",
+                event_type: opts.eventType,
+                title: opts.title,
+                message: opts.message,
+                ok: false,
+                error: check.error,
+              });
+              results.push({ channel: "push", ok: false, error: check.error });
+              continue;
             }
-            const ok = resp.ok;
-            this.store.db.logNotification({
-              channel: "push",
-              event_type: opts.eventType,
-              title: opts.title,
-              message: opts.message,
-              ok,
-              error: ok ? null : `HTTP ${resp.status}`,
-            });
-            results.push({ channel: "push", ok, error: ok ? undefined : `HTTP ${resp.status}` });
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : "Push fehlgeschlagen";
-            this.store.db.logNotification({
-              channel: "push",
-              event_type: opts.eventType,
-              title: opts.title,
-              message: opts.message,
-              ok: false,
-              error: msg,
-            });
-            results.push({ channel: "push", ok: false, error: msg });
+            try {
+              const keys = JSON.parse(sub.keys_json) as { p256dh: string; auth: string };
+              const encrypted = encryptWebPushPayload(keys.p256dh, keys.auth, bodyJson);
+              const auth = buildVapidAuthHeader(sub.endpoint, vapid);
+              const resp = await safeOutboundFetch(
+                sub.endpoint,
+                {
+                  method: "POST",
+                  headers: {
+                    "Content-Type": "application/octet-stream",
+                    "Content-Encoding": "aes128gcm",
+                    TTL: "120",
+                    Authorization: auth.authorization,
+                  },
+                  body: new Uint8Array(encrypted),
+                  timeoutMs: 6000,
+                  maxRedirects: 0,
+                },
+                { allowLan: false, allowedProtocols: ["https:"] },
+              );
+              if (resp.status === 404 || resp.status === 410) {
+                this.store.db.removePushSubscription(sub.endpoint);
+              }
+              const ok = resp.ok;
+              this.store.db.logNotification({
+                channel: "push",
+                event_type: opts.eventType,
+                title: opts.title,
+                message: opts.message,
+                ok,
+                error: ok ? null : `HTTP ${resp.status}`,
+              });
+              results.push({ channel: "push", ok, error: ok ? undefined : `HTTP ${resp.status}` });
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : "Push fehlgeschlagen";
+              this.store.db.logNotification({
+                channel: "push",
+                event_type: opts.eventType,
+                title: opts.title,
+                message: opts.message,
+                ok: false,
+                error: msg,
+              });
+              results.push({ channel: "push", ok: false, error: msg });
+            }
           }
         }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Push-Versand fehlgeschlagen";
+        console.error("[Notifications] Push-Fehler:", err);
+        results.push({ channel: "push", ok: false, error: msg });
       }
     }
 
     // 2) Telegram Bot API
     if ((targetChannel === "all" || targetChannel === "telegram") && (cfg.telegram_enabled || targetChannel === "telegram")) {
-      const botToken = this.store.getSecretSetting("telegram_bot_token");
-      if (botToken && cfg.telegram_chat_id) {
-        try {
-          const resp = await fetch(`https://api.telegram.org/bot${encodeURIComponent(botToken)}/sendMessage`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              chat_id: cfg.telegram_chat_id,
-              text: `${opts.title}\n${opts.message}`,
-            }),
-          });
+      try {
+        const botToken = this.store.getSecretSetting("telegram_bot_token");
+        if (botToken && cfg.telegram_chat_id) {
+          const resp = await safeOutboundFetch(
+            `https://api.telegram.org/bot${encodeURIComponent(botToken)}/sendMessage`,
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                chat_id: cfg.telegram_chat_id,
+                text: `${opts.title}\n${opts.message}`,
+              }),
+              timeoutMs: 6000,
+              maxRedirects: 0,
+            },
+            { allowLan: false, allowedProtocols: ["https:"] },
+          );
           const ok = resp.ok;
           const errMsg = ok ? undefined : `Telegram HTTP ${resp.status}`;
           this.store.db.logNotification({
@@ -438,8 +496,12 @@ export class NotificationManager {
             error: errMsg || null,
           });
           results.push({ channel: "telegram", ok, error: errMsg });
-        } catch (err) {
-          const errMsg = err instanceof Error ? err.message : "Telegram-Fehler";
+        } else if (targetChannel === "telegram") {
+          results.push({ channel: "telegram", ok: false, error: "Bot-Token oder Chat-ID nicht konfiguriert." });
+        }
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : "Telegram-Fehler";
+        try {
           this.store.db.logNotification({
             channel: "telegram",
             event_type: opts.eventType,
@@ -448,38 +510,44 @@ export class NotificationManager {
             ok: false,
             error: errMsg,
           });
-          results.push({ channel: "telegram", ok: false, error: errMsg });
+        } catch {
+          // ignore
         }
-      } else if (targetChannel === "telegram") {
-        results.push({ channel: "telegram", ok: false, error: "Bot-Token oder Chat-ID nicht konfiguriert." });
+        results.push({ channel: "telegram", ok: false, error: errMsg });
       }
     }
 
     // 3) SMTP Email
     if ((targetChannel === "all" || targetChannel === "email") && (cfg.email_enabled || targetChannel === "email")) {
-      if (cfg.smtp_host && cfg.smtp_from && cfg.smtp_to) {
-        const res = await sendRawSmtpMail({
-          host: cfg.smtp_host,
-          port: cfg.smtp_port,
-          secure: cfg.smtp_secure,
-          user: cfg.smtp_user || undefined,
-          pass: this.store.getSecretSetting("smtp_pass") || undefined,
-          from: cfg.smtp_from,
-          to: cfg.smtp_to,
-          subject: `[Smarthome] ${opts.title}`,
-          body: opts.message,
-        });
-        this.store.db.logNotification({
-          channel: "email",
-          event_type: opts.eventType,
-          title: opts.title,
-          message: opts.message,
-          ok: res.ok,
-          error: res.error || null,
-        });
-        results.push({ channel: "email", ...res });
-      } else if (targetChannel === "email") {
-        results.push({ channel: "email", ok: false, error: "SMTP-Host, Absender oder Empfänger fehlt." });
+      try {
+        if (cfg.smtp_host && cfg.smtp_from && cfg.smtp_to) {
+          const res = await sendRawSmtpMail({
+            host: cfg.smtp_host,
+            port: cfg.smtp_port,
+            secure: cfg.smtp_secure,
+            user: cfg.smtp_user || undefined,
+            pass: this.store.getSecretSetting("smtp_pass") || undefined,
+            from: cfg.smtp_from,
+            to: cfg.smtp_to,
+            subject: `[Smarthome] ${opts.title}`,
+            body: opts.message,
+          });
+          this.store.db.logNotification({
+            channel: "email",
+            event_type: opts.eventType,
+            title: opts.title,
+            message: opts.message,
+            ok: res.ok,
+            error: res.error || null,
+          });
+          results.push({ channel: "email", ...res });
+        } else if (targetChannel === "email") {
+          results.push({ channel: "email", ok: false, error: "SMTP-Host, Absender oder Empfänger fehlt." });
+        }
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : "E-Mail-Fehler";
+        console.error("[Notifications] SMTP-Fehler:", err);
+        results.push({ channel: "email", ok: false, error: errMsg });
       }
     }
 

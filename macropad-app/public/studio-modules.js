@@ -13,9 +13,14 @@
   let ledPreviewTimer = null;
   let runtimePollTimer = null;
   let bleRssiPollTimer = null;
+  let simTickTimer = null;
+  let simInputQueue = Promise.resolve();
+  let activeHoldControlId = null;
   let versionsList = [];
   let logicalJsonBuffer = "";
   let importLogicalStatus = "";
+
+  let simActiveProfile = null;
 
   const NAV_ITEMS = [
     { section: "Konfiguration" },
@@ -23,7 +28,7 @@
     { id: "editor", label: "Tasten & Layout" },
     { id: "flows", label: "Flow- & Makro-Editor" },
     { id: "leds", label: "LED-Gruppen & Effekte" },
-    { id: "layers", label: "Ebenen & Versionen" },
+    { id: "layers", label: "Profile, Ebenen & Versionen" },
     { section: "Logik & Betrieb" },
     { id: "automation", label: "Variablen & Automation" },
     { id: "simulator", label: "Simulation & Diagnose" },
@@ -82,7 +87,7 @@
     if (!ctrl.timing) {
       ctrl.timing = {
         debounce_ms: 15,
-        double_click_ms: 320,
+        double_click_ms: 400,
         triple_click_ms: 460,
         long_press_ms: 550,
         hold_repeat_ms: 160,
@@ -104,6 +109,11 @@
       clearInterval(bleRssiPollTimer);
       bleRssiPollTimer = null;
     }
+    if (simTickTimer) {
+      clearTimeout(simTickTimer);
+      simTickTimer = null;
+    }
+    activeHoldControlId = null;
   }
 
   async function syncControllerSwitcher() {
@@ -2389,9 +2399,221 @@
   function renderLayersView(pane) {
     ensureStudioArrays(project);
     let snapNoteInput = null;
+    if (!Array.isArray(project.profiles) || project.profiles.length === 0) {
+      project.profiles = [
+        { id: "prof_1", index: 0, name: "Profil 1 · LED & SmartHome", mode: "led", color: "#0284c7", led_slot: 0 },
+        { id: "prof_2", index: 1, name: "Profil 2 · Makros", mode: "macro", color: "#10b981", led_slot: 1 },
+      ];
+    }
+    const palette = ["#0284c7", "#10b981", "#7c3aed", "#f59e0b", "#ec4899", "#06b6d4"];
+    const pIdx = Math.max(0, Math.min(project.profiles.length - 1, Number(project.active_profile || 0)));
+
+    const activateProfileInEditor = (idx) => {
+      project.active_profile = idx;
+      project.active_layer = idx;
+      simActiveProfile = idx;
+      (project.layers_config || []).forEach((l) => {
+        if (l && (l.mode === "permanent" || /^layer_\d+$/.test(String(l.id || "")))) {
+          l.active = l.index === idx;
+        }
+      });
+      markDirty();
+      renderAll();
+      if (project.id) {
+        api(`/api/macropads/${encodeURIComponent(project.id)}/active-profile`, "POST", { profile_index: idx }).catch(() => {});
+      }
+    };
 
     setChildren(
       pane,
+      h(
+        "div",
+        { class: "studio-card", style: "margin-bottom:14px;" },
+        h(
+          "div",
+          { class: "studio-card-head" },
+          h("strong", {}, `Geräte-Profile (${project.profiles.length} / 6)`),
+          h(
+            "button",
+            {
+              type: "button",
+              class: "sm primary",
+              disabled: project.profiles.length >= 6,
+              onclick: () => {
+                if (project.profiles.length >= 6) return;
+                pushUndoSnapshot();
+                const idx = project.profiles.length;
+                const nextColor = palette[idx % palette.length];
+                project.profiles.push({
+                  id: `prof_${Date.now().toString(36)}`,
+                  index: idx,
+                  name: `Profil ${idx + 1}`,
+                  mode: "mixed",
+                  color: nextColor,
+                  led_slot: idx % 3,
+                });
+                if (!project.layers_config.some((l) => l.index === idx)) {
+                  project.layers_config.push({
+                    id: `layer_${idx}`,
+                    index: idx,
+                    name: `Profil ${idx + 1}`,
+                    mode: "permanent",
+                    color: nextColor,
+                    priority: idx,
+                    active: false,
+                  });
+                }
+                markDirty();
+                renderAll();
+                toast(`Profil ${idx + 1} hinzugefügt.`);
+              },
+            },
+            "+ Profil hinzufügen",
+          ),
+        ),
+        h(
+          "div",
+          { class: "studio-grid-3" },
+          project.profiles.map((prof, idx) => {
+            const isActive = idx === pIdx;
+            return h(
+              "div",
+              { class: "card-box", style: isActive ? `border-color:${prof.color || "#0284c7"};box-shadow:0 0 0 1px ${prof.color || "#0284c7"} inset;` : "" },
+              h(
+                "div",
+                { class: "row-inline", style: "justify-content:space-between;" },
+                h(
+                  "div",
+                  { class: "row-inline" },
+                  h("span", { class: "swatch-dot", style: `background:${prof.color || "#0284c7"}` }),
+                  h("strong", {}, `Profil ${idx + 1}`),
+                  isActive ? h("span", { class: "diag-tag sim" }, "Aktiv") : null,
+                ),
+                h(
+                  "div",
+                  { class: "row-inline" },
+                  !isActive
+                    ? h(
+                        "button",
+                        {
+                          type: "button",
+                          class: "sm primary",
+                          onclick: () => activateProfileInEditor(idx),
+                        },
+                        "Aktivieren",
+                      )
+                    : null,
+                  project.profiles.length > 1
+                    ? h(
+                        "button",
+                        {
+                          type: "button",
+                          class: "sm danger btn-icon-sq",
+                          "aria-label": `Profil ${prof.name || idx + 1} entfernen`,
+                          title: "Profil entfernen",
+                          onclick: () => {
+                            pushUndoSnapshot();
+                            project.profiles.splice(idx, 1);
+                            project.profiles.forEach((p, i) => (p.index = i));
+                            for (const c of project.controls || []) {
+                              for (const b of c.bindings || []) {
+                                if (b.profile_index !== null && b.profile_index !== undefined) {
+                                  if (Number(b.profile_index) === idx) b.profile_index = null;
+                                  else if (Number(b.profile_index) > idx) b.profile_index = Number(b.profile_index) - 1;
+                                }
+                                if (b.target_profile_index !== null && b.target_profile_index !== undefined) {
+                                  if (Number(b.target_profile_index) === idx) b.target_profile_index = 0;
+                                  else if (Number(b.target_profile_index) > idx) b.target_profile_index = Number(b.target_profile_index) - 1;
+                                }
+                              }
+                            }
+                            const nextActive = Math.max(0, Math.min(project.profiles.length - 1, pIdx >= idx ? pIdx - 1 : pIdx));
+                            activateProfileInEditor(nextActive);
+                          },
+                        },
+                        "×",
+                      )
+                    : null,
+                ),
+              ),
+              h(
+                "label",
+                { class: "field" },
+                "Profilname",
+                h("input", {
+                  type: "text",
+                  maxlength: "48",
+                  value: prof.name || "",
+                  oninput: (e) => {
+                    prof.name = e.target.value;
+                    markDirty();
+                    renderAll();
+                  },
+                }),
+              ),
+              h(
+                "div",
+                { class: "grid-2" },
+                h(
+                  "label",
+                  { class: "field" },
+                  "Profil-Modus",
+                  h(
+                    "select",
+                    {
+                      onchange: (e) => {
+                        prof.mode = e.target.value;
+                        markDirty();
+                        renderAll();
+                      },
+                    },
+                    [
+                      ["led", "LED & SmartHome"],
+                      ["macro", "Makros & Hotkeys"],
+                      ["mixed", "Gemischt (LED + Makros)"],
+                    ].map(([v, l]) => h("option", { value: v, selected: (prof.mode || "led") === v }, l)),
+                  ),
+                ),
+                h(
+                  "label",
+                  { class: "field" },
+                  "Status-LED & Farbe",
+                  h(
+                    "div",
+                    { class: "row-inline" },
+                    h("input", {
+                      type: "color",
+                      value: prof.color || "#0284c7",
+                      oninput: (e) => {
+                        prof.color = e.target.value;
+                        markDirty();
+                        renderAll();
+                      },
+                    }),
+                    h(
+                      "select",
+                      {
+                        style: "flex:1;",
+                        onchange: (e) => {
+                          prof.led_slot = Number(e.target.value) || 0;
+                          markDirty();
+                          renderAll();
+                        },
+                      },
+                      [
+                        ["0", "LED 1"],
+                        ["1", "LED 2"],
+                        ["2", "LED 3"],
+                      ].map(([v, l]) => h("option", { value: v, selected: Number(prof.led_slot ?? idx % 3) === Number(v) }, l)),
+                    ),
+                  ),
+                ),
+              ),
+            );
+          }),
+        ),
+      ),
+
       h(
         "div",
         { class: "studio-grid-2" },
@@ -2922,29 +3144,103 @@
     if (!project) return;
     try {
       runtimeSnapshot = await api("/api/runtime/state");
+      const activeCtrl = (runtimeSnapshot.controllers || []).find((c) => c.id === project.id);
+      if (activeCtrl && Number.isFinite(Number(activeCtrl.active_profile))) {
+        simActiveProfile = Number(activeCtrl.active_profile);
+      }
       liveLedFrame = await api(`/api/macropads/${encodeURIComponent(project.id)}/led-frame`);
     } catch {
       // ignore poll errors
     }
   }
 
-  async function triggerSimInput(controlId, kind, nowMsOverride) {
-    if (!project) return;
-    try {
-      const res = await api(`/api/macropads/${encodeURIComponent(project.id)}/simulate/input`, "POST", {
-        controller: project,
-        control_id: controlId,
-        kind,
-        dry_run: simDryRun,
-        now_ms: nowMsOverride,
-      });
-      lastSimResult = res;
-      liveLedFrame = res.led_frame || liveLedFrame;
-      await refreshRuntimeSnapshot();
-      renderActiveStudioView();
-    } catch (err) {
-      toast(err.message);
+  function scheduleSimTick(delayMs) {
+    if (simTickTimer) {
+      clearTimeout(simTickTimer);
+      simTickTimer = null;
     }
+    simTickTimer = setTimeout(() => {
+      simTickTimer = null;
+      simInputQueue = simInputQueue.then(async () => {
+        if (!project) return;
+        try {
+          const res = await api(`/api/macropads/${encodeURIComponent(project.id)}/simulate/tick`, "POST", {
+            controller: project,
+            preserve_runtime_state: true,
+            dry_run: simDryRun,
+          });
+          if (res.active_profile !== undefined) {
+            simActiveProfile = Number(res.active_profile);
+            if (!simDryRun) {
+              project.active_profile = simActiveProfile;
+              project.active_layer = simActiveProfile;
+              if (typeof renderTopbar === "function") renderTopbar();
+            }
+          }
+          if (res.detected?.length || res.results?.length) {
+            lastSimResult = res;
+            liveLedFrame = res.led_frame || liveLedFrame;
+            await refreshRuntimeSnapshot();
+            renderActiveStudioView();
+          }
+        } catch {
+          // ignore poll errors
+        }
+      });
+    }, Math.max(20, delayMs));
+  }
+
+  function triggerSimInput(controlId, kind, nowMsOverride) {
+    if (!project) return Promise.resolve();
+    if (simTickTimer) {
+      clearTimeout(simTickTimer);
+      simTickTimer = null;
+    }
+    simInputQueue = simInputQueue.then(async () => {
+      if (!project) return;
+      try {
+        const res = await api(`/api/macropads/${encodeURIComponent(project.id)}/simulate/input`, "POST", {
+          controller: project,
+          preserve_runtime_state: true,
+          control_id: controlId,
+          kind,
+          dry_run: simDryRun,
+          now_ms: nowMsOverride,
+        });
+        if (res.active_profile !== undefined) {
+          simActiveProfile = Number(res.active_profile);
+          if (!simDryRun) {
+            project.active_profile = simActiveProfile;
+            project.active_layer = simActiveProfile;
+            if (typeof renderTopbar === "function") renderTopbar();
+          }
+        }
+        lastSimResult = res;
+        liveLedFrame = res.led_frame || liveLedFrame;
+        await refreshRuntimeSnapshot();
+        renderActiveStudioView();
+
+        const ctrl = (project.controls || []).find((c) => c.id === controlId);
+        const dblMs = Number(ctrl?.double_click_ms ?? project.timing?.double_click_ms ?? 400);
+        const trpMs = Number(ctrl?.triple_click_ms ?? project.timing?.triple_click_ms ?? 460);
+        const longMs = Number(ctrl?.long_press_ms ?? project.timing?.long_press_ms ?? 650);
+        const detectedTrigs = (res.detected || []).map((d) => d.trigger);
+
+        if (kind === "press") {
+          scheduleSimTick(longMs + 40);
+        } else if (kind === "release") {
+          const resolvedAlready = detectedTrigs.some((t) =>
+            ["click", "double_click", "triple_click", "long_press", "enc_press", "enc_double", "enc_triple", "enc_long"].includes(t),
+          );
+          if (!resolvedAlready) {
+            scheduleSimTick(Math.max(dblMs, trpMs) + 45);
+          }
+        }
+      } catch (err) {
+        toast(err.message);
+      }
+    });
+    return simInputQueue;
   }
 
   function renderSimulatorView(pane) {
@@ -2967,6 +3263,32 @@
     const activeCtrlState = (runtimeSnapshot.controllers || []).find((c) => c.id === project.id);
     const virtualTargets = lastSimResult?.dry_run_targets || activeCtrlState?.dry_run_targets || {};
     const fastNow = Date.now();
+    const simProfIdx = Math.max(
+      0,
+      Math.min(
+        Math.max(0, (project.profiles?.length || 1) - 1),
+        Number(activeCtrlState?.active_profile ?? simActiveProfile ?? project.active_profile ?? 0),
+      ),
+    );
+    const simProf = project.profiles?.[simProfIdx] || project.profiles?.[0];
+
+    const switchSimProfile = async (targetIdx, stepDelta) => {
+      try {
+        const res = await api(`/api/macropads/${encodeURIComponent(project.id)}/active-profile`, "POST", {
+          profile_index: targetIdx,
+          step: stepDelta,
+        });
+        simActiveProfile = Number(res.active_profile ?? 0);
+        project.active_profile = simActiveProfile;
+        project.active_layer = simActiveProfile;
+        liveLedFrame = res.led_frame || liveLedFrame;
+        await refreshRuntimeSnapshot();
+        if (typeof renderTopbar === "function") renderTopbar();
+        renderSimulatorBody(pane);
+      } catch (err) {
+        toast(err.message);
+      }
+    };
 
     setChildren(
       pane,
@@ -3010,9 +3332,11 @@
               type: "button",
               class: "sm",
               onclick: async () => {
-                await api(`/api/macropads/${encodeURIComponent(project.id)}/simulate/reset`, "POST");
+                const res = await api(`/api/macropads/${encodeURIComponent(project.id)}/simulate/reset`, "POST");
                 lastSimResult = null;
                 simChordSelection = [];
+                simActiveProfile = res.active_profile ?? project.active_profile ?? 0;
+                liveLedFrame = res.led_frame || liveLedFrame;
                 await refreshRuntimeSnapshot();
                 renderSimulatorBody(pane);
                 toast("Simulation zurückgesetzt.");
@@ -3034,10 +3358,64 @@
             { class: "studio-card-head" },
             h("strong", {}, "Virtuelles Macropad testen"),
             h(
-              "span",
-              { class: "meta-line" },
-              `Profil: ${activeCtrlState?.active_profile ?? project.active_profile} · Modus: ${activeCtrlState?.active_encoder_mode ?? project.active_encoder_mode}`,
+              "div",
+              { class: "row-inline" },
+              h("span", { class: "swatch-dot", style: `background:${simProf?.color || "#0284c7"}` }),
+              h(
+                "span",
+                { class: "meta-line" },
+                `Profil ${simProfIdx + 1}: ${simProf?.name || `Profil ${simProfIdx + 1}`} · Modus: ${activeCtrlState?.active_encoder_mode ?? project.active_encoder_mode}`,
+              ),
             ),
+          ),
+          h(
+            "div",
+            { class: "row-inline", style: "justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:8px;" },
+            h(
+              "div",
+              { class: "row-inline", style: "flex-wrap:wrap;" },
+              (project.profiles || []).map((pr, prIdx) =>
+                h(
+                  "button",
+                  {
+                    type: "button",
+                    class: `sm${prIdx === simProfIdx ? " primary" : ""}`,
+                    onclick: () => switchSimProfile(prIdx, undefined),
+                  },
+                  h("span", { class: "swatch-dot", style: `background:${pr.color || "#0284c7"};margin-right:4px;` }),
+                  pr.name,
+                ),
+              ),
+              (project.profiles || []).length > 1
+                ? h(
+                    "button",
+                    {
+                      type: "button",
+                      class: "sm",
+                      title: "Nächstes Profil testen",
+                      onclick: () => switchSimProfile(undefined, 1),
+                    },
+                    "↻ +1",
+                  )
+                : null,
+            ),
+            liveLedFrame?.status_leds?.length
+              ? h(
+                  "div",
+                  { class: "row-inline" },
+                  liveLedFrame.status_leds.map((sl) =>
+                    h(
+                      "span",
+                      { class: "row-inline", title: `${sl.roleLabel}: ${sl.stateLabel}`, style: "font-size:11px;gap:4px;" },
+                      h("span", {
+                        class: `led-bulb${sl.active ? " on" : ""}`,
+                        style: `width:10px;height:10px;${sl.active ? `background:${sl.color};color:${sl.color}` : ""}`,
+                      }),
+                      `LED ${sl.index + 1}`,
+                    ),
+                  ),
+                )
+              : null,
           ),
           h(
             "div",
@@ -3048,43 +3426,98 @@
                 { class: "card-box" },
                 h("strong", {}, ctrl.label),
                 h("div", { class: "meta-line" }, `${ctrl.kind === "encoder" ? "Drehgeber" : "Taste"} · ${(ctrl.bindings || []).length} Regeln`),
-                ctrl.kind === "encoder"
-                  ? h(
-                      "div",
-                      { class: "row-inline" },
-                      h("button", { type: "button", class: "sm", onclick: () => triggerSimInput(ctrl.id, "ccw", fastNow) }, "↺ CCW"),
-                      h("button", { type: "button", class: "sm", onclick: () => triggerSimInput(ctrl.id, "cw", fastNow) }, "↻ CW"),
-                      h("button", { type: "button", class: "sm primary", onclick: () => triggerSimInput(ctrl.id, "cw", fastNow + 20) }, "↻ Schnell (Accel)"),
-                      ctrl.encoder_settings?.has_switch !== false
-                        ? h("button", { type: "button", class: "sm", onclick: () => triggerSimInput(ctrl.id, "enc_press") }, "Drücken")
-                        : null,
-                    )
-                  : h(
-                      "div",
-                      { class: "row-inline" },
-                      h("button", { type: "button", class: "sm primary", onclick: () => triggerSimInput(ctrl.id, "click") }, "Klick"),
-                      h("button", { type: "button", class: "sm", onclick: () => triggerSimInput(ctrl.id, "double_click") }, "2× Klick"),
-                      h("button", { type: "button", class: "sm", onclick: () => triggerSimInput(ctrl.id, "triple_click") }, "3× Klick"),
-                      h("button", { type: "button", class: "sm", onclick: () => triggerSimInput(ctrl.id, "long_press") }, "Lang"),
-                      h(
-                        "button",
-                        {
-                          type: "button",
-                          class: "sm",
-                          onmousedown: () => triggerSimInput(ctrl.id, "press"),
-                          onmouseup: () => triggerSimInput(ctrl.id, "release"),
-                        },
-                        "Halten / Loslassen",
+                  ctrl.kind === "encoder"
+                    ? h(
+                        "div",
+                        { class: "row-inline" },
+                        h("button", { type: "button", class: "sm", onclick: () => triggerSimInput(ctrl.id, "ccw", fastNow) }, "↺ CCW"),
+                        h("button", { type: "button", class: "sm", onclick: () => triggerSimInput(ctrl.id, "cw", fastNow) }, "↻ CW"),
+                        h("button", { type: "button", class: "sm primary", onclick: () => triggerSimInput(ctrl.id, "cw", fastNow + 20) }, "↻ Schnell (Accel)"),
+                        ctrl.encoder_settings?.has_switch !== false
+                          ? [
+                              h("button", { type: "button", class: "sm", onclick: () => triggerSimInput(ctrl.id, "enc_press") }, "Drücken"),
+                              h("button", { type: "button", class: "sm", onclick: () => triggerSimInput(ctrl.id, "enc_double") }, "2× Druck"),
+                              h("button", { type: "button", class: "sm", onclick: () => triggerSimInput(ctrl.id, "enc_triple") }, "3× Druck"),
+                              h("button", { type: "button", class: "sm", onclick: () => triggerSimInput(ctrl.id, "enc_long") }, "Lang"),
+                              h(
+                                "button",
+                                {
+                                  type: "button",
+                                  class: "sm",
+                                  title: "Realistischer Tastendruck mit echter Doppelklick- & Halte-Erkennung",
+                                  onpointerdown: (e) => {
+                                    e.preventDefault();
+                                    activeHoldControlId = ctrl.id;
+                                    triggerSimInput(ctrl.id, "press");
+                                  },
+                                  onpointerup: () => {
+                                    if (activeHoldControlId === ctrl.id) {
+                                      activeHoldControlId = null;
+                                      triggerSimInput(ctrl.id, "release");
+                                    }
+                                  },
+                                  onpointercancel: () => {
+                                    if (activeHoldControlId === ctrl.id) {
+                                      activeHoldControlId = null;
+                                      triggerSimInput(ctrl.id, "release");
+                                    }
+                                  },
+                                },
+                                "Halten / Loslassen",
+                              ),
+                            ]
+                          : null,
+                      )
+                    : h(
+                        "div",
+                        { class: "row-inline" },
+                        h("button", { type: "button", class: "sm primary", onclick: () => triggerSimInput(ctrl.id, "click") }, "Klick"),
+                        h("button", { type: "button", class: "sm", onclick: () => triggerSimInput(ctrl.id, "double_click") }, "2× Klick"),
+                        h("button", { type: "button", class: "sm", onclick: () => triggerSimInput(ctrl.id, "triple_click") }, "3× Klick"),
+                        h("button", { type: "button", class: "sm", onclick: () => triggerSimInput(ctrl.id, "long_press") }, "Lang"),
+                        h(
+                          "button",
+                          {
+                            type: "button",
+                            class: "sm",
+                            title: "Realistischer Tastendruck (einmal/zweimal tippen testet die echte Doppelklick-Erkennung)",
+                            onpointerdown: (e) => {
+                              e.preventDefault();
+                              activeHoldControlId = ctrl.id;
+                              triggerSimInput(ctrl.id, "press");
+                            },
+                            onpointerup: () => {
+                              if (activeHoldControlId === ctrl.id) {
+                                activeHoldControlId = null;
+                                triggerSimInput(ctrl.id, "release");
+                              }
+                            },
+                            onpointercancel: () => {
+                              if (activeHoldControlId === ctrl.id) {
+                                activeHoldControlId = null;
+                                triggerSimInput(ctrl.id, "release");
+                              }
+                            },
+                          },
+                          "Halten / Loslassen",
+                        ),
                       ),
-                    ),
               ),
             ),
           ),
-          lastSimResult?.results?.length
+          lastSimResult?.detected?.length || lastSimResult?.results?.length
             ? h(
                 "div",
                 { class: "status-banner ok" },
-                lastSimResult.results.map((r) => r.message).join(" | "),
+                `${
+                  (lastSimResult.detected || []).length
+                    ? `[${lastSimResult.detected.map((d) => d.trigger).join(", ")}] `
+                    : ""
+                }${
+                  (lastSimResult.results || []).length
+                    ? lastSimResult.results.map((r) => r.message).join(" | ")
+                    : "Eingabe erkannt – warte auf Bestätigung..."
+                }`,
               )
             : null,
         ),
@@ -3106,20 +3539,26 @@
             ? h(
                 "table",
                 { class: "diag-table" },
-                h("thead", {}, h("tr", {}, h("th", {}, "Ziel"), h("th", {}, "Status"), h("th", {}, "Hell"), h("th", {}, "Farbe"))),
+                h("thead", {}, h("tr", {}, h("th", {}, "Ziel"), h("th", {}, "Status"), h("th", {}, "Werte"), h("th", {}, "Farbe"))),
                 h(
                   "tbody",
                   {},
-                  Object.entries(virtualTargets).map(([tid, st]) =>
-                    h(
+                  Object.entries(virtualTargets).map(([tid, st]) => {
+                    const extras = [];
+                    if (st.brightness !== undefined) extras.push(`Hell ${st.brightness}%`);
+                    if (st.target_temp !== undefined) extras.push(`${Number(st.target_temp).toFixed(1)} °C`);
+                    if (st.volume !== undefined && st.volume !== 50) extras.push(`Vol ${st.volume}%`);
+                    if (st.speed !== undefined && st.speed !== 50) extras.push(`Lüfter ${st.speed}%`);
+                    if (st.position !== undefined && st.position !== 0) extras.push(`Pos ${st.position}%`);
+                    return h(
                       "tr",
                       {},
                       h("td", {}, st.name || tid),
                       h("td", {}, st.on ? "Ein" : "Aus"),
-                      h("td", {}, `${st.brightness}%`),
-                      h("td", { class: "mono" }, st.color),
-                    ),
-                  ),
+                      h("td", {}, extras.join(" · ") || `${st.brightness ?? 0}%`),
+                      h("td", { class: "mono" }, st.color || "–"),
+                    );
+                  }),
                 ),
               )
             : h("div", { class: "meta-line" }, "Noch keine simulierten Ziel-Änderungen."),
@@ -3336,6 +3775,9 @@
       if (activeView === "overview") {
         renderActiveStudioView();
       }
+    },
+    onProfileSwitched: (idx) => {
+      simActiveProfile = idx;
     },
     renderLayoutToolbar,
     pushUndoSnapshot,

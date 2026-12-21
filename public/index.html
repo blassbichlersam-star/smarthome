@@ -84,6 +84,7 @@
     <button id="logoHome" type="button" class="brand-link" aria-label="Smarthome – zum Dashboard"></button>
     <span class="topbar-crumb" id="topbarCrumb"></span>
     <span class="sp"></span>
+    <button id="pairingTopbarBtn" type="button" class="pairing-topbar-btn sm" hidden></button>
     <span class="topbar-user" id="topbarUser"></span>
     <button id="pwaInstallBtn" type="button" class="ghost sm" hidden></button>
     <button id="langToggle" type="button" class="ghost sm" aria-label="Sprache wechseln">DE</button>
@@ -99,12 +100,19 @@
 </div>
 
 <div id="a11yLive" class="sr-only" aria-live="polite" aria-atomic="true"></div>
+<div id="settingsOverlay" class="settings-overlay" role="dialog" aria-modal="true" aria-labelledby="settingsOverlayTitle" hidden></div>
 <dialog id="dlg"></dialog>
 <div id="toast" role="status" aria-live="polite"></div>
 <script src="/icons.js"></script>
 <script src="/i18n.js"></script>
 <script src="/board-editor.js"></script>
 <script src="/views-extra.js"></script>
+<script type="module" src="/webserial-mcu.js"></script>
+<script src="/theme-manager.js"></script>
+<script src="/dashboard-layout.js"></script>
+<script src="/dashboard-hub.js"></script>
+<script src="/modules-settings.js"></script>
+<script src="/flow-editor.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>

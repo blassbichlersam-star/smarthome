@@ -65,10 +65,10 @@ export const BLE_TEMPLATES: BleTemplateDef[] = [
   {
     id: "duoco_strip",
     label: "duoCo / ELK-BLEDOM LED-Streifen",
-    default_name: "ELK-BLEDOM-Test",
-    default_address: "BE:FF:20:00:44:02",
+    default_name: "SHY-V8.1.9R8578",
+    default_address: "BE:59:30:00:05:AD",
     device_type: "ble_light",
-    manufacturer: "ELK-BLEDOM",
+    manufacturer: "duoCo / ELK-BLEDOM",
     services: [
       {
         uuid: "0000fff0-0000-1000-8000-00805f9b34fb",
@@ -76,10 +76,33 @@ export const BLE_TEMPLATES: BleTemplateDef[] = [
         characteristics: [
           {
             uuid: "0000fff3-0000-1000-8000-00805f9b34fb",
-            label: "RGBW Steuerung",
-            properties: ["writeWithoutResponse", "write", "read"],
+            label: "RGB Steuerung",
+            properties: ["writeWithoutResponse"],
             data_format: "hex",
-            value_hex: "7e 00 04 f0 00 01 ff 00 ef",
+            value_hex: "7e 07 04 ff 00 01 02 01 ef",
+          },
+        ],
+      },
+    ],
+  },
+  {
+    id: "magic_lantern",
+    label: "Magic Lantern (MELK-OA21 · GRB)",
+    default_name: "MELK-OA21",
+    default_address: "BE:16:A2:00:0F:6D",
+    device_type: "ble_light",
+    manufacturer: "Magic Lantern / MELK",
+    services: [
+      {
+        uuid: "0000fff0-0000-1000-8000-00805f9b34fb",
+        label: "MELK-OA21 Light Service",
+        characteristics: [
+          {
+            uuid: "0000fff3-0000-1000-8000-00805f9b34fb",
+            label: "GRB Steuerung",
+            properties: ["writeWithoutResponse"],
+            data_format: "hex",
+            value_hex: "7e 04 04 f0 00 01 ff 00 ef",
           },
         ],
       },

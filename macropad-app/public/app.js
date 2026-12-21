@@ -231,7 +231,142 @@ const ENCODER_TRIGGERS = [
   ["enc_release", "Drücken · Loslassen"],
 ];
 
+const ENCODER_FUNCTION_GROUPS = [
+  {
+    label: "PC-Funktionen (Lokal / Hintergrund-Service / USB-HID)",
+    items: [
+      ["pc_volume", "PC-Systemlautstärke (Lauter / Leiser)"],
+      ["app_volume", "Einzelne App-Lautstärke (z. B. Spotify, Discord)"],
+      ["pc_media", "PC-Mediensteuerung (Nächster / Vorheriger Titel)"],
+      ["pc_scroll", "PC-Navigation / Scroll / Zoom"],
+      ["pc_hotkey", "Benutzerdefinierte Tastenkombination (CW / CCW)"],
+    ],
+  },
+  {
+    label: "SmartHome-Geräte (per Server)",
+    items: [
+      ["smarthome_brightness", "SmartHome-Lampe · Helligkeit (%)"],
+      ["smarthome_temp", "SmartHome-Thermostat · Temperatur (°C)"],
+      ["smarthome_volume", "SmartHome-Gerät · Lautstärke (%)"],
+      ["smarthome_hue", "SmartHome-Lampe · Farbton (0–360°)"],
+      ["smarthome_white", "SmartHome-Lampe · Weiß-Anteil (%)"],
+      ["smarthome_speed", "SmartHome-Lüfter · Drehzahl (%)"],
+      ["smarthome_position", "SmartHome-Rollladen · Position (%)"],
+    ],
+  },
+  {
+    label: "Direkt-LEDs (BLE / GPIO / NeoPixel ohne Server)",
+    items: [
+      ["direct_led_brightness", "Direkt-LED · Helligkeit (%)"],
+      ["direct_led_hue", "Direkt-LED · Farbton (0–360°)"],
+      ["direct_led_white", "Direkt-LED · Weiß-Anteil (%)"],
+    ],
+  },
+  {
+    label: "Erweitert",
+    items: [["variable", "Variable / Zähler steuern"]],
+  },
+];
+
+const ENCODER_SCROLL_MODES = [
+  ["arrows_ud", "Hoch / Runter (Pfeiltasten ↑ / ↓)"],
+  ["arrows_lr", "Links / Rechts (Pfeiltasten ← / →)"],
+  ["zoom", "Zoom rein / raus (Strg + / Strg −)"],
+  ["page_ud", "Seite hoch / runter (Bild ↑ / Bild ↓)"],
+  ["tabs", "Tabs wechseln (Strg+Tab / Strg+Umschalt+Tab)"],
+  ["undo_redo", "Rückgängig / Wiederholen (Strg+Z / Strg+Umschalt+Z)"],
+];
+
+const ENCODER_PRESS_LABELS = {
+  none: "Keine automatische Druck-Aktion (separat regelbar)",
+  mute: "Stumm schalten (Mute)",
+  play_pause: "Play / Pause",
+  toggle: "Ziel Ein / Aus schalten",
+  reset: "Auf Standardwert zurücksetzen",
+  hotkey: "Tastenkombination senden",
+  next_profile: "Nächstes Geräte-Profil",
+};
+
+function encoderFnDefaults(fn) {
+  switch (fn) {
+    case "pc_volume":
+      return { target_kind: "hid", step: 2, min: 0, max: 100, bounds: "clamp", reset_value: 50, press_action: "mute" };
+    case "app_volume":
+      return { target_kind: "hid", app_name: "", step: 5, min: 0, max: 100, bounds: "clamp", reset_value: 50, press_action: "mute" };
+    case "pc_media":
+      return { target_kind: "hid", step: 1, min: 0, max: 100, bounds: "clamp", press_action: "play_pause" };
+    case "pc_scroll":
+      return { target_kind: "hid", step: 1, scroll_mode: "arrows_ud", press_action: "none" };
+    case "pc_hotkey":
+      return { target_kind: "hid", step: 1, cw_keys: ["RIGHT"], ccw_keys: ["LEFT"], press_keys: ["ENTER"], press_action: "none" };
+    case "smarthome_brightness":
+      return { target_kind: "smarthome", step: 8, min: 0, max: 100, bounds: "clamp", reset_value: 80, press_action: "toggle" };
+    case "smarthome_temp":
+      return { target_kind: "smarthome", step: 0.5, min: 15, max: 30, bounds: "clamp", reset_value: 21, press_action: "toggle" };
+    case "smarthome_volume":
+      return { target_kind: "smarthome", step: 5, min: 0, max: 100, bounds: "clamp", reset_value: 40, press_action: "mute" };
+    case "smarthome_hue":
+      return { target_kind: "smarthome", step: 18, min: 0, max: 360, bounds: "wrap", reset_value: 0, press_action: "toggle" };
+    case "smarthome_white":
+      return { target_kind: "smarthome", step: 10, min: 0, max: 100, bounds: "clamp", reset_value: 50, press_action: "toggle" };
+    case "smarthome_speed":
+      return { target_kind: "smarthome", step: 10, min: 0, max: 100, bounds: "clamp", reset_value: 50, press_action: "toggle" };
+    case "smarthome_position":
+      return { target_kind: "smarthome", step: 10, min: 0, max: 100, bounds: "clamp", reset_value: 50, press_action: "toggle" };
+    case "direct_led_brightness":
+      return { target_kind: "direct_led", step: 8, min: 0, max: 100, bounds: "clamp", reset_value: 80, press_action: "toggle" };
+    case "direct_led_hue":
+      return { target_kind: "direct_led", step: 18, min: 0, max: 360, bounds: "wrap", reset_value: 0, press_action: "toggle" };
+    case "direct_led_white":
+      return { target_kind: "direct_led", step: 10, min: 0, max: 100, bounds: "clamp", reset_value: 50, press_action: "toggle" };
+    case "variable":
+      return { target_kind: "variable", step: 1, min: 0, max: 100, bounds: "clamp", reset_value: 0, press_action: "reset" };
+    default:
+      return { target_kind: "hid", step: 2, min: 0, max: 100, bounds: "clamp", reset_value: 50, press_action: "mute" };
+  }
+}
+
+function pickCompatibleSmartHomeBundleId(fn) {
+  const bundles = smarthomeTargets?.bundles || [];
+  if (!bundles.length) return null;
+  let match = null;
+  if (fn === "smarthome_temp") match = bundles.find((b) => b.type === "thermostat");
+  else if (fn === "smarthome_speed") match = bundles.find((b) => b.type === "fan");
+  else if (fn === "smarthome_position") match = bundles.find((b) => b.type === "cover");
+  else if (fn === "smarthome_hue") match = bundles.find((b) => b.type === "rgb" || b.type === "rgbw");
+  else if (fn === "smarthome_white") match = bundles.find((b) => b.type === "rgbw");
+  else if (fn === "smarthome_brightness") match = bundles.find((b) => ["dimmer", "rgb", "rgbw"].includes(b.type));
+  return (match || bundles[0]).id;
+}
+
+function createDefaultEncoderConfig(prof) {
+  const hasBundles = (smarthomeTargets?.bundles || []).length > 0 && project?.plugin_connected;
+  const hasDirect = (project?.direct_targets || []).length > 0;
+  const fn = prof?.mode === "macro" ? "pc_volume" : hasBundles ? "smarthome_brightness" : hasDirect ? "direct_led_brightness" : "pc_volume";
+  const defs = encoderFnDefaults(fn);
+  return {
+    fn,
+    bundle_id: fn.startsWith("smarthome_") ? pickCompatibleSmartHomeBundleId(fn) : null,
+    direct_target_id: fn.startsWith("direct_led_") ? (defaultDirectTargetId() || null) : null,
+    step: defs.step,
+    min: defs.min,
+    max: defs.max,
+    bounds: defs.bounds || "clamp",
+    reset_value: defs.reset_value,
+    scroll_mode: defs.scroll_mode || "arrows_ud",
+    cw_keys: defs.cw_keys,
+    ccw_keys: defs.ccw_keys,
+    press_keys: defs.press_keys,
+    press_action: defs.press_action || "none",
+  };
+}
+
 const ACTION_GROUPS = [
+  {
+    label: "Drehgeber-Funktion (Zentral · je Profil konfigurierbar)",
+    encoderOnly: true,
+    items: [["encoder:encoder_function", "Drehgeber-Funktion (PC-Lautstärke / SmartHome / LED / Custom)"]],
+  },
   {
     label: "Direkt-LED / BLE / PWM / WLAN",
     items: [
@@ -269,11 +404,12 @@ const ACTION_GROUPS = [
     ],
   },
   {
-    label: "Tastatur & Medien (USB-HID)",
+    label: "Tastatur, Medien & Hintergrund-Service",
     items: [
       ["hid:hotkey", "Tastenkombination (Hotkey)"],
       ["hid:text", "Textbaustein tippen"],
       ["hid:media", "Medientaste (Play / Vol / Mute)"],
+      ["hid:app_volume", "App-Lautstärke steuern (Spotify / Discord / …)"],
     ],
   },
   {
@@ -403,6 +539,19 @@ const BUILTIN_TEMPLATES = [
     ],
   },
   {
+    id: "tpl_enc_central_fn",
+    kind: "encoder",
+    name: "Drehgeber: Zentrale Funktion (PC-Lautstärke / SmartHome-Gerät / LED pro Profil)",
+    rules: () => [
+      {
+        trigger: "cw",
+        action: "encoder_function",
+        target_kind: "hid",
+        encoder_config: createDefaultEncoderConfig(project?.profiles?.[activeProfileIndex()]),
+      },
+    ],
+  },
+  {
     id: "tpl_all_leds_toggle",
     kind: "button",
     name: "Taste: Alle LEDs gleichzeitig Ein / Aus",
@@ -418,7 +567,7 @@ let project = null;
 let selectedControlId = null;
 let multiSelectedIds = new Set();
 let validationState = { valid: true, errors: [], warnings: [], usedPins: [], pinIssues: {} };
-let smarthomeTargets = { bundles: [], groups: [] };
+let smarthomeTargets = { bundles: [], groups: [], scenes: [] };
 let systemPresets = [];
 let onboardingState = { first_run: false, completed: true, capabilities: {} };
 let dirty = false;
@@ -447,9 +596,13 @@ let serialToolchain = { arduino_cli: false, platformio: false, managed_ready: fa
 let serialScanMsg = "";
 let webSerialDeviceInfo = null;
 let flashRunning = false;
+let flashCancelling = false;
+let activeFlashJobId = null;
+let flashAbortController = null;
 let flashLogText = "";
 let flashErrorText = "";
 let flashSuccessText = "";
+let flashCancelledText = "";
 let wizardState = null;
 let appCapabilities = {};
 let flashWifiSsid = "";
@@ -704,14 +857,24 @@ function promoteLegacyLayerMacros(ctrl) {
 function getEffectiveRulesForControl(ctrl, profIdx = activeProfileIndex(), includeAllProfiles = false) {
   const list = [...(ctrl.bindings || [])].sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
   if (includeAllProfiles) return list;
-  return list.filter(
-    (b) =>
-      b.profile_index === null ||
-      b.profile_index === undefined ||
-      Number(b.profile_index) === profIdx ||
-      b.action === "next_profile" ||
-      b.action === "set_profile",
-  );
+  return list.filter((b) => {
+    if (b.profile_index === null || b.profile_index === undefined || Number(b.profile_index) === profIdx) {
+      return true;
+    }
+    if (b.action === "next_profile") {
+      const hasSibling = list.some(
+        (o) =>
+          o.id !== b.id &&
+          !o.disabled &&
+          o.trigger === b.trigger &&
+          o.profile_index !== null &&
+          o.profile_index !== undefined &&
+          Number(o.profile_index) !== Number(b.profile_index),
+      );
+      return !hasSibling;
+    }
+    return false;
+  });
 }
 
 function triggerLabel(trig) {
@@ -745,6 +908,47 @@ function triggerShort(trig) {
 function formatRuleActionSummary(b) {
   if (!b) return "Keine Aktion";
   switch (b.action) {
+    case "encoder_function": {
+      const cfg = b.encoder_config || { fn: "pc_volume" };
+      const fnNames = {
+        pc_volume: "PC-Lautstärke",
+        app_volume: `App-Lautstärke${cfg.app_name ? ` „${cfg.app_name}“` : ""}`,
+        pc_media: "PC-Medien (Titel)",
+        pc_scroll: `PC-Navigation (${ENCODER_SCROLL_MODES.find(([k]) => k === cfg.scroll_mode)?.[1]?.split(" (")[0] || "Scroll"})`,
+        pc_hotkey: `PC-Hotkeys (${(cfg.cw_keys || []).join("+")} / ${(cfg.ccw_keys || []).join("+")})`,
+        smarthome_brightness: "SmartHome Helligkeit",
+        smarthome_temp: "SmartHome Temperatur",
+        smarthome_volume: "SmartHome Lautstärke",
+        smarthome_hue: "SmartHome Farbton",
+        smarthome_white: "SmartHome Weiß",
+        smarthome_speed: "SmartHome Lüfter",
+        smarthome_position: "SmartHome Rollladen",
+        direct_led_brightness: "Direkt-LED Helligkeit",
+        direct_led_hue: "Direkt-LED Farbton",
+        direct_led_white: "Direkt-LED Weiß",
+        variable: `Variable „${cfg.variable_name || "encoder_val"}“`,
+      };
+      let targetStr = "";
+      if (cfg.fn?.startsWith("smarthome_")) {
+        if (Number(cfg.bundle_id) === -1) targetStr = " · Alle";
+        else if (Number(cfg.bundle_id) === -2) targetStr = " · Aktiv";
+        else {
+          const fb = (smarthomeTargets.bundles || []).find((x) => x.id === Number(cfg.bundle_id));
+          if (fb) targetStr = ` · ${fb.name}`;
+        }
+      } else if (cfg.fn?.startsWith("direct_led_")) {
+        if (cfg.direct_target_id === "__all__") targetStr = " · Alle LEDs";
+        else if (cfg.direct_target_id === "__selected__") targetStr = " · Aktive LED";
+        else {
+          const fd = (project?.direct_targets || []).find((x) => x.id === cfg.direct_target_id);
+          if (fd) targetStr = ` · ${fd.name}`;
+        }
+      }
+      const unit = cfg.fn === "smarthome_temp" ? " °C" : cfg.fn?.endsWith("_hue") ? "°" : cfg.fn?.startsWith("pc_") ? "" : "%";
+      const stepHint = !cfg.fn?.startsWith("pc_") && cfg.step ? ` (±${cfg.step}${unit})` : "";
+      const pressHint = cfg.press_action && cfg.press_action !== "none" ? ` · Druck: ${ENCODER_PRESS_LABELS[cfg.press_action]?.split(" (")[0] || cfg.press_action}` : "";
+      return `${fnNames[cfg.fn] || cfg.fn}${targetStr}${stepHint}${pressHint}`;
+    }
     case "toggle":
       return b.target_kind === "smarthome" ? "SmartHome Ein/Aus" : "LED Ein/Aus";
     case "turn_on":
@@ -812,12 +1016,29 @@ function formatRuleActionSummary(b) {
       return "Gruppe Ein/Aus";
     case "group_brightness":
       return `Gruppe Helligkeit ${(b.step ?? 10) >= 0 ? "+" : ""}${b.step ?? 10}%`;
-    case "scene":
-      return `Szene (${b.steps?.length || 0} Geräte)`;
+    case "app_volume": {
+      const target = b.app_name ? `„${b.app_name}“` : "App wählen";
+      const valTxt = b.volume_mute
+        ? "Stumm"
+        : b.volume_percent !== undefined
+          ? `${b.volume_percent}%`
+          : `${(b.volume_delta ?? b.step ?? 5) >= 0 ? "+" : ""}${b.volume_delta ?? b.step ?? 5}%`;
+      return `App-Lautstärke ${target}: ${valTxt}`;
+    }
+    case "scene": {
+      const sid = Number(b.scene_id || 0);
+      const found = sid > 0 ? (smarthomeTargets.scenes || []).find((s) => Number(s.id) === sid) : null;
+      if (found) return `Server-Szene: ${found.name} (#${found.id})`;
+      if (sid > 0) return `Server-Szene #${sid}`;
+      return `Szene (${b.steps?.length || 0} Alt-Schritte)`;
+    }
     case "next_profile":
-      return "Geräte-Profil wechseln";
-    case "set_profile":
-      return `Geräte-Profil #${(b.target_profile_index ?? 0) + 1}`;
+      return Number(b.step) < 0 ? "Vorheriges Geräte-Profil (−1)" : "Nächstes Geräte-Profil (+1)";
+    case "set_profile": {
+      const tgtIdx = Math.max(0, Math.trunc(Number(b.target_profile_index) || 0));
+      const pName = project?.profiles?.[tgtIdx]?.name;
+      return `Geräte-Profil → ${pName || `#${tgtIdx + 1}`}`;
+    }
     case "hotkey":
       return `Hotkey ${(b.keys || []).join("+") || "–"}`;
     case "text":
@@ -942,12 +1163,14 @@ function controlSymbolInfo(ctrl) {
       else icon = "bulb";
     }
     const summary =
-      rules.length === 1
-        ? `${triggerShort(first.trigger)}: ${formatRuleActionSummary(first)}`
-        : rules
-            .slice(0, 2)
-            .map((r) => `${triggerShort(r.trigger)}: ${formatRuleActionSummary(r)}`)
-            .join(" · ");
+      rules.length === 1 && first.action === "encoder_function"
+        ? formatRuleActionSummary(first)
+        : rules.length === 1
+          ? `${triggerShort(first.trigger)}: ${formatRuleActionSummary(first)}`
+          : rules
+              .slice(0, 2)
+              .map((r) => (r.action === "encoder_function" ? formatRuleActionSummary(r) : `${triggerShort(r.trigger)}: ${formatRuleActionSummary(r)}`))
+              .join(" · ");
     return { icon, summary, role: ctrl.kind, ruleCount: rules.length };
   }
 
@@ -1097,6 +1320,13 @@ function rebuildControllerGrid(ctrl, cols, rows) {
 
 function renderMatrixPinsSection(ctrl, pinOptsFn, validationObj, onChanged) {
   ensureMatrixArrays(ctrl);
+  const scanDir = ctrl.matrix_scan_direction === "cols_out_rows_in" ? "cols_out_rows_in" : "rows_out_cols_in";
+  const rowsAreOutputs = scanDir === "rows_out_cols_in";
+  const rowCap = rowsAreOutputs ? "digital_out" : "digital_in";
+  const colCap = rowsAreOutputs ? "digital_in" : "digital_out";
+  const rowRole = rowsAreOutputs ? "Outputs" : "Inputs";
+  const colRole = rowsAreOutputs ? "Inputs" : "Outputs";
+
   return h(
     "div",
     { class: "card-box" },
@@ -1104,16 +1334,41 @@ function renderMatrixPinsSection(ctrl, pinOptsFn, validationObj, onChanged) {
       "div",
       { class: "row-inline", style: "justify-content:space-between;" },
       h("strong", {}, "Schalter-Matrix Pins (Zeilen × Spalten)"),
-      h("span", { class: "meta-line" }, `${ctrl.rows} Zeilen (Outputs) × ${ctrl.cols} Spalten (Inputs)`),
+      h("span", { class: "meta-line" }, `${ctrl.rows} Zeilen (${rowRole}) × ${ctrl.cols} Spalten (${colRole})`),
     ),
-    h("div", { class: "meta-line" }, "Zeilen-Pins benötigen Ausgangs-GPIOs (keine reinen Eingänge wie GPIO 34–39). Drehgeber nutzen eigene GPIOs."),
+    h(
+      "label",
+      { class: "field" },
+      "Scan-Richtung (Output → Input)",
+      h(
+        "select",
+        {
+          "aria-label": "Matrix Scan-Richtung",
+          onchange: (e) => {
+            ctrl.matrix_scan_direction = e.target.value === "cols_out_rows_in" ? "cols_out_rows_in" : "rows_out_cols_in";
+            onChanged();
+          },
+        },
+        [
+          ["rows_out_cols_in", "Zeilen = Outputs · Spalten = Inputs (Standard)"],
+          ["cols_out_rows_in", "Spalten = Outputs · Zeilen = Inputs (Umgekehrt)"],
+        ].map(([v, l]) => h("option", { value: v, selected: scanDir === v }, l)),
+      ),
+    ),
+    h(
+      "div",
+      { class: "meta-line" },
+      rowsAreOutputs
+        ? "Zeilen-Pins arbeiten als Ausgang (Output), Spalten-Pins als Eingang (INPUT_PULLUP). Ausgangs-Pins dürfen keine reinen Eingänge (z. B. GPIO 34–39 auf klassischem ESP32) sein."
+        : "Spalten-Pins arbeiten als Ausgang (Output), Zeilen-Pins als Eingang (INPUT_PULLUP). Ausgangs-Pins dürfen keine reinen Eingänge (z. B. GPIO 34–39 auf klassischem ESP32) sein.",
+    ),
     h(
       "div",
       { class: "grid-2" },
       h(
         "div",
         { class: "card-box" },
-        h("strong", {}, "Matrix-Zeilen (Outputs)"),
+        h("strong", {}, `Matrix-Zeilen (${rowRole})`),
         (ctrl.matrix_row_pins || []).map((pin, rIdx) => {
           const issues = getPinIssuesForPin(pin, validationObj);
           const cls = pinFieldStatusClass(pin, validationObj);
@@ -1130,7 +1385,7 @@ function renderMatrixPinsSection(ctrl, pinOptsFn, validationObj, onChanged) {
                   onChanged();
                 },
               },
-              pinOptsFn("digital_out", pin),
+              pinOptsFn(rowCap, pin),
             ),
             issues.map((iss) => h("span", { class: `pin-issue-msg ${iss.level}` }, iss.message)),
           );
@@ -1139,7 +1394,7 @@ function renderMatrixPinsSection(ctrl, pinOptsFn, validationObj, onChanged) {
       h(
         "div",
         { class: "card-box" },
-        h("strong", {}, "Matrix-Spalten (Inputs)"),
+        h("strong", {}, `Matrix-Spalten (${colRole})`),
         (ctrl.matrix_col_pins || []).map((pin, cIdx) => {
           const issues = getPinIssuesForPin(pin, validationObj);
           const cls = pinFieldStatusClass(pin, validationObj);
@@ -1156,7 +1411,7 @@ function renderMatrixPinsSection(ctrl, pinOptsFn, validationObj, onChanged) {
                   onChanged();
                 },
               },
-              pinOptsFn("digital_in", pin),
+              pinOptsFn(colCap, pin),
             ),
             issues.map((iss) => h("span", { class: `pin-issue-msg ${iss.level}` }, iss.message)),
           );
@@ -1180,46 +1435,71 @@ function renderTopbar() {
 
   const pIdx = activeProfileIndex();
   const profiles = project.profiles || [];
+  const switchEditorProfile = (nextIdx) => {
+    const clamped = Math.max(0, Math.min(Math.max(0, profiles.length - 1), nextIdx));
+    project.active_profile = clamped;
+    project.active_layer = clamped;
+    if (Array.isArray(project.layers_config)) {
+      project.layers_config.forEach((l) => {
+        if (l && (l.mode === "permanent" || /^layer_\d+$/.test(String(l.id || "")))) {
+          l.active = l.index === clamped;
+        }
+      });
+    }
+    editingRuleId = null;
+    markDirty();
+    renderAll();
+    window.StudioModules?.onProfileSwitched?.(clamped);
+    if (project.id) {
+      api(`/api/macropads/${encodeURIComponent(project.id)}/active-profile`, "POST", {
+        profile_index: clamped,
+      }).catch(() => {});
+    }
+  };
+
   setChildren(
     $("#profileSwitchBar"),
-    profiles.map((prof, idx) =>
+    [
+      ...profiles.map((prof, idx) =>
+        h(
+          "button",
+          {
+            type: "button",
+            role: "tab",
+            class: "prof-pill",
+            tabindex: idx === pIdx ? "0" : "-1",
+            "aria-selected": idx === pIdx ? "true" : "false",
+            title: `Zu „${prof.name}“ wechseln`,
+            onclick: () => switchEditorProfile(idx),
+            onkeydown: (e) => {
+              if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key) || profiles.length < 2) return;
+              e.preventDefault();
+              let next = idx;
+              if (e.key === "ArrowRight") next = (idx + 1) % profiles.length;
+              else if (e.key === "ArrowLeft") next = (idx - 1 + profiles.length) % profiles.length;
+              else if (e.key === "Home") next = 0;
+              else if (e.key === "End") next = profiles.length - 1;
+              switchEditorProfile(next);
+              const btns = $("#profileSwitchBar")?.querySelectorAll('[role="tab"]');
+              if (btns && btns[next]) btns[next].focus();
+            },
+          },
+          h("span", { class: "swatch-dot", style: `background:${prof.color || "#0284c7"}` }),
+          prof.name,
+        ),
+      ),
       h(
         "button",
         {
           type: "button",
-          role: "tab",
-          class: "prof-pill",
-          tabindex: idx === pIdx ? "0" : "-1",
-          "aria-selected": idx === pIdx ? "true" : "false",
-          title: `Im Editor zu „${prof.name}“ wechseln (ändert nur die Bearbeitungsansicht)`,
-          onclick: () => {
-            project.active_profile = idx;
-            project.active_layer = idx;
-            editingRuleId = null;
-            markDirty();
-            renderAll();
-          },
-          onkeydown: (e) => {
-            if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key) || profiles.length < 2) return;
-            e.preventDefault();
-            let next = idx;
-            if (e.key === "ArrowRight") next = (idx + 1) % profiles.length;
-            else if (e.key === "ArrowLeft") next = (idx - 1 + profiles.length) % profiles.length;
-            else if (e.key === "Home") next = 0;
-            else if (e.key === "End") next = profiles.length - 1;
-            project.active_profile = next;
-            project.active_layer = next;
-            editingRuleId = null;
-            markDirty();
-            renderAll();
-            const btns = $("#profileSwitchBar")?.querySelectorAll('[role="tab"]');
-            if (btns && btns[next]) btns[next].focus();
-          },
+          class: "sm ghost",
+          title: "Profile hinzufügen, umbenennen, Farben & LED-Slots festlegen",
+          "aria-label": "Profile verwalten",
+          onclick: () => window.StudioModules?.switchView?.("layers"),
         },
-        h("span", { class: "swatch-dot", style: `background:${prof.color || "#0284c7"}` }),
-        prof.name,
+        "⚙ Profile",
       ),
-    ),
+    ],
   );
 }
 
@@ -1834,13 +2114,25 @@ function renderStatusLedBezel() {
       (p) => !Number.isInteger(p) || getPinIssuesForPin(p).some((x) => x.level === "error"),
     );
 
+  const profiles = project.profiles || [];
+  const activeSlot = Math.max(0, Math.min(2, Math.trunc(Number(prof?.led_slot ?? pIdx) || 0)));
+  const slotProf0 = profiles.find((p) => Number(p.led_slot ?? p.index) === 0) || profiles[0];
+  const slotProf1 = profiles.find((p) => Number(p.led_slot ?? p.index) === 1) || profiles[1];
   const leds = [
-    { label: "Profil 1", active: !sledDisabled && pIdx === 0, color: project.profiles?.[0]?.color || "#0284c7" },
-    { label: "Profil 2", active: !sledDisabled && pIdx === 1, color: project.profiles?.[1]?.color || "#10b981" },
     {
-      label: hasSledError ? "Status · Pin fehlt" : "Status",
+      label: activeSlot === 0 ? prof?.name || "LED 1" : slotProf0?.name || "LED 1",
+      active: !sledDisabled && activeSlot === 0,
+      color: (activeSlot === 0 ? prof?.color : slotProf0?.color) || "#0284c7",
+    },
+    {
+      label: activeSlot === 1 ? prof?.name || "LED 2" : slotProf1?.name || "LED 2",
+      active: !sledDisabled && activeSlot === 1,
+      color: (activeSlot === 1 ? prof?.color : slotProf1?.color) || "#10b981",
+    },
+    {
+      label: hasSledError ? "Status · Pin fehlt" : activeSlot === 2 ? prof?.name || "Status" : "Status",
       active: !sledDisabled,
-      color: hasSledError ? "#ef4444" : "#22c55e",
+      color: hasSledError ? "#ef4444" : activeSlot === 2 ? prof?.color || "#22c55e" : "#22c55e",
     },
   ];
 
@@ -1941,9 +2233,12 @@ function renderPadGrid() {
         {
           type: "button",
           role: "gridcell",
+          "data-control-id": ctrl.id,
+          "data-row": String(ctrl.row ?? 0),
+          "data-col": String(ctrl.col ?? 0),
           "aria-pressed": isSelected ? "true" : "false",
           "aria-label": `${ctrl.label} (${roleTag}): ${info.summary}`,
-          style: `left:${leftPx}px; top:${topPx}px; width:${widthPx}px; height:${heightPx}px;`,
+          style: `left:${leftPx}px; top:${topPx}px; width:${widthPx}px; height:${heightPx}px;${ledColor ? ` --key-led:${ledColor};` : ""}`,
           class: `sym-key free-placed${shapeCls}${ctrl.kind === "encoder" ? " encoder" : ""}${isSelected ? " selected" : ""}${isMulti ? " multi-selected" : ""}${info.role === "profile" ? " is-profile-key" : ""}${info.role === "mode" ? " is-mode-key" : ""}${hasErr ? " has-pin-error" : ""}`,
           onclick: (e) => {
             if (e.shiftKey || e.ctrlKey || e.metaKey) {
@@ -1962,11 +2257,10 @@ function renderPadGrid() {
         h(
           "div",
           { class: "sym-key-badges" },
-          h("span", { class: "sym-role-tag" }, roleTag),
           hasErr
-            ? h("span", { class: "sym-count-tag", style: "color:var(--warn);border-color:var(--warn);" }, "⚠ Pin fehlt")
-            : info.ruleCount > 0
-              ? h("span", { class: `sym-count-tag${info.ruleCount > 1 ? " multi" : ""}` }, `${info.ruleCount}×`)
+            ? h("span", { class: "sym-issue-dot", title: "Pin-Konflikt oder fehlende Belegung" }, "!")
+            : info.ruleCount > 1
+              ? h("span", { class: "sym-count-tag multi", title: `${info.ruleCount} Aktionen` }, `${info.ruleCount}×`)
               : null,
         ),
         h("div", { class: "sym-icon-wrap" }, svgIcon(info.icon, 22)),
@@ -2048,9 +2342,13 @@ function renderPadGrid() {
             {
               type: "button",
               role: "gridcell",
+              "data-control-id": ctrl.id,
+              "data-row": String(r),
+              "data-col": String(c),
               "aria-pressed": isSelected ? "true" : "false",
               "aria-label": `${ctrl.label} (${roleTag}): ${info.summary}`,
-              class: `sym-key${ctrl.kind === "encoder" ? " encoder" : ""}${isSelected ? " selected" : ""}${isMulti ? " multi-selected" : ""}${info.role === "profile" ? " is-profile-key" : ""}${info.role === "mode" ? " is-mode-key" : ""}${hasErr ? " has-pin-error" : ""}`,
+              style: ledColor ? `--key-led:${ledColor};` : "",
+              class: `sym-key${ctrl.shape ? ` shape-${ctrl.shape}` : ""}${ctrl.kind === "encoder" ? " encoder" : ""}${isSelected ? " selected" : ""}${isMulti ? " multi-selected" : ""}${info.role === "profile" ? " is-profile-key" : ""}${info.role === "mode" ? " is-mode-key" : ""}${hasErr ? " has-pin-error" : ""}`,
               onclick: (e) => {
                 if (e.shiftKey || e.ctrlKey || e.metaKey) {
                   if (multiSelectedIds.has(ctrl.id)) multiSelectedIds.delete(ctrl.id);
@@ -2068,11 +2366,10 @@ function renderPadGrid() {
             h(
               "div",
               { class: "sym-key-badges" },
-              h("span", { class: "sym-role-tag" }, roleTag),
               hasErr
-                ? h("span", { class: "sym-count-tag", style: "color:var(--warn);border-color:var(--warn);" }, "⚠ Pin fehlt")
-                : info.ruleCount > 0
-                  ? h("span", { class: `sym-count-tag${info.ruleCount > 1 ? " multi" : ""}` }, `${info.ruleCount}×`)
+                ? h("span", { class: "sym-issue-dot", title: "Pin-Konflikt oder fehlende Belegung" }, "!")
+                : info.ruleCount > 1
+                  ? h("span", { class: "sym-count-tag multi", title: `${info.ruleCount} Aktionen` }, `${info.ruleCount}×`)
                   : null,
             ),
             h("div", { class: "sym-icon-wrap" }, svgIcon(info.icon, 24)),
@@ -2164,7 +2461,13 @@ function renderValidationStrip() {
 // --- Action Editor Helpers ---
 function actionCapabilityNotice(rule) {
   const notes = [];
-  if ((rule.action === "hotkey" || rule.action === "text" || rule.action === "media") && !boardSupportsUsbHid()) {
+  const encFn = rule.action === "encoder_function" ? rule.encoder_config?.fn || "pc_volume" : null;
+  const needsPcHid =
+    rule.action === "hotkey" ||
+    rule.action === "text" ||
+    rule.action === "media" ||
+    (encFn !== null && encFn.startsWith("pc_"));
+  if (needsPcHid && !boardSupportsUsbHid()) {
     if (boardSupportsBle()) {
       notes.push({
         warn: false,
@@ -2179,6 +2482,7 @@ function actionCapabilityNotice(rule) {
   }
   if (
     rule.target_kind === "smarthome" ||
+    (encFn !== null && encFn.startsWith("smarthome_")) ||
     ["set_bundle", "group_toggle", "group_brightness", "scene"].includes(rule.action)
   ) {
     if (!project.plugin_connected) {
@@ -2207,6 +2511,402 @@ function renderDynamicStepFields(stepObj, onMutate, isSubStep = false) {
     ["set_bundle", "group_toggle", "group_brightness", "scene"].includes(act);
 
   const fields = [];
+
+  if (act === "encoder_function") {
+    if (!stepObj.encoder_config) {
+      stepObj.encoder_config = createDefaultEncoderConfig(project?.profiles?.[activeProfileIndex()]);
+    }
+    const cfg = stepObj.encoder_config;
+    const fn = cfg.fn || "pc_volume";
+    const isSh = fn.startsWith("smarthome_");
+    const isDl = fn.startsWith("direct_led_");
+    const isVar = fn === "variable";
+    const isPc = !isSh && !isDl && !isVar;
+
+    const compatibleBundles = shBundles.filter((b) => {
+      if (fn === "smarthome_temp") return b.type === "thermostat";
+      if (fn === "smarthome_speed") return b.type === "fan";
+      if (fn === "smarthome_position") return b.type === "cover";
+      if (fn === "smarthome_hue") return b.type === "rgb" || b.type === "rgbw";
+      if (fn === "smarthome_white") return b.type === "rgbw";
+      if (fn === "smarthome_brightness") return ["dimmer", "rgb", "rgbw", "switch"].includes(b.type);
+      return true;
+    });
+    const listBundles = compatibleBundles.length > 0 ? compatibleBundles : shBundles;
+
+    const allowedPressOptions = ["none"];
+    if (fn === "pc_volume" || fn === "app_volume" || fn === "smarthome_volume") allowedPressOptions.push("mute");
+    if (isPc) allowedPressOptions.push("play_pause");
+    if (isSh || isDl || isVar) allowedPressOptions.push("toggle", "reset");
+    allowedPressOptions.push("hotkey", "next_profile");
+
+    const unitLabel = fn === "smarthome_temp" ? "°C" : fn.endsWith("_hue") ? "°" : "%";
+
+    fields.push(
+      h(
+        "div",
+        { class: "card-box" },
+        h(
+          "label",
+          { class: "field" },
+          "Was soll der Drehgeber in diesem Profil steuern?",
+          h(
+            "select",
+            {
+              onchange: (e) => {
+                const nextFn = e.target.value;
+                const defs = encoderFnDefaults(nextFn);
+                cfg.fn = nextFn;
+                stepObj.target_kind = defs.target_kind;
+                cfg.step = defs.step;
+                cfg.min = defs.min;
+                cfg.max = defs.max;
+                cfg.bounds = defs.bounds || "clamp";
+                cfg.reset_value = defs.reset_value;
+                cfg.press_action = defs.press_action || "none";
+                if (defs.scroll_mode) cfg.scroll_mode = defs.scroll_mode;
+                if (defs.cw_keys) cfg.cw_keys = [...defs.cw_keys];
+                if (defs.ccw_keys) cfg.ccw_keys = [...defs.ccw_keys];
+                if (defs.press_keys) cfg.press_keys = [...defs.press_keys];
+                if (nextFn.startsWith("smarthome_")) {
+                  cfg.bundle_id = pickCompatibleSmartHomeBundleId(nextFn);
+                  stepObj.bundle_id = cfg.bundle_id;
+                  cfg.direct_target_id = null;
+                  stepObj.direct_target_id = null;
+                } else if (nextFn.startsWith("direct_led_")) {
+                  cfg.direct_target_id = defaultDirectTargetId() || null;
+                  stepObj.direct_target_id = cfg.direct_target_id;
+                  cfg.bundle_id = null;
+                  stepObj.bundle_id = null;
+                } else {
+                  cfg.bundle_id = null;
+                  stepObj.bundle_id = null;
+                  cfg.direct_target_id = null;
+                  stepObj.direct_target_id = null;
+                }
+                onMutate(true);
+              },
+            },
+            ENCODER_FUNCTION_GROUPS.map((grp) =>
+              h(
+                "optgroup",
+                { label: grp.label },
+                grp.items.map(([val, lbl]) => h("option", { value: val, selected: fn === val }, lbl)),
+              ),
+            ),
+          ),
+        ),
+
+        isSh
+          ? shBundles.length
+            ? h(
+                "label",
+                { class: "field" },
+                "SmartHome-Zielgerät",
+                h(
+                  "select",
+                  {
+                    onchange: (e) => {
+                      const v = e.target.value !== "" ? Number(e.target.value) : null;
+                      cfg.bundle_id = v;
+                      stepObj.bundle_id = v;
+                      onMutate(true);
+                    },
+                  },
+                  [
+                    h("option", { value: "", selected: cfg.bundle_id === null || cfg.bundle_id === undefined }, "– SmartHome-Gerät wählen –"),
+                    h("option", { value: "-2", selected: Number(cfg.bundle_id) === -2 }, "★ Aktive Auswahl (über Auswahl-Taste)"),
+                    fn !== "smarthome_temp"
+                      ? h("option", { value: "-1", selected: Number(cfg.bundle_id) === -1 }, `✦ Alle passenden Geräte (${listBundles.length})`)
+                      : null,
+                    ...listBundles.map((b) =>
+                      h("option", { value: String(b.id), selected: Number(cfg.bundle_id) === b.id }, `${b.name} (${b.type})`),
+                    ),
+                  ],
+                ),
+              )
+            : h(
+                "div",
+                { class: "status-banner warn" },
+                "Keine SmartHome-Geräte geladen. ",
+                h("button", { type: "button", class: "sm", onclick: () => openHardwareModal("smarthome") }, "SmartHome verbinden"),
+              )
+          : null,
+
+        isDl
+          ? targets.length
+            ? h(
+                "label",
+                { class: "field" },
+                "Direkt-LED-Ziel",
+                h(
+                  "select",
+                  {
+                    onchange: (e) => {
+                      cfg.direct_target_id = e.target.value || null;
+                      stepObj.direct_target_id = cfg.direct_target_id;
+                      onMutate(true);
+                    },
+                  },
+                  [
+                    h("option", { value: "__selected__", selected: cfg.direct_target_id === "__selected__" }, "★ Aktive LED-Auswahl"),
+                    h("option", { value: "__all__", selected: cfg.direct_target_id === "__all__" }, `✦ Alle Direkt-LEDs (${targets.length})`),
+                    ...targets.map((t) => h("option", { value: t.id, selected: (cfg.direct_target_id || targets[0]?.id) === t.id }, t.name)),
+                  ],
+                ),
+              )
+            : h(
+                "div",
+                { class: "status-banner info" },
+                "Noch keine Direkt-LED eingerichtet. ",
+                h("button", { type: "button", class: "sm", onclick: () => openHardwareModal("leds") }, "Direkt-LED hinzufügen"),
+              )
+          : null,
+
+        isVar
+          ? h(
+              "label",
+              { class: "field" },
+              "Variablenname",
+              h("input", {
+                type: "text",
+                value: cfg.variable_name || "",
+                placeholder: "z. B. encoder_val",
+                onchange: (e) => {
+                  cfg.variable_name = e.target.value.trim();
+                  onMutate(true);
+                },
+              }),
+            )
+          : null,
+
+        fn === "app_volume"
+          ? h(
+              "div",
+              { class: "grid-2" },
+              h(
+                "label",
+                { class: "field" },
+                "Programm / App-Name (Hintergrund-Service)",
+                h("input", {
+                  type: "text",
+                  list: "mpAudioAppSuggestions",
+                  placeholder: "z. B. Spotify, Discord, Chrome",
+                  value: cfg.app_name || "",
+                  onchange: (e) => {
+                    cfg.app_name = e.target.value.trim();
+                    onMutate(true);
+                  },
+                }),
+                h(
+                  "datalist",
+                  { id: "mpAudioAppSuggestions" },
+                  ["Spotify", "Discord", "Chrome", "Firefox", "Edge", "VLC", "Steam", "OBS", "Zoom", "Teams"].map((n) =>
+                    h("option", { value: n }),
+                  ),
+                ),
+              ),
+              h(
+                "label",
+                { class: "field" },
+                "Schrittweite je Rastung (%)",
+                h("input", {
+                  type: "number",
+                  min: "1",
+                  max: "50",
+                  value: String(cfg.step ?? 5),
+                  onchange: (e) => {
+                    cfg.step = Math.max(1, Math.min(50, Math.round(Number(e.target.value) || 5)));
+                    onMutate(true);
+                  },
+                }),
+              ),
+            )
+          : null,
+
+        fn === "pc_scroll"
+          ? h(
+              "label",
+              { class: "field" },
+              "Scroll- / Navigations-Funktion",
+              h(
+                "select",
+                {
+                  onchange: (e) => {
+                    cfg.scroll_mode = e.target.value;
+                    onMutate(true);
+                  },
+                },
+                ENCODER_SCROLL_MODES.map(([v, l]) => h("option", { value: v, selected: (cfg.scroll_mode || "arrows_ud") === v }, l)),
+              ),
+            )
+          : null,
+
+        fn === "pc_hotkey"
+          ? h(
+              "div",
+              { class: "grid-2" },
+              h(
+                "label",
+                { class: "field" },
+                "Rechts drehen (CW) · Tasten (+)",
+                h("input", {
+                  type: "text",
+                  class: "mono",
+                  placeholder: "z. B. CTRL+RIGHT",
+                  value: (cfg.cw_keys || ["RIGHT"]).join("+"),
+                  onchange: (e) => {
+                    cfg.cw_keys = e.target.value.split("+").map((s) => s.trim()).filter(Boolean);
+                    onMutate(true);
+                  },
+                }),
+              ),
+              h(
+                "label",
+                { class: "field" },
+                "Links drehen (CCW) · Tasten (+)",
+                h("input", {
+                  type: "text",
+                  class: "mono",
+                  placeholder: "z. B. CTRL+LEFT",
+                  value: (cfg.ccw_keys || ["LEFT"]).join("+"),
+                  onchange: (e) => {
+                    cfg.ccw_keys = e.target.value.split("+").map((s) => s.trim()).filter(Boolean);
+                    onMutate(true);
+                  },
+                }),
+              ),
+            )
+          : null,
+
+        !isPc
+          ? h(
+              "div",
+              { class: "grid-2" },
+              h(
+                "label",
+                { class: "field" },
+                `Schrittweite pro Rastung (${isVar ? "Stufen" : unitLabel})`,
+                h("input", {
+                  type: "number",
+                  step: fn === "smarthome_temp" ? "0.5" : "1",
+                  min: fn === "smarthome_temp" ? "0.5" : "1",
+                  max: "180",
+                  value: String(cfg.step ?? encoderFnDefaults(fn).step ?? 5),
+                  onchange: (e) => {
+                    const num = Number(e.target.value);
+                    cfg.step = Number.isFinite(num) && num > 0 ? num : (encoderFnDefaults(fn).step ?? 5);
+                    onMutate(true);
+                  },
+                }),
+              ),
+              h(
+                "label",
+                { class: "field" },
+                "Verhalten an Grenzen",
+                h(
+                  "select",
+                  {
+                    onchange: (e) => {
+                      cfg.bounds = e.target.value;
+                      onMutate(true);
+                    },
+                  },
+                  [
+                    ["clamp", "Bei Min/Max stoppen (Clamp)"],
+                    ["wrap", "Umlauf (0 ↔ Max)"],
+                    ["bounce", "Richtung umkehren (Bounce)"],
+                  ].map(([v, l]) => h("option", { value: v, selected: (cfg.bounds || "clamp") === v }, l)),
+                ),
+              ),
+              h(
+                "label",
+                { class: "field" },
+                `Minimum${isVar ? "" : ` (${unitLabel})`}`,
+                h("input", {
+                  type: "number",
+                  step: fn === "smarthome_temp" ? "0.5" : "1",
+                  value: String(cfg.min ?? encoderFnDefaults(fn).min ?? 0),
+                  onchange: (e) => {
+                    cfg.min = Number(e.target.value);
+                    onMutate(true);
+                  },
+                }),
+              ),
+              h(
+                "label",
+                { class: "field" },
+                `Maximum${isVar ? "" : ` (${unitLabel})`}`,
+                h("input", {
+                  type: "number",
+                  step: fn === "smarthome_temp" ? "0.5" : "1",
+                  value: String(cfg.max ?? encoderFnDefaults(fn).max ?? 100),
+                  onchange: (e) => {
+                    cfg.max = Number(e.target.value);
+                    onMutate(true);
+                  },
+                }),
+              ),
+            )
+          : null,
+
+        h(
+          "div",
+          { class: "grid-2" },
+          h(
+            "label",
+            { class: "field" },
+            "Drehgeber drücken (Optional)",
+            h(
+              "select",
+              {
+                onchange: (e) => {
+                  cfg.press_action = e.target.value;
+                  onMutate(true);
+                },
+              },
+              allowedPressOptions.map((k) =>
+                h("option", { value: k, selected: (cfg.press_action || "none") === k }, ENCODER_PRESS_LABELS[k] || k),
+              ),
+            ),
+          ),
+          cfg.press_action === "hotkey"
+            ? h(
+                "label",
+                { class: "field" },
+                "Druck-Hotkey (+)",
+                h("input", {
+                  type: "text",
+                  class: "mono",
+                  placeholder: "z. B. ENTER oder CTRL+M",
+                  value: (cfg.press_keys || ["ENTER"]).join("+"),
+                  onchange: (e) => {
+                    cfg.press_keys = e.target.value.split("+").map((s) => s.trim()).filter(Boolean);
+                    onMutate(true);
+                  },
+                }),
+              )
+            : cfg.press_action === "reset" && !isPc
+              ? h(
+                  "label",
+                  { class: "field" },
+                  `Standard- / Reset-Wert${isVar ? "" : ` (${unitLabel})`}`,
+                  h("input", {
+                    type: "number",
+                    step: fn === "smarthome_temp" ? "0.5" : "1",
+                    value: String(cfg.reset_value ?? encoderFnDefaults(fn).reset_value ?? 50),
+                    onchange: (e) => {
+                      cfg.reset_value = Number(e.target.value);
+                      onMutate(true);
+                    },
+                  }),
+                )
+              : null,
+        ),
+      ),
+    );
+    return fields;
+  }
 
   if (act === "cycle_target") {
     const names = isSmartHome
@@ -2247,6 +2947,26 @@ function renderDynamicStepFields(stepObj, onMutate, isSubStep = false) {
             },
           }),
           "„Alle LEDs“ im Wechsel einschließen",
+        ),
+        h(
+          "div",
+          { class: "field", style: "grid-column:1 / -1" },
+          h("label", {}, "Bedeutung von „Alle auswählen“"),
+          h(
+            "select",
+            {
+              onchange: (e) => {
+                if (state?.active) {
+                  state.active.all_targets_mode = e.target.value === "connected" ? "connected" : "all";
+                }
+                onMutate();
+              },
+            },
+            [
+              h("option", { value: "all", selected: state?.active?.all_targets_mode !== "connected" }, "Option B: Alle konfigurierten LEDs (auch offline)"),
+              h("option", { value: "connected", selected: state?.active?.all_targets_mode === "connected" }, "Option A: Nur aktuell verbundene LEDs"),
+            ],
+          ),
         ),
       ),
       h(
@@ -2923,6 +3643,29 @@ function renderDynamicStepFields(stepObj, onMutate, isSubStep = false) {
     );
   }
 
+  if (act === "next_profile") {
+    fields.push(
+      h(
+        "label",
+        { class: "field" },
+        "Wechsel-Richtung auf dem ESP32",
+        h(
+          "select",
+          {
+            onchange: (e) => {
+              stepObj.step = Number(e.target.value) < 0 ? -1 : 1;
+              onMutate();
+            },
+          },
+          [
+            h("option", { value: "1", selected: Number(stepObj.step ?? 1) >= 0 }, "Nächstes Profil (+1, zyklisch)"),
+            h("option", { value: "-1", selected: Number(stepObj.step ?? 1) < 0 }, "Vorheriges Profil (−1, zyklisch)"),
+          ],
+        ),
+      ),
+    );
+  }
+
   if (act === "set_profile") {
     fields.push(
       h(
@@ -2938,7 +3681,7 @@ function renderDynamicStepFields(stepObj, onMutate, isSubStep = false) {
             },
           },
           (project.profiles || []).map((pr, idx) =>
-            h("option", { value: String(idx), selected: Number(stepObj.target_profile_index ?? 0) === idx }, pr.name),
+            h("option", { value: String(idx), selected: Number(stepObj.target_profile_index ?? 0) === idx }, `${idx + 1}. ${pr.name}`),
           ),
         ),
       ),
@@ -3252,6 +3995,107 @@ function renderDynamicStepFields(stepObj, onMutate, isSubStep = false) {
     );
   }
 
+  if (act === "app_volume") {
+    const mode = stepObj.volume_mute ? "mute" : stepObj.volume_percent !== undefined ? "set" : "delta";
+    fields.push(
+      h(
+        "div",
+        { class: "card-box" },
+        h(
+          "label",
+          { class: "field" },
+          "Programm / App-Name (über Laptop-Hintergrundservice)",
+          h("input", {
+            type: "text",
+            list: "mpAudioAppSuggestionsBtn",
+            placeholder: "z. B. Spotify, Discord, Chrome",
+            value: stepObj.app_name || "",
+            onchange: (e) => {
+              stepObj.app_name = e.target.value.trim();
+              onMutate();
+            },
+          }),
+          h(
+            "datalist",
+            { id: "mpAudioAppSuggestionsBtn" },
+            ["Spotify", "Discord", "Chrome", "Firefox", "Edge", "VLC", "Steam", "OBS", "Zoom", "Teams"].map((n) =>
+              h("option", { value: n }),
+            ),
+          ),
+        ),
+        h(
+          "div",
+          { class: "grid-2" },
+          h(
+            "label",
+            { class: "field" },
+            "Modus",
+            h(
+              "select",
+              {
+                onchange: (e) => {
+                  const m = e.target.value;
+                  if (m === "mute") {
+                    stepObj.volume_mute = true;
+                    delete stepObj.volume_percent;
+                    delete stepObj.volume_delta;
+                  } else if (m === "set") {
+                    delete stepObj.volume_mute;
+                    stepObj.volume_percent = 50;
+                    delete stepObj.volume_delta;
+                  } else {
+                    delete stepObj.volume_mute;
+                    delete stepObj.volume_percent;
+                    stepObj.volume_delta = stepObj.volume_delta ?? 5;
+                  }
+                  onMutate(true);
+                },
+              },
+              [
+                ["delta", "Lauter / Leiser (± %)"],
+                ["set", "Fester Wert (%)"],
+                ["mute", "Stumm umschalten"],
+              ].map(([v, l]) => h("option", { value: v, selected: mode === v }, l)),
+            ),
+          ),
+          mode === "delta"
+            ? h(
+                "label",
+                { class: "field" },
+                "Änderung (% · z. B. +5 oder -5)",
+                h("input", {
+                  type: "number",
+                  min: "-100",
+                  max: "100",
+                  value: String(stepObj.volume_delta ?? 5),
+                  onchange: (e) => {
+                    stepObj.volume_delta = Math.max(-100, Math.min(100, Math.round(Number(e.target.value) || 0)));
+                    onMutate();
+                  },
+                }),
+              )
+            : mode === "set"
+              ? h(
+                  "label",
+                  { class: "field" },
+                  "Ziel-Lautstärke (%)",
+                  h("input", {
+                    type: "number",
+                    min: "0",
+                    max: "100",
+                    value: String(stepObj.volume_percent ?? 50),
+                    onchange: (e) => {
+                      stepObj.volume_percent = Math.max(0, Math.min(100, Math.round(Number(e.target.value) || 0)));
+                      onMutate();
+                    },
+                  }),
+                )
+              : h("div", { class: "small muted" }, "Schaltet den Ton der App beim Drücken stumm / aktiv."),
+        ),
+      ),
+    );
+  }
+
   if (act === "cross_pad_action") {
     fields.push(
       h(
@@ -3441,8 +4285,9 @@ function renderSequenceOrToggleBuilder(rule, onMutate) {
 }
 
 function renderSceneBuilder(rule, onMutate) {
-  if (!Array.isArray(rule.steps)) rule.steps = [];
-  const shBundles = smarthomeTargets.bundles || [];
+  const shScenes = smarthomeTargets.scenes || [];
+  const hasLegacySteps = Array.isArray(rule.steps) && rule.steps.length > 0;
+  const currentSceneId = Number(rule.scene_id || 0);
 
   return h(
     "div",
@@ -3450,84 +4295,95 @@ function renderSceneBuilder(rule, onMutate) {
     h(
       "div",
       { class: "row-inline", style: "justify-content:space-between;" },
-      h("strong", {}, "SmartHome-Szenen-Schritte"),
-      h(
-        "button",
-        {
-          type: "button",
-          class: "sm",
-          onclick: () => {
-            rule.steps.push({ bundle_id: shBundles[0]?.id || 1, value: { on: true, brightness: 80 } });
-            onMutate();
-          },
-        },
-        "+ Gerät zur Szene",
-      ),
+      h("strong", {}, "SmartHome-Server-Szene"),
+      h("span", { class: "small muted" }, "Wird auf dem Server ausgeführt"),
     ),
-    rule.steps.map((s, idx) =>
-      h(
-        "div",
-        { class: "step-item" },
-        h(
-          "div",
-          { class: "grid-2" },
+    shScenes.length
+      ? h(
+          "label",
+          { class: "field" },
+          "Szene auf dem SmartHome-Server",
           h(
-            "label",
-            { class: "field" },
-            `Gerät #${idx + 1}`,
-            shBundles.length
-              ? h(
-                  "select",
-                  {
-                    onchange: (e) => {
-                      s.bundle_id = Number(e.target.value);
-                      onMutate();
-                    },
-                  },
-                  shBundles.map((b) => h("option", { value: String(b.id), selected: Number(s.bundle_id) === b.id }, b.name)),
-                )
-              : h("input", {
-                  type: "number",
-                  value: String(s.bundle_id || 1),
-                  onchange: (e) => {
-                    s.bundle_id = Number(e.target.value) || 1;
-                    onMutate();
-                  },
-                }),
-          ),
-          h(
-            "label",
-            { class: "field" },
-            "Zielwert (JSON)",
-            h("input", {
-              type: "text",
-              class: "mono",
-              value: JSON.stringify(s.value || { on: true }),
+            "select",
+            {
               onchange: (e) => {
-                try {
-                  s.value = JSON.parse(e.target.value);
-                  onMutate();
-                } catch {
-                  toast("Ungültiges JSON in Szenen-Schritt.");
-                }
+                const sid = Number(e.target.value);
+                rule.scene_id = Number.isInteger(sid) && sid > 0 ? sid : null;
+                rule.target_kind = "smarthome";
+                onMutate(true);
+              },
+            },
+            [
+              h("option", { value: "", selected: currentSceneId <= 0 }, "– Server-Szene auswählen –"),
+              ...shScenes.map((sc) =>
+                h(
+                  "option",
+                  { value: String(sc.id), selected: currentSceneId === Number(sc.id) },
+                  `${sc.name} (#${sc.id}${sc.action_count ? ` · ${sc.action_count} Aktionen` : ""}${sc.enabled === false ? " · pausiert" : ""})`,
+                ),
+              ),
+            ],
+          ),
+        )
+      : h(
+          "div",
+          {},
+          h(
+            "label",
+            { class: "field" },
+            "Server-Szenen-ID",
+            h("input", {
+              type: "number",
+              min: "1",
+              placeholder: "z. B. 1",
+              value: currentSceneId > 0 ? String(currentSceneId) : "",
+              onchange: (e) => {
+                const sid = Math.trunc(Number(e.target.value) || 0);
+                rule.scene_id = sid > 0 ? sid : null;
+                rule.target_kind = "smarthome";
+                onMutate(true);
               },
             }),
           ),
+          h(
+            "p",
+            { class: "small muted" },
+            "Verbinde dich mit dem SmartHome-Server, um alle dort gespeicherten Szenen per Dropdown auszuwählen.",
+          ),
         ),
-        h(
-          "button",
-          {
-            type: "button",
-            class: "sm danger ghost",
-            onclick: () => {
-              rule.steps.splice(idx, 1);
-              onMutate();
-            },
-          },
-          "Entfernen",
-        ),
-      ),
+    h(
+      "label",
+      { class: "row-inline", style: "font-size:12.5px; cursor:pointer; margin-top:6px;" },
+      h("input", {
+        type: "checkbox",
+        checked: rule.wait_for_scene !== false,
+        onchange: (e) => {
+          rule.wait_for_scene = e.target.checked;
+          onMutate(false);
+        },
+      }),
+      "Auf Abschluss der Szene auf dem Server warten",
     ),
+    hasLegacySteps
+      ? h(
+          "div",
+          { class: "status-banner warn", style: "margin-top:8px;" },
+          `Hinweis: Dieses Profil enthält noch ${rule.steps.length} alte lokale Szenen-Schritte. Bitte wähle oben eine Server-Szene.`,
+          h(
+            "button",
+            {
+              type: "button",
+              class: "sm ghost",
+              style: "margin-left:8px;",
+              onclick: () => {
+                delete rule.steps;
+                onMutate(true);
+              },
+            },
+            "Alte Schritte entfernen",
+          ),
+        )
+      : null,
   );
 }
 
@@ -3597,7 +4453,7 @@ function renderRuleEditorCard(ctrl, rule, idxInVisible, totalVisible) {
             },
           },
         ),
-        h("span", { class: "rule-trigger-title" }, triggerLabel(rule.trigger)),
+        h("span", { class: "rule-trigger-title" }, rule.action === "encoder_function" ? "Drehgeber (↻/↺ + opt. Druck)" : triggerLabel(rule.trigger)),
       ),
       h(
         "div",
@@ -3691,9 +4547,13 @@ function renderRuleEditorCard(ctrl, rule, idxInVisible, totalVisible) {
   );
 
   if (isExpanded) {
-    const currentGroupKey = `${rule.target_kind || (rule.action === "next_profile" || rule.action === "set_profile" ? "profile" : "direct_led")}:${rule.action}`;
+    const currentGroupKey =
+      rule.action === "encoder_function"
+        ? "encoder:encoder_function"
+        : `${rule.target_kind || (rule.action === "next_profile" || rule.action === "set_profile" ? "profile" : "direct_led")}:${rule.action}`;
     const showHold = ["long_press", "hold_repeat", "enc_long", "enc_hold_repeat"].includes(rule.trigger);
     const showRepeat = ["hold_repeat", "enc_hold_repeat"].includes(rule.trigger);
+    const visibleActionGroups = ACTION_GROUPS.filter((grp) => !grp.encoderOnly || ctrl.kind === "encoder");
 
     card.append(
       h(
@@ -3702,21 +4562,28 @@ function renderRuleEditorCard(ctrl, rule, idxInVisible, totalVisible) {
         h(
           "div",
           { class: "grid-2" },
-          h(
-            "label",
-            { class: "field" },
-            "Auslöser",
-            h(
-              "select",
-              {
-                onchange: (e) => {
-                  rule.trigger = e.target.value;
-                  onMutate(true);
-                },
-              },
-              triggers.map(([v, l]) => h("option", { value: v, selected: rule.trigger === v }, l)),
-            ),
-          ),
+          rule.action === "encoder_function"
+            ? h(
+                "div",
+                { class: "field" },
+                "Auslöser",
+                h("div", { class: "meta-line", style: "padding:9px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);" }, "Rechts (↻) / Links (↺) + opt. Druck"),
+              )
+            : h(
+                "label",
+                { class: "field" },
+                "Auslöser",
+                h(
+                  "select",
+                  {
+                    onchange: (e) => {
+                      rule.trigger = e.target.value;
+                      onMutate(true);
+                    },
+                  },
+                  triggers.map(([v, l]) => h("option", { value: v, selected: rule.trigger === v }, l)),
+                ),
+              ),
           h(
             "label",
             { class: "field" },
@@ -3763,10 +4630,29 @@ function renderRuleEditorCard(ctrl, rule, idxInVisible, totalVisible) {
             {
               onchange: (e) => {
                 const [tk, act] = e.target.value.split(":");
-                rule.target_kind = tk;
                 rule.action = act;
-                if (tk === "direct_led" && !rule.direct_target_id) {
+                if (act === "encoder_function") {
+                  rule.trigger = "cw";
+                  rule.encoder_config = rule.encoder_config || createDefaultEncoderConfig(project.profiles?.[pIdx]);
+                  const defs = encoderFnDefaults(rule.encoder_config.fn);
+                  rule.target_kind = defs.target_kind;
+                  rule.bundle_id = rule.encoder_config.bundle_id ?? null;
+                  rule.direct_target_id = rule.encoder_config.direct_target_id ?? null;
+                } else {
+                  rule.target_kind = tk;
+                }
+                if (rule.target_kind === "direct_led" && !rule.direct_target_id && act !== "encoder_function") {
                   rule.direct_target_id = defaultDirectTargetId() || null;
+                }
+                if (act === "next_profile") {
+                  rule.profile_index = null;
+                  if (rule.step === undefined) rule.step = 1;
+                }
+                if (act === "set_profile") {
+                  if (rule.target_profile_index === null || rule.target_profile_index === undefined) {
+                    rule.target_profile_index = 0;
+                  }
+                  rule.profile_index = null;
                 }
                 if (act === "flow" && (!rule.flow_blocks || !rule.flow_blocks.length)) {
                   rule.flow_blocks = [
@@ -3785,10 +4671,21 @@ function renderRuleEditorCard(ctrl, rule, idxInVisible, totalVisible) {
                     { id: uid("st"), action: "turn_off", target_kind: "direct_led", direct_target_id: defaultDirectTargetId() || null, delay_ms: 0 },
                   ];
                 }
+                if (act === "scene" && (!rule.scene_id || Number(rule.scene_id) <= 0)) {
+                  const firstScene = smarthomeTargets.scenes?.[0];
+                  rule.scene_id = firstScene ? Number(firstScene.id) : null;
+                  rule.wait_for_scene = rule.wait_for_scene !== false;
+                }
+                if (act === "app_volume") {
+                  rule.app_name = rule.app_name || "";
+                  if (rule.volume_delta === undefined && rule.volume_percent === undefined && !rule.volume_mute) {
+                    rule.volume_delta = 5;
+                  }
+                }
                 onMutate(true);
               },
             },
-            ACTION_GROUPS.map((grp) =>
+            visibleActionGroups.map((grp) =>
               h(
                 "optgroup",
                 { label: grp.label },
@@ -3962,6 +4859,21 @@ function renderRuleEditorCard(ctrl, rule, idxInVisible, totalVisible) {
                           },
                         })
                       : null,
+                    cl.kind === "profile_is"
+                      ? h(
+                          "select",
+                          {
+                            style: "width:130px;",
+                            onchange: (e) => {
+                              cl.profile_index = Number(e.target.value) || 0;
+                              onMutate(true);
+                            },
+                          },
+                          (project.profiles || []).map((pr, prIdx) =>
+                            h("option", { value: String(prIdx), selected: Number(cl.profile_index ?? 0) === prIdx }, `${prIdx + 1}. ${pr.name}`),
+                          ),
+                        )
+                      : null,
                     h(
                       "button",
                       {
@@ -3996,6 +4908,9 @@ function renderRuleEditorCard(ctrl, rule, idxInVisible, totalVisible) {
                         if ((e.target.value === "target_on" || e.target.value === "target_off") && !rule.condition.target_id) {
                           rule.condition.target_id = defaultDirectTargetId() || null;
                         }
+                        if (e.target.value === "profile_is" && rule.condition.profile_index === undefined) {
+                          rule.condition.profile_index = 0;
+                        }
                         onMutate(true);
                       },
                     },
@@ -4003,6 +4918,7 @@ function renderRuleEditorCard(ctrl, rule, idxInVisible, totalVisible) {
                       ["always", "Immer ausführen"],
                       ["target_on", "Nur wenn Ziel-LED Ein ist"],
                       ["target_off", "Nur wenn Ziel-LED Aus ist"],
+                      ["profile_is", "Nur wenn bestimmtes Profil aktiv ist"],
                       ["encoder_mode_is", "Nur bei bestimmtem Drehgeber-Modus"],
                       ["layer_active", "Nur wenn Ebene aktiv ist"],
                       ["flag_on", "Nur wenn Merker Ein ist"],
@@ -4033,6 +4949,24 @@ function renderRuleEditorCard(ctrl, rule, idxInVisible, totalVisible) {
                         ],
                       ),
                     )
+                  : rule.condition?.kind === "profile_is"
+                    ? h(
+                        "label",
+                        { class: "field" },
+                        "Aktives Profil",
+                        h(
+                          "select",
+                          {
+                            onchange: (e) => {
+                              rule.condition.profile_index = Number(e.target.value) || 0;
+                              onMutate(true);
+                            },
+                          },
+                          (project.profiles || []).map((pr, prIdx) =>
+                            h("option", { value: String(prIdx), selected: Number(rule.condition?.profile_index ?? 0) === prIdx }, `${prIdx + 1}. ${pr.name}`),
+                          ),
+                        ),
+                      )
                   : rule.condition?.kind === "encoder_mode_is"
                     ? h(
                         "label",
@@ -4152,6 +5086,22 @@ function renderInspector() {
         : `GPIO ${ctrl.pin ?? "?"}`;
 
   const visibleRules = getEffectiveRulesForControl(ctrl, pIdx, inspectorShowAllProfiles);
+  const activeProfileRules = visibleRules.filter((r) => !r.disabled && r.action !== "none");
+  const hasDblOrTrpRule = activeProfileRules.some((r) =>
+    ["double_click", "triple_click", "enc_double", "enc_triple"].includes(r.trigger),
+  );
+  const hasRawPressRule = activeProfileRules.some((r) =>
+    ["press", "release", "enc_release"].includes(r.trigger),
+  );
+  const hasBothClickAndShort =
+    activeProfileRules.some((r) => r.trigger === "click") &&
+    activeProfileRules.some((r) => r.trigger === "short_press");
+  const triggerConflictWarning =
+    hasDblOrTrpRule && hasRawPressRule
+      ? "Hinweis: „Sofort beim Drücken“ / „Beim Loslassen“ löst bei jedem Tippen sofort aus – also auch beim Doppelklick. Verwende stattdessen „Einzelklick“, damit beim Doppelklick nur eine Aktion ausgeführt wird."
+      : hasBothClickAndShort
+        ? "Hinweis: „Einzelklick“ und „Kurzer Tastendruck“ lösen beide beim einfachen Tippen aus (2 Aktionen gleichzeitig)."
+        : "";
   const matchingTemplates = BUILTIN_TEMPLATES.filter((t) => t.kind === ctrl.kind);
   const savedMacros = project.saved_macros || [];
   const otherControls = (project.controls || []).filter((c) => c.id !== ctrl.id);
@@ -4201,18 +5151,92 @@ function renderInspector() {
             type: "button",
             class: "sm primary",
             onclick: () => {
-              const newRule = {
-                id: uid("b"),
-                trigger: ctrl.kind === "encoder" ? "cw" : "click",
-                action: prof?.mode === "macro" ? "hotkey" : "toggle",
-                target_kind: prof?.mode === "macro" ? "hid" : "direct_led",
-                direct_target_id: prof?.mode === "macro" ? null : defaultDirectTargetId() || null,
-                keys: prof?.mode === "macro" ? ["Ctrl", "C"] : undefined,
-                profile_index: pIdx,
-                delay_ms: 0,
-                condition: { kind: "always" },
-                order: (ctrl.bindings || []).length,
-              };
+              if (window.StudioEnhancements?.openFunctionPicker) {
+                window.StudioEnhancements.openFunctionPicker({
+                  controlKind: ctrl.kind,
+                  trigger: ctrl.kind === "encoder" ? "cw" : "click",
+                  onSelect: (fn) => {
+                    window.StudioModules?.pushUndoSnapshot?.();
+                    if (!Array.isArray(ctrl.bindings)) ctrl.bindings = [];
+                    const isScene = fn.id === "scene";
+                    const isAppVol = fn.id === "app_volume";
+                    const isEncFn = fn.id === "encoder_function";
+                    const firstScene = smarthomeTargets.scenes?.[0];
+                    const encCfg = isEncFn ? createDefaultEncoderConfig(prof) : undefined;
+                    const newRule = {
+                      id: uid("b"),
+                      trigger: ctrl.kind === "encoder" && fn.inputKinds?.includes("enc_turn") ? "cw" : "click",
+                      action: fn.id,
+                      target_kind: isScene
+                        ? "smarthome"
+                        : isEncFn
+                          ? encoderFnDefaults(encCfg.fn).target_kind
+                          : fn.category === "smarthome"
+                            ? "smarthome"
+                            : fn.category === "pc"
+                              ? "hid"
+                              : fn.category === "led"
+                                ? "direct_led"
+                                : "system",
+                      profile_index: pIdx,
+                      delay_ms: 0,
+                      condition: { kind: "always" },
+                      order: ctrl.bindings.length,
+                      ...(isEncFn ? { encoder_config: encCfg, bundle_id: encCfg.bundle_id ?? null, direct_target_id: encCfg.direct_target_id ?? null } : {}),
+                      ...(isScene ? { scene_id: firstScene ? Number(firstScene.id) : null, wait_for_scene: true } : {}),
+                      ...(isAppVol ? { app_name: "", volume_delta: 5 } : {}),
+                      ...(fn.id === "flow" ? { flow_blocks: [] } : {}),
+                    };
+                    ctrl.bindings.push(newRule);
+                    editingRuleId = newRule.id;
+                    markDirty();
+                    renderAll();
+                  },
+                });
+              }
+            },
+          },
+          "+ Funktion hinzufügen",
+        ),
+        h(
+          "button",
+          {
+            type: "button",
+            class: "sm",
+            onclick: () => {
+              const isEnc = ctrl.kind === "encoder";
+              const hasEncFnInProf = isEnc && activeProfileRules.some((r) => r.action === "encoder_function");
+              let newRule;
+              if (isEnc && !hasEncFnInProf) {
+                const encCfg = createDefaultEncoderConfig(prof);
+                const defs = encoderFnDefaults(encCfg.fn);
+                newRule = {
+                  id: uid("b"),
+                  trigger: "cw",
+                  action: "encoder_function",
+                  target_kind: defs.target_kind,
+                  bundle_id: encCfg.bundle_id ?? null,
+                  direct_target_id: encCfg.direct_target_id ?? null,
+                  encoder_config: encCfg,
+                  profile_index: pIdx,
+                  delay_ms: 0,
+                  condition: { kind: "always" },
+                  order: (ctrl.bindings || []).length,
+                };
+              } else {
+                newRule = {
+                  id: uid("b"),
+                  trigger: isEnc ? "cw" : "click",
+                  action: prof?.mode === "macro" ? "hotkey" : "toggle",
+                  target_kind: prof?.mode === "macro" ? "hid" : "direct_led",
+                  direct_target_id: prof?.mode === "macro" ? null : defaultDirectTargetId() || null,
+                  keys: prof?.mode === "macro" ? ["Ctrl", "C"] : undefined,
+                  profile_index: pIdx,
+                  delay_ms: 0,
+                  condition: { kind: "always" },
+                  order: (ctrl.bindings || []).length,
+                };
+              }
               if (!Array.isArray(ctrl.bindings)) ctrl.bindings = [];
               ctrl.bindings.push(newRule);
               editingRuleId = newRule.id;
@@ -4220,7 +5244,7 @@ function renderInspector() {
               renderAll();
             },
           },
-          "+ Aktion hinzufügen",
+          "+ Weitere Aktion",
         ),
       ),
     ),
@@ -4283,6 +5307,9 @@ function renderInspector() {
           : null,
       ),
     ),
+    triggerConflictWarning
+      ? h("div", { class: "status-banner warn" }, triggerConflictWarning)
+      : null,
     visibleRules.length === 0
       ? h(
           "div",
@@ -4430,6 +5457,38 @@ function renderInspector() {
             value: String(ctrl.long_press_ms ?? project.timing?.long_press_ms ?? 650),
             onchange: (e) => {
               ctrl.long_press_ms = Math.max(150, Math.min(5000, Number(e.target.value) || 650));
+              markDirty();
+            },
+          }),
+        ),
+        h(
+          "label",
+          { class: "field" },
+          "Doppelklick-Zeitfenster (ms)",
+          h("input", {
+            type: "number",
+            min: "120",
+            max: "1000",
+            step: "20",
+            value: String(ctrl.double_click_ms ?? project.timing?.double_click_ms ?? 400),
+            onchange: (e) => {
+              ctrl.double_click_ms = Math.max(120, Math.min(1000, Number(e.target.value) || 400));
+              markDirty();
+            },
+          }),
+        ),
+        h(
+          "label",
+          { class: "field" },
+          "Dreifachklick-Zeitfenster (ms)",
+          h("input", {
+            type: "number",
+            min: "150",
+            max: "1200",
+            step: "20",
+            value: String(ctrl.triple_click_ms ?? project.timing?.triple_click_ms ?? 460),
+            onchange: (e) => {
+              ctrl.triple_click_ms = Math.max(150, Math.min(1200, Number(e.target.value) || 460));
               markDirty();
             },
           }),
@@ -4642,9 +5701,11 @@ async function reportPairedBleStatus(keyOrId, status, extra = {}) {
   }
 }
 
-async function runBleReconnectCheck() {
+async function runBleReconnectCheck(opts = {}) {
+  const silent = Boolean(opts?.silent);
+  if (bleReconnectCheckLoading) return;
   bleReconnectCheckLoading = true;
-  if (activeModal === "hardware" && hardwareTab === "leds") renderModal();
+  if (!silent && activeModal === "hardware" && hardwareTab === "leds") renderModal();
   window.StudioModules?.onBleStatusUpdated?.();
   try {
     const res = await api("/api/ble/reconnect/check", "POST", { duration_s: 3 });
@@ -4657,13 +5718,13 @@ async function runBleReconnectCheck() {
     const backCount = (res?.returned_in_range || []).length;
     if (backCount > 0) {
       toast(`✓ ${backCount} BLE-Gerät(e) wieder in Reichweite erkannt!`);
-    } else if (!res?.available) {
+    } else if (!silent && !res?.available) {
       bleScanError = res?.reason || "Lokaler Bluetooth-Adapter nicht aktiv.";
-    } else {
+    } else if (!silent) {
       toast("Reichweiten- & RSSI-Prüfung abgeschlossen.");
     }
   } catch (err) {
-    bleScanError = err.message;
+    if (!silent) bleScanError = err.message;
   } finally {
     bleReconnectCheckLoading = false;
     if (activeModal === "hardware" && hardwareTab === "leds") renderModal();
@@ -4847,6 +5908,7 @@ async function scanWebBluetoothDevice(onTargetAdded) {
   const protoDefaults = {
     govee_h617a: { svc: "00010203-0405-0607-0809-0a0b0c0d1910", chr: "00010203-0405-0607-0809-0a0b0c0d2b11" },
     duoco_strip: { svc: "0000fff0-0000-1000-8000-00805f9b34fb", chr: "0000fff3-0000-1000-8000-00805f9b34fb" },
+    magic_lantern: { svc: "0000fff0-0000-1000-8000-00805f9b34fb", chr: "0000fff3-0000-1000-8000-00805f9b34fb" },
     switchbot_relay: { svc: "00001815-0000-1000-8000-00805f9b34fb", chr: "00002a56-0000-1000-8000-00805f9b34fb" },
     generic_gatt: { svc: "0000ffe0-0000-1000-8000-00805f9b34fb", chr: "0000ffe1-0000-1000-8000-00805f9b34fb" },
   };
@@ -4864,11 +5926,13 @@ async function scanWebBluetoothDevice(onTargetAdded) {
     const lower = label.toLowerCase();
     let proto = lower.includes("govee") || lower.includes("ihoment") || lower.includes("h61")
       ? "govee_h617a"
-      : lower.includes("elk") || lower.includes("bledom") || lower.includes("duoco")
-        ? "duoco_strip"
-        : lower.includes("switchbot")
-          ? "switchbot_relay"
-          : "generic_gatt";
+      : lower.includes("melk") || lower.includes("magic lantern")
+        ? "magic_lantern"
+        : lower.includes("elk") || lower.includes("bledom") || lower.includes("duoco") || lower.includes("shy-")
+          ? "duoco_strip"
+          : lower.includes("switchbot")
+            ? "switchbot_relay"
+            : "generic_gatt";
 
     let resolvedMac = "";
     let resolvedSvc = protoDefaults[proto].svc;
@@ -4952,6 +6016,90 @@ function closeModal() {
   setChildren($("#modalRoot"));
 }
 
+function hasValidDeviceToken(token) {
+  const t = String(token || "").trim();
+  if (!t || t === "DEVICE_ID.SECRET_HIER_EINSETZEN") return false;
+  const dot = t.indexOf(".");
+  return dot > 0 && dot < t.length - 1;
+}
+
+async function waitForSmartHomeStudioApproval({ url, requestId, pairingSecret, timeoutMs = 120000 }) {
+  const started = Date.now();
+  while (Date.now() - started < timeoutMs) {
+    await new Promise((r) => setTimeout(r, 1500));
+    const st = await api("/api/smarthome/pairing-status", "POST", {
+      url,
+      request_id: requestId,
+      pairing_secret: pairingSecret,
+    });
+    if (st?.status === "approved" && st.plugin_key) {
+      return st.plugin_key;
+    }
+    if (st?.status === "rejected") {
+      throw new Error(st.message || "Verbindung wurde vom Administrator auf der SmartHome-Website abgelehnt.");
+    }
+  }
+  throw new Error("Zeitüberschreitung beim Warten auf die Administrator-Freigabe auf der SmartHome-Website.");
+}
+
+async function syncControllerWithSmartHome(ctrl, { rotateToken = false, persist = true, onStatus } = {}) {
+  if (!ctrl) throw new Error("Kein Controller ausgewählt.");
+  const url = ctrl.smarthome_url || "http://127.0.0.1:3000";
+  let pluginKey = ctrl.smarthome_plugin_key || "";
+  let conn = await api("/api/smarthome/connect", "POST", {
+    url,
+    pluginKey,
+    name: ctrl.name || "Macropad Studio",
+    controller_id: ctrl.id || "",
+    board_id: ctrl.board_id || "",
+  });
+  if (conn?.pending_approval && conn.request_id && conn.pairing_secret) {
+    const msg = conn.detail || "Warte auf Bestätigung durch Administrator auf der SmartHome-Website…";
+    toast(msg);
+    if (typeof onStatus === "function") onStatus(msg);
+    pluginKey = await waitForSmartHomeStudioApproval({
+      url: conn.url || url,
+      requestId: conn.request_id,
+      pairingSecret: conn.pairing_secret,
+    });
+    ctrl.smarthome_plugin_key = pluginKey;
+    conn = await api("/api/smarthome/connect", "POST", {
+      url: conn.url || url,
+      pluginKey,
+      allowPairingRequest: false,
+    });
+  }
+  smarthomeTargets = { bundles: [], groups: [], scenes: [], ...(conn.targets || {}) };
+  const res = await api("/api/smarthome/sync", "POST", {
+    url,
+    pluginKey,
+    controller: ctrl,
+    rotate_token: rotateToken || !hasValidDeviceToken(ctrl.device_token),
+    persist,
+  });
+  ctrl.plugin_connected = true;
+  ctrl.smarthome_url = conn.url || res.local_controller?.smarthome_url || url;
+  if (res.local_controller?.smarthome_device_id) {
+    ctrl.smarthome_device_id = res.local_controller.smarthome_device_id;
+  } else if (res.controller?.smarthome_device_id) {
+    ctrl.smarthome_device_id = res.controller.smarthome_device_id;
+  } else if (res.device?.id) {
+    ctrl.smarthome_device_id = res.device.id;
+  }
+  if (res.device_token) {
+    ctrl.device_token = res.device_token;
+  } else if (res.local_controller?.device_token) {
+    ctrl.device_token = res.local_controller.device_token;
+  }
+  if (res.local_controller?.last_sync_at) {
+    ctrl.last_sync_at = res.local_controller.last_sync_at;
+  }
+  if (persist && project && ctrl.id === project.id) {
+    await saveProject(true);
+  }
+  return res;
+}
+
 let flashPreviewMeta = null;
 
 function openFlashModal() {
@@ -4963,6 +6111,7 @@ function openFlashModal() {
   flashLogText = "";
   flashErrorText = "";
   flashSuccessText = "";
+  flashCancelledText = "";
   flashPreviewMeta = null;
   initFlashConfigFromProject(project, appCapabilities);
   renderModal();
@@ -5036,15 +6185,59 @@ async function scanWebSerialDevice(onSelected) {
   }
 }
 
-function formatBoardCapabilityText(b) {
+function formatBoardCapabilityText(b, variantId) {
   if (!b) return "Keine Board-Daten";
   const caps = [];
   if (b.capabilities_summary?.supports_usb_hid) caps.push("USB-HID");
   if (b.capabilities_summary?.supports_ble) caps.push("Bluetooth LE");
   if (b.capabilities_summary?.supports_wifi) caps.push("WLAN");
   if (!caps.length) caps.push("Seriell / GPIO");
-  const pinsCount = (b.pins_by_variant?.[b.variants?.[0]?.id || "a"] || []).filter((p) => p.gpio !== null).length;
-  return `${b.architecture || b.chip} · ${caps.join(" · ")} · ${pinsCount} GPIOs`;
+  const vId = variantId || b.variants?.[0]?.id || "a";
+  const vPins = (b.pins_by_variant?.[vId] || Object.values(b.pins_by_variant || {})[0] || []).filter((p) => p.gpio !== null);
+  const freePins = vPins.filter((p) => !Array.isArray(p.flags) || !p.flags.includes("flash"));
+  const lockedPins = vPins.filter((p) => Array.isArray(p.flags) && p.flags.includes("flash"));
+  const lockText = lockedPins.length ? ` · ${lockedPins.length} Flash/PSRAM gesperrt` : "";
+  return `${b.architecture || b.chip} · ${caps.join(" · ")} · ${freePins.length} freie GPIOs${lockText}`;
+}
+
+function buildBoardPinAvailabilityNote(b, variantId) {
+  if (!b) return "";
+  const vId = variantId || b.variants?.[0]?.id || "a";
+  const vPins = (b.pins_by_variant?.[vId] || Object.values(b.pins_by_variant || {})[0] || []).filter((p) => p.gpio !== null);
+  const usable = vPins.filter((p) => !p.flags?.includes("flash")).map((p) => p.gpio);
+  const flashLocked = vPins.filter((p) => p.flags?.includes("flash")).map((p) => p.gpio);
+  const chip = String(b.chip || "").toLowerCase();
+  const hasGpio7 = usable.includes(7);
+  const parts = [];
+
+  if (chip === "esp32s3") {
+    if (hasGpio7) {
+      parts.push("GPIO 7 ist wählbar.");
+    } else if (b.id === "lilygo-t-display-s3") {
+      parts.push("GPIO 7 (sowie 5, 6, 8, 9, 15, 38–42) sind intern durch das ST7789-Display belegt. Tipp: Für freie S3-Header-Pins „ESP32-S3-DevKitC-1“ wählen.");
+    } else if (b.id === "adafruit-feather-esp32-s3") {
+      parts.push("GPIO 7 ist auf dem Feather-Header nicht herausgeführt. Tipp: Für alle S3-Header-Pins „ESP32-S3-DevKitC-1“ wählen.");
+    } else {
+      parts.push("GPIO 7 ist auf dieser Bauform nicht herausgeführt.");
+    }
+    const lockedExtra = flashLocked.length ? ` · Variante ${vId}: GPIO ${flashLocked.join(", ")} (Octal-PSRAM) gesperrt` : "";
+    parts.push(`Chip-Aufbau ESP32-S3: GPIO 22–25 existieren nicht, GPIO 26–32 sind interner SPI-Flash${b.id === "esp32s3-devkitc-1" ? ", GPIO 33–34 fehlen auf den DevKitC-1-Leisten" : ""}${lockedExtra}.`);
+  } else if (chip === "esp32") {
+    parts.push("Klassischer ESP32: GPIO 6–11 (inkl. GPIO 7) sind intern mit dem SPI-Flash verbunden und gesperrt; GPIO 34–39 sind reine Eingänge. (Für GPIO 7 z. B. ESP32-S3-DevKitC-1 wählen.)");
+  } else if (flashLocked.length) {
+    parts.push(`Gesperrte Flash-/PSRAM-Pins: GPIO ${flashLocked.join(", ")}.`);
+  }
+  return parts.join(" ");
+}
+
+function renderBoardPinSummaryBar(b, variantId) {
+  const note = buildBoardPinAvailabilityNote(b, variantId);
+  return h(
+    "div",
+    { class: "board-spec-bar", style: "flex-direction:column; align-items:flex-start; gap:4px;" },
+    h("span", {}, formatBoardCapabilityText(b, variantId)),
+    note ? h("span", { class: "meta-line" }, note) : null,
+  );
 }
 
 function addDynamicControlToController(ctrl, kind, options = {}) {
@@ -5111,47 +6304,50 @@ function openSetupWizard(opts = {}) {
   const baseBoardId = b0?.id || "esp32-devkit-30";
   const baseVariant = b0?.variants?.[0]?.id || "a";
   const cols = 3;
-  const rows = 2;
-
+  const rows = 3;
   const controls = [];
-  for (let r = 0; r < rows; r++) {
-    for (let c = 0; c < cols; c++) {
-      if (r === 0 && c === cols - 1) {
-        controls.push({
-          id: "enc_1",
-          label: "Drehgeber",
-          kind: "encoder",
-          row: r,
-          col: c,
-          x: c,
-          y: r,
-          w_units: 1,
-          h_units: 1,
-          shape: "knob",
-          encoder_settings: { accel_enabled: true, accel_fast_ms: 65, accel_multiplier: 4, has_switch: true },
-          layers: {},
-          bindings: [],
-        });
-      } else {
-        const idx = r * cols + c + 1;
-        const isProf = r === rows - 1 && c === cols - 1;
-        controls.push({
-          id: `btn_${r}_${c}`,
-          label: isProf ? "Profil 1/2" : `Taste ${idx}`,
-          kind: "button",
-          row: r,
-          col: c,
-          x: c,
-          y: r,
-          w_units: 1,
-          h_units: 1,
-          shape: "rect",
-          layers: {},
-          bindings: isProf ? [{ id: "bp", trigger: "click", action: "next_profile", target_kind: "profile" }] : [],
-        });
-      }
-    }
+  const keyPositions = [
+    { keyNum: 1, row: 0, col: 0 },
+    { keyNum: 2, row: 0, col: 1 },
+    { keyNum: 3, row: 1, col: 0 },
+    { keyNum: 4, row: 1, col: 1 },
+    { keyNum: 5, row: 1, col: 2 },
+    { keyNum: 6, row: 2, col: 0 },
+    { keyNum: 7, row: 2, col: 1 },
+    { keyNum: 8, row: 2, col: 2 },
+  ];
+  for (const pos of keyPositions) {
+    const isProf = pos.keyNum === 8;
+    controls.push({
+      id: `btn_${pos.keyNum}`,
+      label: isProf ? "Key 8 (Profil)" : `Key ${pos.keyNum}`,
+      kind: "button",
+      row: pos.row,
+      col: pos.col,
+      x: pos.col,
+      y: pos.row,
+      w_units: 1,
+      h_units: 1,
+      shape: "circle",
+      layers: {},
+      bindings: isProf ? [{ id: "bp", trigger: "click", action: "next_profile", target_kind: "profile" }] : [],
+    });
   }
+  controls.push({
+    id: "enc_1",
+    label: "Drehgeber",
+    kind: "encoder",
+    row: 0,
+    col: 2,
+    x: 2,
+    y: 0,
+    w_units: 1,
+    h_units: 1,
+    shape: "knob",
+    encoder_settings: { accel_enabled: true, accel_fast_ms: 65, accel_multiplier: 4, has_switch: true },
+    layers: {},
+    bindings: [],
+  });
 
   const isOnboarding = Boolean(opts.isOnboarding);
   wizardState = {
@@ -5325,19 +6521,42 @@ function applyWizardDefaultsToDraft() {
   }
 }
 
+let lastModalScrollKey = "";
+
 function renderModal() {
   const root = $("#modalRoot");
   if (!activeModal) {
+    lastModalScrollKey = "";
     root.hidden = true;
     setChildren(root);
     return;
   }
+  const modalKey = `${activeModal}:${activeModal === "wizard" ? wizardState?.step : activeModal === "hardware" ? hardwareTab : ""}`;
+  const preserveScroll = modalKey === lastModalScrollKey;
+  const prevBodyScroll = preserveScroll ? (root.querySelector(".setup-body")?.scrollTop || 0) : 0;
+  const prevDialogScroll = preserveScroll ? (root.querySelector(".setup-dialog")?.scrollTop || 0) : 0;
+  const prevBackdropScroll = preserveScroll ? (root.querySelector(".setup-backdrop")?.scrollTop || 0) : 0;
+  lastModalScrollKey = modalKey;
+
   root.hidden = false;
 
   if (activeModal === "flash") renderFlashModal(root);
   else if (activeModal === "hardware") renderHardwareModal(root);
   else if (activeModal === "wizard") renderWizardModal(root);
   else if (activeModal === "confirm") renderConfirmModal(root);
+
+  const restoreScrollPositions = () => {
+    const bodyEl = root.querySelector(".setup-body");
+    const dialogEl = root.querySelector(".setup-dialog");
+    const backdropEl = root.querySelector(".setup-backdrop");
+    if (bodyEl) bodyEl.scrollTop = prevBodyScroll;
+    if (dialogEl) dialogEl.scrollTop = prevDialogScroll;
+    if (backdropEl) backdropEl.scrollTop = prevBackdropScroll;
+  };
+  restoreScrollPositions();
+  if (preserveScroll && (prevBodyScroll > 0 || prevDialogScroll > 0 || prevBackdropScroll > 0)) {
+    requestAnimationFrame(restoreScrollPositions);
+  }
 }
 
 function renderConfirmModal(root) {
@@ -5422,6 +6641,39 @@ function renderFlashModal(root) {
         { class: "setup-body" },
         !validationState.valid
           ? h("div", { class: "status-banner err" }, `Pin-Fehler: ${validationState.errors?.[0] || "Bitte Pins korrigieren."}`)
+          : null,
+        project?.plugin_connected && (!hasValidDeviceToken(project?.device_token) || flashPreviewMeta?.missingDeviceToken)
+          ? h(
+              "div",
+              { class: "status-banner info row-inline", style: "justify-content:space-between;" },
+              h(
+                "span",
+                {},
+                "Kein Geräte-Token gespeichert – beim ersten Verbinden erscheint automatisch eine Freigabe-Meldung auf der SmartHome-Website für den Administrator (optional vorab synchronisierbar).",
+              ),
+              h(
+                "button",
+                {
+                  type: "button",
+                  class: "sm primary",
+                  onclick: async () => {
+                    try {
+                      await syncControllerWithSmartHome(project, { rotateToken: true, persist: true });
+                      flashPreviewMeta = await api(
+                        `/api/macropads/${encodeURIComponent(project.id)}/firmware`,
+                        "POST",
+                        buildFirmwarePayload(),
+                      );
+                      renderModal();
+                      toast("Mit SmartHome synchronisiert & Geräte-Token gespeichert.");
+                    } catch (err) {
+                      toast(err.message);
+                    }
+                  },
+                },
+                "Optional: Jetzt synchronisieren",
+              ),
+            )
           : null,
         usesBleHid
           ? h(
@@ -5566,31 +6818,153 @@ function renderFlashModal(root) {
                     return;
                   }
                   flashRunning = true;
+                  flashCancelling = false;
+                  activeFlashJobId = null;
+                  flashAbortController = new AbortController();
                   flashErrorText = "";
                   flashSuccessText = "";
-                  flashLogText = "Prüfe ESP32-Flash-Toolchain & kompiliere Firmware (beim ersten Mal ggf. 1–2 Min.)...";
+                  flashCancelledText = "";
+                  flashLogText = "Prüfe ESP32-Flash-Toolchain & kompiliere Firmware (beim ersten Mal ggf. einige Minuten)...";
                   renderModal();
                   try {
+                    if (project?.plugin_connected && !hasValidDeviceToken(project?.device_token)) {
+                      await syncControllerWithSmartHome(project, { rotateToken: true, persist: true }).catch(() => {});
+                    }
                     await saveProject(true);
-                    const res = await api(
-                      `/api/macropads/${encodeURIComponent(project.id)}/upload`,
-                      "POST",
-                      buildFirmwarePayload({ port: chosenPort, auto_install: true }),
-                    );
-                    flashSuccessText = `✓ Firmware erfolgreich auf ${chosenPort} geflasht! Der ESP32 startet jetzt neu.`;
-                    flashLogText = res.log || "ESP32 erfolgreich geflasht!";
-                    toast("ESP32 erfolgreich geflasht!");
-                    refreshSerialPorts();
+                    const startRes = await fetch(`/api/macropads/${encodeURIComponent(project.id)}/upload`, {
+                      method: "POST",
+                      headers: { "Content-Type": "application/json" },
+                      signal: flashAbortController.signal,
+                      body: JSON.stringify(buildFirmwarePayload({ port: chosenPort, auto_install: true, async: true })),
+                    });
+                    const startData = await startRes.json().catch(() => ({}));
+                    if (!startRes.ok) {
+                      const err = new Error(formatStudioError(startData.detail || startData.message || startRes.statusText, startRes.status));
+                      err.data = startData;
+                      throw err;
+                    }
+                    if (startData.job) {
+                      activeFlashJobId = startData.job;
+                      renderModal();
+                      const deadline = Date.now() + 25 * 60 * 1000;
+                      let finalJob = null;
+                      while (Date.now() < deadline) {
+                        await new Promise((r) => setTimeout(r, 450));
+                        const st = await api(`/api/macropads/flash-jobs/${encodeURIComponent(startData.job)}`);
+                        if (st.log) flashLogText = st.log;
+                        else if (st.msg) flashLogText = st.msg;
+                        // In-place update preserves scroll position & keyboard focus during polling
+                        const liveLogEl = document.querySelector("#modalRoot pre.flash-log");
+                        if (liveLogEl) {
+                          const wasNearBottom = liveLogEl.scrollHeight - liveLogEl.scrollTop - liveLogEl.clientHeight < 64;
+                          liveLogEl.textContent = flashLogText;
+                          if (wasNearBottom) liveLogEl.scrollTop = liveLogEl.scrollHeight;
+                        }
+                        const livePctEl = document.querySelector("#modalRoot [data-flash-pct]");
+                        if (livePctEl && typeof st.pct === "number") {
+                          livePctEl.style.width = `${Math.max(4, Math.min(100, st.pct))}%`;
+                        }
+                        const liveMsgEl = document.querySelector("#modalRoot [data-flash-msg]");
+                        if (liveMsgEl && st.msg) {
+                          liveMsgEl.textContent = `${st.msg}${typeof st.pct === "number" ? ` (${Math.round(st.pct)}%)` : ""}`;
+                        }
+                        if (st.state === "done" || st.state === "error" || st.state === "cancelled") {
+                          finalJob = st;
+                          break;
+                        }
+                      }
+                      if (!finalJob) {
+                        throw new Error("Zeitüberschreitung bei der Flash-Statusabfrage.");
+                      }
+                      if (finalJob.state === "cancelled") {
+                        flashCancelledText = finalJob.msg || "Kompilier-/Flash-Vorgang abgebrochen (Exit-Code 0).";
+                        toast("Vorgang abgebrochen (Exit-Code 0).");
+                      } else if (finalJob.state !== "done") {
+                        const err = new Error(finalJob.detail || finalJob.msg || "Upload auf ESP32 fehlgeschlagen.");
+                        err.data = { raw_log: finalJob.log };
+                        throw err;
+                      } else {
+                        flashSuccessText = `✓ Firmware erfolgreich auf ${chosenPort} geflasht! Der ESP32 startet jetzt neu.`;
+                        flashLogText = finalJob.log || "ESP32 erfolgreich geflasht!";
+                        toast("ESP32 erfolgreich geflasht!");
+                        refreshSerialPorts();
+                      }
+                    } else if (startData.cancelled) {
+                      flashCancelledText = startData.detail || "Kompilier-/Flash-Vorgang abgebrochen (Exit-Code 0).";
+                      toast("Vorgang abgebrochen (Exit-Code 0).");
+                    } else {
+                      flashSuccessText = `✓ Firmware erfolgreich auf ${chosenPort} geflasht! Der ESP32 startet jetzt neu.`;
+                      flashLogText = startData.log || "ESP32 erfolgreich geflasht!";
+                      toast("ESP32 erfolgreich geflasht!");
+                      refreshSerialPorts();
+                    }
                   } catch (err) {
-                    flashErrorText = err.message;
-                    flashLogText = err.data?.raw_log || err.message;
+                    if (err?.name === "AbortError") {
+                      flashCancelledText = "Kompilier-/Flash-Vorgang abgebrochen (Exit-Code 0).";
+                      toast("Vorgang abgebrochen (Exit-Code 0).");
+                    } else {
+                      flashErrorText = err.message;
+                      flashLogText = err.data?.raw_log || err.message;
+                    }
                   } finally {
                     flashRunning = false;
+                    flashCancelling = false;
+                    activeFlashJobId = null;
+                    flashAbortController = null;
                     renderModal();
                   }
                 },
               },
               flashRunning ? "Flashe auf ESP32..." : "Direkt auf ESP32 flashen",
+            ),
+            flashRunning
+              ? h(
+                  "button",
+                  {
+                    type: "button",
+                    class: "sm danger",
+                    disabled: flashCancelling,
+                    title: "Laufenden Kompilier-/Flash-Vorgang sauber mit Exit-Code 0 abbrechen",
+                    onclick: async () => {
+                      flashCancelling = true;
+                      flashLogText = flashLogText ? `${flashLogText}\nBreche Vorgang ab (Exit-Code 0)...` : "Breche Vorgang ab (Exit-Code 0)...";
+                      renderModal();
+                      try {
+                        if (activeFlashJobId) {
+                          await api(`/api/macropads/flash-jobs/${encodeURIComponent(activeFlashJobId)}/cancel`, "POST", {});
+                        } else if (flashAbortController) {
+                          flashAbortController.abort();
+                        }
+                      } catch {
+                        // poll loop or abort handles completion
+                      }
+                    },
+                  },
+                  flashCancelling ? "Bricht ab..." : "Abbrechen (Exit 0)",
+                )
+              : null,
+            h(
+              "button",
+              {
+                type: "button",
+                class: "sm ghost",
+                disabled: flashRunning,
+                title: "Löscht zwischengespeicherte Arduino-/PlatformIO-Build-Dateien bei Problemen",
+                onclick: async () => {
+                  try {
+                    const out = await api("/api/esp32/clear-cache", "POST", {});
+                    const mb = ((Number(out?.bytes_freed) || 0) / (1024 * 1024)).toFixed(1);
+                    toast(
+                      out?.removed?.length
+                        ? `Build-Cache geleert (${mb} MB freigegeben).`
+                        : "Build-Cache ist bereits leer.",
+                    );
+                  } catch (err) {
+                    toast(err.message || "Build-Cache konnte nicht geleert werden.");
+                  }
+                },
+              },
+              "Build-Cache leeren",
             ),
             h(
               "span",
@@ -5601,7 +6975,16 @@ function renderFlashModal(root) {
             ),
           ),
           flashSuccessText ? h("div", { class: "status-banner ok" }, flashSuccessText) : null,
+          flashCancelledText ? h("div", { class: "status-banner info" }, flashCancelledText) : null,
           flashErrorText ? h("div", { class: "status-banner err" }, flashErrorText) : null,
+          flashRunning
+            ? h(
+                "div",
+                { class: "mp-flash-progress-wrap", "aria-live": "polite" },
+                h("div", { class: "mp-flash-progress-bar" }, h("div", { class: "mp-flash-progress-fill", "data-flash-pct": "1", style: "width:10%;" })),
+                h("div", { class: "meta-line", "data-flash-msg": "1" }, "Vorbereitung..."),
+              )
+            : null,
           flashLogText
             ? flashSuccessText
               ? h(
@@ -5864,7 +7247,7 @@ function renderHardwareModal(root) {
           ),
         ),
       ),
-      h("div", { class: "board-spec-bar" }, formatBoardCapabilityText(b)),
+      renderBoardPinSummaryBar(b, project.variant),
       h(
         "div",
         { class: "grid-2" },
@@ -6235,11 +7618,27 @@ function renderHardwareModal(root) {
             "div",
             { class: "ble-scan-list" },
             bleScanResults.map((item) => {
-              const exists = (project.direct_targets || []).some((t) => (t.ble_mac || "").toUpperCase() === item.address.toUpperCase());
+              const exists = (project.direct_targets || []).some(
+                (t) =>
+                  ((t.ble_mac || "").toUpperCase() === (item.address || "").toUpperCase()) ||
+                  (item.name && t.name && t.name.trim().toLowerCase() === item.name.trim().toLowerCase() && t.ble_protocol === item.ble_protocol),
+              );
               return h(
                 "div",
                 { class: `ble-scan-item${exists ? " selected" : ""}` },
-                h("div", {}, h("strong", {}, item.name), h("div", { class: "meta-line mono" }, `${item.address} · ${item.plugin_label}`)),
+                h(
+                  "div",
+                  {},
+                  h("strong", {}, item.name),
+                  h(
+                    "div",
+                    { class: "meta-line mono" },
+                    `${item.address} · ${item.plugin_label || item.ble_protocol}${item.confidence ? ` · ${item.confidence}` : ""}`,
+                  ),
+                  item.ambiguous && item.ambiguity_reason
+                    ? h("div", { class: "meta-line", style: "color:var(--amber, #d97706);" }, `Hinweis: ${item.ambiguity_reason}`)
+                    : null,
+                ),
                 h(
                   "div",
                   { class: "row-inline" },
@@ -6330,7 +7729,8 @@ function renderHardwareModal(root) {
                 },
                 [
                   ["govee_h617a", "Govee H617A / H167"],
-                  ["duoco_strip", "ELK-BLEDOM / duoCo Strip"],
+                  ["duoco_strip", "duoCo Strip (ELK-BLEDOM · RGB)"],
+                  ["magic_lantern", "Magic Lantern (MELK-OA21 · GRB)"],
                   ["switchbot_relay", "SwitchBot / Relais"],
                   ["generic_gatt", "Generisches BLE GATT"],
                 ].map(([v, l]) => h("option", { value: v, selected: t.ble_protocol === v }, l)),
@@ -6420,7 +7820,13 @@ function renderHardwareModal(root) {
       { class: "card-box" },
       h("strong", {}, "Optional: Mit SmartHome-Server verbinden"),
       project.plugin_connected
-        ? h("div", { class: "status-banner ok" }, `✓ Mit SmartHome verbunden (${smarthomeTargets.bundles?.length || 0} Geräte, ${smarthomeTargets.groups?.length || 0} Gruppen geladen).`)
+        ? h(
+            "div",
+            { class: hasValidDeviceToken(project.device_token) ? "status-banner ok" : "status-banner info" },
+            hasValidDeviceToken(project.device_token)
+              ? `✓ Mit SmartHome verbunden & Geräte-Token gespeichert (${smarthomeTargets.bundles?.length || 0} Geräte, ${smarthomeTargets.groups?.length || 0} Gruppen).`
+              : "ℹ Mit SmartHome verbunden (kein Token erforderlich) – bei der ersten Verbindung auf der SmartHome-Website einfach als Administrator auf „Annehmen“ klicken.",
+          )
         : h("div", { class: "status-banner info" }, "Verbinde dich mit deinem SmartHome-Server, um Geräte, Gruppen & Szenen auf Tasten zu legen."),
       h(
         "label",
@@ -6461,19 +7867,10 @@ function renderHardwareModal(root) {
             class: "sm primary",
             onclick: async () => {
               try {
-                const conn = await api("/api/smarthome/connect", "POST", {
-                  url: project.smarthome_url,
-                  pluginKey: project.smarthome_plugin_key || "",
+                await syncControllerWithSmartHome(project, {
+                  rotateToken: !hasValidDeviceToken(project.device_token),
+                  persist: true,
                 });
-                smarthomeTargets = conn.targets || { bundles: [], groups: [] };
-                const res = await api("/api/smarthome/sync", "POST", {
-                  url: project.smarthome_url,
-                  pluginKey: project.smarthome_plugin_key || "",
-                  controller: project,
-                });
-                project.plugin_connected = true;
-                if (res.device_token) project.device_token = res.device_token;
-                await saveProject(true);
                 renderModal();
                 toast("Mit SmartHome-Server verbunden & synchronisiert.");
               } catch (err) {
@@ -6483,6 +7880,25 @@ function renderHardwareModal(root) {
           },
           "Verbinden & synchronisieren",
         ),
+        project.plugin_connected
+          ? h(
+              "button",
+              {
+                type: "button",
+                class: "sm",
+                onclick: async () => {
+                  try {
+                    await syncControllerWithSmartHome(project, { rotateToken: true, persist: true });
+                    renderModal();
+                    toast("Neues SmartHome-Geräte-Token erzeugt & gespeichert.");
+                  } catch (err) {
+                    toast(err.message);
+                  }
+                },
+              },
+              "Neues Geräte-Token erzeugen",
+            )
+          : null,
       ),
     );
   }
@@ -6933,22 +8349,26 @@ function renderWizardModal(root) {
               class: "sm primary",
               onclick: async () => {
                 w.shTestError = "";
-                w.shTestStatus = "";
+                w.shTestStatus = "Verbinde mit SmartHome-Server…";
+                renderModal();
                 try {
-                  const conn = await api("/api/smarthome/connect", "POST", {
-                    url: d.smarthome_url,
-                    pluginKey: d.smarthome_plugin_key || "",
+                  await syncControllerWithSmartHome(d, {
+                    rotateToken: !hasValidDeviceToken(d.device_token),
+                    persist: false,
+                    onStatus: (msg) => {
+                      w.shTestStatus = msg;
+                      renderModal();
+                    },
                   });
-                  smarthomeTargets = conn.targets || { bundles: [], groups: [] };
-                  d.plugin_connected = true;
-                  w.shTestStatus = `Verbunden (${smarthomeTargets.bundles?.length || 0} Geräte, ${smarthomeTargets.groups?.length || 0} Gruppen geladen).`;
+                  w.shTestStatus = `Verbunden & synchronisiert (${smarthomeTargets.bundles?.length || 0} Geräte, ${smarthomeTargets.groups?.length || 0} Gruppen${hasValidDeviceToken(d.device_token) ? ", Geräte-Token aktiv" : ""}).`;
                 } catch (err) {
+                  w.shTestStatus = "";
                   w.shTestError = err.message;
                 }
                 renderModal();
               },
             },
-            "Verbindung testen & Ziele laden",
+            "Verbinden, synchronisieren & Ziele laden",
           ),
         ),
         w.shTestStatus ? h("div", { class: "status-banner ok" }, w.shTestStatus) : null,
@@ -7111,7 +8531,7 @@ function renderWizardModal(root) {
           ),
         ),
       ),
-      h("div", { class: "board-spec-bar" }, formatBoardCapabilityText(b)),
+      renderBoardPinSummaryBar(b, d.variant),
       h(
         "div",
         { class: "grid-2" },
@@ -7649,11 +9069,27 @@ function renderWizardModal(root) {
             "div",
             { class: "ble-scan-list" },
             bleScanResults.map((item) => {
-              const exists = d.direct_targets.some((t) => (t.ble_mac || "").toUpperCase() === item.address.toUpperCase());
+              const exists = d.direct_targets.some(
+                (t) =>
+                  ((t.ble_mac || "").toUpperCase() === (item.address || "").toUpperCase()) ||
+                  (item.name && t.name && t.name.trim().toLowerCase() === item.name.trim().toLowerCase() && t.ble_protocol === item.ble_protocol),
+              );
               return h(
                 "div",
                 { class: `ble-scan-item${exists ? " selected" : ""}` },
-                h("div", {}, h("strong", {}, item.name), h("div", { class: "meta-line mono" }, `${item.address} · ${item.plugin_label}`)),
+                h(
+                  "div",
+                  {},
+                  h("strong", {}, item.name),
+                  h(
+                    "div",
+                    { class: "meta-line mono" },
+                    `${item.address} · ${item.plugin_label || item.ble_protocol}${item.confidence ? ` · ${item.confidence}` : ""}`,
+                  ),
+                  item.ambiguous && item.ambiguity_reason
+                    ? h("div", { class: "meta-line", style: "color:var(--amber, #d97706);" }, `Hinweis: ${item.ambiguity_reason}`)
+                    : null,
+                ),
                 h(
                   "button",
                   {
@@ -7730,7 +9166,8 @@ function renderWizardModal(root) {
                 },
                 [
                   ["govee_h617a", "Govee H617A / H167"],
-                  ["duoco_strip", "ELK-BLEDOM / duoCo"],
+                  ["duoco_strip", "duoCo Strip (ELK-BLEDOM · RGB)"],
+                  ["magic_lantern", "Magic Lantern (MELK-OA21 · GRB)"],
                   ["switchbot_relay", "SwitchBot"],
                   ["generic_gatt", "Generisch"],
                 ].map(([v, l]) => h("option", { value: v, selected: t.ble_protocol === v }, l)),
@@ -7928,36 +9365,133 @@ function renderWizardModal(root) {
                     }
                     applyWizardDefaultsToDraft();
                     flashRunning = true;
+                    flashCancelling = false;
+                    activeFlashJobId = null;
+                    flashAbortController = new AbortController();
                     flashErrorText = "";
                     flashSuccessText = "";
-                    flashLogText = "Richte Flash-Toolchain ein & übertrage Firmware...";
+                    flashCancelledText = "";
+                    flashLogText = "Richte Flash-Toolchain ein & kompiliere Firmware...";
                     renderModal();
                     try {
-                      const res = await api(`/api/macropads/${encodeURIComponent(d.id)}/upload`, "POST", {
-                        controller: d,
-                        port: chosen,
-                        auto_install: true,
-                        wifi_ssid: flashWifiSsid.trim(),
-                        wifi_pass: flashWifiPass,
-                        server_host: flashServerHost.trim() || appCapabilities.smarthome?.lan_ipv4 || "",
-                        server_port: Number(flashServerPort) || 3000,
+                      if (d.plugin_connected && !hasValidDeviceToken(d.device_token)) {
+                        await syncControllerWithSmartHome(d, { rotateToken: true, persist: false }).catch(() => {});
+                      }
+                      const startRes = await fetch(`/api/macropads/${encodeURIComponent(d.id)}/upload`, {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        signal: flashAbortController.signal,
+                        body: JSON.stringify({
+                          controller: d,
+                          port: chosen,
+                          auto_install: true,
+                          async: true,
+                          wifi_ssid: flashWifiSsid.trim(),
+                          wifi_pass: flashWifiPass,
+                          server_host: flashServerHost.trim() || appCapabilities.smarthome?.lan_ipv4 || "",
+                          server_port: Number(flashServerPort) || 3000,
+                        }),
                       });
-                      flashSuccessText = `✓ Firmware erfolgreich auf ${chosen} geflasht! Der ESP32 startet jetzt neu.`;
-                      flashLogText = res.log || "Firmware erfolgreich übertragen!";
-                      toast("Firmware erfolgreich geflasht!");
+                      const startData = await startRes.json().catch(() => ({}));
+                      if (!startRes.ok) {
+                        const err = new Error(formatStudioError(startData.detail || startData.message || startRes.statusText, startRes.status));
+                        err.data = startData;
+                        throw err;
+                      }
+                      if (startData.job) {
+                        activeFlashJobId = startData.job;
+                        renderModal();
+                        const deadline = Date.now() + 25 * 60 * 1000;
+                        let finalJob = null;
+                        while (Date.now() < deadline) {
+                          await new Promise((r) => setTimeout(r, 450));
+                          const st = await api(`/api/macropads/flash-jobs/${encodeURIComponent(startData.job)}`);
+                          if (st.log) flashLogText = st.log;
+                          else if (st.msg) flashLogText = `${st.msg}${typeof st.pct === "number" ? ` (${Math.round(st.pct)}%)` : ""}`;
+                          const liveLogEl = document.querySelector("#modalRoot pre.flash-log");
+                          if (liveLogEl) {
+                            const wasNearBottom = liveLogEl.scrollHeight - liveLogEl.scrollTop - liveLogEl.clientHeight < 64;
+                            liveLogEl.textContent = flashLogText;
+                            if (wasNearBottom) liveLogEl.scrollTop = liveLogEl.scrollHeight;
+                          } else {
+                            renderModal();
+                          }
+                          if (st.state === "done" || st.state === "error" || st.state === "cancelled") {
+                            finalJob = st;
+                            break;
+                          }
+                        }
+                        if (!finalJob) {
+                          throw new Error("Zeitüberschreitung bei der Flash-Statusabfrage.");
+                        }
+                        if (finalJob.state === "cancelled") {
+                          flashCancelledText = finalJob.msg || "Kompilier-/Flash-Vorgang abgebrochen (Exit-Code 0).";
+                          toast("Vorgang abgebrochen (Exit-Code 0).");
+                        } else if (finalJob.state !== "done") {
+                          const err = new Error(finalJob.detail || finalJob.msg || "Upload auf ESP32 fehlgeschlagen.");
+                          err.data = { raw_log: finalJob.log };
+                          throw err;
+                        } else {
+                          flashSuccessText = `✓ Firmware erfolgreich auf ${chosen} geflasht! Der ESP32 startet jetzt neu.`;
+                          flashLogText = finalJob.log || "Firmware erfolgreich übertragen!";
+                          toast("Firmware erfolgreich geflasht!");
+                        }
+                      } else if (startData.cancelled) {
+                        flashCancelledText = startData.detail || "Kompilier-/Flash-Vorgang abgebrochen (Exit-Code 0).";
+                        toast("Vorgang abgebrochen (Exit-Code 0).");
+                      } else {
+                        flashSuccessText = `✓ Firmware erfolgreich auf ${chosen} geflasht! Der ESP32 startet jetzt neu.`;
+                        flashLogText = startData.log || "Firmware erfolgreich übertragen!";
+                        toast("Firmware erfolgreich geflasht!");
+                      }
                     } catch (err) {
-                      flashErrorText = err.message;
-                      flashLogText = err.data?.raw_log || err.message;
+                      if (err?.name === "AbortError") {
+                        flashCancelledText = "Kompilier-/Flash-Vorgang abgebrochen (Exit-Code 0).";
+                        toast("Vorgang abgebrochen (Exit-Code 0).");
+                      } else {
+                        flashErrorText = err.message;
+                        flashLogText = err.data?.raw_log || err.message;
+                      }
                     } finally {
                       flashRunning = false;
+                      flashCancelling = false;
+                      activeFlashJobId = null;
+                      flashAbortController = null;
                       renderModal();
                     }
                   },
                 },
                 flashRunning ? "Flashe..." : "Jetzt auf Controller flashen",
               ),
+              flashRunning
+                ? h(
+                    "button",
+                    {
+                      type: "button",
+                      class: "sm danger",
+                      disabled: flashCancelling,
+                      title: "Laufenden Kompilier-/Flash-Vorgang sauber mit Exit-Code 0 abbrechen",
+                      onclick: async () => {
+                        flashCancelling = true;
+                        flashLogText = flashLogText ? `${flashLogText}\nBreche Vorgang ab (Exit-Code 0)...` : "Breche Vorgang ab (Exit-Code 0)...";
+                        renderModal();
+                        try {
+                          if (activeFlashJobId) {
+                            await api(`/api/macropads/flash-jobs/${encodeURIComponent(activeFlashJobId)}/cancel`, "POST", {});
+                          } else if (flashAbortController) {
+                            flashAbortController.abort();
+                          }
+                        } catch {
+                          // poll loop handles completion
+                        }
+                      },
+                    },
+                    flashCancelling ? "Bricht ab..." : "Abbrechen (Exit 0)",
+                  )
+                : null,
             ),
             flashSuccessText ? h("div", { class: "status-banner ok" }, flashSuccessText) : null,
+            flashCancelledText ? h("div", { class: "status-banner info" }, flashCancelledText) : null,
             flashErrorText ? h("div", { class: "status-banner err" }, flashErrorText) : null,
             flashLogText
               ? flashSuccessText
@@ -7985,6 +9519,12 @@ function renderWizardModal(root) {
       allProjects.push(savedCtrl);
     }
     project = savedCtrl;
+    if (project.plugin_connected) {
+      await syncControllerWithSmartHome(project, {
+        rotateToken: !hasValidDeviceToken(project.device_token),
+        persist: true,
+      }).catch(() => {});
+    }
     ensureDefaultProfiles(project);
     selectedControlId = project.controls?.[0]?.id || null;
     editingRuleId = null;
@@ -8125,6 +9665,7 @@ function renderAll() {
   renderValidationStrip();
   renderInspector();
   window.StudioModules?.onRenderAll?.();
+  window.StudioEnhancements?.onRenderAll?.();
 }
 
 // --- Static Wireups & Guards ---
@@ -8175,29 +9716,6 @@ $("#themeToggleBtn").addEventListener("click", () => {
   applyTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark");
 });
 syncThemeToggleUi();
-$("#exitAppBtn").addEventListener("click", () => {
-  const performExit = async () => {
-    dirty = false;
-    try {
-      await api("/api/app/shutdown", "POST");
-    } catch {
-      // closing
-    }
-    setChildren(
-      document.body,
-      h(
-        "main",
-        { class: "app-closed-screen" },
-        h("div", {}, h("h2", {}, "Macropad Studio beendet"), h("p", {}, "Du kannst dieses Fenster jetzt schließen.")),
-      ),
-    );
-  };
-  confirmUnsavedGuard(
-    "Macropad Studio beenden",
-    "Es gibt noch ungespeicherte Änderungen. Möchtest du sie vor dem Beenden speichern?",
-    performExit,
-  );
-});
 
 async function init() {
   const [health, boards, list, presetsRes, onboardingRes] = await Promise.all([
@@ -8220,18 +9738,24 @@ async function init() {
       port: appCapabilities.usb_serial.bridge_port || null,
     };
   }
-  $("#exitAppBtn").hidden = !isDesktopMode;
 
   allBoards = boards;
   espBoards = boards.filter((b) => String(b.chip || "").toLowerCase().startsWith("esp32"));
   if (!espBoards.length) espBoards = boards;
 
+  const preferredDefaultBoardId =
+    espBoards.find((b) => b.id === "esp32s3-devkitc-1")?.id ||
+    espBoards.find((b) => b.id === "esp32-devkit-30")?.id ||
+    espBoards[0]?.id ||
+    allBoards[0]?.id ||
+    "esp32-devkit-30";
+
   if (!list.length) {
     const created = await api("/api/macropads", "POST", {
       name: "Mein Macropad",
-      board_id: espBoards[0]?.id || allBoards[0]?.id || "esp32-devkit-30",
+      board_id: preferredDefaultBoardId,
       cols: 3,
-      rows: 2,
+      rows: 3,
     });
     allProjects = [created];
     project = created;
@@ -8241,9 +9765,12 @@ async function init() {
   }
   ensureDefaultProfiles(project);
   if (!allBoards.some((b) => b.id === project.board_id)) {
-    project.board_id = espBoards[0]?.id || allBoards[0]?.id || project.board_id;
+    project.board_id = preferredDefaultBoardId;
   }
-  if (project.plugin_connected && project.smarthome_url) {
+  const studioSettings = await api("/api/settings").catch(() => ({ server_transfer_enabled: true }));
+  window.__mpServerTransferEnabled = studioSettings?.server_transfer_enabled !== false;
+
+  if (window.__mpServerTransferEnabled && project.plugin_connected && project.smarthome_url) {
     api("/api/smarthome/connect", "POST", {
       url: project.smarthome_url,
       pluginKey: project.smarthome_plugin_key || "",
@@ -8258,6 +9785,32 @@ async function init() {
   await refreshPairedBleStatus();
   restorePreviouslyPairedWebBluetoothDevices();
   renderAll();
+
+  if (!window.__mpReconnectSweepTimer) {
+    window.__mpReconnectSweepTimer = setInterval(() => {
+      const hasDisconnectedBle =
+        pairedBleList.some((r) => r.autoReconnect !== false && r.status !== "connected") ||
+        (project?.direct_targets || []).some((t) => {
+          if (t.transport !== "ble_gatt" || t.auto_reconnect === false) return false;
+          const rec = findPairedBleRecordForTarget(t);
+          return !rec || rec.status !== "connected";
+        });
+      if (hasDisconnectedBle) {
+        restorePreviouslyPairedWebBluetoothDevices();
+        runBleReconnectCheck({ silent: true });
+      }
+      if (window.__mpServerTransferEnabled !== false && project?.plugin_connected && project?.smarthome_url) {
+        api("/api/smarthome/connect", "POST", {
+          url: project.smarthome_url,
+          pluginKey: project.smarthome_plugin_key || "",
+        })
+          .then((res) => {
+            if (res?.targets) smarthomeTargets = res.targets;
+          })
+          .catch(() => {});
+      }
+    }, 30_000);
+  }
 
   const skipAutoOnboarding = new URLSearchParams(window.location.search).get("autostart") === "1";
   if (onboardingState.first_run && !skipAutoOnboarding) {

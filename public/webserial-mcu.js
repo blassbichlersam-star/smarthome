@@ -232,10 +232,22 @@ export async function detectUsbMcu({ probeEspBootloader = true, onLog } = {}) {
   };
 }
 
-export async function flashFirmwareBin(sessionOrPort, arrayBuffer, { offset = 0x0, baudrate = 115200, onProgress, onLog } = {}) {
+function makeAbortError(msg = "WebSerial-Flash durch Benutzer abgebrochen.") {
+  return Object.assign(new Error(msg), { name: "AbortError" });
+}
+
+export async function flashFirmwareBin(sessionOrPort, arrayBuffer, { offset = 0x0, baudrate = 115200, signal, onProgress, onLog } = {}) {
   if (!navigator.serial) {
     throw new Error("Web Serial wird von diesem Browser nicht unterstützt.");
   }
+  if (!(arrayBuffer instanceof ArrayBuffer) && !ArrayBuffer.isView(arrayBuffer)) {
+    throw new Error("Ungültige Firmware-Daten (ArrayBuffer erwartet).");
+  }
+  if (signal?.aborted) {
+    throw makeAbortError();
+  }
+  const binaryBuffer = arrayBuffer instanceof ArrayBuffer ? arrayBuffer : arrayBuffer.buffer.slice(arrayBuffer.byteOffset, arrayBuffer.byteOffset + arrayBuffer.byteLength);
+
   const port =
     typeof sessionOrPort === "string"
       ? portSessions.get(sessionOrPort) || (await navigator.serial.requestPort())
@@ -243,7 +255,14 @@ export async function flashFirmwareBin(sessionOrPort, arrayBuffer, { offset = 0x
 
   await safeClosePort(port);
   const transport = new Transport(port, true);
+  const onAbort = () => {
+    void transport.disconnect().catch(() => {});
+    void safeClosePort(port);
+  };
+  signal?.addEventListener("abort", onAbort, { once: true });
+
   try {
+    if (signal?.aborted) throw makeAbortError();
     onLog?.("Verbinde mit ESP-Bootloader zum Flashen…");
     const loader = new ESPLoader({
       transport,
@@ -257,14 +276,15 @@ export async function flashFirmwareBin(sessionOrPort, arrayBuffer, { offset = 0x
       },
     });
     const chipName = await loader.main();
+    if (signal?.aborted) throw makeAbortError();
     let mac = "";
     try {
       mac = String((await loader.chip?.readMac?.(loader)) || "").toUpperCase();
     } catch {
       // ignore
     }
-    onLog?.(`Flashe ${arrayBuffer.byteLength} Bytes auf ${chipName || "ESP"} an Offset 0x${offset.toString(16)}…`);
-    const binaryData = bufferToBinaryString(arrayBuffer);
+    onLog?.(`Flashe ${binaryBuffer.byteLength} Bytes auf ${chipName || "ESP"} an Offset 0x${offset.toString(16)}…`);
+    const binaryData = bufferToBinaryString(binaryBuffer);
     await loader.writeFlash({
       fileArray: [{ data: binaryData, address: offset }],
       flashSize: "keep",
@@ -273,14 +293,24 @@ export async function flashFirmwareBin(sessionOrPort, arrayBuffer, { offset = 0x
       eraseAll: false,
       compress: true,
       reportProgress: (_idx, written, total) => {
+        if (signal?.aborted) {
+          throw makeAbortError();
+        }
         const pct = total > 0 ? Math.min(100, Math.round((written / total) * 100)) : 0;
         onProgress?.(pct, written, total);
       },
     });
+    if (signal?.aborted) throw makeAbortError();
     onLog?.("Flash abgeschlossen – führe Reset durch…");
     await loader.after("hard_reset");
     return { ok: true, chip: chipName || "ESP32", mac };
+  } catch (err) {
+    if (signal?.aborted && err?.name !== "AbortError") {
+      throw makeAbortError();
+    }
+    throw err;
   } finally {
+    signal?.removeEventListener("abort", onAbort);
     try {
       await transport.disconnect();
     } catch {

@@ -3,16 +3,18 @@ import fs from "node:fs";
 import { WebSocket } from "ws";
 import {
   disconnectBleDevice,
+  enableBleNotifications,
   ensureBleConnection,
   findTestBlePeripheral,
   probeTcpEndpoint,
   readBleCharacteristic,
   scanRealBluetooth,
+  scanRealBluetoothAsync,
   setBluezCacheMaxEntries,
   testBridge,
   writeBleCharacteristic,
 } from "./adapters.js";
-import { BLE_PLUGINS, BleChangedFields, GOVEE_KEEPALIVE_HEX } from "./ble.js";
+import { BLE_PLUGINS, BleChangedFields, GOVEE_KEEPALIVE_HEX, GOVEE_KEEPALIVE_INTERVAL_MS, isRandomMacPlugin } from "./ble.js";
 import { clean, CONTROL, toPins } from "./bundles.js";
 import {
   CommandStage,
@@ -22,9 +24,10 @@ import {
   TechnicalErrorDetails,
 } from "./devices.js";
 import { bus } from "./flasher.js";
-import { probeHttpEndpoint, sendHttpDeviceCommand } from "./protocols/http-transport.js";
+import { createDefaultTransportRegistry } from "./protocols/builtin-adapters.js";
+import { probeHttpEndpoint } from "./protocols/http-transport.js";
 import { MqttClient } from "./protocols/mqtt-client.js";
-import { sendSerialDeviceCommand } from "./protocols/serial-transport.js";
+import type { TransportRegistry } from "./protocols/registry.js";
 import { decodeSensorReading } from "./sensors.js";
 import { Bundle, Device, Store } from "./store.js";
 
@@ -72,11 +75,15 @@ export interface CommsLogEntry {
 }
 
 export interface DomainEvent {
-  type: "device.online" | "device.offline" | "sensor.reading" | "water_leak" | "alarm" | "ota.error" | "button.pressed";
+  type: "device.online" | "device.offline" | "sensor.reading" | "water_leak" | "alarm" | "ota.error" | "button.pressed" | "pin.change";
   device_id?: number;
   bundle_id?: number;
+  pin?: number;
   metric?: string;
   value?: number | string | boolean | null;
+  prev_value?: number | string | boolean | null;
+  edge?: "rising" | "falling" | "change";
+  is_analog?: boolean;
   unit?: string;
   message?: string;
   data?: Record<string, unknown>;
@@ -103,12 +110,16 @@ interface HeldBleConnection {
   deviceId: number;
   address: string;
   pluginId: string;
+  bleName: string;
   enteredAt: number;
   lastActivityAt: number;
   expiresAt: number;
   svcUuid: string;
   charUuid: string;
   sendGoveeKeepAlive: boolean;
+  keepAliveInFlight: boolean;
+  notifySubscribed: boolean;
+  tickMs: number;
   timer: NodeJS.Timeout;
 }
 
@@ -120,56 +131,106 @@ export class DeviceCommsManager {
   private bleDeviceQueues = new Map<number, Promise<unknown>>();
   private heldBleConnections = new Map<number, HeldBleConnection>();
   private healthTimer: NodeJS.Timeout | null = null;
+  private reconnectTimer: NodeJS.Timeout | null = null;
+  private activeReconnectSweep: Promise<{
+    checked: number;
+    reconnected: number;
+    skipped: number;
+    results: HealthCheckResult[];
+  }> | null = null;
   public logs: CommsLogEntry[] = [];
   public readonly mqtt = new MqttClient();
+  public readonly transports: TransportRegistry;
 
   constructor(
     private readonly store: Store,
     private readonly deviceSockets: Map<number, WebSocket>,
     private readonly isTestInstance: boolean,
     private readonly callbacks: CommsCallbacks,
+    transports?: TransportRegistry,
   ) {
+    this.transports = transports ?? createDefaultTransportRegistry(this.mqtt);
     setBluezCacheMaxEntries(this.getBlePoolLimits().maxConnections);
     this.setupMqttHandlers();
     this.configureMqttFromStore();
   }
 
-  private setupMqttHandlers() {
-    this.mqtt.on("message", ({ topic, payload }: { topic: string; payload: string }) => {
-      let parsed: unknown = payload;
-      try {
-        parsed = JSON.parse(payload);
-      } catch {
-        // plain scalar
-      }
+  private healthMonitorActive = false;
 
-      for (const dev of this.store.devices.values()) {
-        if (dev.connection_type !== "mqtt") continue;
-        const baseTopic = (dev.connection.mqtt_topic || `smarthome/${dev.id}`).replace(/\/+$/, "");
-        if (topic === `${baseTopic}/availability` || topic === `${baseTopic}/LWT`) {
-          const online = /^(online|1|true)$/i.test(payload.trim());
-          if (online) {
-            this.applyHealthSuccess(dev, 5);
-          } else {
-            this.applyHealthMiss(
-              dev,
-              {
-                cause: "MQTT-Verfügbarkeit meldet offline (LWT).",
-                code: "MQTT_LWT_OFFLINE",
-                timestamp: new Date().toISOString(),
-                protocol: "mqtt",
-                device_id: dev.id,
-                address: baseTopic,
-              },
-              true,
-            );
+  private setupMqttHandlers() {
+    this.mqtt.on("error", (err: Error) => {
+      const msg = err?.message || "Unbekannter MQTT-Broker-Fehler.";
+      this.logEvent({
+        device_id: 0,
+        level: "error",
+        protocol: "mqtt",
+        message: `MQTT-Broker-Fehler: ${msg}`,
+      });
+      console.warn(`[MQTT] Broker-Fehler (${this.mqtt.config.brokerUrl || "-"}): ${msg}`);
+    });
+
+    this.mqtt.on("connected", () => {
+      this.logEvent({
+        device_id: 0,
+        level: "ok",
+        protocol: "mqtt",
+        message: `Mit MQTT-Broker (${this.mqtt.config.brokerUrl}) verbunden.`,
+      });
+    });
+
+    this.mqtt.on("disconnected", () => {
+      this.logEvent({
+        device_id: 0,
+        level: "warn",
+        protocol: "mqtt",
+        message: "Verbindung zum MQTT-Broker getrennt.",
+      });
+    });
+
+    this.mqtt.on("message", ({ topic, payload }: { topic: string; payload: string }) => {
+      try {
+        let parsed: unknown = payload;
+        try {
+          parsed = JSON.parse(payload);
+        } catch {
+          // plain scalar
+        }
+
+        for (const dev of this.store.devices.values()) {
+          if (dev.connection_type !== "mqtt") continue;
+          const baseTopic = (dev.connection.mqtt_topic || `smarthome/${dev.id}`).replace(/\/+$/, "");
+          if (topic === `${baseTopic}/availability` || topic === `${baseTopic}/LWT`) {
+            const online = /^(online|1|true)$/i.test(String(payload ?? "").trim());
+            if (online) {
+              this.applyHealthSuccess(dev, 5);
+            } else {
+              this.applyHealthMiss(
+                dev,
+                {
+                  cause: "MQTT-Verfügbarkeit meldet offline (LWT).",
+                  code: "MQTT_LWT_OFFLINE",
+                  timestamp: new Date().toISOString(),
+                  protocol: "mqtt",
+                  device_id: dev.id,
+                  address: baseTopic,
+                },
+                true,
+              );
+            }
+            continue;
           }
-          continue;
+          if (topic === `${baseTopic}/state` || topic === `${baseTopic}/telemetry` || topic === baseTopic) {
+            this.applyHealthSuccess(dev, 5);
+            this.ingestDeviceTelemetry(dev, parsed);
+          }
         }
-        if (topic === `${baseTopic}/state` || topic === `${baseTopic}/telemetry` || topic === baseTopic) {
-          this.applyHealthSuccess(dev, 5);
-          this.ingestDeviceTelemetry(dev, parsed);
-        }
+      } catch (err) {
+        this.logEvent({
+          device_id: 0,
+          level: "error",
+          protocol: "mqtt",
+          message: `Fehler beim Verarbeiten von MQTT-Nachricht (${topic}): ${err instanceof Error ? err.message : "unbekannt"}`,
+        });
       }
     });
   }
@@ -201,9 +262,11 @@ export class DeviceCommsManager {
     const prefix = (this.store.settings.get("mqtt_discovery_prefix") || "homeassistant").replace(/\/+$/, "");
     const baseTopic = (dev.connection.mqtt_topic || `${this.store.settings.get("mqtt_base_topic") || "smarthome"}/${dev.id}`).replace(/\/+$/, "");
     let published = 0;
+    let total = 0;
 
     for (const b of this.store.bundles.values()) {
       if (b.device_id !== dev.id) continue;
+      total++;
       const compMap: Record<string, string> = {
         switch: "switch",
         dimmer: "light",
@@ -239,7 +302,12 @@ export class DeviceCommsManager {
       const res = await this.mqtt.publish(topic, payload, { retain: true, qos: 1 });
       if (res.ok) published++;
     }
-    return { ok: true, published };
+    const ok = total === 0 || published > 0;
+    return {
+      ok,
+      published,
+      ...(ok ? {} : { error: "Kein Discovery-Eintrag konnte an den MQTT-Broker veröffentlicht werden." }),
+    };
   }
 
   public ingestDeviceTelemetry(dev: Device, payload: unknown, bundleId?: number) {
@@ -347,6 +415,10 @@ export class DeviceCommsManager {
       device_id: e.deviceId,
       address: e.address,
       plugin_id: e.pluginId,
+      ble_name: e.bleName,
+      send_govee_keepalive: e.sendGoveeKeepAlive,
+      keepalive_interval_ms: e.tickMs,
+      notify_subscribed: e.notifySubscribed,
       entered_at: new Date(e.enteredAt).toISOString(),
       last_activity_at: new Date(e.lastActivityAt).toISOString(),
       expires_at: e.expiresAt === Number.MAX_SAFE_INTEGER ? null : new Date(e.expiresAt).toISOString(),
@@ -417,11 +489,37 @@ export class DeviceCommsManager {
     }
   }
 
+  private resolvePrimaryWriteCharacteristic(dev: Device): { svcUuid: string; charUuid: string; notifySvcUuid?: string; notifyCharUuid?: string } {
+    const pluginId = dev.ble?.plugin_id || dev.ble_plugin || "generic_gatt";
+    const plugin = BLE_PLUGINS[pluginId] || BLE_PLUGINS.generic_gatt;
+    const services = dev.ble?.services?.length ? dev.ble.services : plugin.default_services;
+    const wSvc = services.find((s) =>
+      s.characteristics?.some((c) =>
+        c.properties?.some((p) => p.toLowerCase() === "write" || p.toLowerCase() === "writewithoutresponse"),
+      ),
+    );
+    const wChar = wSvc?.characteristics.find((c) =>
+      c.properties?.some((p) => p.toLowerCase() === "write" || p.toLowerCase() === "writewithoutresponse"),
+    );
+    const nSvc = services.find((s) =>
+      s.characteristics?.some((c) => c.properties?.some((p) => p.toLowerCase() === "notify" || p.toLowerCase() === "indicate")),
+    );
+    const nChar = nSvc?.characteristics.find((c) =>
+      c.properties?.some((p) => p.toLowerCase() === "notify" || p.toLowerCase() === "indicate"),
+    );
+    return {
+      svcUuid: wSvc?.uuid || "",
+      charUuid: wChar?.uuid || "",
+      notifySvcUuid: nSvc?.uuid,
+      notifyCharUuid: nChar?.uuid,
+    };
+  }
+
   private holdBleConnection(
     dev: Device,
     svcUuid = "",
     charUuid = "",
-    opts?: { sendGoveeKeepAlive?: boolean },
+    opts?: { sendGoveeKeepAlive?: boolean; notifySubscribed?: boolean },
   ) {
     if (dev.kind !== "ble") return;
     const { holdMs } = this.getBlePoolLimits();
@@ -429,17 +527,46 @@ export class DeviceCommsManager {
     const expiresAt = holdMs > 0 ? now + holdMs : Number.MAX_SAFE_INTEGER;
     const pluginId = dev.ble?.plugin_id || dev.ble_plugin || "generic_gatt";
     const addr = dev.address || dev.ble_address || "";
+    const normAddr = normalizeMac(addr);
+    const bleName = (dev.ble?.advertised_name || dev.ble_name || "").trim();
+    const resolvedIds = !svcUuid || !charUuid ? this.resolvePrimaryWriteCharacteristic(dev) : null;
+    const effectiveSvc = svcUuid || resolvedIds?.svcUuid || "";
+    const effectiveChar = charUuid || resolvedIds?.charUuid || "";
+    const keepAliveFlag = opts?.sendGoveeKeepAlive ?? pluginId === "govee_h617a";
+
+    // Enforce max 1 active held BLE connection per physical strip (same MAC or same random-MAC name+plugin)
+    for (const [otherId, other] of Array.from(this.heldBleConnections.entries())) {
+      if (otherId === dev.id) continue;
+      const sameMac = Boolean(normAddr && normalizeMac(other.address) === normAddr);
+      const sameRandomStrip = Boolean(
+        bleName &&
+          isRandomMacPlugin(pluginId) &&
+          other.pluginId === pluginId &&
+          other.bleName.toLowerCase() === bleName.toLowerCase(),
+      );
+      if (sameMac || sameRandomStrip) {
+        this.releaseBleConnection(otherId, {
+          disconnect: !sameMac,
+          reason: `Doppelte BLE-Verbindung (${other.address}) zugunsten von Gerät #${dev.id} bereinigt.`,
+        });
+      }
+    }
+
     const existing = this.heldBleConnections.get(dev.id);
     if (existing) {
       // Preserve FIFO insertion order ("longest held in pool") while extending active retention window
       existing.address = addr || existing.address;
       existing.pluginId = pluginId;
+      if (bleName) existing.bleName = bleName;
       existing.lastActivityAt = now;
       existing.expiresAt = expiresAt;
-      if (svcUuid) existing.svcUuid = svcUuid;
-      if (charUuid) existing.charUuid = charUuid;
+      if (effectiveSvc) existing.svcUuid = effectiveSvc;
+      if (effectiveChar) existing.charUuid = effectiveChar;
       if (opts?.sendGoveeKeepAlive !== undefined) {
         existing.sendGoveeKeepAlive = opts.sendGoveeKeepAlive;
+      }
+      if (opts?.notifySubscribed !== undefined) {
+        existing.notifySubscribed = opts.notifySubscribed;
       }
       return;
     }
@@ -447,7 +574,7 @@ export class DeviceCommsManager {
     // Ensure maximum pool capacity is never exceeded (FIFO eviction of longest-held entry)
     this.evictOldestBleIfNeeded(dev.id, true);
 
-    const tickMs = !this.isTestInstance && pluginId === "govee_h617a" ? 3500 : 10_000;
+    const tickMs = pluginId === "govee_h617a" ? GOVEE_KEEPALIVE_INTERVAL_MS : 10_000;
     const timer = setInterval(() => {
       const current = this.heldBleConnections.get(dev.id);
       const liveDev = this.store.devices.get(dev.id);
@@ -462,14 +589,21 @@ export class DeviceCommsManager {
         });
         return;
       }
-      if (this.isTestInstance || !current.sendGoveeKeepAlive || !liveDev.online || !current.svcUuid || !current.charUuid) {
+      const allowTestKeepAlive = Boolean(this.store.bleConfig.test_keepalive);
+      if (
+        (this.isTestInstance && !allowTestKeepAlive) ||
+        !current.sendGoveeKeepAlive ||
+        !liveDev.online ||
+        !current.svcUuid ||
+        !current.charUuid ||
+        current.keepAliveInFlight
+      ) {
         return;
       }
-      // Do not queue behind active user commands
-      if (this.bleDeviceQueues.has(dev.id)) return;
-      void this.enqueueBleTask(dev.id, async () => {
+      current.keepAliveInFlight = true;
+      this.enqueueBleTask(dev.id, async () => {
         const res = await writeBleCharacteristic(
-          false,
+          this.isTestInstance,
           liveDev.address || liveDev.ble_address || "",
           current.svcUuid,
           current.charUuid,
@@ -481,7 +615,12 @@ export class DeviceCommsManager {
         if (!res.ok && res.code === "DISCONNECTED") {
           this.releaseBleConnection(dev.id);
         }
-      });
+      })
+        .catch(() => undefined)
+        .finally(() => {
+          const stillThere = this.heldBleConnections.get(dev.id);
+          if (stillThere) stillThere.keepAliveInFlight = false;
+        });
     }, tickMs);
     timer.unref?.();
 
@@ -489,12 +628,16 @@ export class DeviceCommsManager {
       deviceId: dev.id,
       address: addr,
       pluginId,
+      bleName,
       enteredAt: now,
       lastActivityAt: now,
       expiresAt,
-      svcUuid,
-      charUuid,
-      sendGoveeKeepAlive: Boolean(opts?.sendGoveeKeepAlive),
+      svcUuid: effectiveSvc,
+      charUuid: effectiveChar,
+      sendGoveeKeepAlive: keepAliveFlag,
+      keepAliveInFlight: false,
+      notifySubscribed: Boolean(opts?.notifySubscribed),
+      tickMs,
       timer,
     });
   }
@@ -506,23 +649,58 @@ export class DeviceCommsManager {
 
   public startHealthMonitor() {
     this.stopHealthMonitor();
-    const tick = () => {
+    this.healthMonitorActive = true;
+    const scheduleNextHealth = () => {
+      if (!this.healthMonitorActive) return;
       const cfg = this.store.getHealthSettings();
-      if (this.store.devices.size > 0) {
-        void this.runHealthCheckSweep();
-      }
-      this.healthTimer = setTimeout(tick, cfg.health_check_interval_ms);
+      this.healthTimer = setTimeout(healthTick, cfg.health_check_interval_ms);
       this.healthTimer.unref?.();
     };
-    const cfg = this.store.getHealthSettings();
-    this.healthTimer = setTimeout(tick, cfg.health_check_interval_ms);
-    this.healthTimer.unref?.();
+    const healthTick = async () => {
+      if (!this.healthMonitorActive) return;
+      try {
+        if (this.store.devices.size > 0) {
+          await this.runHealthCheckSweep();
+        }
+      } catch (err) {
+        console.error("[HealthMonitor] Sweep-Fehler:", err);
+      } finally {
+        scheduleNextHealth();
+      }
+    };
+    scheduleNextHealth();
+
+    const scheduleNextReconnect = () => {
+      if (!this.healthMonitorActive) return;
+      const cfg = this.store.getHealthSettings();
+      if (!cfg.auto_reconnect_enabled) return;
+      this.reconnectTimer = setTimeout(reconnectTick, cfg.reconnect_interval_ms);
+      this.reconnectTimer.unref?.();
+    };
+    const reconnectTick = async () => {
+      if (!this.healthMonitorActive) return;
+      try {
+        if (this.store.devices.size > 0) {
+          await this.runReconnectSweep();
+        }
+      } catch (err) {
+        console.error("[AutoReconnect] Sweep-Fehler:", err);
+      } finally {
+        scheduleNextReconnect();
+      }
+    };
+    scheduleNextReconnect();
   }
 
   public stopHealthMonitor() {
+    this.healthMonitorActive = false;
     if (this.healthTimer) {
       clearTimeout(this.healthTimer);
       this.healthTimer = null;
+    }
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
     }
     for (const waiter of this.pendingAcks.values()) {
       clearTimeout(waiter.timer);
@@ -636,6 +814,9 @@ export class DeviceCommsManager {
         }
         this.deviceSockets.delete(dev.id);
       }
+      if (dev.kind === "ble") {
+        this.releaseBleConnection(dev.id);
+      }
 
       if (prevOnline || prevStatus !== dev.status) {
         this.store.save();
@@ -690,6 +871,12 @@ export class DeviceCommsManager {
       this.store.save();
       bus.publish("device.online", { id: dev.id, reconnected });
       this.publishDeviceBundles(dev.id);
+      this.logEvent({
+        device_id: dev.id,
+        level: "ok",
+        protocol: dev.connection_type,
+        message: reconnected ? `${dev.name} automatisch wiederverbunden.` : `${dev.name} ist wieder online.`,
+      });
       this.callbacks.onDomainEvent?.({
         type: "device.online",
         device_id: dev.id,
@@ -707,6 +894,37 @@ export class DeviceCommsManager {
     };
   }
 
+  private pruneStaleHeldBleConnections() {
+    const now = Date.now();
+    for (const [id, entry] of Array.from(this.heldBleConnections.entries())) {
+      const liveDev = this.store.devices.get(id);
+      if (!liveDev || !liveDev.online || now > entry.expiresAt) {
+        this.releaseBleConnection(id);
+      }
+    }
+  }
+
+  private isProbableHostOrIp(raw?: string | null): boolean {
+    const val = String(raw || "").trim();
+    if (!val || /^(pending|auto|none|localhost\.localdomain)$/i.test(val)) return false;
+    if (/^[0-9a-fA-F]{2}(?:[:-][0-9a-fA-F]{2}){5}$/.test(val)) return false;
+    if (val.startsWith("/dev/") || /^COM\d+$/i.test(val)) return false;
+    return true;
+  }
+
+  private isDisconnectedDevice(dev: Device): boolean {
+    return !dev.online || dev.status === "offline" || dev.status === "error" || dev.status === "unstable" || dev.status === "unknown";
+  }
+
+  private isPassiveUnconfiguredSocketDevice(dev: Device): boolean {
+    if (dev.kind !== "microcontroller") return false;
+    if (dev.connection_type !== "websocket" && dev.connection_type !== "wifi") return false;
+    if (this.deviceSockets.has(dev.id)) return false;
+    if (dev.connection?.host || dev.connection?.http_endpoint) return false;
+    if (dev.status === "unknown") return true;
+    return !this.isProbableHostOrIp(dev.address);
+  }
+
   public async runHealthCheckSweep(): Promise<void> {
     const devs = Array.from(this.store.devices.values());
     for (const dev of devs) {
@@ -721,13 +939,76 @@ export class DeviceCommsManager {
       ) {
         continue;
       }
-      await this.checkDeviceConnection(dev, { isBackgroundSweep: true });
+      try {
+        await this.checkDeviceConnection(dev, { isBackgroundSweep: true });
+      } catch (err) {
+        console.error(`[HealthMonitor] Geräteprüfung #${dev.id} fehlgeschlagen:`, err);
+      }
     }
+  }
+
+  public async runReconnectSweep(opts: { force?: boolean } = {}): Promise<{
+    checked: number;
+    reconnected: number;
+    skipped: number;
+    results: HealthCheckResult[];
+  }> {
+    if (this.activeReconnectSweep) {
+      return this.activeReconnectSweep;
+    }
+    const run = async () => {
+      const cfg = this.store.getHealthSettings();
+      if (!opts.force && !cfg.auto_reconnect_enabled) {
+        return { checked: 0, reconnected: 0, skipped: 0, results: [] };
+      }
+
+      const disconnected = Array.from(this.store.devices.values()).filter((d) => this.isDisconnectedDevice(d));
+      if (disconnected.length === 0) {
+        return { checked: 0, reconnected: 0, skipped: 0, results: [] };
+      }
+
+      const hasDisconnectedMqtt = disconnected.some((d) => d.connection_type === "mqtt");
+      if (hasDisconnectedMqtt && this.mqtt.config.enabled && this.mqtt.config.brokerUrl && !this.mqtt.connected && !this.mqtt.connecting) {
+        await this.mqtt.connect().catch(() => false);
+      }
+
+      let checked = 0;
+      let reconnected = 0;
+      let skipped = 0;
+      const results: HealthCheckResult[] = [];
+
+      for (const dev of disconnected) {
+        if (this.checkingDevices.has(dev.id) || this.isPassiveUnconfiguredSocketDevice(dev)) {
+          skipped++;
+          continue;
+        }
+        try {
+          checked++;
+          const res = await this.checkDeviceConnection(dev, { isBackgroundSweep: true, attemptReconnect: true });
+          results.push(res);
+          if (res.reachable) {
+            reconnected++;
+          }
+        } catch (err) {
+          console.error(`[AutoReconnect] Gerät #${dev.id} fehlgeschlagen:`, err);
+        }
+      }
+
+      return { checked, reconnected, skipped, results };
+    };
+
+    const p = run().finally(() => {
+      if (this.activeReconnectSweep === p) {
+        this.activeReconnectSweep = null;
+      }
+    });
+    this.activeReconnectSweep = p;
+    return p;
   }
 
   public async checkDeviceConnection(
     dev: Device,
-    opts: { isBackgroundSweep?: boolean } = {},
+    opts: { isBackgroundSweep?: boolean; attemptReconnect?: boolean } = {},
   ): Promise<HealthCheckResult> {
     if (this.checkingDevices.has(dev.id)) {
       return {
@@ -740,6 +1021,7 @@ export class DeviceCommsManager {
     this.checkingDevices.add(dev.id);
     const cfg = this.store.getHealthSettings();
 
+    const wasOnline = Boolean(dev.online);
     const prevStatus = dev.status;
     if (!opts.isBackgroundSweep) {
       dev.status = "checking";
@@ -750,6 +1032,7 @@ export class DeviceCommsManager {
       // 1) BLE devices
       if (dev.kind === "ble") {
         const started = Date.now();
+        const allowActiveBleReconnect = !opts.isBackgroundSweep || Boolean(opts.attemptReconnect);
         if (this.isTestInstance) {
           const periph = findTestBlePeripheral(dev.address);
           if (!periph) {
@@ -800,36 +1083,89 @@ export class DeviceCommsManager {
           if (!opts.isBackgroundSweep) {
             await this.prepareBleConnectionSlot(dev);
           }
-          periph.connected = true;
+          if (allowActiveBleReconnect) {
+            this.pruneStaleHeldBleConnections();
+            const { maxConnections } = this.getBlePoolLimits();
+            const poolHasRoom = !opts.isBackgroundSweep || this.heldBleConnections.has(dev.id) || this.heldBleConnections.size < maxConnections;
+            if (poolHasRoom) {
+              periph.connected = true;
+              const pId = dev.ble?.plugin_id || dev.ble_plugin || "generic_gatt";
+              const ids = this.resolvePrimaryWriteCharacteristic(dev);
+              this.holdBleConnection(dev, ids.svcUuid, ids.charUuid, {
+                sendGoveeKeepAlive: pId === "govee_h617a",
+              });
+            }
+          } else {
+            periph.connected = true;
+          }
           if (dev.ble) {
             dev.ble.rssi = periph.rssi;
             if (periph.services?.length) dev.ble.services = periph.services;
           }
-          if (!opts.isBackgroundSweep) {
-            this.holdBleConnection(dev);
-          }
-          return this.applyHealthSuccess(dev, Date.now() - started, !wasConnected);
+          return this.applyHealthSuccess(dev, Date.now() - started, !wasConnected || !wasOnline);
         }
 
-        if (!opts.isBackgroundSweep) {
-          await this.prepareBleConnectionSlot(dev);
-          const conn = await ensureBleConnection(false, dev.address, this.store.bleConfig.adapter);
-          if (conn.ok) {
-            this.holdBleConnection(dev);
-            return this.applyHealthSuccess(dev, Date.now() - started, Boolean(conn.reconnected));
+        if (allowActiveBleReconnect) {
+          this.pruneStaleHeldBleConnections();
+          const { maxConnections } = this.getBlePoolLimits();
+          const poolHasRoom = !opts.isBackgroundSweep || this.heldBleConnections.has(dev.id) || this.heldBleConnections.size < maxConnections;
+          if (!opts.isBackgroundSweep) {
+            await this.prepareBleConnectionSlot(dev);
           }
-          return this.applyHealthMiss(
-            dev,
-            {
-              cause: conn.error || `BLE-Gerät ${dev.address} aktuell nicht in Reichweite.`,
-              code: conn.code || "NOT_IN_RANGE",
-              timestamp: new Date().toISOString(),
-              protocol: "ble",
-              device_id: dev.id,
-              address: dev.address,
-            },
-            true,
-          );
+          if (poolHasRoom) {
+            const pId = dev.ble?.plugin_id || dev.ble_plugin || "generic_gatt";
+            const bleName = (dev.ble?.advertised_name || dev.ble_name || "").trim();
+            let conn = await ensureBleConnection(false, dev.address, this.store.bleConfig.adapter);
+            if (!conn.ok && opts.attemptReconnect && isRandomMacPlugin(pId) && bleName) {
+              const liveScan = await scanRealBluetoothAsync(this.store.bleConfig.adapter, 3).catch(() => ({
+                available: false,
+                items: [] as Array<{ address: string; name?: string }>,
+              }));
+              if (liveScan.available) {
+                const devNorm = normalizeMac(dev.address);
+                const found = liveScan.items.find(
+                  (i) => i.name && i.name.trim().toLowerCase() === bleName.toLowerCase(),
+                );
+                if (found) {
+                  if (normalizeMac(found.address) !== devNorm) {
+                    this.store.rebindBleAddress(dev.id, found.address, found.name || bleName);
+                  }
+                  conn = await ensureBleConnection(false, dev.address, this.store.bleConfig.adapter);
+                }
+              }
+            }
+            if (conn.ok) {
+              const ids = this.resolvePrimaryWriteCharacteristic(dev);
+              let notifySubscribed = false;
+              if (pId === "govee_h617a" && ids.notifySvcUuid && ids.notifyCharUuid && dev.ble?.notifications_enabled !== false) {
+                const notifyRes = await enableBleNotifications(
+                  false,
+                  dev.address,
+                  ids.notifySvcUuid,
+                  ids.notifyCharUuid,
+                  this.store.bleConfig.adapter,
+                ).catch(() => ({ ok: false, subscribed: false }));
+                notifySubscribed = Boolean(notifyRes.subscribed);
+              }
+              this.holdBleConnection(dev, ids.svcUuid, ids.charUuid, {
+                sendGoveeKeepAlive: pId === "govee_h617a",
+                notifySubscribed,
+              });
+              return this.applyHealthSuccess(dev, Date.now() - started, Boolean(conn.reconnected) || !wasOnline);
+            }
+            return this.applyHealthMiss(
+              dev,
+              {
+                cause: conn.error || `BLE-Gerät ${dev.address} aktuell nicht in Reichweite.`,
+                code: conn.code || "NOT_IN_RANGE",
+                timestamp: new Date().toISOString(),
+                protocol: "ble",
+                device_id: dev.id,
+                address: dev.address,
+              },
+              !opts.isBackgroundSweep,
+            );
+          }
         }
 
         const bt = scanRealBluetooth(this.store.bleConfig.adapter);
@@ -848,7 +1184,15 @@ export class DeviceCommsManager {
           );
         }
         const devNorm = normalizeMac(dev.address);
-        const found = bt.items.find((i) => normalizeMac(i.address) === devNorm);
+        const pId = dev.ble?.plugin_id || dev.ble_plugin || "";
+        const bleName = (dev.ble?.advertised_name || dev.ble_name || "").trim();
+        let found = bt.items.find((i) => normalizeMac(i.address) === devNorm);
+        if (!found && isRandomMacPlugin(pId) && bleName) {
+          found = bt.items.find((i) => i.name && i.name.trim().toLowerCase() === bleName.toLowerCase());
+          if (found && normalizeMac(found.address) !== devNorm) {
+            this.store.rebindBleAddress(dev.id, found.address, found.name || bleName);
+          }
+        }
         if (!found) {
           return this.applyHealthMiss(
             dev,
@@ -863,7 +1207,7 @@ export class DeviceCommsManager {
             false,
           );
         }
-        return this.applyHealthSuccess(dev, Date.now() - started);
+        return this.applyHealthSuccess(dev, Date.now() - started, !wasOnline);
       }
 
       // 2) USB / Serial Microcontrollers
@@ -888,7 +1232,7 @@ export class DeviceCommsManager {
             !opts.isBackgroundSweep,
           );
         }
-        return this.applyHealthSuccess(dev, 1);
+        return this.applyHealthSuccess(dev, 1, !wasOnline);
       }
 
       // 3) WebSocket / WiFi / HTTP / MQTT Microcontrollers
@@ -928,13 +1272,19 @@ export class DeviceCommsManager {
             false,
           );
         }
-        return this.applyHealthSuccess(dev, Math.min(age, 50));
+        return this.applyHealthSuccess(dev, Math.min(age, 50), !wasOnline);
       }
 
-      // MQTT devices: verify active MQTT broker session (or broker host TCP)
+      // MQTT devices: verify active MQTT broker session (and attempt broker reconnect when requested)
       if (dev.connection_type === "mqtt") {
         if (this.mqtt.connected) {
-          return this.applyHealthSuccess(dev, 5);
+          return this.applyHealthSuccess(dev, 5, !wasOnline);
+        }
+        if (opts.attemptReconnect && this.mqtt.config.enabled && this.mqtt.config.brokerUrl && !this.mqtt.connecting) {
+          await this.mqtt.connect().catch(() => false);
+          if (this.mqtt.connected) {
+            return this.applyHealthSuccess(dev, 5, !wasOnline);
+          }
         }
         const brokerStr = dev.connection.mqtt_broker || this.store.settings.get("mqtt_broker") || "";
         if (!brokerStr) {
@@ -953,16 +1303,20 @@ export class DeviceCommsManager {
         }
       }
 
-      // HTTP devices: probe HTTP endpoint rather than generic TCP
-      if (dev.connection_type === "http" && (dev.connection.http_endpoint || dev.connection.host || dev.address)) {
+      // HTTP devices (or Wi-Fi/WS devices with explicit HTTP endpoint): probe HTTP endpoint
+      if (
+        (dev.connection_type === "http" ||
+          ((dev.connection_type === "wifi" || dev.connection_type === "websocket") && Boolean(dev.connection.http_endpoint))) &&
+        (dev.connection.http_endpoint || dev.connection.host || dev.address)
+      ) {
         const host = dev.connection.host || dev.address;
         const port = dev.connection.port || 80;
         const url = dev.connection.http_endpoint?.startsWith("http")
           ? dev.connection.http_endpoint
-          : `http://${host}${port === 80 ? "" : `:${port}`}/`;
+          : `http://${host}${port === 80 ? "" : `:${port}`}${dev.connection.http_endpoint ? (dev.connection.http_endpoint.startsWith("/") ? dev.connection.http_endpoint : `/${dev.connection.http_endpoint}`) : "/"}`;
         const hProbe = await probeHttpEndpoint(url, Math.min(cfg.heartbeat_timeout_ms, 2000));
         if (hProbe.reachable) {
-          return this.applyHealthSuccess(dev, hProbe.rtt_ms);
+          return this.applyHealthSuccess(dev, hProbe.rtt_ms, !wasOnline);
         }
         return this.applyHealthMiss(
           dev,
@@ -980,12 +1334,28 @@ export class DeviceCommsManager {
       }
 
       // No active WS socket -> probe TCP if host exists
-      const host = dev.connection.host || (dev.connection_type !== "mqtt" ? dev.address : "");
-      const port = dev.connection.port || defaultPortForProtocol(dev.connection_type) || 81;
-      if (host && (dev.connection_type === "mqtt" || !opts.isBackgroundSweep)) {
+      let host = dev.connection.host || (dev.connection_type !== "mqtt" ? dev.address : "");
+      let port = dev.connection.port || defaultPortForProtocol(dev.connection_type) || 81;
+      if (dev.connection_type === "mqtt" && !host) {
+        const brokerStr = dev.connection.mqtt_broker || this.store.settings.get("mqtt_broker") || "";
+        if (brokerStr) {
+          try {
+            const parsed = new URL(brokerStr.includes("://") ? brokerStr : `mqtt://${brokerStr}`);
+            host = parsed.hostname.replace(/^\[|\]$/g, "");
+            port = parsed.port
+              ? Number(parsed.port)
+              : parsed.protocol === "mqtts:" || parsed.protocol === "tls:" || parsed.protocol === "ssl:"
+                ? 8883
+                : 1883;
+          } catch {
+            // ignore unparseable broker URL
+          }
+        }
+      }
+      if (this.isProbableHostOrIp(host) && (dev.connection_type === "mqtt" || !opts.isBackgroundSweep || opts.attemptReconnect)) {
         const probe = await probeTcpEndpoint(host, port, Math.min(cfg.heartbeat_timeout_ms, 2000));
         if (probe.reachable) {
-          return this.applyHealthSuccess(dev, probe.rtt_ms);
+          return this.applyHealthSuccess(dev, probe.rtt_ms, !wasOnline);
         }
         // If device has never connected before on WebSocket, mark offline on explicit check, or unknown on passive sweep
         if (opts.isBackgroundSweep && prevStatus === "unknown") {
@@ -1043,14 +1413,73 @@ export class DeviceCommsManager {
     }
   }
 
+  private summarizeCommandValue(value: unknown): string {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return String(value ?? "");
+    const obj = value as Record<string, unknown>;
+    const parts: string[] = [];
+    if (typeof obj.on === "boolean") parts.push(obj.on ? "Ein" : "Aus");
+    if (obj.brightness !== undefined) parts.push(`Helligkeit ${obj.brightness}%`);
+    if (obj.color !== undefined) parts.push(`Farbe ${typeof obj.color === "string" ? obj.color : JSON.stringify(obj.color)}`);
+    if (obj.white !== undefined) parts.push(`Weiß ${obj.white}%`);
+    if (obj.effect !== undefined) parts.push(`Effekt ${obj.effect}`);
+    if (obj.transition_ms !== undefined) parts.push(`Übergang ${obj.transition_ms} ms`);
+    if (obj.speed !== undefined) parts.push(`Stufe ${obj.speed}%`);
+    if (obj.position !== undefined) parts.push(`Position ${obj.position}%`);
+    if (obj.target_temp !== undefined) parts.push(`${obj.target_temp} °C`);
+    if (obj.mode !== undefined) parts.push(`Modus ${obj.mode}`);
+    if (typeof obj.locked === "boolean") parts.push(obj.locked ? "Verriegelt" : "Entriegelt");
+    if (typeof obj.armed === "boolean") parts.push(obj.armed ? "Scharf" : "Unscharf");
+    if (obj.volume !== undefined) parts.push(`Lautstärke ${obj.volume}%`);
+    return parts.length > 0 ? parts.join(", ") : JSON.stringify(obj).slice(0, 120);
+  }
+
+  private recordCommandHistory(params: {
+    startedAt: number;
+    bundle: Bundle | null;
+    dev: Device | null;
+    value: unknown;
+    userId: number | null;
+    source: string;
+    groupId: number | null;
+    res: CommandExecutionResult;
+  }) {
+    try {
+      const userObj = params.userId ? this.store.users.get(params.userId) : undefined;
+      const errMsg = params.res.ok ? null : (params.res.error_details?.cause || params.res.message || "Fehler");
+      this.store.db.appendCommandHistory({
+        user_id: params.userId && params.userId > 0 ? params.userId : null,
+        username: userObj?.name ?? (params.source === "automation" ? "Automation" : params.source === "macropad" ? "Makropad" : params.source === "scene" ? "Szene" : null),
+        device_id: params.dev?.id ?? params.res.device_id ?? null,
+        device_name: params.dev?.name ?? null,
+        bundle_id: params.bundle?.id ?? params.res.bundle_id ?? null,
+        bundle_name: params.bundle?.name ?? null,
+        group_id: params.groupId ?? params.bundle?.group_id ?? null,
+        source: params.source,
+        command_summary: this.summarizeCommandValue(params.value),
+        payload: params.value,
+        status: params.res.stage,
+        ok: params.res.ok,
+        error_message: errMsg,
+        duration_ms: Date.now() - params.startedAt,
+      });
+    } catch {
+      // Never break command execution if history persistence fails
+    }
+  }
+
   public async executeBundleCommand(params: {
     bundle: Bundle;
     value: unknown;
     userId?: number | null;
     reqId?: string | number | null;
     idempotencyKey?: string;
+    source?: string;
+    groupId?: number | null;
   }): Promise<CommandExecutionResult> {
+    const startedAt = Date.now();
     const { bundle, value, userId = 0, reqId = null } = params;
+    const source = String(params.source || "api").slice(0, 40);
+    const groupId = params.groupId ?? bundle.group_id ?? null;
     const dedupKey = params.idempotencyKey
       ? `${userId}:${bundle.id}:${params.idempotencyKey}`
       : reqId !== null && reqId !== undefined
@@ -1065,7 +1494,7 @@ export class DeviceCommsManager {
     }
 
     const commandId = `cmd_${crypto.randomBytes(8).toString("hex")}`;
-    const dev = this.store.devices.get(bundle.device_id);
+    const dev = this.store.devices.get(bundle.device_id) || null;
     if (!dev) {
       const failRes: CommandExecutionResult = {
         ok: false,
@@ -1078,6 +1507,7 @@ export class DeviceCommsManager {
         feedback_confirmed: false,
         message: "Zugehöriges Gerät nicht gefunden.",
       };
+      this.recordCommandHistory({ startedAt, bundle, dev: null, value, userId, source, groupId, res: failRes });
       return failRes;
     }
 
@@ -1085,7 +1515,7 @@ export class DeviceCommsManager {
     try {
       nextState = clean(bundle.type, value, bundle.state);
     } catch (err) {
-      return {
+      const invalidRes: CommandExecutionResult = {
         ok: false,
         command_id: commandId,
         stage: "failed",
@@ -1104,6 +1534,8 @@ export class DeviceCommsManager {
           address: dev.address,
         },
       };
+      this.recordCommandHistory({ startedAt, bundle, dev, value, userId, source, groupId, res: invalidRes });
+      return invalidRes;
     }
     const cfg = this.store.getHealthSettings();
 
@@ -1123,6 +1555,7 @@ export class DeviceCommsManager {
         feedback_confirmed: false,
         message: "Befehl für Offline-Gerät vorgemerkt.",
       };
+      this.recordCommandHistory({ startedAt, bundle, dev, value, userId, source, groupId, res: buffered });
       return buffered;
     }
 
@@ -1151,6 +1584,7 @@ export class DeviceCommsManager {
           error_details: errDetails,
         };
         this.callbacks.publishBundle(bundle.id);
+        this.recordCommandHistory({ startedAt, bundle, dev, value, userId, source, groupId, res: offlineRes });
         return offlineRes;
       }
     }
@@ -1160,6 +1594,7 @@ export class DeviceCommsManager {
         if (this.processedClientKeys.size > 2000) this.processedClientKeys.clear();
         this.processedClientKeys.set(dedupKey, { at: Date.now(), result: res });
       }
+      this.recordCommandHistory({ startedAt, bundle, dev, value, userId, source, groupId, res });
       return res;
     };
 
@@ -1304,9 +1739,24 @@ export class DeviceCommsManager {
       attempts = writeRes.attempts;
       lastErr = writeRes.lastErr;
 
+      let notifySubscribed = this.heldBleConnections.get(dev.id)?.notifySubscribed ?? false;
       if (succeeded) {
+        if (!this.isTestInstance && plugin.id === "govee_h617a" && !notifySubscribed && dev.ble.notifications_enabled !== false) {
+          const ids = this.resolvePrimaryWriteCharacteristic(dev);
+          if (ids.notifySvcUuid && ids.notifyCharUuid) {
+            const subRes = await enableBleNotifications(
+              false,
+              bleAddr,
+              ids.notifySvcUuid,
+              ids.notifyCharUuid,
+              this.store.bleConfig.adapter,
+            ).catch(() => ({ ok: false, subscribed: false }));
+            notifySubscribed = Boolean(subRes.subscribed);
+          }
+        }
         this.holdBleConnection(dev, targetSvc.uuid, targetChar.uuid, {
-          sendGoveeKeepAlive: plugin.id === "govee_h617a" && Boolean(nextState.on),
+          sendGoveeKeepAlive: plugin.id === "govee_h617a",
+          notifySubscribed,
         });
       }
 
@@ -1353,17 +1803,31 @@ export class DeviceCommsManager {
       dev.ble_last_hex = hexStr;
       dev.ble.last_packet_hex = hexStr;
 
-      // Determine whether BLE device provides real status feedback (notify/indicate or readable status verification)
-      const hasNotifyChar = dev.ble.services.some((s) =>
+      // Determine whether BLE device actually provided confirmed feedback (active notify subscription, test bridge, or read-back verification)
+      const notifySvc = dev.ble.services.find((s) =>
         s.characteristics.some((c) => c.properties.includes("notify") || c.properties.includes("indicate")),
       );
+      const notifyChar = notifySvc?.characteristics.find(
+        (c) => c.properties.includes("notify") || c.properties.includes("indicate"),
+      );
+      const hasNotifyChar = Boolean(notifyChar);
       const notifyEnabled = dev.ble.notifications_enabled !== false;
 
       let feedbackConfirmed = false;
-      if (notifyEnabled && hasNotifyChar) {
+      if (this.isTestInstance && notifyEnabled && hasNotifyChar) {
         feedbackConfirmed = true;
+      } else if (notifyEnabled && hasNotifyChar && notifySubscribed) {
+        feedbackConfirmed = true;
+      } else if (notifyEnabled && notifyChar?.properties.includes("read")) {
+        const readBack = await readBleCharacteristic(
+          this.isTestInstance,
+          bleAddr,
+          notifySvc!.uuid,
+          notifyChar.uuid,
+          this.store.bleConfig.adapter,
+        );
+        feedbackConfirmed = Boolean(readBack.ok);
       } else if (notifyEnabled && targetChar.properties.includes("read")) {
-        // Attempt GATT read-back verification when characteristic supports read
         const readBack = await readBleCharacteristic(
           this.isTestInstance,
           bleAddr,
@@ -1379,7 +1843,9 @@ export class DeviceCommsManager {
       if (!feedbackConfirmed) {
         const reason = !notifyEnabled
           ? "BLE-Notifications sind deaktiviert."
-          : "Das BLE-GATT-Profil besitzt keine Notify-/Status-Characteristic.";
+          : hasNotifyChar
+            ? "BLE-Notify-Subscription konnte nicht bestätigt werden (kein Status-Readback)."
+            : "Das BLE-GATT-Profil besitzt keine Notify-/Status-Characteristic (Write-Without-Response).";
         dev.warning_fingerprint = `no_status_feedback:ble:${plugin.id}:${reason}`;
       } else {
         dev.warning_fingerprint = null;
@@ -1594,156 +2060,40 @@ export class DeviceCommsManager {
       });
     }
 
-    // --- Real Non-WebSocket Microcontroller Transports (MQTT / HTTP / USB / Serial) ---
-    if (dev.connection_type === "mqtt") {
-      const baseTopic = (
-        dev.connection.mqtt_topic ||
-        `${this.store.settings.get("mqtt_base_topic") || "smarthome"}/${dev.id}`
-      ).replace(/\/+$/, "");
-      const cmdTopic = baseTopic.endsWith("/set") || baseTopic.endsWith("/cmd") ? baseTopic : `${baseTopic}/set`;
-      const pubRes = await this.mqtt.publish(
-        cmdTopic,
-        {
-          cmd_id: commandId,
-          bundle_id: bundle.id,
-          type: bundle.type,
-          state: nextState,
-          pins: Object.entries(pins).map(([pin, v]) => ({ pin: Number(pin), v })),
-        },
-        { qos: 1, timeoutMs: cfg.command_timeout_ms },
-      );
-      if (!pubRes.ok) {
-        const errDetails: TechnicalErrorDetails = {
-          cause: pubRes.error || "MQTT-Befehl konnte nicht an Broker gesendet werden.",
-          code: pubRes.code || "MQTT_PUBLISH_FAILED",
-          timestamp: new Date().toISOString(),
-          protocol: "mqtt",
-          device_id: dev.id,
-          address: cmdTopic,
-        };
-        this.applyHealthMiss(dev, errDetails, true);
-        this.callbacks.publishBundle(bundle.id);
-        return finalize({
-          ok: false,
-          command_id: commandId,
-          stage: "failed",
-          bundle_id: bundle.id,
-          device_id: dev.id,
-          attempts: 1,
-          assumed: false,
-          feedback_confirmed: false,
-          message: errDetails.cause,
-          error_details: errDetails,
-        });
-      }
-      const current = this.store.pinStates.get(dev.id) || {};
-      this.store.pinStates.set(dev.id, { ...current, ...pins });
-      bundle.state = nextState;
-      bundle.assumed = true;
-      dev.no_status_feedback = false;
-      dev.warning_fingerprint = null;
-      this.applyHealthSuccess(dev);
-      this.store.save();
-      this.callbacks.publishBundle(bundle.id);
-      this.logEvent({
-        device_id: dev.id,
-        command_id: commandId,
-        level: "ok",
-        protocol: "mqtt",
-        message: `MQTT-Publish an '${cmdTopic}' per PUBACK bestätigt.`,
-      });
-      return finalize({
-        ok: true,
-        command_id: commandId,
-        stage: "sent",
-        bundle_id: bundle.id,
-        device_id: dev.id,
-        attempts: 1,
-        assumed: true,
-        feedback_confirmed: false,
-        message: `Befehl über MQTT (${cmdTopic}) gesendet`,
-      });
-    }
-
-    if (dev.connection_type === "http" || ((dev.connection_type === "wifi" || dev.connection_type === "websocket") && dev.connection.http_endpoint)) {
-      const httpRes = await sendHttpDeviceCommand(dev, bundle, pins, nextState as Record<string, unknown>, {
-        timeoutMs: cfg.command_timeout_ms,
-      });
-      if (!httpRes.ok) {
-        const errDetails: TechnicalErrorDetails = {
-          cause: httpRes.error || "HTTP-Befehl fehlgeschlagen.",
-          code: httpRes.code || "HTTP_ERROR",
-          timestamp: new Date().toISOString(),
-          protocol: "http",
-          device_id: dev.id,
-          address: dev.connection.http_endpoint || dev.address,
-        };
-        this.applyHealthMiss(dev, errDetails, true);
-        this.callbacks.publishBundle(bundle.id);
-        return finalize({
-          ok: false,
-          command_id: commandId,
-          stage: httpRes.code === "HTTP_TIMEOUT" ? "no_response" : "failed",
-          bundle_id: bundle.id,
-          device_id: dev.id,
-          attempts: 1,
-          assumed: false,
-          feedback_confirmed: false,
-          message: errDetails.cause,
-          error_details: errDetails,
-        });
-      }
-      const current = this.store.pinStates.get(dev.id) || {};
-      this.store.pinStates.set(dev.id, { ...current, ...pins });
-      bundle.state = nextState;
-      bundle.assumed = false;
-      dev.no_status_feedback = false;
-      dev.warning_fingerprint = null;
-      this.applyHealthSuccess(dev);
-      this.store.save();
-      this.callbacks.publishBundle(bundle.id);
-      return finalize({
-        ok: true,
-        command_id: commandId,
-        stage: "executed",
-        bundle_id: bundle.id,
-        device_id: dev.id,
-        attempts: 1,
-        assumed: false,
-        feedback_confirmed: true,
-        message: `HTTP-Befehl ausgeführt (Status ${httpRes.status})`,
-      });
-    }
-
-    if (dev.connection_type === "usb" || dev.connection_type === "serial") {
+    // --- Pluggable Non-WebSocket/BLE Transport Adapters (MQTT / HTTP / USB / Serial / custom) ---
+    const adapter = this.transports.resolve(dev);
+    if (adapter) {
       const port = (dev.connection.serial_port || dev.address || "").trim();
-      const bridgeMcu = this.isTestInstance
-        ? Array.from(testBridge.mcuDevices.values()).find((m) => m.address === port)
-        : undefined;
-      const serialRes = await sendSerialDeviceCommand({
-        dev,
+      const bridgeMcu =
+        this.isTestInstance && (dev.connection_type === "usb" || dev.connection_type === "serial")
+          ? Array.from(testBridge.mcuDevices.values()).find((m) => m.address === port)
+          : undefined;
+      const transportRes = await adapter.sendCommand({
+        device: dev,
         bundle,
         pins,
         nextState: nextState as Record<string, unknown>,
         commandId,
+        timeoutMs: cfg.command_timeout_ms,
         isTestInstance: this.isTestInstance,
         testOnline: bridgeMcu ? bridgeMcu.online : undefined,
+        mqttBaseTopic: this.store.settings.get("mqtt_base_topic") || "smarthome",
       });
-      if (!serialRes.ok) {
+      if (!transportRes.ok) {
         const errDetails: TechnicalErrorDetails = {
-          cause: serialRes.error || "Serieller Befehl konnte nicht gesendet werden.",
-          code: serialRes.code || "SERIAL_WRITE_FAILED",
+          cause: transportRes.error || transportRes.message || `Befehl über '${adapter.id}' fehlgeschlagen.`,
+          code: transportRes.code || `${adapter.id.toUpperCase()}_ERROR`,
           timestamp: new Date().toISOString(),
-          protocol: dev.connection_type,
+          protocol: transportRes.protocol || dev.connection_type,
           device_id: dev.id,
-          address: port,
+          address: transportRes.address || dev.address,
         };
         this.applyHealthMiss(dev, errDetails, true);
         this.callbacks.publishBundle(bundle.id);
         return finalize({
           ok: false,
           command_id: commandId,
-          stage: "failed",
+          stage: transportRes.stage === "no_response" ? "no_response" : "failed",
           bundle_id: bundle.id,
           device_id: dev.id,
           attempts: 1,
@@ -1756,25 +2106,35 @@ export class DeviceCommsManager {
       const current = this.store.pinStates.get(dev.id) || {};
       this.store.pinStates.set(dev.id, { ...current, ...pins });
       bundle.state = nextState;
-      const confirmed = Boolean(serialRes.ackReceived);
-      bundle.assumed = !confirmed;
-      dev.no_status_feedback = !confirmed;
-      dev.warning_fingerprint = confirmed ? null : `no_status_feedback:${dev.connection_type}:serial_unconfirmed`;
+      bundle.assumed = transportRes.assumed;
+      if (transportRes.noStatusFeedback !== undefined) {
+        dev.no_status_feedback = transportRes.noStatusFeedback;
+      }
+      if (transportRes.warningFingerprint !== undefined) {
+        dev.warning_fingerprint = transportRes.warningFingerprint;
+      }
       this.applyHealthSuccess(dev);
       this.store.save();
       this.callbacks.publishBundle(bundle.id);
+      if (transportRes.logMessage) {
+        this.logEvent({
+          device_id: dev.id,
+          command_id: commandId,
+          level: transportRes.logLevel || "ok",
+          protocol: transportRes.protocol || dev.connection_type,
+          message: transportRes.logMessage,
+        });
+      }
       return finalize({
         ok: true,
         command_id: commandId,
-        stage: confirmed ? "executed" : "sent",
+        stage: transportRes.stage,
         bundle_id: bundle.id,
         device_id: dev.id,
         attempts: 1,
-        assumed: !confirmed,
-        feedback_confirmed: confirmed,
-        message: confirmed
-          ? `Serieller Befehl auf ${port} bestätigt (${serialRes.bytesWritten} B)`
-          : `Serieller Befehl auf ${port} geschrieben (${serialRes.bytesWritten} B, keine ACK-Rückmeldung)`,
+        assumed: transportRes.assumed,
+        feedback_confirmed: transportRes.feedbackConfirmed,
+        message: transportRes.message,
       });
     }
 

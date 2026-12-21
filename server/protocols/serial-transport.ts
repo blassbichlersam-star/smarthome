@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import fs from "node:fs";
 import { promisify } from "node:util";
-import { Bundle, Device } from "../store.js";
+import type { TransportBundle, TransportDevice } from "./types.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -32,8 +32,8 @@ async function configureLinuxBaud(port: string, baudRate: number): Promise<void>
 }
 
 export async function sendSerialDeviceCommand(params: {
-  dev: Device;
-  bundle: Bundle;
+  dev: TransportDevice;
+  bundle: TransportBundle;
   pins: Record<number, number>;
   nextState: Record<string, unknown>;
   commandId: string;
@@ -47,6 +47,13 @@ export async function sendSerialDeviceCommand(params: {
       ok: false,
       code: "SERIAL_PORT_MISSING",
       error: "Kein serieller Port bzw. USB-Gerätepfad konfiguriert.",
+    };
+  }
+  if (!isValidSerialPortPath(port)) {
+    return {
+      ok: false,
+      code: "SERIAL_PORT_INVALID",
+      error: `Ungültiger serieller Portpfad '${port}'.`,
     };
   }
 

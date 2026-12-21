@@ -13,7 +13,9 @@ esac
 
 REPO_URL="${SMARTHOME_REPO:-https://github.com/blassbichlersam-star/smarthome.git}"
 BRANCH="${SMARTHOME_BRANCH:-main}"
+REF="${SMARTHOME_REF:-}"
 BUNDLE_URL="${SMARTHOME_BUNDLE_URL:-$DEFAULT_BUNDLE_URL}"
+BUNDLE_SHA256="${SMARTHOME_BUNDLE_SHA256:-}"
 INSTALL_DIR="${SMARTHOME_INSTALL_DIR:-/opt/smarthome}"
 DATA_DIR="${SMARTHOME_DATA_DIR:-/var/lib/smarthome}"
 ENV_FILE="${SMARTHOME_ENV_FILE:-/etc/smarthome/smarthome.env}"
@@ -49,8 +51,10 @@ Optionen:
   --user <benutzer>          Systembenutzer für den Dienst (Standard: smarthome)
   --admin-password <pw>      Optional: Admin-Passwort (>= 10 Zeichen) vorab setzen
   --bundle-url <url>         Tarball-URL für direkte Installation
+  --sha256 <hex>             Erwartete SHA-256-Prüfsumme für Bundle/Archiv (64 Hex-Zeichen)
   --repo <git-url>           Git-Repository (Standard: blassbichlersam-star/smarthome)
   --branch <branch>          Git-Branch (Standard: main)
+  --ref <tag|commit>         Fester Release-Tag oder Commit-SHA (empfohlen statt main)
   --no-service               Keinen systemd-Dienst einrichten
   --rebuild-apps             Macropad-Studio (.exe & Linux) immer neu bauen
   --skip-app-build           Keinen Macropad-Studio Build ausführen
@@ -71,8 +75,10 @@ while [ "$#" -gt 0 ]; do
     --user) SERVICE_USER="${2:?Wert für --user fehlt}"; shift 2 ;;
     --admin-password) ADMIN_PASSWORD="${2:?Wert für --admin-password fehlt}"; shift 2 ;;
     --bundle-url) BUNDLE_URL="${2:?Wert für --bundle-url fehlt}"; shift 2 ;;
+    --sha256) BUNDLE_SHA256="${2:?Wert für --sha256 fehlt}"; shift 2 ;;
     --repo) REPO_URL="${2:?Wert für --repo fehlt}"; BUNDLE_URL=""; shift 2 ;;
     --branch) BRANCH="${2:?Wert für --branch fehlt}"; shift 2 ;;
+    --ref) REF="${2:?Wert für --ref fehlt}"; shift 2 ;;
     --no-service) NO_SERVICE=1; shift ;;
     --rebuild-apps) REBUILD_APPS=1; shift ;;
     --skip-app-build) SKIP_APP_BUILD=1; shift ;;
@@ -97,8 +103,13 @@ if ! [[ "$HTTPS_PORT" =~ ^[0-9]+$ ]] || [ "$HTTPS_PORT" -lt 0 ] || [ "$HTTPS_POR
   fail "Ungültiger HTTPS-Port: $HTTPS_PORT"
 fi
 
-if [ -n "$ADMIN_PASSWORD" ] && [ "${#ADMIN_PASSWORD}" -lt 10 ]; then
-  fail "SMARTHOME_ADMIN_PASSWORD muss mindestens 10 Zeichen lang sein."
+if [ -n "$ADMIN_PASSWORD" ]; then
+  if [ "${#ADMIN_PASSWORD}" -lt 10 ]; then
+    fail "SMARTHOME_ADMIN_PASSWORD muss mindestens 10 Zeichen lang sein."
+  fi
+  if printf '%s' "$ADMIN_PASSWORD" | LC_ALL=C grep -q '[[:cntrl:]]'; then
+    fail "SMARTHOME_ADMIN_PASSWORD darf keine Zeilenumbrüche oder Steuerzeichen enthalten."
+  fi
 fi
 
 run_root() {
@@ -112,7 +123,7 @@ run_root() {
 }
 
 create_backup() {
-  local ts archive
+  local ts archive db_file
   local sources=()
   [ -d "$DATA_DIR" ] && sources+=("$DATA_DIR")
   [ -f "$ENV_FILE" ] && sources+=("$ENV_FILE")
@@ -120,12 +131,26 @@ create_backup() {
     warn "Keine Daten unter $DATA_DIR oder $ENV_FILE für Backup gefunden."
     return 0
   fi
+  db_file="${DATA_DIR}/smarthome-production.sqlite"
+  if [ ! -f "$db_file" ] && [ -f "${DATA_DIR}/smarthome.db" ]; then
+    db_file="${DATA_DIR}/smarthome.db"
+  fi
+  if [ -f "$db_file" ] && node_version_ok; then
+    run_root node -e "const { DatabaseSync } = require('node:sqlite'); const db = new DatabaseSync(process.argv[1]); db.exec('PRAGMA wal_checkpoint(TRUNCATE);'); db.close();" "$db_file" >/dev/null 2>&1 || true
+  fi
   ts="$(date +%Y%m%d-%H%M%S)"
   archive="${BACKUP_DIR}/smarthome-backup-${ts}.tar.gz"
   run_root mkdir -p "$BACKUP_DIR"
   run_root tar -czf "$archive" "${sources[@]}"
   run_root chmod 600 "$archive"
   ok "Backup erstellt: $archive"
+}
+
+node_version_ok() {
+  if ! command -v node >/dev/null 2>&1; then
+    return 1
+  fi
+  node -e 'const [maj, min] = process.versions.node.split(".").map(Number); process.exit(maj > 22 || (maj === 22 && min >= 13) ? 0 : 1);' >/dev/null 2>&1
 }
 
 if [ "$DO_BACKUP" -eq 1 ] && [ "$DO_UPDATE" -eq 0 ]; then
@@ -189,23 +214,13 @@ ensure_base_tools() {
   fi
 }
 
-node_major_version() {
-  if ! command -v node >/dev/null 2>&1; then
-    echo "0"
-    return
-  fi
-  node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo "0"
-}
-
 ensure_nodejs() {
-  local major
-  major="$(node_major_version)"
-  if [ "$major" -ge 20 ] && command -v npm >/dev/null 2>&1; then
-    ok "Node.js $(node -v) gefunden."
+  if node_version_ok && command -v npm >/dev/null 2>&1; then
+    ok "Node.js $(node -v) (>= 22.13) gefunden."
     return
   fi
 
-  log "Installiere Node.js 22 LTS..."
+  log "Installiere/aktualisiere Node.js 22 LTS (>= 22.13 für node:sqlite)..."
   case "$PKG_MGR" in
     apt)
       install_packages ca-certificates curl gnupg
@@ -224,13 +239,12 @@ ensure_nodejs() {
       install_packages nodejs npm
       ;;
     *)
-      fail "Bitte Node.js >= 20 manuell installieren und Skript erneut starten."
+      fail "Bitte Node.js >= 22.13 manuell installieren und Skript erneut starten."
       ;;
   esac
 
-  major="$(node_major_version)"
-  if [ "$major" -lt 20 ] || ! command -v npm >/dev/null 2>&1; then
-    fail "Node.js >= 20 konnte nicht installiert werden (gefunden: $(node -v 2>/dev/null || echo keine))."
+  if ! node_version_ok || ! command -v npm >/dev/null 2>&1; then
+    fail "Node.js >= 22.13 (erforderlich für node:sqlite) konnte nicht installiert werden (gefunden: $(node -v 2>/dev/null || echo keine))."
   fi
   ok "Node.js $(node -v) bereit."
 }
@@ -279,18 +293,50 @@ trap cleanup EXIT
 
 SRC_DIR="$TMP_DIR/src"
 
+verify_sha256() {
+  local file_path="$1"
+  local expected="${2:-}"
+  if [ -z "$expected" ]; then
+    return 0
+  fi
+  expected="$(printf '%s' "$expected" | tr 'A-F' 'a-f')"
+  if ! [[ "$expected" =~ ^[0-9a-f]{64}$ ]]; then
+    fail "Ungültiges SHA-256-Format für --sha256 (erwartet 64 Hex-Zeichen)."
+  fi
+  local actual=""
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual="$(sha256sum "$file_path" | awk '{print tolower($1)}')"
+  elif command -v shasum >/dev/null 2>&1; then
+    actual="$(shasum -a 256 "$file_path" | awk '{print tolower($1)}')"
+  else
+    fail "Weder sha256sum noch shasum gefunden – Prüfsumme kann nicht verifiziert werden."
+  fi
+  if [ "$actual" != "$expected" ]; then
+    fail "SHA-256-Prüfsumme stimmt nicht überein! Erwartet: $expected, erhalten: $actual"
+  fi
+  ok "SHA-256-Prüfsumme verifiziert ($actual)."
+}
+
 fetch_sources() {
   rm -rf "$SRC_DIR"
   mkdir -p "$SRC_DIR"
 
+  if [ -z "$REF" ] && [ -z "$BUNDLE_SHA256" ] && [ "$BRANCH" = "main" ]; then
+    warn "Ungepinnte Installation vom Branch 'main'. Für Produktivsysteme --ref <tag|commit> oder --bundle-url + --sha256 verwenden."
+  fi
+
   if [ -n "$BUNDLE_URL" ]; then
     log "Lade Smarthome-Paket von $BUNDLE_URL ..."
     if curl -fsSL "$BUNDLE_URL" -o "$TMP_DIR/bundle.tar.gz"; then
+      verify_sha256 "$TMP_DIR/bundle.tar.gz" "$BUNDLE_SHA256"
       tar -xzf "$TMP_DIR/bundle.tar.gz" -C "$SRC_DIR"
       if [ -f "$SRC_DIR/package.json" ] && [ -f "$SRC_DIR/server/index.ts" ]; then
         ok "App-Paket erfolgreich geladen."
         return 0
       fi
+    fi
+    if [ -n "$BUNDLE_SHA256" ]; then
+      fail "Bundle-Download mit erwarteter SHA-256-Prüfsumme fehlgeschlagen (kein unverified Fallback)."
     fi
     warn "Direkter Paket-Download von $BUNDLE_URL fehlgeschlagen, versuche GitHub-Repository..."
     rm -rf "$SRC_DIR"
@@ -298,24 +344,42 @@ fetch_sources() {
   fi
 
   if command -v git >/dev/null 2>&1; then
-    log "Klone Repository $REPO_URL (Branch: $BRANCH)..."
-    rm -rf "$SRC_DIR"
-    if git clone --depth 1 --branch "$BRANCH" "$REPO_URL" "$SRC_DIR" >/dev/null 2>&1; then
-      if [ -f "$SRC_DIR/package.json" ] && [ -f "$SRC_DIR/server/index.ts" ]; then
-        ok "Repository geklont."
-        return 0
+    if [ -n "$REF" ]; then
+      log "Klone Repository $REPO_URL (fester Ref: $REF)..."
+      rm -rf "$SRC_DIR"
+      if git clone --depth 1 --branch "$REF" "$REPO_URL" "$SRC_DIR" >/dev/null 2>&1 || \
+         (git clone "$REPO_URL" "$SRC_DIR" >/dev/null 2>&1 && git -C "$SRC_DIR" checkout --detach "$REF" >/dev/null 2>&1); then
+        if [ -f "$SRC_DIR/package.json" ] && [ -f "$SRC_DIR/server/index.ts" ]; then
+          ok "Repository auf festem Ref '$REF' ausgecheckt."
+          return 0
+        fi
       fi
+      warn "git clone/checkout für Ref '$REF' fehlgeschlagen, versuche GitHub-Archiv per curl..."
+    else
+      log "Klone Repository $REPO_URL (Branch: $BRANCH)..."
+      rm -rf "$SRC_DIR"
+      if git clone --depth 1 --branch "$BRANCH" "$REPO_URL" "$SRC_DIR" >/dev/null 2>&1; then
+        if [ -f "$SRC_DIR/package.json" ] && [ -f "$SRC_DIR/server/index.ts" ]; then
+          ok "Repository geklont."
+          return 0
+        fi
+      fi
+      warn "git clone fehlgeschlagen, versuche GitHub-Archiv per curl..."
     fi
-    warn "git clone fehlgeschlagen, versuche GitHub-Archiv per curl..."
     rm -rf "$SRC_DIR"
     mkdir -p "$SRC_DIR"
   fi
 
   # Fallback: GitHub Archiv via curl + tar (ohne git)
   local archive_url
-  archive_url="${REPO_URL%.git}/archive/refs/heads/${BRANCH}.tar.gz"
+  if [ -n "$REF" ]; then
+    archive_url="${REPO_URL%.git}/archive/${REF}.tar.gz"
+  else
+    archive_url="${REPO_URL%.git}/archive/refs/heads/${BRANCH}.tar.gz"
+  fi
   log "Lade Repository-Archiv von $archive_url ..."
   curl -fsSL "$archive_url" -o "$TMP_DIR/repo.tar.gz" || fail "Quellcode konnte weder über Bundle-URL noch über GitHub geladen werden."
+  verify_sha256 "$TMP_DIR/repo.tar.gz" "$BUNDLE_SHA256"
   tar -xzf "$TMP_DIR/repo.tar.gz" -C "$SRC_DIR" --strip-components=1
   if [ ! -f "$SRC_DIR/package.json" ] || [ ! -f "$SRC_DIR/server/index.ts" ]; then
     fail "Heruntergeladenes Archiv ist unvollständig (package.json/server/index.ts fehlt)."
@@ -324,17 +388,16 @@ fetch_sources() {
 }
 
 ensure_service_user() {
-  if id -u "$SERVICE_USER" >/dev/null 2>&1; then
-    return
-  fi
-  log "Lege Systembenutzer '$SERVICE_USER' an..."
-  if command -v useradd >/dev/null 2>&1; then
-    run_root useradd --system --home-dir "$DATA_DIR" --shell /usr/sbin/nologin "$SERVICE_USER" || \
-      run_root useradd --system --home-dir "$DATA_DIR" --shell /bin/false "$SERVICE_USER"
-  elif command -v adduser >/dev/null 2>&1; then
-    run_root adduser -S -D -H -h "$DATA_DIR" "$SERVICE_USER"
-  else
-    fail "Weder useradd noch adduser gefunden."
+  if ! id -u "$SERVICE_USER" >/dev/null 2>&1; then
+    log "Lege Systembenutzer '$SERVICE_USER' an..."
+    if command -v useradd >/dev/null 2>&1; then
+      run_root useradd --system --home-dir "$DATA_DIR" --shell /usr/sbin/nologin "$SERVICE_USER" || \
+        run_root useradd --system --home-dir "$DATA_DIR" --shell /bin/false "$SERVICE_USER"
+    elif command -v adduser >/dev/null 2>&1; then
+      run_root adduser -S -D -H -h "$DATA_DIR" "$SERVICE_USER"
+    else
+      fail "Weder useradd noch adduser gefunden."
+    fi
   fi
   if getent group dialout >/dev/null 2>&1; then
     run_root usermod -aG dialout "$SERVICE_USER" >/dev/null 2>&1 || true
@@ -348,10 +411,6 @@ log "Starte Smarthome-Installation..."
 ensure_base_tools
 ensure_nodejs
 
-if [ "$DO_UPDATE" -eq 1 ]; then
-  create_backup
-fi
-
 fetch_sources
 
 HAS_SYSTEMD=0
@@ -359,18 +418,35 @@ if [ "$NO_SERVICE" -eq 0 ] && command -v systemctl >/dev/null 2>&1 && [ -d /run/
   HAS_SYSTEMD=1
   ensure_service_user
   if run_root systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; then
-    log "Stoppe laufenden Dienst für Update..."
+    log "Stoppe laufenden Dienst vor Backup/Update..."
     run_root systemctl stop "$SERVICE_NAME"
   fi
+fi
+
+if [ "$DO_UPDATE" -eq 1 ]; then
+  create_backup
 fi
 
 log "Installiere Programmdateien nach $INSTALL_DIR ..."
 run_root mkdir -p "$INSTALL_DIR" "$DATA_DIR" "$(dirname "$ENV_FILE")"
 
-for item in boards public server shared deploy docs macropad-app dist-macropad package.json tsconfig.json .env.example metadata.json install.sh; do
+for item in boards public server shared deploy docs macropad-app dist-macropad package.json bun.lock package-lock.json tsconfig.json .env.example metadata.json install.sh; do
   if [ -e "$SRC_DIR/$item" ]; then
-    run_root rm -rf "${INSTALL_DIR:?}/$item"
-    run_root cp -R "$SRC_DIR/$item" "$INSTALL_DIR/$item"
+    stage_path="${INSTALL_DIR}/.${item}.new.$$"
+    backup_path="${INSTALL_DIR}/.${item}.old.$$"
+    run_root rm -rf "$stage_path" "$backup_path"
+    run_root cp -R "$SRC_DIR/$item" "$stage_path"
+    if [ -e "${INSTALL_DIR}/${item}" ]; then
+      run_root mv "${INSTALL_DIR}/${item}" "$backup_path"
+    fi
+    if run_root mv "$stage_path" "${INSTALL_DIR}/${item}"; then
+      run_root rm -rf "$backup_path"
+    else
+      if [ -e "$backup_path" ]; then
+        run_root mv "$backup_path" "${INSTALL_DIR}/${item}"
+      fi
+      fail "Atomares Aktualisieren von '$item' fehlgeschlagen."
+    fi
   fi
 done
 run_root chmod +x "$INSTALL_DIR/install.sh" 2>/dev/null || true
@@ -392,6 +468,7 @@ if ! run_root test -f "$ENV_FILE"; then
   log "Erstelle Konfigurationsdatei $ENV_FILE ..."
   {
     printf 'NODE_ENV=production\n'
+    printf 'TZ=%s\n' "${TZ:-Europe/Berlin}"
     printf 'HOST=%s\n' "$HOST"
     printf 'SMARTHOME_HOST=%s\n' "$HOST"
     printf 'PORT=%s\n' "$PORT"
@@ -402,8 +479,10 @@ if ! run_root test -f "$ENV_FILE"; then
       printf 'SMARTHOME_TLS_KEY=%s\n' "$TLS_KEY_FILE"
     fi
     printf 'SMARTHOME_DATA_DIR=%s\n' "$DATA_DIR"
+    printf 'SMARTHOME_TRUST_PROXY=0\n'
     if [ -n "$ADMIN_PASSWORD" ]; then
-      printf 'SMARTHOME_ADMIN_PASSWORD=%s\n' "$ADMIN_PASSWORD"
+      SAFE_ADMIN_PW="$(printf '%s' "$ADMIN_PASSWORD" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/\$/\\$/g')"
+      printf 'SMARTHOME_ADMIN_PASSWORD="%s"\n' "$SAFE_ADMIN_PW"
     fi
   } | run_root tee "$ENV_FILE" >/dev/null
   run_root chmod 600 "$ENV_FILE"
@@ -411,6 +490,12 @@ else
   ok "Bestehende Konfiguration $ENV_FILE wird beibehalten."
   if ! run_root grep -q '^NODE_ENV=' "$ENV_FILE"; then
     printf '\nNODE_ENV=production\n' | run_root tee -a "$ENV_FILE" >/dev/null
+  fi
+  if ! run_root grep -q '^SMARTHOME_HOST=' "$ENV_FILE"; then
+    printf 'SMARTHOME_HOST=%s\n' "$HOST" | run_root tee -a "$ENV_FILE" >/dev/null
+  fi
+  if ! run_root grep -q '^TZ=' "$ENV_FILE"; then
+    printf 'TZ=%s\n' "${TZ:-Europe/Berlin}" | run_root tee -a "$ENV_FILE" >/dev/null
   fi
   if [ "$HTTPS_PORT" -gt 0 ] && run_root test -f "$TLS_CERT_FILE" && ! run_root grep -q '^SMARTHOME_TLS_CERT=' "$ENV_FILE"; then
     {
@@ -422,13 +507,46 @@ else
 fi
 
 log "Installiere Node-Abhängigkeiten & prüfe TypeScript-Build..."
-run_root npm --prefix "$INSTALL_DIR" install --omit=dev --no-audit --no-fund
-run_root npm --prefix "$INSTALL_DIR" run build
+HOST_NODE_ARCH="$(node -e 'process.stdout.write(process.arch)')"
+LOCK_SUPPORTS_ARCH=0
+if run_root test -f "$INSTALL_DIR/package-lock.json" && run_root grep -q "\"@typescript/typescript-linux-${HOST_NODE_ARCH}\"" "$INSTALL_DIR/package-lock.json"; then
+  LOCK_SUPPORTS_ARCH=1
+fi
+
+if [ "$LOCK_SUPPORTS_ARCH" -eq 1 ]; then
+  run_root npm --prefix "$INSTALL_DIR" ci --omit=dev --no-audit --no-fund
+else
+  if run_root test -f "$INSTALL_DIR/package-lock.json" || run_root test -f "$INSTALL_DIR/node_modules/.package-lock.json"; then
+    log "Architektur '$HOST_NODE_ARCH' nicht im Lockfile – installiere plattformspezifische Pakete..."
+    run_root rm -f "$INSTALL_DIR/package-lock.json" "$INSTALL_DIR/node_modules/.package-lock.json"
+  fi
+  if ! run_root test -d "$INSTALL_DIR/node_modules/@typescript/typescript-linux-${HOST_NODE_ARCH}"; then
+    run_root rm -rf "$INSTALL_DIR/node_modules/typescript" "$INSTALL_DIR/node_modules/@typescript"
+  fi
+  run_root npm --prefix "$INSTALL_DIR" install --omit=dev --no-package-lock --no-audit --no-fund
+fi
+
+if ! BUILD_OUT="$(run_root npm --prefix "$INSTALL_DIR" run build 2>&1)"; then
+  printf '%s\n' "$BUILD_OUT" >&2
+  if printf '%s' "$BUILD_OUT" | grep -q "Unable to resolve @typescript/typescript-"; then
+    warn "TypeScript-Native-Binary für '$HOST_NODE_ARCH' fehlt – versuche Nachinstallation..."
+    if run_root npm --prefix "$INSTALL_DIR" install --no-save --no-package-lock --no-audit --no-fund "@typescript/typescript-linux-${HOST_NODE_ARCH}" >/dev/null 2>&1; then
+      run_root npm --prefix "$INSTALL_DIR" run build
+    else
+      warn "Kein TypeScript-Compiler-Binary für '$HOST_NODE_ARCH' verfügbar; Laufzeit nutzt tsx und startet trotzdem."
+    fi
+  else
+    fail "TypeScript-Build fehlgeschlagen."
+  fi
+fi
 
 if [ "$SKIP_APP_BUILD" -eq 0 ] && run_root test -f "$INSTALL_DIR/macropad-app/build-exe.ts"; then
   if [ "$REBUILD_APPS" -eq 1 ] || [ ! -f "$SRC_DIR/dist-macropad/Macropad-Studio-win.exe" ] || ! run_root test -f "$INSTALL_DIR/dist-macropad/Macropad-Studio-win.exe"; then
     log "Erstelle ausführbare Macropad Studio App (.exe / Linux)..."
-    if run_root npm --prefix "$INSTALL_DIR" install --no-save --no-audit --no-fund esbuild @yao-pkg/pkg >/dev/null 2>&1; then
+    if ! run_root test -d "$INSTALL_DIR/node_modules/@esbuild/linux-${HOST_NODE_ARCH}"; then
+      run_root rm -rf "$INSTALL_DIR/node_modules/esbuild" "$INSTALL_DIR/node_modules/@esbuild"
+    fi
+    if run_root npm --prefix "$INSTALL_DIR" install --no-save --no-package-lock --no-audit --no-fund esbuild @yao-pkg/pkg >/dev/null 2>&1; then
       run_root npm --prefix "$INSTALL_DIR" run build:macropad-exe || warn "Macropad-App Build übersprungen (später mit: cd $INSTALL_DIR && npm run build:macropad-exe)."
     else
       warn "Build-Tools für Macropad Studio konnten nicht geladen werden (später mit: cd $INSTALL_DIR && npm run build:macropad-exe)."
@@ -437,8 +555,12 @@ if [ "$SKIP_APP_BUILD" -eq 0 ] && run_root test -f "$INSTALL_DIR/macropad-app/bu
 fi
 
 if [ "$HAS_SYSTEMD" -eq 1 ]; then
-  run_root chown -R "${SERVICE_USER}:${SERVICE_USER}" "$INSTALL_DIR" "$DATA_DIR"
-  run_root chown "${SERVICE_USER}:${SERVICE_USER}" "$ENV_FILE"
+  run_root chown -R "root:${SERVICE_USER}" "$INSTALL_DIR"
+  run_root chmod -R g+rX,o-w "$INSTALL_DIR"
+  run_root chown -R "${SERVICE_USER}:${SERVICE_USER}" "$DATA_DIR"
+  run_root chmod 750 "$DATA_DIR"
+  run_root chown "root:${SERVICE_USER}" "$ENV_FILE"
+  run_root chmod 640 "$ENV_FILE"
   NODE_BIN="$(command -v node)"
   UNIT_PATH="/etc/systemd/system/${SERVICE_NAME}.service"
   log "Richte systemd-Dienst unter $UNIT_PATH ein..."
@@ -454,11 +576,19 @@ User=${SERVICE_USER}
 Group=${SERVICE_USER}
 WorkingDirectory=${INSTALL_DIR}
 Environment=NODE_ENV=production
+Environment=TZ=${TZ:-Europe/Berlin}
 Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 EnvironmentFile=-${ENV_FILE}
 ExecStart=${NODE_BIN} ${INSTALL_DIR}/node_modules/.bin/tsx ${INSTALL_DIR}/server/index.ts
 Restart=on-failure
 RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=${DATA_DIR}
+RestrictSUIDSGID=true
+LockPersonality=true
 
 [Install]
 WantedBy=multi-user.target
