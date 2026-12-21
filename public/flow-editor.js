@@ -29,7 +29,7 @@
     ["slate", "Grau"],
   ];
 
-  const NODE_W = 220;
+  const NODE_W = 196;
   const SUMMARY_HIDE_ZOOM = 0.65;
   const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
   const PRESET_HEX = {
@@ -736,6 +736,7 @@
     const canvasStage = h("div", { class: "fe-stage" });
     const wireSvg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
     wireSvg.setAttribute("class", "fe-wires");
+    const wireOverlay = h("div", { class: "fe-wire-overlay" });
     const inspectorHost = h("aside", { class: "fe-inspector" });
     const bannerHost = h("div", { class: "fe-banner-host" });
     const paletteListHost = h("div", { class: "fe-palette-list" });
@@ -871,10 +872,37 @@
       toast(edge.negated ? "Verbindung negiert (NICHT)." : "Negation entfernt.", "info");
     }
 
+    function getPortCoords(node, kind, portName, fallbackDef, fallbackH, stageRect, zoom) {
+      const nodeEl = canvasStage.querySelector(`[data-node-id="${node.id}"]`);
+      if (nodeEl && stageRect && stageRect.width > 0) {
+        const selector =
+          kind === "in"
+            ? ".fe-port-in"
+            : `.fe-port-out[data-port="${portName || "out"}"]`;
+        const portEl = nodeEl.querySelector(selector) || (kind === "out" ? nodeEl.querySelector(".fe-port-out") : null);
+        if (portEl) {
+          const pr = portEl.getBoundingClientRect();
+          if (pr.width > 0 || pr.height > 0) {
+            return {
+              x: (pr.left + pr.width / 2 - stageRect.left) / zoom,
+              y: (pr.top + pr.height / 2 - stageRect.top) / zoom,
+            };
+          }
+        }
+      }
+      if (kind === "in") {
+        return { x: node.x, y: node.y + Math.round(fallbackH / 2) };
+      }
+      return { x: node.x + NODE_W, y: node.y + portOffsetY(fallbackDef, portName || "out", fallbackH) };
+    }
+
     function drawWires() {
       while (wireSvg.firstChild) wireSvg.removeChild(wireSvg.firstChild);
+      while (wireOverlay.firstChild) wireOverlay.removeChild(wireOverlay.firstChild);
       if (!activeFlow) return;
       const nodeMap = new Map(activeFlow.nodes.map((n) => [n.id, n]));
+      const stageRect = canvasStage.getBoundingClientRect();
+      const zoom = viewport.zoom || 1;
       for (const edge of activeFlow.edges || []) {
         const from = nodeMap.get(edge.from);
         const to = nodeMap.get(edge.to);
@@ -882,13 +910,17 @@
         const fromDef = nodeDef(from.type);
         const h1 = from.collapsed ? 46 : 86;
         const h2 = to.collapsed ? 46 : 86;
-        const x1 = from.x + NODE_W;
-        const y1 = from.y + portOffsetY(fromDef, edge.fromPort || "out", h1);
-        const x2 = to.x;
-        const y2 = to.y + Math.round(h2 / 2);
-        const dx = Math.max(54, Math.abs(x2 - x1) * 0.5);
-        const dAttr = `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
-        const midX = Math.round((x1 + x2) / 2);
+        const p1 = getPortCoords(from, "out", edge.fromPort || "out", fromDef, h1, stageRect, zoom);
+        const p2 = getPortCoords(to, "in", "in", null, h2, stageRect, zoom);
+        const x1 = p1.x;
+        const y1 = p1.y;
+        const x2 = p2.x;
+        const y2 = p2.y;
+        const showOuterBubble = Boolean(edge.negated) && x2 - x1 > 34;
+        const endX = showOuterBubble ? x2 - 17 : x2;
+        const dx = Math.max(40, Math.abs(endX - x1) * 0.45);
+        const dAttr = `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${endX - dx} ${y2}, ${endX} ${y2}`;
+        const midX = Math.round((x1 + endX) / 2);
         const midY = Math.round((y1 + y2) / 2);
 
         const grp = document.createElementNS("http://www.w3.org/2000/svg", "g");
@@ -928,57 +960,52 @@
         path.setAttribute("class", cls);
         grp.appendChild(path);
 
-        if (edge.negated) {
+        if (showOuterBubble) {
           const bubble = document.createElementNS("http://www.w3.org/2000/svg", "circle");
-          bubble.setAttribute("cx", String(x2 - 10));
+          bubble.setAttribute("cx", String(x2 - 12));
           bubble.setAttribute("cy", String(y2));
-          bubble.setAttribute("r", "5.5");
+          bubble.setAttribute("r", "5");
           bubble.setAttribute("class", "fe-wire-neg-bubble");
           bubble.setAttribute("title", "Negation entfernen");
           bubble.addEventListener("click", onToggleNeg);
           grp.appendChild(bubble);
         }
 
-        // One-click negation toggle button on hovered or selected wires
-        const btn = document.createElementNS("http://www.w3.org/2000/svg", "g");
-        btn.setAttribute("class", "fe-wire-neg-btn" + (edge.negated ? " is-active" : ""));
-        btn.setAttribute("transform", `translate(${midX}, ${midY})`);
-        btn.addEventListener("click", onToggleNeg);
-        const btnBg = document.createElementNS("http://www.w3.org/2000/svg", "circle");
-        btnBg.setAttribute("r", "10");
-        const btnTitle = document.createElementNS("http://www.w3.org/2000/svg", "title");
-        btnTitle.textContent = edge.negated ? "Negation entfernen (NICHT aus)" : "Verbindung negieren (NICHT an)";
-        const btnTxt = document.createElementNS("http://www.w3.org/2000/svg", "text");
-        btnTxt.setAttribute("text-anchor", "middle");
-        btnTxt.setAttribute("dominant-baseline", "central");
-        btnTxt.textContent = "¬";
-        btn.appendChild(btnTitle);
-        btn.appendChild(btnBg);
-        btn.appendChild(btnTxt);
-        grp.appendChild(btn);
+        wireSvg.appendChild(grp);
 
+        // Always-visible clickable chip on every connection to toggle negation directly
         const basePortLabel = edge.fromPort && edge.fromPort !== "out"
           ? (edge.fromPort === "true" ? "Ja" : edge.fromPort === "false" ? "Nein" : edge.fromPort)
           : "";
-        const wireLabel = edge.negated ? (basePortLabel ? `NICHT ${basePortLabel}` : "NICHT") : basePortLabel;
-        if (wireLabel) {
-          const tx = document.createElementNS("http://www.w3.org/2000/svg", "text");
-          tx.setAttribute("x", String(midX));
-          tx.setAttribute("y", String(midY - 14));
-          tx.setAttribute("text-anchor", "middle");
-          tx.setAttribute("class", "fe-wire-label is-clickable" + (edge.negated ? " is-negated" : ""));
-          tx.textContent = wireLabel;
-          tx.addEventListener("click", onToggleNeg);
-          grp.appendChild(tx);
-        }
-
-        wireSvg.appendChild(grp);
+        const chipText = edge.negated
+          ? (basePortLabel ? `NICHT ${basePortLabel}` : "NICHT")
+          : (basePortLabel ? `${basePortLabel} · ¬` : "¬");
+        const chip = h(
+          "button",
+          {
+            type: "button",
+            class:
+              "fe-wire-chip" +
+              (edge.negated ? " is-negated" : "") +
+              (edge.id === selectedEdgeId ? " is-selected" : "") +
+              (edge.fromPort === "true" ? " is-port-true" : edge.fromPort === "false" ? " is-port-false" : ""),
+            style: `left:${midX}px;top:${midY}px`,
+            title: edge.negated
+              ? "Negation (NICHT) aufheben — klicken"
+              : "Verbindung negieren (NICHT) — klicken",
+            "aria-pressed": edge.negated ? "true" : "false",
+            onclick: onToggleNeg,
+            oncontextmenu: onToggleNeg,
+          },
+          chipText,
+        );
+        wireOverlay.appendChild(chip);
       }
     }
 
     function paintCanvas() {
       applyViewportTransform();
-      setChildren(canvasStage, wireSvg);
+      setChildren(canvasStage, wireSvg, wireOverlay);
       if (!activeFlow) {
         canvasStage.appendChild(h("p", { class: "empty", style: "position:absolute;left:40px;top:40px" }, "Erstelle oder wähle oben einen Flow."));
         return;
@@ -1139,16 +1166,17 @@
           !node.collapsed && trace
             ? h("div", { class: "fe-node-trace " + (trace.ok ? (trace.active ? "meta-ok" : "muted") : "meta-warn") }, trace.message)
             : null,
-          outPorts.map((portName) => {
-            const topPx = portOffsetY(def, portName, nodeH);
+          outPorts.map((portName, portIdx) => {
+            const topPct = Math.round(((portIdx + 1) / (outPorts.length + 1)) * 100);
             const pLabel = portName === "true" ? "Ja" : portName === "false" ? "Nein" : portName === "default" ? "Sonst" : portName.startsWith("case_") ? `F${Number(portName.slice(5)) + 1}` : "";
             return h("button", {
               type: "button",
+              "data-port": portName,
               class:
                 "fe-port fe-port-out" +
                 (portName === "true" ? " is-true" : portName === "false" ? " is-false" : "") +
                 (connectFrom?.nodeId === node.id && connectFrom.port === portName ? " is-active" : ""),
-              style: outPorts.length > 1 ? `top:${topPx}px` : "",
+              style: outPorts.length > 1 ? `top:${topPct}%` : "",
               title: pLabel ? `Ausgang „${pLabel}“ verbinden` : "Ausgang verbinden",
               onclick: (e) => {
                 e.stopPropagation();
@@ -1202,6 +1230,7 @@
         canvasStage.appendChild(el);
       }
       drawWires();
+      requestAnimationFrame(() => drawWires());
     }
 
     async function paintInspector() {

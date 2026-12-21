@@ -621,8 +621,11 @@ test("flows negation & triggers: frontend editor and stylesheet wiring", () => {
   const editorJs = fs.readFileSync("public/flow-editor.js", "utf8");
   const styleCss = fs.readFileSync("public/style.css", "utf8");
 
+  assert.match(editorJs, /const NODE_W = 196;/);
+  assert.match(editorJs, /getPortCoords/);
+  assert.match(editorJs, /fe-wire-overlay/);
   assert.match(editorJs, /fe-wire-hit/);
-  assert.match(editorJs, /fe-wire-neg-btn/);
+  assert.match(editorJs, /fe-wire-chip/);
   assert.match(editorJs, /fe-wire-neg-bubble/);
   assert.match(editorJs, /Verbindung negieren \(NICHT\)/);
   assert.match(editorJs, /toggleEdgeNegation/);
@@ -635,10 +638,11 @@ test("flows negation & triggers: frontend editor and stylesheet wiring", () => {
   assert.doesNotMatch(editorJs, /Bedingung negieren/);
   assert.doesNotMatch(editorJs, /fe-mini-badge is-negated/);
 
+  assert.match(styleCss, /\.fe-wire-overlay/);
   assert.match(styleCss, /\.fe-wire-hit/);
   assert.match(styleCss, /\.fe-wire\.is-negated/);
   assert.match(styleCss, /\.fe-wire-neg-bubble/);
-  assert.match(styleCss, /\.fe-wire-neg-btn/);
+  assert.match(styleCss, /\.fe-wire-chip/);
   assert.match(styleCss, /\.fe-wire-label\.is-negated/);
   assert.doesNotMatch(styleCss, /\.fe-mini-badge\.is-negated/);
 });

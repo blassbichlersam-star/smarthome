@@ -4170,6 +4170,16 @@ body.is-grid-dragging {
   height: 100%;
   pointer-events: none;
   overflow: visible;
+  z-index: 1;
+}
+
+.fe-wire-overlay {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 4;
 }
 
 .fe-wire {
@@ -4261,7 +4271,7 @@ body.is-grid-dragging {
   transform: translateY(-50%) scale(1.22);
 }
 
-.fe-port-in { left: -8px; }
+.fe-port-in { left: -11px; }
 .fe-port-out { right: -8px; }
 
 .fe-insp-fields { display: flex; flex-direction: column; gap: 8px; }
@@ -4467,42 +4477,59 @@ body.is-grid-dragging {
   cursor: pointer;
 }
 
-.fe-wire-neg-btn {
-  opacity: 0;
-  pointer-events: none;
+.fe-wire-chip {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  pointer-events: auto;
   cursor: pointer;
-  transition: opacity 120ms ease;
-}
-
-.fe-wire-group:hover .fe-wire-neg-btn,
-.fe-wire-group.is-selected .fe-wire-neg-btn {
-  opacity: 1;
-  pointer-events: all;
-}
-
-.fe-wire-neg-btn circle {
-  fill: var(--surf);
-  stroke: var(--line-strong);
-  stroke-width: 1.8;
-}
-
-.fe-wire-neg-btn:hover circle,
-.fe-wire-neg-btn.is-active circle {
-  fill: var(--warn, #ef4444);
-  stroke: var(--warn, #ef4444);
-}
-
-.fe-wire-neg-btn text {
-  font-size: 13px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 1.5px solid var(--line-strong);
+  background: var(--surf);
+  color: var(--ink);
+  font-size: 11px;
   font-weight: 700;
-  fill: var(--ink);
-  pointer-events: none;
-  user-select: none;
+  line-height: 1;
+  white-space: nowrap;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.16);
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease, transform 120ms ease;
 }
 
-.fe-wire-neg-btn:hover text,
-.fe-wire-neg-btn.is-active text {
-  fill: #fff;
+.fe-wire-chip:hover {
+  border-color: var(--warn, #ef4444);
+  color: var(--warn, #ef4444);
+  transform: translate(-50%, -50%) scale(1.08);
+}
+
+.fe-wire-chip.is-selected {
+  box-shadow: 0 0 0 2px var(--acc-soft), 0 1px 4px rgba(0, 0, 0, 0.2);
+  border-color: var(--acc);
+}
+
+.fe-wire-chip.is-port-true:not(.is-negated) {
+  border-color: var(--ok, #22c55e);
+  color: var(--ok, #22c55e);
+}
+
+.fe-wire-chip.is-port-false:not(.is-negated) {
+  border-color: var(--warn, #ef4444);
+  color: var(--warn, #ef4444);
+}
+
+.fe-wire-chip.is-negated {
+  background: var(--warn, #ef4444);
+  border-color: var(--warn, #ef4444);
+  color: #fff;
+}
+
+.fe-wire-chip.is-negated:hover {
+  filter: brightness(1.08);
+  color: #fff;
 }
 
 .fe-wire-label {
