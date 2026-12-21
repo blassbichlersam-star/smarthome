@@ -822,6 +822,7 @@ interface PendingDevicePairing {
   suggested_board_id: string;
   received_at: string;
   last_attempt_at: string;
+  last_notified_at?: number;
   disconnect_timer: ReturnType<typeof setTimeout> | null;
   secret_hash?: string;
   activateOnApprove?: (dev: Device, issuedToken?: string) => void;
@@ -2417,10 +2418,18 @@ app.post("/api/admin/pairing-requests/:reqId/approve", (req: Request, res: Respo
     }
     if (pairing.chip) targetDev.chip = pairing.chip;
     if (pairing.fw) targetDev.fw_version = pairing.fw;
+    const needsFreshToken = [
+      "token_hash_mismatch",
+      "unknown_device",
+      "malformed_token",
+      "invalid_auth_scheme",
+      "token_revoked",
+    ].includes(pairing.token_reason);
     issuedToken = store.approveDeviceConnection(targetDev.id, {
       adminName: admin.name,
       mac: pairing.mac || undefined,
       issueIfMissing: true,
+      forceIssue: needsFreshToken,
     });
   } else {
     const macVal = pairing.mac ? normalizeMac(pairing.mac) || pairing.mac : undefined;
@@ -2455,10 +2464,18 @@ app.post("/api/admin/pairing-requests/:reqId/approve", (req: Request, res: Respo
       if (macVal && !targetDev.mac) targetDev.mac = macVal;
       if (pairing.chip) targetDev.chip = pairing.chip;
       if (pairing.fw) targetDev.fw_version = pairing.fw;
+      const needsFreshToken = [
+        "token_hash_mismatch",
+        "unknown_device",
+        "malformed_token",
+        "invalid_auth_scheme",
+        "token_revoked",
+      ].includes(pairing.token_reason);
       issuedToken = store.approveDeviceConnection(targetDev.id, {
         adminName: admin.name,
         mac: macVal,
         issueIfMissing: true,
+        forceIssue: needsFreshToken,
       });
     } else {
       const roleCheck = parseDeviceRoleAndUser(req.body?.device_role, req.body?.macropad_user_id);
@@ -7736,13 +7753,18 @@ wssDev.on("connection", (ws: WebSocket, ctxInput: DeviceWsConnectionCtx | number
       );
     }
 
-    const notified = broadcastAdminEvent({
-      type: "device_pairing_request",
-      request: serializePendingPairing(pairing),
-    });
-    console.info(
-      `[Pairing] Geräte-Anfrage ${pairing.id} (name="${pairing.name}", chip=${pairing.chip}, mac=${pairing.mac || "-"}, ip=${pairing.remote_ip}, reason=${pairing.token_reason}) -> Admins per WS: ${notified}`,
-    );
+    const nowMs = Date.now();
+    const shouldNotify = !existingReq || !existingReq.last_notified_at || nowMs - existingReq.last_notified_at >= 30_000;
+    if (shouldNotify) {
+      pairing.last_notified_at = nowMs;
+      const notified = broadcastAdminEvent({
+        type: "device_pairing_request",
+        request: serializePendingPairing(pairing),
+      });
+      console.info(
+        `[Pairing] Geräte-Anfrage ${pairing.id} (name="${pairing.name}", chip=${pairing.chip}, mac=${pairing.mac || "-"}, ip=${pairing.remote_ip}, reason=${pairing.token_reason}) -> Admins per WS: ${notified}`,
+      );
+    }
   };
 
   const helloTimeout = setTimeout(() => {

@@ -123,9 +123,11 @@ void onWsEvent(WStype_t type, uint8_t* payload, size_t len) {
                     doc["device_id"] | 0, (unsigned)strlen(tok));
     } else if (strcmp(t, "rejected") == 0) {
       wsPendingApproval = false;
+      wsRejectedByServer = true;
       const char* rMsg = doc["message"] | "Verbindung vom Administrator abgelehnt";
       setLedHealth(LED_ERROR, rMsg);
-      Serial.printf("[SmartHome-WS] Abgelehnt: %s\\n", rMsg);
+      Serial.printf("[SmartHome-WS] Abgelehnt: %s (Reconnect pausiert – CLEAR_TOKEN oder Neustart zum erneuten Verbinden)\\n", rMsg);
+      ws.disconnect();
     } else if (strcmp(t, "macropad_ack") == 0) {
       bool ok = doc["ok"] | false;
       const char* code = doc["code"] | "";
@@ -216,6 +218,7 @@ void pollMacropadSerial() {
             ? `Preferences prefs;
         if (prefs.begin("smarthome", false)) {
           prefs.remove("token");
+          prefs.remove("flashed_tok");
           prefs.end();
         }
         Serial.println("[CLEAR_TOKEN] Gespeichertes NVS-Token geloescht. Starte neu...");

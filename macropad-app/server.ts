@@ -1842,12 +1842,17 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
     authenticated: boolean;
     auth_required: boolean;
     auth_attempts: number;
+    lines_seen: number;
+    auth_seen: number;
+    dtr_enabled: boolean;
     events_count: number;
     last_event: string;
     error: string;
     recent: string[];
   }
   let serialBridgeProc: ReturnType<typeof spawn> | null = null;
+  let lastBridgeSmartHomeUrl = "";
+  let lastBridgePluginKey = "";
   let serialBridgeState: SerialBridgeStatus = {
     supported: process.platform === "win32",
     running: false,
@@ -1855,6 +1860,9 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
     authenticated: false,
     auth_required: false,
     auth_attempts: 0,
+    lines_seen: 0,
+    auth_seen: 0,
+    dtr_enabled: false,
     events_count: 0,
     last_event: "",
     error: "",
@@ -1875,6 +1883,8 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
     serialBridgeState.running = false;
     serialBridgeState.authenticated = false;
     serialBridgeState.auth_attempts = 0;
+    serialBridgeState.lines_seen = 0;
+    serialBridgeState.auth_seen = 0;
   }
 
   function startWindowsSerialBridge(port: string, smarthomeUrl: string, pluginKey: string): SerialBridgeStatus {
@@ -1901,6 +1911,8 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
     if (isServerTransferAllowed() && smarthomeUrl) args.push("-SmartHomeUrl", smarthomeUrl);
     if (isServerTransferAllowed() && pluginKey) args.push("-PluginKey", pluginKey);
 
+    lastBridgeSmartHomeUrl = smarthomeUrl;
+    lastBridgePluginKey = pluginKey;
     serialBridgeState = {
       supported: true,
       running: true,
@@ -1908,6 +1920,9 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
       authenticated: !authRequired,
       auth_required: authRequired,
       auth_attempts: 0,
+      lines_seen: 0,
+      auth_seen: 0,
+      dtr_enabled: false,
       events_count: 0,
       last_event: authRequired
         ? `Verbunden mit ${port} – warte auf Auth-Key vom Macropad...`
@@ -1930,13 +1945,29 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
         const t = ln.trim();
         if (!t) continue;
         if (t.startsWith("BRIDGE_READY:")) {
+          if (t.includes("|dtr=1")) serialBridgeState.dtr_enabled = true;
+          else if (t.includes("|dtr=0")) serialBridgeState.dtr_enabled = false;
           serialBridgeState.last_event = serialBridgeState.auth_required && !serialBridgeState.authenticated
             ? `Verbunden mit ${port} – warte auf Auth-Key...`
             : `Verbunden mit ${port} (bereit für Hotkeys & Medien)`;
+        } else if (t.startsWith("BRIDGE_DIAG:")) {
+          const parts = t.slice(12).split(";");
+          for (const part of parts) {
+            const [k, v] = part.split("=");
+            if (k === "lines") serialBridgeState.lines_seen = Math.max(0, Number(v) || 0);
+            else if (k === "auth_seen") serialBridgeState.auth_seen = Math.max(0, Number(v) || 0);
+            else if (k === "dtr") serialBridgeState.dtr_enabled = v === "1";
+          }
+          if (serialBridgeState.auth_required && !serialBridgeState.authenticated && serialBridgeState.auth_attempts === 0) {
+            if (serialBridgeState.lines_seen > 0 && serialBridgeState.auth_seen === 0) {
+              serialBridgeState.last_event = `Daten von ${port} empfangen (${serialBridgeState.lines_seen} Zeilen), aber kein Auth-Handshake – bitte Macropad mit aktueller Firmware neu flashen.`;
+            }
+          }
         } else if (t.startsWith("SERVICE_AUTH_REQ:")) {
           try {
             const authReq = JSON.parse(t.slice(17)) as { controller_id?: string; key?: string };
             serialBridgeState.auth_attempts += 1;
+            serialBridgeState.auth_seen = Math.max(serialBridgeState.auth_seen, serialBridgeState.auth_attempts);
             const valid = verifyServiceAuthKey(authReq.key, activeServiceAuthKey);
             if (valid) {
               serialBridgeState.authenticated = true;
@@ -1955,7 +1986,12 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
               });
             } else {
               serialBridgeState.authenticated = false;
-              serialBridgeState.last_event = `Auth-Key abgelehnt (${port}) – bitte Firmware mit aktuellem Key flashen`;
+              const providedStr = String(authReq.key || "").trim();
+              const providedFp = providedStr
+                ? crypto.createHash("sha256").update(providedStr, "utf8").digest("hex").slice(0, 8)
+                : "leer";
+              const expectedFp = getServiceAuthKeyFingerprint() || "unbekannt";
+              serialBridgeState.last_event = `Auth-Key abgelehnt (${port}, Gerät ${providedFp} ≠ Studio ${expectedFp}) – bitte Firmware neu flashen`;
               try {
                 child.stdin?.write("SERVICE_AUTH_FAIL\n");
               } catch {
@@ -3746,7 +3782,7 @@ try {
     const prevPort = serialBridgeState.running ? serialBridgeState.port : "";
     if (prevPort) {
       await stopSerialBridge();
-      startWindowsSerialBridge(prevPort, "", "");
+      startWindowsSerialBridge(prevPort, lastBridgeSmartHomeUrl, lastBridgePluginKey);
     }
     const fingerprint = getServiceAuthKeyFingerprint();
     broadcastServiceEvent({
@@ -3775,6 +3811,9 @@ try {
       bridge_authenticated: serialBridgeState.authenticated,
       bridge_auth_required: serialBridgeState.auth_required,
       bridge_auth_attempts: serialBridgeState.auth_attempts,
+      bridge_lines_seen: serialBridgeState.lines_seen,
+      bridge_auth_seen: serialBridgeState.auth_seen,
+      bridge_dtr_enabled: serialBridgeState.dtr_enabled,
       bridge_error: serialBridgeState.error,
       bridge_last_event: serialBridgeState.last_event,
       service_auth_key_configured: true,

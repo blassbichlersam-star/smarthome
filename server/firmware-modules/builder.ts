@@ -739,7 +739,7 @@ void sendServiceAuthFrame(uint32_t now) {
   lastServiceAuthSendMs = now;
   serviceAuthAttempts++;
   const char* activeMode = (EXECUTION_MODE_RAW_EVENTS || (activeProfile < PROFILE_COUNT && profiles[activeProfile].isRawMode)) ? "raw" : "mcu";
-  Serial.printf("{\\"t\\":\\"service_auth\\",\\"proto\\":${SMARTHOME_PROTOCOL_VERSION},\\"controller_id\\":\\"%s\\",\\"key\\":\\"%s\\",\\"mode\\":\\"%s\\",\\"attempt\\":%lu}\\n",
+  Serial.printf("\\n{\\"t\\":\\"service_auth\\",\\"proto\\":${SMARTHOME_PROTOCOL_VERSION},\\"controller_id\\":\\"%s\\",\\"key\\":\\"%s\\",\\"mode\\":\\"%s\\",\\"attempt\\":%lu}\\n",
                 CONTROLLER_ID, SERVICE_AUTH_KEY, activeMode, (unsigned long)serviceAuthAttempts);
 #else
   (void)now;
@@ -767,6 +767,7 @@ const char* DEVICE_TOKEN = "${cEscape(deviceToken)}"; // Optional – ohne guelt
 WebSocketsClient ws;
 bool wsReady = false;
 bool wsPendingApproval = false;
+bool wsRejectedByServer = false;
 String wsActiveToken = "";
 String wsAuthHeader = "";
 uint32_t lastWifiRetryMs = 0;
@@ -1859,21 +1860,30 @@ ${
 }
 #if SMARTHOME_PLUGIN_ENABLED
   {
-    String initialToken = String(DEVICE_TOKEN);
-    initialToken.trim();
-    if (initialToken == "DEVICE_ID.SECRET_HIER_EINSETZEN") initialToken = "";
-    const char* tokSrc = initialToken.length() > 0 ? "DEVICE_TOKEN" : "kein";
+    String compiledToken = String(DEVICE_TOKEN);
+    compiledToken.trim();
+    if (compiledToken == "DEVICE_ID.SECRET_HIER_EINSETZEN") compiledToken = "";
+    String initialToken = compiledToken;
+    const char* tokSrc = compiledToken.length() > 0 ? "DEVICE_TOKEN" : "kein";
 ${
   supportsPrefs
     ? `    Preferences shPrefs;
-    if (shPrefs.begin("smarthome", true)) {
+    if (shPrefs.begin("smarthome", false)) {
       String savedTok = shPrefs.getString("token", "");
-      shPrefs.end();
+      String savedFlashedTok = shPrefs.getString("flashed_tok", "");
       savedTok.trim();
-      if (savedTok.length() > 0) {
+      savedFlashedTok.trim();
+      if (compiledToken.length() > 0 && compiledToken != savedFlashedTok) {
+        // Firmware was explicitly flashed with a new DEVICE_TOKEN -> replace any stale NVS token
+        initialToken = compiledToken;
+        shPrefs.putString("token", compiledToken);
+        shPrefs.putString("flashed_tok", compiledToken);
+        tokSrc = savedTok.length() > 0 ? "DEVICE_TOKEN (altes NVS-Token aktualisiert)" : "DEVICE_TOKEN";
+      } else if (savedTok.length() > 0) {
         initialToken = savedTok;
         tokSrc = "NVS-Preferences (Befehl CLEAR_TOKEN zum Loeschen)";
       }
+      shPrefs.end();
     }`
     : ""
 }
@@ -1912,7 +1922,7 @@ ${
     : ""
 }
 #if SMARTHOME_PLUGIN_ENABLED
-  if (WiFi.status() == WL_CONNECTED) {
+  if (WiFi.status() == WL_CONNECTED && !wsRejectedByServer) {
     ws.loop();
     maintainSmartHomeWs(now);
   }

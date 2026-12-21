@@ -212,6 +212,10 @@
   let svcBridgeError = "";
   let svcBridgeAuthenticated = false;
   let svcBridgeAuthRequired = false;
+  let svcBridgeAuthAttempts = 0;
+  let svcBridgeLinesSeen = 0;
+  let svcBridgeLastEvent = "";
+  let svcBridgePollTimer = null;
   let svcLastRawText = "";
   let svcStatusLoaded = false;
 
@@ -1296,7 +1300,18 @@
     svcBridgeError = String(st.bridge_error || "");
     svcBridgeAuthenticated = Boolean(st.bridge_authenticated);
     svcBridgeAuthRequired = Boolean(st.bridge_auth_required);
+    svcBridgeAuthAttempts = Number(st.bridge_auth_attempts || 0);
+    svcBridgeLinesSeen = Number(st.bridge_lines_seen || 0);
+    svcBridgeLastEvent = String(st.bridge_last_event || "");
     if (st.last_event) svcLastRawText = String(st.last_event);
+    if (svcBridgeRunning && svcBridgeAuthRequired && !svcBridgeAuthenticated) {
+      if (!svcBridgePollTimer) {
+        svcBridgePollTimer = setInterval(refreshServiceStatus, 2000);
+      }
+    } else if (svcBridgePollTimer) {
+      clearInterval(svcBridgePollTimer);
+      svcBridgePollTimer = null;
+    }
     updateModeBarServiceReadout();
   }
 
@@ -1347,9 +1362,19 @@
         bridgeBtn.hidden = false;
         if (svcBridgeRunning) {
           if (svcBridgeAuthRequired && !svcBridgeAuthenticated) {
-            bridgeBtn.textContent = isEn
-              ? `USB waiting for auth (${svcBridgePort})`
-              : `USB wartet auf Auth (${svcBridgePort})`;
+            if (svcBridgeAuthAttempts > 0) {
+              bridgeBtn.textContent = isEn
+                ? `USB auth rejected (${svcBridgePort})`
+                : `USB Auth abgelehnt (${svcBridgePort})`;
+            } else if (svcBridgeLinesSeen > 0) {
+              bridgeBtn.textContent = isEn
+                ? `USB missing auth (${svcBridgePort})`
+                : `USB ohne Auth-Handshake (${svcBridgePort})`;
+            } else {
+              bridgeBtn.textContent = isEn
+                ? `USB waiting for auth (${svcBridgePort})`
+                : `USB wartet auf Auth (${svcBridgePort})`;
+            }
           } else if (svcBridgeAuthRequired && svcBridgeAuthenticated) {
             bridgeBtn.textContent = isEn
               ? `USB authenticated (${svcBridgePort})`
@@ -1360,7 +1385,7 @@
         } else {
           bridgeBtn.textContent = isEn ? "Connect USB bridge" : "USB-Brücke verbinden";
         }
-        bridgeBtn.title = svcBridgeError || "";
+        bridgeBtn.title = svcBridgeError || svcBridgeLastEvent || "";
       } else {
         bridgeBtn.hidden = true;
       }
@@ -1527,6 +1552,7 @@
           body: JSON.stringify({
             port: chosen,
             smarthome_url: project?.smarthome_url || "",
+            plugin_key: project?.smarthome_plugin_key || "",
           }),
         });
         const sData = await sRes.json().catch(() => ({}));

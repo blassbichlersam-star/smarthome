@@ -7092,7 +7092,11 @@ function renderFlashModal(root) {
                 ),
               ),
               serialBridgeStatus.last_event
-                ? h("div", { class: "meta-line mono" }, `Letztes Signal: ${serialBridgeStatus.last_event} (${serialBridgeStatus.events_count || 0}×)`)
+                ? h(
+                    "div",
+                    { class: "meta-line mono" },
+                    `Letztes Signal: ${serialBridgeStatus.last_event}${serialBridgeStatus.events_count ? ` (${serialBridgeStatus.events_count}×)` : ""}${serialBridgeStatus.lines_seen ? ` · Zeilen: ${serialBridgeStatus.lines_seen}` : ""}`,
+                  )
                 : null,
               serialBridgeStatus.error ? h("div", { class: "status-banner err" }, serialBridgeStatus.error) : null,
             )
