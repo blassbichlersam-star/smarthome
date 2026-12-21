@@ -24,6 +24,7 @@ export interface BlePlugin {
   device_type: DeviceType;
   bundle: BundleType;
   default_services: BleServiceConfig[];
+  matchNameHints?: readonly string[];
   match(adv: BleAdvert): boolean;
   capabilities(): string[];
   encode(
@@ -602,6 +603,22 @@ export const BLE_PLUGINS: Record<string, BlePlugin> = {
   [GenericGattPlugin.id]: GenericGattPlugin,
 };
 
+export function registerBlePlugin(plugin: BlePlugin): void {
+  const id = String(plugin?.id || "").trim();
+  if (!id) throw new Error("BLE-Plugin-ID darf nicht leer sein.");
+  BLE_PLUGINS[id] = plugin;
+}
+
+export function unregisterBlePlugin(id: string): boolean {
+  if (!id || id === "generic_gatt" || !(id in BLE_PLUGINS)) return false;
+  delete BLE_PLUGINS[id];
+  return true;
+}
+
+export function listBlePlugins(): BlePlugin[] {
+  return Object.values(BLE_PLUGINS);
+}
+
 export interface BleProfileDetection {
   plugin: BlePlugin;
   confidence: "high" | "medium" | "low";
@@ -659,7 +676,11 @@ export function detectBleProfile(adv: BleAdvert): BleProfileDetection {
   for (const plugin of Object.values(BLE_PLUGINS)) {
     if (plugin.id === "generic_gatt" || plugin.id === "duoco_strip" || plugin.id === "magic_lantern") continue;
     if (plugin.match(adv)) {
+      const hintMatched = Array.isArray(plugin.matchNameHints)
+        ? plugin.matchNameHints.some((hint) => upper.includes(hint.toUpperCase()))
+        : false;
       const nameMatched =
+        hintMatched ||
         (plugin.id === "govee_h617a" && (upper.includes("H617") || upper.includes("H167") || upper.includes("GOVEE") || upper.includes("IHOMECTRL"))) ||
         (plugin.id === "xiaomi_atc_env" && (upper.includes("LYWSD") || upper.includes("ATC_") || upper.includes("THERMO"))) ||
         (plugin.id === "switchbot_relay" && (upper.includes("SWITCHBOT") || upper.includes("RELAY") || upper.includes("PLUG"))) ||

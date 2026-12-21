@@ -24,9 +24,10 @@ import {
   TechnicalErrorDetails,
 } from "./devices.js";
 import { bus } from "./flasher.js";
-import { probeHttpEndpoint, sendHttpDeviceCommand } from "./protocols/http-transport.js";
+import { createDefaultTransportRegistry } from "./protocols/builtin-adapters.js";
+import { probeHttpEndpoint } from "./protocols/http-transport.js";
 import { MqttClient } from "./protocols/mqtt-client.js";
-import { sendSerialDeviceCommand } from "./protocols/serial-transport.js";
+import type { TransportRegistry } from "./protocols/registry.js";
 import { decodeSensorReading } from "./sensors.js";
 import { Bundle, Device, Store } from "./store.js";
 
@@ -139,13 +140,16 @@ export class DeviceCommsManager {
   }> | null = null;
   public logs: CommsLogEntry[] = [];
   public readonly mqtt = new MqttClient();
+  public readonly transports: TransportRegistry;
 
   constructor(
     private readonly store: Store,
     private readonly deviceSockets: Map<number, WebSocket>,
     private readonly isTestInstance: boolean,
     private readonly callbacks: CommsCallbacks,
+    transports?: TransportRegistry,
   ) {
+    this.transports = transports ?? createDefaultTransportRegistry(this.mqtt);
     setBluezCacheMaxEntries(this.getBlePoolLimits().maxConnections);
     this.setupMqttHandlers();
     this.configureMqttFromStore();
@@ -2056,156 +2060,40 @@ export class DeviceCommsManager {
       });
     }
 
-    // --- Real Non-WebSocket Microcontroller Transports (MQTT / HTTP / USB / Serial) ---
-    if (dev.connection_type === "mqtt") {
-      const baseTopic = (
-        dev.connection.mqtt_topic ||
-        `${this.store.settings.get("mqtt_base_topic") || "smarthome"}/${dev.id}`
-      ).replace(/\/+$/, "");
-      const cmdTopic = baseTopic.endsWith("/set") || baseTopic.endsWith("/cmd") ? baseTopic : `${baseTopic}/set`;
-      const pubRes = await this.mqtt.publish(
-        cmdTopic,
-        {
-          cmd_id: commandId,
-          bundle_id: bundle.id,
-          type: bundle.type,
-          state: nextState,
-          pins: Object.entries(pins).map(([pin, v]) => ({ pin: Number(pin), v })),
-        },
-        { qos: 1, timeoutMs: cfg.command_timeout_ms },
-      );
-      if (!pubRes.ok) {
-        const errDetails: TechnicalErrorDetails = {
-          cause: pubRes.error || "MQTT-Befehl konnte nicht an Broker gesendet werden.",
-          code: pubRes.code || "MQTT_PUBLISH_FAILED",
-          timestamp: new Date().toISOString(),
-          protocol: "mqtt",
-          device_id: dev.id,
-          address: cmdTopic,
-        };
-        this.applyHealthMiss(dev, errDetails, true);
-        this.callbacks.publishBundle(bundle.id);
-        return finalize({
-          ok: false,
-          command_id: commandId,
-          stage: "failed",
-          bundle_id: bundle.id,
-          device_id: dev.id,
-          attempts: 1,
-          assumed: false,
-          feedback_confirmed: false,
-          message: errDetails.cause,
-          error_details: errDetails,
-        });
-      }
-      const current = this.store.pinStates.get(dev.id) || {};
-      this.store.pinStates.set(dev.id, { ...current, ...pins });
-      bundle.state = nextState;
-      bundle.assumed = true;
-      dev.no_status_feedback = false;
-      dev.warning_fingerprint = null;
-      this.applyHealthSuccess(dev);
-      this.store.save();
-      this.callbacks.publishBundle(bundle.id);
-      this.logEvent({
-        device_id: dev.id,
-        command_id: commandId,
-        level: "ok",
-        protocol: "mqtt",
-        message: `MQTT-Publish an '${cmdTopic}' per PUBACK bestätigt.`,
-      });
-      return finalize({
-        ok: true,
-        command_id: commandId,
-        stage: "sent",
-        bundle_id: bundle.id,
-        device_id: dev.id,
-        attempts: 1,
-        assumed: true,
-        feedback_confirmed: false,
-        message: `Befehl über MQTT (${cmdTopic}) gesendet`,
-      });
-    }
-
-    if (dev.connection_type === "http" || ((dev.connection_type === "wifi" || dev.connection_type === "websocket") && dev.connection.http_endpoint)) {
-      const httpRes = await sendHttpDeviceCommand(dev, bundle, pins, nextState as Record<string, unknown>, {
-        timeoutMs: cfg.command_timeout_ms,
-      });
-      if (!httpRes.ok) {
-        const errDetails: TechnicalErrorDetails = {
-          cause: httpRes.error || "HTTP-Befehl fehlgeschlagen.",
-          code: httpRes.code || "HTTP_ERROR",
-          timestamp: new Date().toISOString(),
-          protocol: "http",
-          device_id: dev.id,
-          address: dev.connection.http_endpoint || dev.address,
-        };
-        this.applyHealthMiss(dev, errDetails, true);
-        this.callbacks.publishBundle(bundle.id);
-        return finalize({
-          ok: false,
-          command_id: commandId,
-          stage: httpRes.code === "HTTP_TIMEOUT" ? "no_response" : "failed",
-          bundle_id: bundle.id,
-          device_id: dev.id,
-          attempts: 1,
-          assumed: false,
-          feedback_confirmed: false,
-          message: errDetails.cause,
-          error_details: errDetails,
-        });
-      }
-      const current = this.store.pinStates.get(dev.id) || {};
-      this.store.pinStates.set(dev.id, { ...current, ...pins });
-      bundle.state = nextState;
-      bundle.assumed = false;
-      dev.no_status_feedback = false;
-      dev.warning_fingerprint = null;
-      this.applyHealthSuccess(dev);
-      this.store.save();
-      this.callbacks.publishBundle(bundle.id);
-      return finalize({
-        ok: true,
-        command_id: commandId,
-        stage: "executed",
-        bundle_id: bundle.id,
-        device_id: dev.id,
-        attempts: 1,
-        assumed: false,
-        feedback_confirmed: true,
-        message: `HTTP-Befehl ausgeführt (Status ${httpRes.status})`,
-      });
-    }
-
-    if (dev.connection_type === "usb" || dev.connection_type === "serial") {
+    // --- Pluggable Non-WebSocket/BLE Transport Adapters (MQTT / HTTP / USB / Serial / custom) ---
+    const adapter = this.transports.resolve(dev);
+    if (adapter) {
       const port = (dev.connection.serial_port || dev.address || "").trim();
-      const bridgeMcu = this.isTestInstance
-        ? Array.from(testBridge.mcuDevices.values()).find((m) => m.address === port)
-        : undefined;
-      const serialRes = await sendSerialDeviceCommand({
-        dev,
+      const bridgeMcu =
+        this.isTestInstance && (dev.connection_type === "usb" || dev.connection_type === "serial")
+          ? Array.from(testBridge.mcuDevices.values()).find((m) => m.address === port)
+          : undefined;
+      const transportRes = await adapter.sendCommand({
+        device: dev,
         bundle,
         pins,
         nextState: nextState as Record<string, unknown>,
         commandId,
+        timeoutMs: cfg.command_timeout_ms,
         isTestInstance: this.isTestInstance,
         testOnline: bridgeMcu ? bridgeMcu.online : undefined,
+        mqttBaseTopic: this.store.settings.get("mqtt_base_topic") || "smarthome",
       });
-      if (!serialRes.ok) {
+      if (!transportRes.ok) {
         const errDetails: TechnicalErrorDetails = {
-          cause: serialRes.error || "Serieller Befehl konnte nicht gesendet werden.",
-          code: serialRes.code || "SERIAL_WRITE_FAILED",
+          cause: transportRes.error || transportRes.message || `Befehl über '${adapter.id}' fehlgeschlagen.`,
+          code: transportRes.code || `${adapter.id.toUpperCase()}_ERROR`,
           timestamp: new Date().toISOString(),
-          protocol: dev.connection_type,
+          protocol: transportRes.protocol || dev.connection_type,
           device_id: dev.id,
-          address: port,
+          address: transportRes.address || dev.address,
         };
         this.applyHealthMiss(dev, errDetails, true);
         this.callbacks.publishBundle(bundle.id);
         return finalize({
           ok: false,
           command_id: commandId,
-          stage: "failed",
+          stage: transportRes.stage === "no_response" ? "no_response" : "failed",
           bundle_id: bundle.id,
           device_id: dev.id,
           attempts: 1,
@@ -2218,25 +2106,35 @@ export class DeviceCommsManager {
       const current = this.store.pinStates.get(dev.id) || {};
       this.store.pinStates.set(dev.id, { ...current, ...pins });
       bundle.state = nextState;
-      const confirmed = Boolean(serialRes.ackReceived);
-      bundle.assumed = !confirmed;
-      dev.no_status_feedback = !confirmed;
-      dev.warning_fingerprint = confirmed ? null : `no_status_feedback:${dev.connection_type}:serial_unconfirmed`;
+      bundle.assumed = transportRes.assumed;
+      if (transportRes.noStatusFeedback !== undefined) {
+        dev.no_status_feedback = transportRes.noStatusFeedback;
+      }
+      if (transportRes.warningFingerprint !== undefined) {
+        dev.warning_fingerprint = transportRes.warningFingerprint;
+      }
       this.applyHealthSuccess(dev);
       this.store.save();
       this.callbacks.publishBundle(bundle.id);
+      if (transportRes.logMessage) {
+        this.logEvent({
+          device_id: dev.id,
+          command_id: commandId,
+          level: transportRes.logLevel || "ok",
+          protocol: transportRes.protocol || dev.connection_type,
+          message: transportRes.logMessage,
+        });
+      }
       return finalize({
         ok: true,
         command_id: commandId,
-        stage: confirmed ? "executed" : "sent",
+        stage: transportRes.stage,
         bundle_id: bundle.id,
         device_id: dev.id,
         attempts: 1,
-        assumed: !confirmed,
-        feedback_confirmed: confirmed,
-        message: confirmed
-          ? `Serieller Befehl auf ${port} bestätigt (${serialRes.bytesWritten} B)`
-          : `Serieller Befehl auf ${port} geschrieben (${serialRes.bytesWritten} B, keine ACK-Rückmeldung)`,
+        assumed: transportRes.assumed,
+        feedback_confirmed: transportRes.feedbackConfirmed,
+        message: transportRes.message,
       });
     }
 
