@@ -727,6 +727,9 @@ struct MacropadProfileCfg {
 MacropadProfileCfg profiles[] = {
   ${profileStructs.join(",\n  ")}
 };
+const size_t PROFILE_COUNT = sizeof(profiles) / sizeof(profiles[0]);
+uint8_t activeProfile = ${Math.min(profiles.length - 1, controller.active_profile || 0)};
+
 bool serviceAuthConnected = ${serviceAuthEnabled ? "false" : "true"};
 uint32_t lastServiceAuthSendMs = 0;
 uint32_t serviceAuthAttempts = 0;
@@ -735,7 +738,7 @@ void sendServiceAuthFrame(uint32_t now) {
 #if SERVICE_AUTH_ENABLED
   lastServiceAuthSendMs = now;
   serviceAuthAttempts++;
-  const char* activeMode = (EXECUTION_MODE_RAW_EVENTS || (activeProfile < (sizeof(profiles) / sizeof(profiles[0])) && profiles[activeProfile].isRawMode)) ? "raw" : "mcu";
+  const char* activeMode = (EXECUTION_MODE_RAW_EVENTS || (activeProfile < PROFILE_COUNT && profiles[activeProfile].isRawMode)) ? "raw" : "mcu";
   Serial.printf("{\\"t\\":\\"service_auth\\",\\"proto\\":${SMARTHOME_PROTOCOL_VERSION},\\"controller_id\\":\\"%s\\",\\"key\\":\\"%s\\",\\"mode\\":\\"%s\\",\\"attempt\\":%lu}\\n",
                 CONTROLLER_ID, SERVICE_AUTH_KEY, activeMode, (unsigned long)serviceAuthAttempts);
 #else
@@ -752,8 +755,6 @@ void maintainServiceAuth(uint32_t now) {
   (void)now;
 #endif
 }
-const size_t PROFILE_COUNT = sizeof(profiles) / sizeof(profiles[0]);
-uint8_t activeProfile = ${Math.min(profiles.length - 1, controller.active_profile || 0)};
 
 ${
   pluginEnabled

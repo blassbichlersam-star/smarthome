@@ -451,6 +451,14 @@ test("service auth handshake: timing-safe verify, PS 5.1 bridge gating, and firm
   assert.ok(fw.sketchIno.includes("#define SERVICE_AUTH_ENABLED 1"));
   assert.ok(fw.sketchIno.includes("void sendServiceAuthFrame(uint32_t now)"));
   assert.ok(fw.sketchIno.includes("void maintainServiceAuth(uint32_t now)"));
+  assert.ok(
+    fw.sketchIno.indexOf("const size_t PROFILE_COUNT") < fw.sketchIno.indexOf("void sendServiceAuthFrame"),
+    "PROFILE_COUNT must be declared before sendServiceAuthFrame",
+  );
+  assert.ok(
+    fw.sketchIno.indexOf("uint8_t activeProfile =") < fw.sketchIno.indexOf("void sendServiceAuthFrame"),
+    "activeProfile must be declared before sendServiceAuthFrame",
+  );
   assert.ok(fw.sketchIno.includes("SERVICE_AUTH_OK"));
   assert.ok(fw.sketchIno.includes("SERVICE_AUTH_FAIL"));
   assert.ok(fw.sketchIno.includes("bool isRawMode;"));
