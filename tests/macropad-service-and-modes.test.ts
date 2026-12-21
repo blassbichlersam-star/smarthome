@@ -323,15 +323,16 @@ test("service-policy: encoder presets apply cleanly and round-trip detectEncoder
   assert.equal(appBinding?.encoder_config?.fn, "pc_scroll");
 });
 
-test("service-policy: buildWindowsTrayScript opens Macropad Studio directly on left-click", () => {
+test("service-policy: buildWindowsTrayScript opens compact /service quick-menu on left-click", () => {
   const ps = buildWindowsTrayScript({
     tooltip: "Macropad 'Test'\nWrite-Host BAD",
+    openServiceLabel: "Macropad Schnellmenue oeffnen",
     openStudioLabel: "Macropad Studio'App",
     exitLabel: "Beenden",
   });
   assert.ok(ps.includes("System.Windows.Forms.NotifyIcon"));
+  assert.ok(ps.includes("OPEN_SERVICE"));
   assert.ok(ps.includes("OPEN_STUDIO"));
-  assert.equal(ps.includes("OPEN_SERVICE"), false, "Tray must open Studio directly instead of a separate quick menu window");
   assert.ok(ps.includes("TOGGLE_SERVICE"));
   assert.ok(ps.includes("EXIT_APP"));
   assert.ok(ps.includes("Macropad ''Test'' Write-Host BAD"));
@@ -369,7 +370,7 @@ test("Option 2 raw_events firmware always enables multi-click & duration trackin
   );
 });
 
-test("flash speed & reliability: persistent build-path cache and cache-reset detection", () => {
+test("flash speed & reliability: isolated verbose compile args and cache-reset detection", () => {
   const dir = resolveArduinoBuildCacheDir("/tmp/mp-data", "esp32:esp32:esp32");
   assert.equal(dir, path.join("/tmp/mp-data", "arduino-build-cache", "esp32_esp32_esp32"));
   assert.equal(shouldResetArduinoBuildCache("file truncated reading foo.o"), true);
@@ -377,8 +378,9 @@ test("flash speed & reliability: persistent build-path cache and cache-reset det
   assert.equal(shouldResetArduinoBuildCache("Failed to connect to ESP32: Timed out"), false);
 
   const serverTs = fs.readFileSync(path.join(process.cwd(), "macropad-app/server.ts"), "utf8");
-  assert.ok(serverTs.includes('"--build-path"'), "arduino-cli compile must use persistent --build-path cache");
-  assert.ok(serverTs.includes('"--jobs"'), "arduino-cli compile should compile in parallel");
+  assert.ok(serverTs.includes("buildArduinoCompileArgs"), "arduino-cli compile must use buildArduinoCompileArgs (--verbose)");
+  assert.ok(serverTs.includes("resolveSafeCompileJobs"), "arduino-cli compile must cap parallel jobs safely");
+  assert.ok(serverTs.includes("arduino-build"), "arduino-cli compile must use an isolated per-flash build dir");
   assert.ok(serverTs.includes("verifiedToolchainCache"), "ensureArduinoCliAndEsp32 must cache verified toolchain checks");
 });
 

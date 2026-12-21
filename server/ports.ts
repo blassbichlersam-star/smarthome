@@ -934,41 +934,88 @@ export async function executeRealToolchainFlash(opts: {
       fs.writeFileSync(path.join(sketchDir, "smarthome_fw.ino"), opts.sketchIno, "utf8");
 
       let compilePct = 15;
+      const compileStartMs = Date.now();
       opts.onProgress?.("compile", compilePct, "Kompiliere Firmware (arduino-cli)…");
-      const cRes = await runTool(
-        "compile",
-        toolchain.arduino_cli_path,
-        ["compile", "--no-color", "--fqbn", fqbnInfo.fqbn, "--output-dir", outDir, sketchDir],
-        sketchDir,
-        compileTimeoutMs,
-        () => {
-          if (compilePct < 52) {
-            compilePct = Math.min(52, compilePct + 3);
+      const compileHeartbeat = setInterval(() => {
+        const elapsedSec = Math.max(1, Math.round((Date.now() - compileStartMs) / 1000));
+        if (compilePct < 54) compilePct = Math.min(54, compilePct + 1);
+        opts.onProgress?.("compile", compilePct, `Kompiliere Firmware (arduino-cli, ${elapsedSec} s)…`);
+      }, 2500);
+      compileHeartbeat.unref?.();
+      let cRes: { log: string };
+      try {
+        cRes = await runTool(
+          "compile",
+          toolchain.arduino_cli_path,
+          ["compile", "--no-color", "--verbose", "--fqbn", fqbnInfo.fqbn, "--output-dir", outDir, sketchDir],
+          sketchDir,
+          compileTimeoutMs,
+          (chunkText) => {
+            if (/compiling sketch/i.test(chunkText)) {
+              compilePct = Math.max(compilePct, 24);
+            } else if (/compiling libraries/i.test(chunkText)) {
+              compilePct = Math.max(compilePct, 36);
+            } else if (/compiling core/i.test(chunkText)) {
+              compilePct = Math.max(compilePct, 46);
+            } else if (/linking everything/i.test(chunkText)) {
+              compilePct = Math.max(compilePct, 54);
+            } else if (compilePct < 52) {
+              compilePct = Math.min(52, compilePct + 1);
+            }
             opts.onProgress?.("compile", compilePct, "Kompiliere Firmware (arduino-cli)…");
-          }
-        },
-      );
+          },
+        );
+      } finally {
+        clearInterval(compileHeartbeat);
+      }
 
       let uploadPct = 60;
+      const onUploadOutput = (chunkText: string) => {
+        const pctMatch = chunkText.match(/\((\d{1,3})\s*%\)/);
+        if (pctMatch) {
+          const devPct = Math.max(0, Math.min(100, Number(pctMatch[1])));
+          uploadPct = Math.min(96, Math.round(62 + (devPct / 100) * 34));
+          opts.onProgress?.("upload", uploadPct, `Übertrage Firmware (${devPct}%)…`);
+        } else if (/connecting/i.test(chunkText)) {
+          opts.onProgress?.("upload", Math.max(uploadPct, 62), `Verbinde mit ${opts.port} (ggf. BOOT kurz halten)…`);
+        } else if (uploadPct < 90) {
+          uploadPct = Math.min(90, uploadPct + 2);
+          opts.onProgress?.("upload", uploadPct, `Übertrage Firmware auf ${opts.port}…`);
+        }
+      };
+
       opts.onProgress?.("upload", uploadPct, `Übertrage Firmware auf ${opts.port}…`);
-      const uRes = await runTool(
-        "upload",
-        toolchain.arduino_cli_path,
-        ["upload", "--no-color", "--fqbn", fqbnInfo.fqbn, "-p", opts.port, "--input-dir", outDir],
-        sketchDir,
-        uploadTimeoutMs,
-        (chunkText) => {
-          const pctMatch = chunkText.match(/\((\d{1,3})\s*%\)/);
-          if (pctMatch) {
-            const devPct = Math.max(0, Math.min(100, Number(pctMatch[1])));
-            uploadPct = Math.min(96, Math.round(62 + (devPct / 100) * 34));
-            opts.onProgress?.("upload", uploadPct, `Übertrage Firmware (${devPct}%)…`);
-          } else if (uploadPct < 90) {
-            uploadPct = Math.min(90, uploadPct + 2);
-            opts.onProgress?.("upload", uploadPct, `Übertrage Firmware auf ${opts.port}…`);
-          }
-        },
-      );
+      let uRes: { log: string };
+      try {
+        uRes = await runTool(
+          "upload",
+          toolchain.arduino_cli_path,
+          ["upload", "--no-color", "--verbose", "--fqbn", fqbnInfo.fqbn, "-p", opts.port, "--input-dir", outDir],
+          sketchDir,
+          uploadTimeoutMs,
+          onUploadOutput,
+        );
+      } catch (uploadErr) {
+        const rawErr = uploadErr instanceof Error ? uploadErr.message : String(uploadErr);
+        const canRetry115200 =
+          /^esp32:esp32:(esp32|esp32s2|esp32s3|esp32c3|esp32c6)(:|$)/i.test(fqbnInfo.fqbn) &&
+          !/FLASH_CANCELLED|PORT_BUSY/i.test(rawErr);
+        if (!canRetry115200) throw uploadErr;
+        const fqbnParts = fqbnInfo.fqbn.split(":");
+        const optParts = fqbnParts.slice(3).join(":").split(",").filter((s) => s && !/^UploadSpeed=/i.test(s));
+        optParts.push("UploadSpeed=115200");
+        const fallbackFqbn = `${fqbnParts[0]}:${fqbnParts[1]}:${fqbnParts[2]}:${optParts.join(",")}`;
+        uploadPct = 62;
+        opts.onProgress?.("upload", uploadPct, `Wiederhole Upload auf ${opts.port} mit 115200 Baud (USB-A)…`);
+        uRes = await runTool(
+          "upload",
+          toolchain.arduino_cli_path,
+          ["upload", "--no-color", "--verbose", "--fqbn", fallbackFqbn, "-p", opts.port, "--input-dir", outDir],
+          sketchDir,
+          uploadTimeoutMs,
+          onUploadOutput,
+        );
+      }
       return {
         ok: true,
         tool: "arduino-cli",

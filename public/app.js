@@ -3020,11 +3020,12 @@ async function renderAdminCommandHistory(body) {
 }
 
 const loadAdmin = act(async () => {
-  const allowedTabs = ["appearance", "modules", "users", "bundles", "mqtt", "notifications", "ota", "history", "pairings", "system", "security"];
+  const allowedTabs = ["appearance", "modules", "macropad", "users", "bundles", "mqtt", "notifications", "ota", "history", "pairings", "system", "security"];
   if (!allowedTabs.includes(adminTab)) adminTab = "users";
   const tabs = [
     ["appearance", "Darstellung", "sun"],
     ["modules", t("nav_modules"), "sliders"],
+    ["macropad", "Macropad & Service", "cpu"],
     ["users", "Benutzer & Gruppen", "shield"],
     ["bundles", "Bündel & Geräte", "cpu"],
     ["mqtt", "MQTT & HA Discovery", "globe"],
@@ -3158,7 +3159,8 @@ const loadAdmin = act(async () => {
     } else {
       setChildren(body, h("p", { class: "muted" }, "Modulverwaltung konnte nicht geladen werden."));
     }
-  } else if (adminTab === "users") await renderAdminUsersGroups(body);
+  } else if (adminTab === "macropad") await renderAdminMacropad(body);
+  else if (adminTab === "users") await renderAdminUsersGroups(body);
   else if (adminTab === "bundles") await renderAdminBundles(body);
   else if (adminTab === "mqtt") await extra?.renderAdminMqtt(body);
   else if (adminTab === "notifications") await extra?.renderAdminNotifications(body);
@@ -3169,6 +3171,249 @@ const loadAdmin = act(async () => {
   else if (adminTab === "security") await extra?.renderAdminSecurity(body);
   renderOptionsDock();
 });
+
+async function renderAdminMacropad(body) {
+  const settings = await api("/api/admin/settings");
+  const fmtMb = (b) => `${((Number(b) || 0) / (1024 * 1024)).toFixed(1)} MB`;
+
+  const saveSetting = async (patch, successMsg) => {
+    const res = await api("/api/admin/settings", "PUT", patch);
+    Object.assign(settings, res);
+    if (successMsg) toast(successMsg, "success");
+    return res;
+  };
+
+  const pluginCheck = h("input", {
+    type: "checkbox",
+    id: "admMpPluginEnabled",
+    checked: Boolean(settings.macropad_plugin_enabled),
+    onchange: async (e) => {
+      const checked = Boolean(e.target.checked);
+      try {
+        await saveSetting(
+          { macropad_plugin_enabled: checked },
+          checked ? "Macropad-Plugin aktiviert." : "Macropad-Plugin deaktiviert.",
+        );
+        await renderAdminMacropad(body);
+      } catch (err) {
+        e.target.checked = !checked;
+        toast(err.message || "Einstellung konnte nicht gespeichert werden.", "error");
+      }
+    },
+  });
+
+  const transferCheck = h("input", {
+    type: "checkbox",
+    id: "admMpDataTransfer",
+    checked: settings.macropad_data_transfer_enabled !== false,
+    onchange: async (e) => {
+      const checked = Boolean(e.target.checked);
+      try {
+        await saveSetting(
+          { macropad_data_transfer_enabled: checked },
+          checked
+            ? "Datenübertragung zum Server erlaubt."
+            : "Datenübertragung zum Server vollständig deaktiviert.",
+        );
+      } catch (err) {
+        e.target.checked = !checked;
+        toast(err.message || "Einstellung konnte nicht gespeichert werden.", "error");
+      }
+    },
+  });
+
+  const bgServiceCheck = h("input", {
+    type: "checkbox",
+    id: "admMpBgService",
+    checked: settings.macropad_background_service_enabled !== false,
+    onchange: async (e) => {
+      const checked = Boolean(e.target.checked);
+      try {
+        await saveSetting(
+          { macropad_background_service_enabled: checked },
+          checked ? "Hintergrundservice als Standard aktiviert." : "Hintergrundservice als Standard deaktiviert.",
+        );
+      } catch (err) {
+        e.target.checked = !checked;
+        toast(err.message || "Einstellung konnte nicht gespeichert werden.", "error");
+      }
+    },
+  });
+
+  const execModeSel = h(
+    "select",
+    {
+      id: "admMpExecMode",
+      onchange: async (e) => {
+        const nextMode = e.target.value === "raw_events" ? "raw_events" : "mcu_local";
+        const prevMode = settings.macropad_default_execution_mode === "raw_events" ? "raw_events" : "mcu_local";
+        try {
+          await saveSetting(
+            { macropad_default_execution_mode: nextMode },
+            nextMode === "raw_events"
+              ? "Standardmodus: Option 2 (Klicks & Dauer an Hintergrundservice)."
+              : "Standardmodus: Option 1 (Direkt auf Microcontroller).",
+          );
+        } catch (err) {
+          e.target.value = prevMode;
+          toast(err.message || "Einstellung konnte nicht gespeichert werden.", "error");
+        }
+      },
+    },
+    h("option", { value: "mcu_local", selected: settings.macropad_default_execution_mode !== "raw_events" }, "Option 1: Direkt auf Microcontroller"),
+    h("option", { value: "raw_events", selected: settings.macropad_default_execution_mode === "raw_events" }, "Option 2: Nur Klicks & Dauer (Hintergrundservice)"),
+  );
+
+  const keyInput = h("input", {
+    type: "text",
+    readonly: true,
+    value: settings.macropad_plugin_key || "— Plugin deaktiviert —",
+    "aria-label": "Macropad Plugin-Schlüssel",
+  });
+
+  const copyKeyBtn = h(
+    "button",
+    {
+      type: "button",
+      class: "sm",
+      disabled: !settings.macropad_plugin_key,
+      onclick: async () => {
+        try {
+          await navigator.clipboard.writeText(settings.macropad_plugin_key || "");
+          toast("Plugin-Schlüssel kopiert.", "success");
+        } catch {
+          toast("Kopieren nicht möglich.", "error");
+        }
+      },
+    },
+    "Kopieren",
+  );
+
+  const rotateKeyBtn = h(
+    "button",
+    {
+      type: "button",
+      class: "sm",
+      disabled: !settings.macropad_plugin_enabled,
+      onclick: (e) =>
+        withBusyButton(
+          e.currentTarget,
+          "Wird erneuert …",
+          async () => {
+            const res = await api("/api/admin/plugins/macropad/key", "POST");
+            settings.macropad_plugin_key = res.macropad_plugin_key;
+            keyInput.value = res.macropad_plugin_key || "";
+            toast("Neuer Plugin-Schlüssel erzeugt.", "success");
+          },
+          { okLabel: "Erneuert", flashMs: 1400 },
+        ),
+    },
+    "Neu erzeugen",
+  );
+
+  const clearCacheBtn = h(
+    "button",
+    {
+      type: "button",
+      class: "sm",
+      onclick: (e) =>
+        withBusyButton(
+          e.currentTarget,
+          "Wird geleert …",
+          async () => {
+            const res = await api("/api/admin/macropad/clear-cache", "POST");
+            const msg = res.removed?.length
+              ? `Build-Cache geleert (${fmtMb(res.bytes_freed)} frei).`
+              : "Build-Cache war bereits leer.";
+            toast(msg, "success");
+          },
+          { okLabel: "Geleert", flashMs: 1600 },
+        ),
+    },
+    "Build-Cache leeren",
+  );
+
+  const openDownloadsBtn = h(
+    "button",
+    {
+      type: "button",
+      class: "sm",
+      onclick: () => {
+        adminTab = "system";
+        loadAdmin();
+      },
+    },
+    "Zu „System & Netzwerk“",
+  );
+
+  setChildren(
+    body,
+    h(
+      "section",
+      { class: "panel" },
+      h("h2", {}, "Macropad-Plugin & Datenübertragung"),
+      h(
+        "p",
+        { class: "small muted" },
+        "Dieselben Optionen wie in der Macropad-Desktop-App. Wenn die Datenübertragung deaktiviert ist, lehnt der Server alle eingehenden Macropad-Ereignisse, Syncs und Pairing-Anfragen ab.",
+      ),
+      h(
+        "div",
+        { class: "sys-kv-grid", style: "margin-top:12px" },
+        h(
+          "label",
+          { class: "sys-kv-row", for: "admMpPluginEnabled", style: "cursor:pointer" },
+          h("span", {}, h("strong", {}, "Macropad-Plugin aktivieren"), h("br"), h("span", { class: "small muted" }, "Erlaubt die Kopplung von Macropad Studio und Hardware mit diesem Server.")),
+          pluginCheck,
+        ),
+        h(
+          "label",
+          { class: "sys-kv-row", for: "admMpDataTransfer", style: "cursor:pointer" },
+          h("span", {}, h("strong", {}, "Datenübertragung zum Server erlauben"), h("br"), h("span", { class: "small muted" }, "Bei Deaktivierung werden keine Macropad-Daten, Syncs oder Trigger mehr angenommen.")),
+          transferCheck,
+        ),
+      ),
+      h(
+        "div",
+        { style: "margin-top:14px" },
+        h("label", { class: "small muted", style: "display:block;margin-bottom:6px" }, "Plugin-Schlüssel"),
+        h("div", { class: "bar-actions", style: "flex-wrap:wrap" }, keyInput, copyKeyBtn, rotateKeyBtn),
+      ),
+    ),
+    h(
+      "section",
+      { class: "panel" },
+      h("h2", {}, "Hintergrundservice & Ausführungsmodus"),
+      h(
+        "div",
+        { class: "sys-kv-grid", style: "margin-top:8px" },
+        h(
+          "label",
+          { class: "sys-kv-row", for: "admMpBgService", style: "cursor:pointer" },
+          h("span", {}, h("strong", {}, "Hintergrundservice als Standard"), h("br"), h("span", { class: "small muted" }, "Steuert, ob der Laptop-Hintergrundservice (z. B. App-Lautstärke) standardmäßig aktiv ist.")),
+          bgServiceCheck,
+        ),
+        h(
+          "div",
+          { class: "sys-kv-row", style: "align-items:center;gap:12px" },
+          h("label", { for: "admMpExecMode" }, h("strong", {}, "Standard-Ausführungsmodus"), h("br"), h("span", { class: "small muted" }, "Legt fest, ob Makros direkt auf dem ESP32 oder über den Hintergrundservice laufen.")),
+          execModeSel,
+        ),
+      ),
+    ),
+    h(
+      "section",
+      { class: "panel" },
+      h("h2", {}, "Wartung & Downloads"),
+      h(
+        "p",
+        { class: "small muted" },
+        "Entfernt zwischengespeicherte Arduino-/PlatformIO-Build-Artefakte auf dem Server. Den Download der Macropad-Studio-Desktop-App findest du unter „System & Netzwerk“.",
+      ),
+      h("div", { class: "bar-actions", style: "margin-top:10px;flex-wrap:wrap" }, clearCacheBtn, openDownloadsBtn),
+    ),
+  );
+}
 
 async function renderAdminSystem(body) {
   const fmtBytes = (b) => {

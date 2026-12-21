@@ -93,7 +93,19 @@ export function startWindowsTray(callbacks: WindowsTrayCallbacks): WindowsTrayHa
         if (stopped) return;
         stopped = true;
         try {
-          if (child && child.exitCode === null) child.kill();
+          if (child && child.exitCode === null) {
+            if (process.platform === "win32" && child.pid) {
+              try {
+                spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], {
+                  stdio: "ignore",
+                  windowsHide: true,
+                }).unref();
+              } catch {
+                // fallback to direct kill below
+              }
+            }
+            child.kill();
+          }
         } catch {
           // ignore kill error
         }

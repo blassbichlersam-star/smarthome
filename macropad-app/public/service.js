@@ -86,6 +86,7 @@
     project: null,
     selectedControlId: null,
     serviceRunning: true,
+    serverTransferEnabled: true,
     encoderPresets: DEFAULT_ENCODER_PRESETS,
     knownApps: ["Spotify", "Discord", "Chrome", "Firefox", "VLC", "Teams"],
     dirty: false,
@@ -409,6 +410,10 @@
     }
     if (sub && state.project) {
       sub.textContent = `${state.project.name || "Macropad"} · ${state.project.controls?.length || 0} Elemente`;
+    }
+    const transferToggle = $("#svcServerTransferToggle");
+    if (transferToggle) {
+      transferToggle.checked = state.serverTransferEnabled !== false;
     }
   }
 
@@ -885,6 +890,7 @@
     ]);
     state.projects = Array.isArray(list) ? list : [];
     state.serviceRunning = Boolean(svc?.running);
+    state.serverTransferEnabled = svc?.server_transfer_enabled !== false;
     if (Array.isArray(presets?.encoder_presets) && presets.encoder_presets.length) {
       state.encoderPresets = presets.encoder_presets;
     }
@@ -915,6 +921,25 @@
         showToast(state.serviceRunning ? "Hintergrundservice gestartet." : "Hintergrundservice pausiert.");
       } catch (err) {
         showToast(err.message || "Service-Status konnte nicht geändert werden.");
+      }
+    });
+
+    $("#svcServerTransferToggle")?.addEventListener("change", async (e) => {
+      const enabled = Boolean(e.target.checked);
+      state.serverTransferEnabled = enabled;
+      try {
+        const res = await api("/api/settings", "PUT", { server_transfer_enabled: enabled });
+        state.serverTransferEnabled = res?.server_transfer_enabled !== false;
+        renderHeader();
+        showToast(
+          state.serverTransferEnabled
+            ? "Datenübertragung zum Server aktiviert."
+            : "Datenübertragung zum Server deaktiviert.",
+        );
+      } catch (err) {
+        state.serverTransferEnabled = !enabled;
+        renderHeader();
+        showToast(err.message || "Einstellung konnte nicht gespeichert werden.");
       }
     });
 
@@ -971,6 +996,15 @@
           const msg = JSON.parse(ev.data);
           if (msg.type === "service_status") {
             state.serviceRunning = Boolean(msg.running);
+            renderHeader();
+            setDirty(state.dirty);
+          } else if (msg.type === "settings_updated") {
+            if (typeof msg.server_transfer_enabled === "boolean") {
+              state.serverTransferEnabled = msg.server_transfer_enabled;
+            }
+            if (typeof msg.background_service_enabled === "boolean") {
+              state.serviceRunning = msg.background_service_enabled;
+            }
             renderHeader();
             setDirty(state.dirty);
           } else if (msg.type === "config_updated" && !state.dirty && msg.controller_id === state.project?.id) {

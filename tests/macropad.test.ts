@@ -1144,9 +1144,9 @@ test("extended action engine firmware (triple-click, hold_repeat, release, seque
   assert.equal(/\bTaster\b/.test(appJs), false, "Unified terminology uses Taste, not Taster");
   assert.ok(/id="flashBtn"[\s\S]{0,80}class="primary cta-flash"/.test(indexHtml), "#flashBtn must be primary CTA");
   const saveIdx = indexHtml.indexOf('id="saveProjectBtn"');
-  const exitIdx = indexHtml.indexOf('id="exitAppBtn"');
-  assert.ok(saveIdx > 0 && exitIdx > saveIdx, "#exitAppBtn must be placed after #saveProjectBtn");
-  assert.ok(indexHtml.slice(saveIdx, exitIdx).includes('id="flashBtn"'), "#exitAppBtn must be separated from Save by Flash & separator");
+  const flashIdx = indexHtml.indexOf('id="flashBtn"');
+  assert.ok(saveIdx > 0 && flashIdx > saveIdx, "#flashBtn must be placed after #saveProjectBtn");
+  assert.equal(indexHtml.includes('id="exitAppBtn"'), false, "#exitAppBtn was intentionally removed in favor of closing the window/tray");
 
   // Interactive hotkey recorder invariants & normalization helper
   assert.equal(appJs.includes('data-hotkey-recorder": "1"'), true);

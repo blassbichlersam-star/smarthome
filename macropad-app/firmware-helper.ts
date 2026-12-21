@@ -346,3 +346,155 @@ export function shouldResetArduinoBuildCache(rawError: string): boolean {
     String(rawError || ""),
   );
 }
+
+/**
+ * Caps parallel compiler processes so Windows laptops / Defender do not thrash
+ * RAM or stall silently during ESP32 compilation (`--jobs 0` can overload hosts).
+ */
+export function resolveSafeCompileJobs(cpuCount: number, platform: string = process.platform): number {
+  const n = Number.isFinite(cpuCount) && cpuCount > 0 ? Math.floor(cpuCount) : 2;
+  if (platform === "win32") {
+    return Math.max(1, Math.min(2, Math.floor(n / 2) || 1));
+  }
+  return Math.max(1, Math.min(4, n));
+}
+
+/**
+ * Appends or replaces `UploadSpeed=<baud>` on ESP32 FQBN strings when safe
+ * (helps Windows USB-A CH340/CP2102/FTDI adapters that drop packets at 921600).
+ */
+export function applyUploadSpeedToFqbn(baseFqbn: string, baud: number): string {
+  const clean = String(baseFqbn || "").trim();
+  if (!clean) return clean;
+  const safeBaud = Math.max(9600, Math.min(921600, Math.round(Number(baud) || 115200)));
+  const parts = clean.split(":");
+  if (parts.length < 3) return clean;
+  const boardId = parts[2].toLowerCase();
+  // Only UART-programmable ESP32 targets benefit reliably from UploadSpeed overrides.
+  if (!["esp32", "esp32s2", "esp32s3", "esp32c3", "esp32c6"].includes(boardId)) {
+    return clean;
+  }
+  const rawOpts = parts.slice(3).join(":");
+  const optList = rawOpts
+    ? rawOpts
+        .split(",")
+        .map((s) => s.trim())
+        .filter((s) => s && !/^UploadSpeed=/i.test(s))
+    : [];
+  optList.push(`UploadSpeed=${safeBaud}`);
+  return `${parts[0]}:${parts[1]}:${parts[2]}:${optList.join(",")}`;
+}
+
+/**
+ * Returns true when an esptool / arduino-cli upload failure indicates a serial
+ * timing or USB-A bridge issue worth retrying once at 115200 baud.
+ */
+export function shouldRetryUploadAtLowerBaud(rawError: string): boolean {
+  const msg = String(rawError || "");
+  if (/FLASH_CANCELLED|MACROPAD_FLASH_CANCELLED|PORT_BUSY|Access is denied|Permission denied|Resource busy|could not open port|not found|does not exist|unknown.*option.*UploadSpeed/i.test(msg)) {
+    return false;
+  }
+  return /Failed to connect|Timed out waiting for packet header|SerialTimeoutException|serial timeout|serial data|A fatal error occurred|Packet content transfer stopped|Invalid head of packet|CRC|No serial data received|FLASH_UPLOAD_TIMEOUT/i.test(
+    msg,
+  );
+}
+
+/**
+ * Builds deterministic `arduino-cli compile` arguments with `--verbose` so
+ * live compilation output advances progress beyond 20% and avoids silent hangs.
+ * Uses an isolated `--build-path` only when explicitly requested.
+ */
+export function buildArduinoCompileArgs(opts: {
+  fqbn: string;
+  outputDir: string;
+  sketchDir: string;
+  buildPath?: string;
+  jobs?: number;
+}): string[] {
+  const args = [
+    "compile",
+    "--no-color",
+    "--verbose",
+    "--jobs",
+    String(Math.max(1, Math.min(8, Math.round(opts.jobs ?? 2)))),
+    "--fqbn",
+    opts.fqbn,
+  ];
+  if (opts.buildPath) {
+    args.push("--build-path", opts.buildPath);
+  }
+  args.push("--output-dir", opts.outputDir, opts.sketchDir);
+  return args;
+}
+
+/**
+ * Builds `arduino-cli upload` arguments with `--verbose` for real esptool
+ * percentage progress and optional USB-A baud override.
+ */
+export function buildArduinoUploadArgs(opts: {
+  fqbn: string;
+  port: string;
+  inputDir: string;
+  uploadSpeed?: number;
+}): string[] {
+  const fqbn = opts.uploadSpeed ? applyUploadSpeedToFqbn(opts.fqbn, opts.uploadSpeed) : opts.fqbn;
+  return [
+    "upload",
+    "--no-color",
+    "--verbose",
+    "--fqbn",
+    fqbn,
+    "-p",
+    opts.port,
+    "--input-dir",
+    opts.inputDir,
+  ];
+}
+
+function measureDirBytes(dirPath: string): number {
+  let total = 0;
+  try {
+    const entries = fs.readdirSync(dirPath, { withFileTypes: true });
+    for (const entry of entries) {
+      const full = path.join(dirPath, entry.name);
+      if (entry.isDirectory()) {
+        total += measureDirBytes(full);
+      } else {
+        try {
+          total += fs.statSync(full).size;
+        } catch {
+          // ignore disappearing temp file
+        }
+      }
+    }
+  } catch {
+    // ignore unreadable directory
+  }
+  return total;
+}
+
+/**
+ * Safely deletes persistent Arduino/PlatformIO build caches inside `dataDir`
+ * without touching projects, tokens, or toolchain binaries.
+ */
+export function clearMacropadBuildCaches(dataDir: string): { removed: string[]; bytesFreed: number } {
+  const cacheNames = ["arduino-build-cache", "pio-build-cache"];
+  const removed: string[] = [];
+  let bytesFreed = 0;
+  const resolvedRoot = path.resolve(dataDir);
+
+  for (const name of cacheNames) {
+    const target = path.resolve(resolvedRoot, name);
+    if (!target.startsWith(resolvedRoot + path.sep)) continue;
+    if (!fs.existsSync(target)) continue;
+    bytesFreed += measureDirBytes(target);
+    try {
+      fs.rmSync(target, { recursive: true, force: true });
+      removed.push(name);
+    } catch {
+      // ignore locked files
+    }
+  }
+  return { removed, bytesFreed };
+}
+

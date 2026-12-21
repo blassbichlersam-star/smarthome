@@ -282,6 +282,7 @@ export function buildWindowsTrayScript(opts: WindowsTrayScriptOptions = {}): str
       .slice(0, 80);
 
   const tooltip = escPs(opts.tooltip || "Macropad Studio");
+  const openServiceLabel = escPs(opts.openServiceLabel || "Macropad Schnellmenue oeffnen");
   const openStudioLabel = escPs(opts.openStudioLabel || "Macropad Studio oeffnen");
   const toggleServiceLabel = escPs(opts.toggleServiceLabel || "Hintergrundservice umschalten");
   const exitLabel = escPs(opts.exitLabel || "Beenden");
@@ -313,8 +314,11 @@ export function buildWindowsTrayScript(opts: WindowsTrayScriptOptions = {}): str
     "$tray.Visible = $true",
     "",
     "$menu = New-Object System.Windows.Forms.ContextMenuStrip",
+    `$mService = $menu.Items.Add('${openServiceLabel}')`,
+    "$mService.Font = New-Object System.Drawing.Font($mService.Font, [System.Drawing.FontStyle]::Bold)",
+    "$mService.Add_Click({ [Console]::WriteLine('OPEN_SERVICE'); [Console]::Out.Flush() })",
+    "",
     `$mStudio = $menu.Items.Add('${openStudioLabel}')`,
-    "$mStudio.Font = New-Object System.Drawing.Font($mStudio.Font, [System.Drawing.FontStyle]::Bold)",
     "$mStudio.Add_Click({ [Console]::WriteLine('OPEN_STUDIO'); [Console]::Out.Flush() })",
     "",
     `$mToggle = $menu.Items.Add('${toggleServiceLabel}')`,
@@ -333,7 +337,7 @@ export function buildWindowsTrayScript(opts: WindowsTrayScriptOptions = {}): str
     "$tray.Add_MouseClick({",
     "  param($sender, $e)",
     "  if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Left) {",
-    "    [Console]::WriteLine('OPEN_STUDIO')",
+    "    [Console]::WriteLine('OPEN_SERVICE')",
     "    [Console]::Out.Flush()",
     "  }",
     "})",

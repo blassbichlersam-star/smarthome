@@ -1141,6 +1141,16 @@
           } else if (msg.type === "service_status") {
             svcRunning = Boolean(msg.running);
             updateModeBarServiceReadout();
+          } else if (msg.type === "settings_updated") {
+            if (typeof msg.server_transfer_enabled === "boolean") {
+              window.__mpServerTransferEnabled = msg.server_transfer_enabled;
+              const cb = document.querySelector("[data-server-transfer-toggle]");
+              if (cb) cb.checked = msg.server_transfer_enabled;
+            }
+            if (typeof msg.background_service_enabled === "boolean") {
+              svcRunning = msg.background_service_enabled;
+              updateModeBarServiceReadout();
+            }
           }
         } catch {}
       };
@@ -1380,6 +1390,10 @@
             <option value="raw_events"${profExecMode === "raw_events" ? " selected" : ""}>${isEn ? "Background service" : "Hintergrundservice"}</option>
           </select>
         </label>` : ""}
+        <label class="mp-mode-field" style="flex-direction:row;align-items:center;gap:6px;cursor:pointer;" title="${isEn ? "Disable to block all outbound requests to the SmartHome server" : "Deaktivieren, um jede Datenübertragung zum SmartHome-Server vollständig zu stoppen"}">
+          <input type="checkbox" data-server-transfer-toggle="1"${window.__mpServerTransferEnabled !== false ? " checked" : ""} />
+          <span>${isEn ? "Send data to server" : "Daten an Server senden"}</span>
+        </label>
       </div>
       <div class="mp-mode-meta">
         <div class="mp-mode-svc">
@@ -1387,6 +1401,7 @@
           <span class="mp-mode-svc-lbl" data-svc-label="1">${isEn ? "Service: checking…" : "Service: prüft …"}</span>
           <button type="button" class="sm" data-svc-toggle="1">${svcRunning ? (isEn ? "Pause" : "Pausieren") : (isEn ? "Start" : "Starten")}</button>
           <button type="button" class="sm" data-bridge-connect="1" hidden>${isEn ? "Connect USB bridge" : "USB-Brücke verbinden"}</button>
+          <button type="button" class="sm ghost" data-clear-cache-btn="1">${isEn ? "Clear build cache" : "Build-Cache leeren"}</button>
         </div>
         <span class="mp-mode-last-raw" data-svc-last-raw="1" hidden></span>
       </div>
@@ -1399,6 +1414,41 @@
       refreshValidation();
       renderModeBar();
       enhanceInspector();
+    });
+
+    const transferToggle = bar.querySelector("[data-server-transfer-toggle]");
+    if (transferToggle) {
+      transferToggle.addEventListener("change", (e) => {
+        const enabled = Boolean(e.target.checked);
+        window.__mpServerTransferEnabled = enabled;
+        fetch("/api/settings", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ server_transfer_enabled: enabled }),
+        })
+          .then((r) => (r.ok ? r.json() : null))
+          .then((res) => {
+            if (res) {
+              window.__mpServerTransferEnabled = res.server_transfer_enabled !== false;
+              toast(
+                window.__mpServerTransferEnabled
+                  ? "Datenübertragung zum Server aktiviert."
+                  : "Datenübertragung zum Server vollständig deaktiviert.",
+              );
+            }
+          })
+          .catch(() => toast("Einstellung konnte nicht gespeichert werden."));
+      });
+    }
+
+    bar.querySelector("[data-clear-cache-btn]")?.addEventListener("click", () => {
+      fetch("/api/esp32/clear-cache", { method: "POST" })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((out) => {
+          const mb = ((Number(out?.bytes_freed) || 0) / (1024 * 1024)).toFixed(1);
+          toast(out?.removed?.length ? `Build-Cache geleert (${mb} MB).` : "Build-Cache ist bereits leer.");
+        })
+        .catch(() => toast("Build-Cache konnte nicht geleert werden."));
     });
 
     const profModeSel = bar.querySelector("[data-profile-exec-mode]");

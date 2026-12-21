@@ -12,6 +12,7 @@ import cookieParser from "cookie-parser";
 const execFileAsync = promisify(execFile);
 import express, { Request, Response, NextFunction } from "express";
 import { WebSocketServer, WebSocket } from "ws";
+import { clearMacropadBuildCaches } from "../macropad-app/firmware-helper.js";
 import {
   disconnectBleDevice,
   findTestBlePeripheral,
@@ -2033,6 +2034,9 @@ app.get("/api/admin/settings", (req: Request, res: Response) => {
     buffer_offline: store.settings.get("buffer_offline") === "1",
     macropad_plugin_enabled: store.isMacropadPluginEnabled(),
     macropad_plugin_key: store.isMacropadPluginEnabled() ? store.ensureMacropadPluginKey() : null,
+    macropad_data_transfer_enabled: store.isMacropadDataTransferEnabled(),
+    macropad_background_service_enabled: store.isMacropadBackgroundServiceEnabled(),
+    macropad_default_execution_mode: store.getMacropadDefaultExecutionMode(),
     ...store.getHealthSettings(),
     ble_max_connections: store.bleConfig.max_connections,
     ble_hold_ms: store.bleConfig.hold_ms,
@@ -2053,6 +2057,23 @@ app.put("/api/admin/settings", (req: Request, res: Response) => {
     store.settings.set("macropad_plugin_enabled", enabled ? "1" : "0");
     if (enabled) store.ensureMacropadPluginKey();
     pluginToggled = prev !== enabled;
+  }
+  if (req.body?.macropad_data_transfer_enabled !== undefined) {
+    const enabled = Boolean(req.body.macropad_data_transfer_enabled);
+    const prev = store.isMacropadDataTransferEnabled();
+    store.settings.set("macropad_data_transfer_enabled", enabled ? "1" : "0");
+    if (prev !== enabled) pluginToggled = true;
+  }
+  if (req.body?.macropad_background_service_enabled !== undefined) {
+    store.settings.set("macropad_background_service_enabled", req.body.macropad_background_service_enabled ? "1" : "0");
+  }
+  if (req.body?.macropad_default_execution_mode !== undefined) {
+    const mode = String(req.body.macropad_default_execution_mode);
+    if (mode !== "mcu_local" && mode !== "raw_events") {
+      res.status(400).json({ detail: "Ungültiger Ausführungsmodus. Erlaubt: mcu_local oder raw_events." });
+      return;
+    }
+    store.settings.set("macropad_default_execution_mode", mode);
   }
   const numericBounds: Record<string, [number, number]> = {
     health_check_interval_ms: [1000, 300000],
@@ -2118,6 +2139,9 @@ app.put("/api/admin/settings", (req: Request, res: Response) => {
     buffer_offline: store.settings.get("buffer_offline") === "1",
     macropad_plugin_enabled: store.isMacropadPluginEnabled(),
     macropad_plugin_key: store.isMacropadPluginEnabled() ? store.ensureMacropadPluginKey() : null,
+    macropad_data_transfer_enabled: store.isMacropadDataTransferEnabled(),
+    macropad_background_service_enabled: store.isMacropadBackgroundServiceEnabled(),
+    macropad_default_execution_mode: store.getMacropadDefaultExecutionMode(),
     ...store.getHealthSettings(),
     ble_max_connections: store.bleConfig.max_connections,
     ble_hold_ms: store.bleConfig.hold_ms,
@@ -2178,6 +2202,21 @@ app.post("/api/admin/plugins/macropad/key", (req: Request, res: Response) => {
   const key = store.rotateMacropadPluginKey();
   store.db.appendAudit({ user_id: admin.id, username: admin.name, action: "macropad.plugin_key_rotated", ip: req.ip || null });
   res.json({ ok: true, macropad_plugin_key: key });
+});
+
+app.post("/api/admin/macropad/clear-cache", (req: Request, res: Response) => {
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
+  const mpDataDir = path.resolve(process.cwd(), "data", "macropad");
+  const result = clearMacropadBuildCaches(mpDataDir);
+  store.db.appendAudit({
+    user_id: admin.id,
+    username: admin.name,
+    action: "macropad.cache_cleared",
+    details: { removed: result.removed, bytes_freed: result.bytesFreed },
+    ip: req.ip || null,
+  });
+  res.json({ ok: true, removed: result.removed, bytes_freed: result.bytesFreed });
 });
 
 let macropadBuildPromise: Promise<void> | null = null;
@@ -5668,6 +5707,18 @@ async function executeMacropadEvent(params: {
     };
   }
 
+  if (!store.isMacropadDataTransferEnabled()) {
+    advanceMacropadCommand(cmdRec.record.cmd_id, "failed", "Datenübertragung deaktiviert", "MACROPAD_DATA_TRANSFER_DISABLED");
+    return {
+      ok: false,
+      code: "MACROPAD_DATA_TRANSFER_DISABLED",
+      cmd_id: cmdRec.record.cmd_id,
+      lifecycle_stage: "failed",
+      message: "Die Macropad-Datenübertragung zum Server ist deaktiviert.",
+      executed: [],
+    };
+  }
+
   if (cmdRec.duplicate) {
     return {
       ok: true,
@@ -6343,6 +6394,14 @@ app.post("/api/plugins/macropad/pairing-request", (req: Request, res: Response) 
     });
     return;
   }
+  if (!store.isMacropadDataTransferEnabled()) {
+    res.status(403).json({
+      detail:
+        "Die Macropad-Datenübertragung zum Server ist deaktiviert. Bitte aktiviere sie zuerst unter Einstellungen → Macropad & Service.",
+      code: "MACROPAD_DATA_TRANSFER_DISABLED",
+    });
+    return;
+  }
 
   const remoteIp = String(req.ip || req.socket?.remoteAddress || "").replace(/^::ffff:/, "");
   const name = String(req.body?.name || "Macropad Studio").trim().slice(0, 60) || "Macropad Studio";
@@ -6588,6 +6647,14 @@ app.put("/api/plugins/macropad/variables", (req: Request, res: Response) => {
 
 app.post("/api/plugins/macropad/controllers/sync", (req: Request, res: Response) => {
   if (!requireMacropadPlugin(req, res)) return;
+  if (!store.isMacropadDataTransferEnabled()) {
+    res.status(403).json({
+      detail:
+        "Die Macropad-Datenübertragung zum Server ist deaktiviert. Bitte aktiviere sie zuerst unter Einstellungen → Macropad & Service.",
+      code: "MACROPAD_DATA_TRANSFER_DISABLED",
+    });
+    return;
+  }
   const rawCtrl = req.body?.controller ?? req.body;
   const existing = rawCtrl?.id ? store.macropads.get(String(rawCtrl.id)) : undefined;
   const normalized = normalizeMacropadController({
@@ -6705,6 +6772,16 @@ app.delete("/api/plugins/macropad/controllers/:id", (req: Request, res: Response
 
 app.post("/api/plugins/macropad/controllers/:id/trigger", async (req: Request, res: Response) => {
   if (!requireMacropadPlugin(req, res)) return;
+  if (!store.isMacropadDataTransferEnabled()) {
+    res.status(403).json({
+      ok: false,
+      detail:
+        "Die Macropad-Datenübertragung zum Server ist deaktiviert. Bitte aktiviere sie zuerst unter Einstellungen → Macropad & Service.",
+      code: "MACROPAD_DATA_TRANSFER_DISABLED",
+      executed: [],
+    });
+    return;
+  }
   const id = String(req.params.id);
   const controlId = String(req.body?.control_id || "").trim();
   const trigger = String(req.body?.trigger || "click").trim();
@@ -10240,6 +10317,19 @@ wssDev.on("connection", (ws: WebSocket, ctxInput: DeviceWsConnectionCtx | number
               ok: false,
               code: "MACROPAD_PLUGIN_DISABLED",
               message: "Macropad-Plugin ist auf dem Server deaktiviert.",
+            }),
+          );
+          return;
+        }
+        if (!store.isMacropadDataTransferEnabled()) {
+          ws.send(
+            JSON.stringify({
+              t: "macropad_ack",
+              proto: 2,
+              cmd_id: cmdId,
+              ok: false,
+              code: "MACROPAD_DATA_TRANSFER_DISABLED",
+              message: "Die Macropad-Datenübertragung zum Server ist deaktiviert.",
             }),
           );
           return;

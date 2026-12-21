@@ -6944,6 +6944,29 @@ function renderFlashModal(root) {
                 )
               : null,
             h(
+              "button",
+              {
+                type: "button",
+                class: "sm ghost",
+                disabled: flashRunning,
+                title: "Löscht zwischengespeicherte Arduino-/PlatformIO-Build-Dateien bei Problemen",
+                onclick: async () => {
+                  try {
+                    const out = await api("/api/esp32/clear-cache", "POST", {});
+                    const mb = ((Number(out?.bytes_freed) || 0) / (1024 * 1024)).toFixed(1);
+                    toast(
+                      out?.removed?.length
+                        ? `Build-Cache geleert (${mb} MB freigegeben).`
+                        : "Build-Cache ist bereits leer.",
+                    );
+                  } catch (err) {
+                    toast(err.message || "Build-Cache konnte nicht geleert werden.");
+                  }
+                },
+              },
+              "Build-Cache leeren",
+            ),
+            h(
               "span",
               { class: "meta-line" },
               serialToolchain.arduino_cli || serialToolchain.platformio
@@ -9384,8 +9407,15 @@ function renderWizardModal(root) {
                           await new Promise((r) => setTimeout(r, 450));
                           const st = await api(`/api/macropads/flash-jobs/${encodeURIComponent(startData.job)}`);
                           if (st.log) flashLogText = st.log;
-                          else if (st.msg) flashLogText = st.msg;
-                          renderModal();
+                          else if (st.msg) flashLogText = `${st.msg}${typeof st.pct === "number" ? ` (${Math.round(st.pct)}%)` : ""}`;
+                          const liveLogEl = document.querySelector("#modalRoot pre.flash-log");
+                          if (liveLogEl) {
+                            const wasNearBottom = liveLogEl.scrollHeight - liveLogEl.scrollTop - liveLogEl.clientHeight < 64;
+                            liveLogEl.textContent = flashLogText;
+                            if (wasNearBottom) liveLogEl.scrollTop = liveLogEl.scrollHeight;
+                          } else {
+                            renderModal();
+                          }
                           if (st.state === "done" || st.state === "error" || st.state === "cancelled") {
                             finalJob = st;
                             break;
@@ -9737,7 +9767,10 @@ async function init() {
   if (!allBoards.some((b) => b.id === project.board_id)) {
     project.board_id = preferredDefaultBoardId;
   }
-  if (project.plugin_connected && project.smarthome_url) {
+  const studioSettings = await api("/api/settings").catch(() => ({ server_transfer_enabled: true }));
+  window.__mpServerTransferEnabled = studioSettings?.server_transfer_enabled !== false;
+
+  if (window.__mpServerTransferEnabled && project.plugin_connected && project.smarthome_url) {
     api("/api/smarthome/connect", "POST", {
       url: project.smarthome_url,
       pluginKey: project.smarthome_plugin_key || "",
@@ -9766,7 +9799,7 @@ async function init() {
         restorePreviouslyPairedWebBluetoothDevices();
         runBleReconnectCheck({ silent: true });
       }
-      if (project?.smarthome_url && !project.plugin_connected) {
+      if (window.__mpServerTransferEnabled !== false && project?.plugin_connected && project?.smarthome_url) {
         api("/api/smarthome/connect", "POST", {
           url: project.smarthome_url,
           pluginKey: project.smarthome_plugin_key || "",

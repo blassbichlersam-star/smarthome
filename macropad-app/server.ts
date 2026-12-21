@@ -27,6 +27,9 @@ import {
 } from "../server/macropad.js";
 import { MacroRuntimeCoordinator } from "../server/macropad-engine.js";
 import {
+  buildArduinoCompileArgs,
+  buildArduinoUploadArgs,
+  clearMacropadBuildCaches,
   findIncompatibleEsp32DirNames,
   formatStudioFlashError,
   getMacropadBuildId,
@@ -35,10 +38,11 @@ import {
   parseInstalledEsp32CoreVersion,
   pickCompatibleEsp32CoreVersion,
   prepareStudioFirmwareFiles,
-  resolveArduinoBuildCacheDir,
   resolveEsp32Fqbn,
   resolveMacropadFlashTimeouts,
+  resolveSafeCompileJobs,
   shouldResetArduinoBuildCache,
+  shouldRetryUploadAtLowerBaud,
   stripAnsiCodes,
   writeFirmwareCompanionFiles,
 } from "./firmware-helper.js";
@@ -157,6 +161,8 @@ export interface StudioAppState {
   onboarding_completed_at: string | null;
   last_connection_mode: string | null;
   last_wifi_ssid?: string | null;
+  server_transfer_enabled?: boolean;
+  default_execution_mode?: "mcu_local" | "raw_events";
 }
 
 const boards = loadBoards(APP_PATHS.boardsDir);
@@ -167,6 +173,8 @@ let studioState: StudioAppState = {
   onboarding_completed_at: null,
   last_connection_mode: null,
   last_wifi_ssid: null,
+  server_transfer_enabled: true,
+  default_execution_mode: "mcu_local",
 };
 
 function loadStudioState() {
@@ -178,6 +186,8 @@ function loadStudioState() {
       onboarding_completed_at: typeof raw.onboarding_completed_at === "string" ? raw.onboarding_completed_at : null,
       last_connection_mode: typeof raw.last_connection_mode === "string" ? raw.last_connection_mode : null,
       last_wifi_ssid: typeof raw.last_wifi_ssid === "string" ? raw.last_wifi_ssid : null,
+      server_transfer_enabled: raw.server_transfer_enabled !== false,
+      default_execution_mode: raw.default_execution_mode === "raw_events" ? "raw_events" : "mcu_local",
     };
   } catch {
     // ignore corrupt state file
@@ -373,6 +383,7 @@ syncPairedBleRegistry();
 export interface CreateMacropadAppOptions {
   desktop?: boolean;
   onShutdown?: () => void;
+  onCleanupReady?: (cleanup: () => Promise<void>) => void;
   onServiceControllerReady?: (ctrl: {
     start: () => unknown;
     stop: () => unknown;
@@ -504,6 +515,9 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
           { allowSystemExec: isDesktop },
         ),
       executeSmartHomeBundle: async ({ controller, bundleId, value }) => {
+        if (studioState.server_transfer_enabled === false || controller.plugin_connected === false) {
+          return { ok: false, message: "Datenübertragung zum Server ist deaktiviert." };
+        }
         if (!controller.smarthome_url) {
           return { ok: true, message: `Lokal simuliert für SmartHome-Bündel #${bundleId}` };
         }
@@ -523,6 +537,9 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
         }
       },
       executeScene: async ({ controller, sceneId, signal }) => {
+        if (studioState.server_transfer_enabled === false || controller.plugin_connected === false) {
+          return { ok: false, message: "Datenübertragung zum Server ist deaktiviert." };
+        }
         if (!controller.smarthome_url) {
           return { ok: true, message: `Lokal simuliert für SmartHome-Szene #${sceneId}` };
         }
@@ -601,6 +618,7 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
 
   let serviceRevision = 1;
   const serviceSseSenders = new Set<(payload: unknown) => void>();
+  const serviceSseResponses = new Set<Response>();
   function broadcastServiceEvent(payload: Record<string, unknown>) {
     serviceRevision += 1;
     const msg = { ...payload, revision: serviceRevision, at: new Date().toISOString() };
@@ -613,6 +631,8 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
     }
   }
 
+  const isServerTransferAllowed = () => studioState.server_transfer_enabled !== false;
+
   if (typeof options.onServiceControllerReady === "function") {
     options.onServiceControllerReady({
       start: () => {
@@ -622,6 +642,7 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
       },
       stop: () => {
         const st = laptopService.stop();
+        void stopSerialBridge();
         broadcastServiceEvent({ type: "service_status", running: st.running });
         return st;
       },
@@ -658,15 +679,45 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
     }
   };
 
+  const activeFlashCancels = new Map<string, () => void>();
+  let cleanupExecuted = false;
+  const cleanupAllResources = async () => {
+    if (cleanupExecuted) return;
+    cleanupExecuted = true;
+    stopBgTimers();
+    for (const cancelFn of activeFlashCancels.values()) {
+      try {
+        cancelFn();
+      } catch {
+        // ignore cancel failures
+      }
+    }
+    laptopService.stop();
+    await stopSerialBridge().catch(() => undefined);
+    for (const res of serviceSseResponses) {
+      try {
+        res.end();
+      } catch {
+        // ignore closed SSE
+      }
+    }
+    serviceSseResponses.clear();
+    serviceSseSenders.clear();
+  };
+  if (typeof options.onCleanupReady === "function") {
+    options.onCleanupReady(cleanupAllResources);
+  }
+
   if (isDesktop) {
     app.post("/api/app/shutdown", (_req: Request, res: Response) => {
-      stopBgTimers();
       res.json({ ok: true });
-      if (options.onShutdown) {
-        options.onShutdown();
-      } else {
-        setTimeout(() => process.exit(0), 150).unref();
-      }
+      void cleanupAllResources().finally(() => {
+        if (options.onShutdown) {
+          options.onShutdown();
+        } else {
+          setTimeout(() => process.exit(0), 150).unref();
+        }
+      });
     });
   }
 
@@ -1160,14 +1211,17 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
         : isValidDeviceToken(saved?.device_token)
           ? String(saved?.device_token).trim()
           : undefined;
-    const rawFiles = buildMacropadFirmwareFiles(ctrl, {
+    const effectiveCtrlForFw = isServerTransferAllowed()
+      ? ctrl
+      : { ...ctrl, plugin_connected: false, smarthome_url: undefined, device_token: undefined };
+    const rawFiles = buildMacropadFirmwareFiles(effectiveCtrlForFw, {
       board,
       wifiSsid: req.body?.wifi_ssid ? String(req.body.wifi_ssid) : "",
       wifiPass: req.body?.wifi_pass ? String(req.body.wifi_pass) : "",
       serverHost,
       serverPort: effectivePort,
       useTls,
-      deviceToken: effectiveToken,
+      deviceToken: isServerTransferAllowed() ? effectiveToken : undefined,
     });
     const autoReconnectByTarget = (ctrl.direct_targets || []).map(
       (t) => (t as unknown as { auto_reconnect?: boolean }).auto_reconnect !== false,
@@ -1647,7 +1701,15 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
       await runExec(
         bin,
         ["core", "install", "--no-color", `esp32:esp32@${targetCoreVersion}`, "--additional-urls", esp32IndexUrl],
-        { timeout: installTimeout, signal: opts.signal, onChildProcess: opts.onChildProcess },
+        {
+          timeout: installTimeout,
+          signal: opts.signal,
+          onChildProcess: opts.onChildProcess,
+          onOutput: (chunk) => {
+            const firstLine = chunk.split(/\r?\n/).map((s) => s.trim()).filter(Boolean).pop();
+            if (firstLine) pushSetup(firstLine.slice(0, 180));
+          },
+        },
       );
 
       // Final safeguard: ensure no 4.x directory or active core remains
@@ -1689,6 +1751,10 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
             timeout: 180_000,
             signal: opts.signal,
             onChildProcess: opts.onChildProcess,
+            onOutput: (chunk) => {
+              const firstLine = chunk.split(/\r?\n/).map((s) => s.trim()).filter(Boolean).pop();
+              if (firstLine) pushSetup(firstLine.slice(0, 180));
+            },
           });
         }
         cachedLibs.add(lib.toLowerCase());
@@ -1745,13 +1811,12 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
     if (serialBridgeProc) {
       const p = serialBridgeProc;
       serialBridgeProc = null;
-      killProcessTree(p.pid);
+      await killProcessTree(p).catch(() => undefined);
       try {
         p.kill("SIGKILL");
       } catch {
         // ignore
       }
-      await new Promise((r) => setTimeout(r, 250));
     }
     serialBridgeState.running = false;
   }
@@ -1765,8 +1830,8 @@ export function createMacropadApp(options: CreateMacropadAppOptions = {}) {
     const psScript = buildWindowsSerialBridgeScript();
     fs.writeFileSync(bridgeScriptPath, psScript, "utf8");
     const args = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", bridgeScriptPath, "-PortName", port];
-    if (smarthomeUrl) args.push("-SmartHomeUrl", smarthomeUrl);
-    if (pluginKey) args.push("-PluginKey", pluginKey);
+    if (isServerTransferAllowed() && smarthomeUrl) args.push("-SmartHomeUrl", smarthomeUrl);
+    if (isServerTransferAllowed() && pluginKey) args.push("-PluginKey", pluginKey);
 
     serialBridgeState = {
       supported: true,
@@ -2373,6 +2438,11 @@ try {
     }
   });
 
+  app.post("/api/esp32/clear-cache", (_req: Request, res: Response) => {
+    const out = clearMacropadBuildCaches(APP_PATHS.dataDir);
+    res.json({ ok: true, removed: out.removed, bytes_freed: out.bytesFreed });
+  });
+
   interface MacropadFlashJob {
     id: string;
     controller_id: string;
@@ -2390,7 +2460,16 @@ try {
 
   const studioFlashJobs = new Map<string, MacropadFlashJob>();
   const activePortFlashJobs = new Map<string, string>();
-  const activeFlashCancels = new Map<string, () => void>();
+
+  const pruneStudioFlashJobs = () => {
+    const doneIds = Array.from(studioFlashJobs.entries())
+      .filter(([, j]) => j.state !== "running")
+      .map(([id]) => id);
+    if (doneIds.length <= 40) return;
+    for (const id of doneIds.slice(0, doneIds.length - 40)) {
+      studioFlashJobs.delete(id);
+    }
+  };
 
   const normalizeFlashPortKey = (port: string) =>
     process.platform === "win32" ? String(port || "").trim().toUpperCase() : String(port || "").trim();
@@ -2420,6 +2499,7 @@ try {
     }
 
     if (
+      isServerTransferAllowed() &&
       ctrl.plugin_connected &&
       !req.body?.device_token &&
       !isValidDeviceToken(ctrl.device_token) &&
@@ -2472,14 +2552,17 @@ try {
       saveStudioState();
     }
 
-    const rawFiles = buildMacropadFirmwareFiles(ctrl, {
+    const effectiveCtrlForUpload = isServerTransferAllowed()
+      ? ctrl
+      : { ...ctrl, plugin_connected: false, smarthome_url: undefined, device_token: undefined };
+    const rawFiles = buildMacropadFirmwareFiles(effectiveCtrlForUpload, {
       board,
       wifiSsid,
       wifiPass: req.body?.wifi_pass ? String(req.body.wifi_pass) : "",
       serverHost,
       serverPort: effectivePort,
       useTls,
-      deviceToken: effectiveToken,
+      deviceToken: isServerTransferAllowed() ? effectiveToken : undefined,
     });
     const autoReconnectByTarget = (ctrl.direct_targets || []).map(
       (t) => (t as unknown as { auto_reconnect?: boolean }).auto_reconnect !== false,
@@ -2617,86 +2700,127 @@ try {
 
           const sketchDir = path.join(tmpDir, "macropad_fw");
           const buildOutDir = path.join(tmpDir, "build");
-          buildCacheDir = resolveArduinoBuildCacheDir(APP_PATHS.dataDir, fqbnInfo.fqbn);
-          const cacheWarm = fs.existsSync(buildCacheDir);
+          const isolatedBuildPath = path.join(tmpDir, "arduino-build");
+          buildCacheDir = isolatedBuildPath;
           fs.mkdirSync(sketchDir, { recursive: true });
           fs.mkdirSync(buildOutDir, { recursive: true });
-          fs.mkdirSync(buildCacheDir, { recursive: true });
+          fs.mkdirSync(isolatedBuildPath, { recursive: true });
           fs.writeFileSync(path.join(sketchDir, "macropad_fw.ino"), files.sketchIno, "utf8");
           writeFirmwareCompanionFiles(sketchDir, files.files);
 
+          const safeJobs = resolveSafeCompileJobs(os.cpus().length);
           job.stage = "compile";
           job.pct = 20;
-          job.msg = cacheWarm
-            ? "Kompiliere Firmware (mit Build-Cache — deutlich schneller)..."
-            : "Kompiliere ESP32-Firmware (erster Lauf baut Build-Cache auf)...";
-          const compileLog = await runExec(
-            ensured.bin,
-            [
-              "compile",
-              "--no-color",
-              "--jobs",
-              "0",
-              "--fqbn",
-              fqbnInfo.fqbn,
-              "--build-path",
-              buildCacheDir,
-              "--output-dir",
-              buildOutDir,
-              sketchDir,
-            ],
-            {
-              cwd: sketchDir,
-              timeout: compileTimeoutMs,
-              timeoutMarker: "FLASH_COMPILE_TIMEOUT",
-              signal: abortCtrl.signal,
-              onOutput: (chunk) => {
-                appendJobLog(chunk.trimEnd());
-                if (/compiling sketch/i.test(chunk)) {
-                  job.msg = "Kompiliere Sketch...";
-                  job.pct = Math.max(job.pct, 28);
-                } else if (/compiling libraries/i.test(chunk)) {
-                  job.msg = "Kompiliere Bibliotheken...";
-                  job.pct = Math.max(job.pct, 40);
-                } else if (/compiling core/i.test(chunk)) {
-                  job.msg = "Kompiliere ESP32-Core (Cache)...";
-                  job.pct = Math.max(job.pct, 50);
-                } else if (/linking everything/i.test(chunk)) {
-                  job.msg = "Verlinke Firmware...";
-                  job.pct = Math.max(job.pct, 58);
-                } else if (job.pct < 60) {
-                  job.pct = Math.min(60, job.pct + 1);
-                }
+          job.msg = `Kompiliere ESP32-Firmware (${safeJobs} Worker, sauberer Build)...`;
+          const compileStartMs = Date.now();
+          let compileLog = "";
+          const compileHeartbeat = setInterval(() => {
+            if (abortCtrl.signal.aborted || job.state !== "running" || job.stage !== "compile") return;
+            const elapsedSec = Math.max(1, Math.round((Date.now() - compileStartMs) / 1000));
+            if (job.pct < 58) job.pct = Math.min(58, job.pct + 1);
+            if (!job.msg.includes("s)")) {
+              job.msg = `${job.msg.replace(/…$/, "")} (${elapsedSec} s)`;
+            } else {
+              job.msg = job.msg.replace(/\(\d+\s*s\)$/, `(${elapsedSec} s)`);
+            }
+          }, 2500);
+          compileHeartbeat.unref?.();
+          try {
+            compileLog = await runExec(
+              ensured.bin,
+              buildArduinoCompileArgs({
+                fqbn: fqbnInfo.fqbn,
+                outputDir: buildOutDir,
+                sketchDir,
+                buildPath: isolatedBuildPath,
+                jobs: safeJobs,
+              }),
+              {
+                cwd: sketchDir,
+                timeout: compileTimeoutMs,
+                timeoutMarker: "FLASH_COMPILE_TIMEOUT",
+                signal: abortCtrl.signal,
+                onOutput: (chunk) => {
+                  appendJobLog(chunk.trimEnd());
+                  if (/compiling sketch/i.test(chunk)) {
+                    job.msg = "Kompiliere Sketch...";
+                    job.pct = Math.max(job.pct, 28);
+                  } else if (/compiling libraries/i.test(chunk)) {
+                    job.msg = "Kompiliere Bibliotheken...";
+                    job.pct = Math.max(job.pct, 40);
+                  } else if (/compiling core/i.test(chunk)) {
+                    job.msg = "Kompiliere ESP32-Core...";
+                    job.pct = Math.max(job.pct, 50);
+                  } else if (/linking everything/i.test(chunk)) {
+                    job.msg = "Verlinke Firmware...";
+                    job.pct = Math.max(job.pct, 58);
+                  } else if (/sketch uses|global variables/i.test(chunk)) {
+                    job.msg = "Kompilierung abgeschlossen – bereite Upload vor...";
+                    job.pct = Math.max(job.pct, 62);
+                  } else if (job.pct < 60) {
+                    job.pct = Math.min(60, job.pct + 1);
+                  }
+                },
               },
-            },
-          );
+            );
+          } finally {
+            clearInterval(compileHeartbeat);
+          }
 
           job.stage = "upload";
           job.pct = 65;
           job.msg = `Übertrage Firmware auf ${port}...`;
-          const uploadLog = await runExec(
-            ensured.bin,
-            ["upload", "--no-color", "--fqbn", fqbnInfo.fqbn, "-p", port, "--input-dir", buildOutDir],
-            {
-              cwd: sketchDir,
-              timeout: uploadTimeoutMs,
-              timeoutMarker: "FLASH_UPLOAD_TIMEOUT",
-              signal: abortCtrl.signal,
-              onOutput: (chunk) => {
-                appendJobLog(chunk.trimEnd());
-                const pctMatch = chunk.match(/\((\d{1,3})\s*%\)/);
-                if (pctMatch) {
-                  const devPct = Math.max(0, Math.min(100, Number(pctMatch[1])));
-                  job.pct = Math.min(98, Math.round(65 + (devPct / 100) * 33));
-                  job.msg = `Übertrage Firmware auf ${port} (${devPct}%)...`;
-                } else if (/connecting/i.test(chunk)) {
-                  job.msg = `Verbinde mit ESP32 auf ${port} (ggf. BOOT kurz halten)...`;
-                } else if (job.pct < 95) {
-                  job.pct = Math.min(95, job.pct + 2);
-                }
+          const onUploadOutput = (chunk: string) => {
+            appendJobLog(chunk.trimEnd());
+            const pctMatch = chunk.match(/\((\d{1,3})\s*%\)/);
+            if (pctMatch) {
+              const devPct = Math.max(0, Math.min(100, Number(pctMatch[1])));
+              job.pct = Math.min(98, Math.round(65 + (devPct / 100) * 33));
+              job.msg = `Übertrage Firmware auf ${port} (${devPct}%)...`;
+            } else if (/connecting/i.test(chunk)) {
+              job.msg = `Verbinde mit ESP32 auf ${port} (ggf. BOOT kurz halten)...`;
+            } else if (job.pct < 95) {
+              job.pct = Math.min(95, job.pct + 2);
+            }
+          };
+
+          let uploadLog = "";
+          try {
+            uploadLog = await runExec(
+              ensured.bin,
+              buildArduinoUploadArgs({ fqbn: fqbnInfo.fqbn, port, inputDir: buildOutDir }),
+              {
+                cwd: sketchDir,
+                timeout: uploadTimeoutMs,
+                timeoutMarker: "FLASH_UPLOAD_TIMEOUT",
+                signal: abortCtrl.signal,
+                onOutput: onUploadOutput,
               },
-            },
-          );
+            );
+          } catch (uploadErr) {
+            if (uploadErr instanceof FlashCancelledError || abortCtrl.signal.aborted) {
+              throw uploadErr;
+            }
+            const rawUploadErr = uploadErr instanceof Error ? uploadErr.message : String(uploadErr);
+            if (!shouldRetryUploadAtLowerBaud(rawUploadErr)) {
+              throw uploadErr;
+            }
+            const retryMsg = `Upload auf ${port} fehlgeschlagen – versuche automatisch 115200 Baud (USB-A kompatibel)...`;
+            appendJobLog(retryMsg);
+            job.msg = retryMsg;
+            job.pct = 68;
+            uploadLog = await runExec(
+              ensured.bin,
+              buildArduinoUploadArgs({ fqbn: fqbnInfo.fqbn, port, inputDir: buildOutDir, uploadSpeed: 115200 }),
+              {
+                cwd: sketchDir,
+                timeout: uploadTimeoutMs,
+                timeoutMarker: "FLASH_UPLOAD_TIMEOUT",
+                signal: abortCtrl.signal,
+                onOutput: onUploadOutput,
+              },
+            );
+          }
           combinedLog = [...setupLogs, compileLog, uploadLog].filter(Boolean).join("\n");
         }
 
@@ -2714,11 +2838,15 @@ try {
           (ctrl.profiles || []).some((p) => p.execution_mode === "raw_events");
         if (process.platform === "win32" && usesRawMode && port) {
           setTimeout(() => {
-            if (!serialBridgeState.running) {
+            if (!serialBridgeState.running && laptopService.getStatus().running) {
               const pluginKey = String(
                 (ctrl as unknown as Record<string, unknown>).smarthome_plugin_key || "",
               );
-              startWindowsSerialBridge(port, ctrl.smarthome_url || "", pluginKey);
+              startWindowsSerialBridge(
+                port,
+                isServerTransferAllowed() ? ctrl.smarthome_url || "" : "",
+                isServerTransferAllowed() ? pluginKey : "",
+              );
             }
           }, 1200).unref?.();
         }
@@ -2752,6 +2880,7 @@ try {
           activePortFlashJobs.delete(portKey);
         }
         activeFlashCancels.delete(jobId);
+        pruneStudioFlashJobs();
         fs.rmSync(tmpDir, { recursive: true, force: true });
       }
     };
@@ -2835,6 +2964,15 @@ try {
   }
 
   app.post("/api/smarthome/connect", async (req: Request, res: Response) => {
+    if (!isServerTransferAllowed()) {
+      res.status(403).json({
+        ok: false,
+        blocked: true,
+        code: "SERVER_TRANSFER_DISABLED",
+        detail: "Datenübertragung zum Server ist deaktiviert. Es werden keine Daten gesendet.",
+      });
+      return;
+    }
     try {
       const baseUrl = normalizeBaseUrl(req.body?.url);
       const pluginKey = String(req.body?.pluginKey || "").trim();
@@ -2909,6 +3047,15 @@ try {
   });
 
   app.post("/api/smarthome/pairing-status", async (req: Request, res: Response) => {
+    if (!isServerTransferAllowed()) {
+      res.status(403).json({
+        ok: false,
+        blocked: true,
+        code: "SERVER_TRANSFER_DISABLED",
+        detail: "Datenübertragung zum Server ist deaktiviert.",
+      });
+      return;
+    }
     try {
       const baseUrl = normalizeBaseUrl(req.body?.url);
       const reqId = String(req.body?.request_id || "").trim();
@@ -2945,6 +3092,13 @@ try {
     };
     local_controller?: MacropadController;
   }> {
+    if (!isServerTransferAllowed()) {
+      return {
+        ok: false,
+        status: 403,
+        data: { detail: "Datenübertragung zum Server ist deaktiviert. Es werden keine Daten gesendet." },
+      };
+    }
     const baseUrl = normalizeBaseUrl(params.url);
     const pluginKey = String(params.pluginKey || "").trim();
     const ctrlId = String(params.controller?.id || "");
@@ -3022,6 +3176,15 @@ try {
   });
 
   app.post("/api/smarthome/trigger", async (req: Request, res: Response) => {
+    if (!isServerTransferAllowed()) {
+      res.status(403).json({
+        ok: false,
+        blocked: true,
+        code: "SERVER_TRANSFER_DISABLED",
+        detail: "Datenübertragung zum Server ist deaktiviert. Es werden keine Daten gesendet.",
+      });
+      return;
+    }
     try {
       const baseUrl = normalizeBaseUrl(req.body?.url);
       const pluginKey = String(req.body?.pluginKey || "").trim();
@@ -3092,6 +3255,7 @@ try {
       revision: serviceRevision,
     });
     serviceSseSenders.add(send);
+    serviceSseResponses.add(res);
     const unsubscribe = runtime.subscribeEvents((ev) => send(ev));
     const keepAlive = setInterval(() => {
       try {
@@ -3104,6 +3268,7 @@ try {
     req.on("close", () => {
       clearInterval(keepAlive);
       serviceSseSenders.delete(send);
+      serviceSseResponses.delete(res);
       unsubscribe();
       res.end();
     });
@@ -3351,12 +3516,55 @@ try {
     res.status(result.ok ? 200 : 500).json(result);
   });
 
+  // --- Global Studio Settings (synced conceptually with SmartHome Website menu) ---
+  app.get("/api/settings", (_req: Request, res: Response) => {
+    res.json({
+      server_transfer_enabled: isServerTransferAllowed(),
+      background_service_enabled: laptopService.getStatus().running,
+      default_execution_mode: studioState.default_execution_mode === "raw_events" ? "raw_events" : "mcu_local",
+    });
+  });
+
+  app.put("/api/settings", async (req: Request, res: Response) => {
+    if (req.body?.server_transfer_enabled !== undefined) {
+      studioState.server_transfer_enabled = Boolean(req.body.server_transfer_enabled);
+      if (!studioState.server_transfer_enabled && serialBridgeState.running) {
+        const port = serialBridgeState.port;
+        await stopSerialBridge();
+        if (port && laptopService.getStatus().running) {
+          startWindowsSerialBridge(port, "", "");
+        }
+      }
+    }
+    if (req.body?.default_execution_mode === "mcu_local" || req.body?.default_execution_mode === "raw_events") {
+      studioState.default_execution_mode = req.body.default_execution_mode;
+    }
+    if (req.body?.background_service_enabled !== undefined) {
+      if (req.body.background_service_enabled) laptopService.start();
+      else {
+        laptopService.stop();
+        await stopSerialBridge();
+      }
+    }
+    saveStudioState();
+    const payload = {
+      ok: true,
+      server_transfer_enabled: isServerTransferAllowed(),
+      background_service_enabled: laptopService.getStatus().running,
+      default_execution_mode: studioState.default_execution_mode === "raw_events" ? "raw_events" : "mcu_local",
+    };
+    broadcastServiceEvent({ type: "settings_updated", ...payload });
+    res.json(payload);
+  });
+
   // --- Laptop Background Service (raw event -> local & SmartHome commands, per-app volume) ---
   app.get("/api/service/status", (_req: Request, res: Response) => {
     const firstId = Array.from(projects.keys())[0] || null;
     res.json({
       ...laptopService.getStatus(),
       desktop: isDesktop,
+      server_transfer_enabled: isServerTransferAllowed(),
+      default_execution_mode: studioState.default_execution_mode === "raw_events" ? "raw_events" : "mcu_local",
       bridge_running: serialBridgeState.running,
       bridge_supported: serialBridgeState.supported,
       bridge_port: serialBridgeState.port,
@@ -3393,8 +3601,9 @@ try {
     res.json(st);
   });
 
-  app.post("/api/service/stop", (_req: Request, res: Response) => {
+  app.post("/api/service/stop", async (_req: Request, res: Response) => {
     const st = laptopService.stop();
+    await stopSerialBridge();
     broadcastServiceEvent({ type: "service_status", running: st.running });
     res.json(st);
   });

@@ -256,6 +256,9 @@ export class Store {
     ["buffer_offline", "0"],
     ["usb_detect", "1"],
     ["macropad_plugin_enabled", "0"],
+    ["macropad_data_transfer_enabled", "1"],
+    ["macropad_background_service_enabled", "1"],
+    ["macropad_default_execution_mode", "mcu_local"],
     ["health_check_interval_ms", "15000"],
     ["reconnect_interval_ms", "30000"],
     ["auto_reconnect_enabled", "1"],
@@ -670,6 +673,18 @@ export class Store {
 
   isMacropadPluginEnabled(): boolean {
     return this.settings.get("macropad_plugin_enabled") === "1";
+  }
+
+  isMacropadDataTransferEnabled(): boolean {
+    return this.settings.get("macropad_data_transfer_enabled") !== "0";
+  }
+
+  isMacropadBackgroundServiceEnabled(): boolean {
+    return this.settings.get("macropad_background_service_enabled") !== "0";
+  }
+
+  getMacropadDefaultExecutionMode(): "mcu_local" | "raw_events" {
+    return this.settings.get("macropad_default_execution_mode") === "raw_events" ? "raw_events" : "mcu_local";
   }
 
   ensureMacropadPluginKey(): string {
