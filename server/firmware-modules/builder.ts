@@ -665,6 +665,8 @@ export function buildModularMacropadFirmware(
     chip: cEscape(chip),
     controllerId: cEscape(controller.id),
     hasWifi: useWifi,
+    pluginEnabled,
+    supportsPreferences: supportsPrefs,
   });
 
   const rawBody = `${useWifi ? "#include <WiFi.h>" : ""}

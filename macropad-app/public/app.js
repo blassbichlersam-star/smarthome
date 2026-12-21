@@ -51,8 +51,8 @@ function formatStudioError(rawMsg, status = 0) {
   return msg;
 }
 
-async function api(url, method = "GET", body) {
-  const opts = { method, headers: {} };
+async function api(url, method = "GET", body, extraOpts = null) {
+  const opts = { method, headers: {}, ...(extraOpts || {}) };
   if (body !== undefined) {
     opts.headers["Content-Type"] = "application/json";
     opts.body = JSON.stringify(body);
@@ -6848,9 +6848,18 @@ function renderFlashModal(root) {
                       renderModal();
                       const deadline = Date.now() + 25 * 60 * 1000;
                       let finalJob = null;
+                      let pollFailures = 0;
                       while (Date.now() < deadline) {
                         await new Promise((r) => setTimeout(r, 450));
-                        const st = await api(`/api/macropads/flash-jobs/${encodeURIComponent(startData.job)}`);
+                        let st;
+                        try {
+                          st = await api(`/api/macropads/flash-jobs/${encodeURIComponent(startData.job)}`, "GET", undefined, { cache: "no-store" });
+                          pollFailures = 0;
+                        } catch (pollErr) {
+                          pollFailures++;
+                          if (pollFailures >= 6 || pollErr?.status === 404) throw pollErr;
+                          continue;
+                        }
                         if (st.log) flashLogText = st.log;
                         else if (st.msg) flashLogText = st.msg;
                         // In-place update preserves scroll position & keyboard focus during polling
@@ -6862,7 +6871,9 @@ function renderFlashModal(root) {
                         }
                         const livePctEl = document.querySelector("#modalRoot [data-flash-pct]");
                         if (livePctEl && typeof st.pct === "number") {
-                          livePctEl.style.width = `${Math.max(4, Math.min(100, st.pct))}%`;
+                          const clamped = Math.max(4, Math.min(100, Math.round(st.pct)));
+                          livePctEl.style.width = `${clamped}%`;
+                          livePctEl.setAttribute("aria-valuenow", String(clamped));
                         }
                         const liveMsgEl = document.querySelector("#modalRoot [data-flash-msg]");
                         if (liveMsgEl && st.msg) {
@@ -6981,7 +6992,7 @@ function renderFlashModal(root) {
             ? h(
                 "div",
                 { class: "mp-flash-progress-wrap", "aria-live": "polite" },
-                h("div", { class: "mp-flash-progress-bar" }, h("div", { class: "mp-flash-progress-fill", "data-flash-pct": "1", style: "width:10%;" })),
+                h("div", { class: "mp-flash-progress-bar" }, h("div", { class: "mp-flash-progress-fill", "data-flash-pct": "1", role: "progressbar", "aria-valuemin": "0", "aria-valuemax": "100", "aria-valuenow": "10", style: "width:10%;" })),
                 h("div", { class: "meta-line", "data-flash-msg": "1" }, "Vorbereitung..."),
               )
             : null,
@@ -9403,9 +9414,18 @@ function renderWizardModal(root) {
                         renderModal();
                         const deadline = Date.now() + 25 * 60 * 1000;
                         let finalJob = null;
+                        let pollFailures = 0;
                         while (Date.now() < deadline) {
                           await new Promise((r) => setTimeout(r, 450));
-                          const st = await api(`/api/macropads/flash-jobs/${encodeURIComponent(startData.job)}`);
+                          let st;
+                          try {
+                            st = await api(`/api/macropads/flash-jobs/${encodeURIComponent(startData.job)}`, "GET", undefined, { cache: "no-store" });
+                            pollFailures = 0;
+                          } catch (pollErr) {
+                            pollFailures++;
+                            if (pollFailures >= 6 || pollErr?.status === 404) throw pollErr;
+                            continue;
+                          }
                           if (st.log) flashLogText = st.log;
                           else if (st.msg) flashLogText = `${st.msg}${typeof st.pct === "number" ? ` (${Math.round(st.pct)}%)` : ""}`;
                           const liveLogEl = document.querySelector("#modalRoot pre.flash-log");
@@ -9415,6 +9435,16 @@ function renderWizardModal(root) {
                             if (wasNearBottom) liveLogEl.scrollTop = liveLogEl.scrollHeight;
                           } else {
                             renderModal();
+                          }
+                          const livePctEl = document.querySelector("#modalRoot [data-flash-pct]");
+                          if (livePctEl && typeof st.pct === "number") {
+                            const clamped = Math.max(4, Math.min(100, Math.round(st.pct)));
+                            livePctEl.style.width = `${clamped}%`;
+                            livePctEl.setAttribute("aria-valuenow", String(clamped));
+                          }
+                          const liveMsgEl = document.querySelector("#modalRoot [data-flash-msg]");
+                          if (liveMsgEl && st.msg) {
+                            liveMsgEl.textContent = `${st.msg}${typeof st.pct === "number" ? ` (${Math.round(st.pct)}%)` : ""}`;
                           }
                           if (st.state === "done" || st.state === "error" || st.state === "cancelled") {
                             finalJob = st;
@@ -9493,6 +9523,14 @@ function renderWizardModal(root) {
             flashSuccessText ? h("div", { class: "status-banner ok" }, flashSuccessText) : null,
             flashCancelledText ? h("div", { class: "status-banner info" }, flashCancelledText) : null,
             flashErrorText ? h("div", { class: "status-banner err" }, flashErrorText) : null,
+            flashRunning
+              ? h(
+                  "div",
+                  { class: "mp-flash-progress-wrap", "aria-live": "polite" },
+                  h("div", { class: "mp-flash-progress-bar" }, h("div", { class: "mp-flash-progress-fill", "data-flash-pct": "1", role: "progressbar", "aria-valuemin": "0", "aria-valuemax": "100", "aria-valuenow": "10", style: "width:10%;" })),
+                  h("div", { class: "meta-line", "data-flash-msg": "1" }, "Vorbereitung..."),
+                )
+              : null,
             flashLogText
               ? flashSuccessText
                 ? h(

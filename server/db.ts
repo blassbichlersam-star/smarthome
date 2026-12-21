@@ -202,6 +202,35 @@ export interface PinEventRow {
   ts: string;
 }
 
+export interface FlowRuntimeStateRow {
+  kind: string;
+  key: string;
+  value_json: string;
+  updated_at: string;
+}
+
+export interface DeviceStatusEventRow {
+  id: number;
+  device_id: number;
+  name: string;
+  status: "online" | "offline" | "reconnected";
+  reconnected: number;
+  protocol: string | null;
+  reason: string | null;
+  ts: string;
+}
+
+export interface DeviceLogRow {
+  id: number;
+  device_id: number;
+  protocol: string;
+  level: string;
+  message: string;
+  at: string;
+}
+
+export const MAX_DEVICE_LOGS_PER_DEVICE = 100;
+
 export class SmarthomeDatabase {
   readonly db: DatabaseSync;
   readonly sqlitePath: string;
@@ -449,12 +478,63 @@ export class SmarthomeDatabase {
         ts TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_pin_events_dev ON pin_events(device_id, pin, ts);
+
+      CREATE TABLE IF NOT EXISTS schema_migrations (
+        version INTEGER PRIMARY KEY,
+        name TEXT NOT NULL,
+        applied_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS flow_runtime_state (
+        kind TEXT NOT NULL,
+        key TEXT NOT NULL,
+        value_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (kind, key)
+      );
+      CREATE INDEX IF NOT EXISTS idx_flow_runtime_kind ON flow_runtime_state(kind);
+
+      CREATE TABLE IF NOT EXISTS device_status_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        device_id INTEGER NOT NULL,
+        name TEXT NOT NULL,
+        status TEXT NOT NULL,
+        reconnected INTEGER NOT NULL DEFAULT 0,
+        protocol TEXT,
+        reason TEXT,
+        ts TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_dev_status_ev_ts ON device_status_events(ts);
+      CREATE INDEX IF NOT EXISTS idx_dev_status_ev_dev ON device_status_events(device_id, ts);
+
+      CREATE TABLE IF NOT EXISTS device_logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        device_id INTEGER NOT NULL,
+        protocol TEXT NOT NULL,
+        level TEXT NOT NULL,
+        message TEXT NOT NULL,
+        at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_device_logs_dev_id ON device_logs(device_id, id DESC);
     `);
 
     // Idempotent additive migrations for existing SQLite databases
     this.ensureColumn("automations", "execution_mode", "TEXT NOT NULL DEFAULT 'sequential'");
     this.ensureColumn("automations", "stop_on_error", "INTEGER NOT NULL DEFAULT 0");
     this.ensureColumn("automation_runs", "steps_json", "TEXT");
+    this.recordMigration(2, "v2_flow_runtime_and_device_history");
+  }
+
+  private recordMigration(version: number, name: string) {
+    this.db
+      .prepare(`INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)`)
+      .run(version, name, new Date().toISOString());
+  }
+
+  listSchemaMigrations(): Array<{ version: number; name: string; applied_at: string }> {
+    return this.db
+      .prepare(`SELECT version, name, applied_at FROM schema_migrations ORDER BY version ASC`)
+      .all() as unknown as Array<{ version: number; name: string; applied_at: string }>;
   }
 
   private ensureColumn(table: string, column: string, definition: string) {
@@ -1803,6 +1883,162 @@ export class SmarthomeDatabase {
     return this.db
       .prepare(`SELECT id, device_id, pin, prev_value, new_value, edge, ts FROM pin_events ORDER BY id DESC LIMIT ?`)
       .all(limit) as unknown as PinEventRow[];
+  }
+
+  // --- Persistent Flow Runtime State (vars, counters, stopwatches, countdowns, device_status) ---
+  listFlowRuntimeState(kind?: string): FlowRuntimeStateRow[] {
+    if (kind) {
+      return this.db
+        .prepare(`SELECT kind, key, value_json, updated_at FROM flow_runtime_state WHERE kind = ? ORDER BY key ASC`)
+        .all(kind) as unknown as FlowRuntimeStateRow[];
+    }
+    return this.db
+      .prepare(`SELECT kind, key, value_json, updated_at FROM flow_runtime_state ORDER BY kind ASC, key ASC`)
+      .all() as unknown as FlowRuntimeStateRow[];
+  }
+
+  upsertFlowRuntimeState(kind: string, key: string, valueJson: string): void {
+    const safeKind = String(kind).slice(0, 32);
+    const safeKey = String(key).slice(0, 96);
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO flow_runtime_state (kind, key, value_json, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(kind, key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+      )
+      .run(safeKind, safeKey, valueJson, now);
+  }
+
+  deleteFlowRuntimeState(kind: string, key: string): void {
+    this.db.prepare(`DELETE FROM flow_runtime_state WHERE kind = ? AND key = ?`).run(kind, key);
+  }
+
+  // --- Persistent Device Online/Offline/Reconnected Event History ---
+  recordDeviceStatusEvent(input: {
+    device_id: number;
+    name: string;
+    status: "online" | "offline" | "reconnected";
+    reconnected: boolean;
+    protocol?: string | null;
+    reason?: string | null;
+    ts?: string;
+  }) {
+    const ts = input.ts || new Date().toISOString();
+    const res = this.db
+      .prepare(
+        `INSERT INTO device_status_events (device_id, name, status, reconnected, protocol, reason, ts)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        input.device_id,
+        String(input.name).slice(0, 100),
+        input.status,
+        input.reconnected ? 1 : 0,
+        input.protocol ? String(input.protocol).slice(0, 32) : null,
+        input.reason ? String(input.reason).slice(0, 240) : null,
+        ts,
+      );
+    // Cap history cleanly at last 500 events
+    this.db
+      .prepare(`DELETE FROM device_status_events WHERE id NOT IN (SELECT id FROM device_status_events ORDER BY id DESC LIMIT 500)`)
+      .run();
+    return {
+      id: Number(res.lastInsertRowid || 0),
+      device_id: input.device_id,
+      name: String(input.name).slice(0, 100),
+      status: input.status,
+      reconnected: Boolean(input.reconnected),
+      protocol: input.protocol || null,
+      reason: input.reason || null,
+      ts,
+    };
+  }
+
+  listDeviceStatusEvents(limit = 40) {
+    const safeLimit = Math.max(1, Math.min(500, limit));
+    const rows = this.db
+      .prepare(
+        `SELECT id, device_id, name, status, reconnected, protocol, reason, ts
+         FROM device_status_events ORDER BY id DESC LIMIT ?`,
+      )
+      .all(safeLimit) as unknown as DeviceStatusEventRow[];
+    return rows.map((r) => ({
+      id: r.id,
+      device_id: r.device_id,
+      name: r.name,
+      status: r.status,
+      reconnected: Boolean(r.reconnected),
+      protocol: r.protocol,
+      reason: r.reason,
+      ts: r.ts,
+    }));
+  }
+
+  // --- Persistent Device Logs (strict server-side cap: MAX_DEVICE_LOGS_PER_DEVICE per device) ---
+  recordDeviceLog(input: {
+    device_id: number;
+    protocol: string;
+    level: string;
+    message: string;
+    at?: string;
+  }): DeviceLogRow {
+    const at = input.at || new Date().toISOString();
+    const res = this.db
+      .prepare(
+        `INSERT INTO device_logs (device_id, protocol, level, message, at) VALUES (?, ?, ?, ?, ?)`,
+      )
+      .run(
+        input.device_id,
+        String(input.protocol || "system").slice(0, 32),
+        String(input.level || "info").slice(0, 16),
+        String(input.message || "").slice(0, 500),
+        at,
+      );
+    // Strict server-side retention: keep newest 100 rows per device
+    this.db
+      .prepare(
+        `DELETE FROM device_logs WHERE device_id = ? AND id NOT IN (
+           SELECT id FROM device_logs WHERE device_id = ? ORDER BY id DESC LIMIT ?
+         )`,
+      )
+      .run(input.device_id, input.device_id, MAX_DEVICE_LOGS_PER_DEVICE);
+    return {
+      id: Number(res.lastInsertRowid || 0),
+      device_id: input.device_id,
+      protocol: String(input.protocol || "system").slice(0, 32),
+      level: String(input.level || "info").slice(0, 16),
+      message: String(input.message || "").slice(0, 500),
+      at,
+    };
+  }
+
+  listDeviceLogs(deviceId: number, opts: { limit?: number; offset?: number } = {}): {
+    logs: DeviceLogRow[];
+    total: number;
+    limit: number;
+    offset: number;
+    has_more: boolean;
+  } {
+    const limit = Math.max(1, Math.min(MAX_DEVICE_LOGS_PER_DEVICE, Number(opts.limit) || 10));
+    const offset = Math.max(0, Number(opts.offset) || 0);
+    const totalRow = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM device_logs WHERE device_id = ?`)
+      .get(deviceId) as { cnt?: number } | undefined;
+    const total = Number(totalRow?.cnt || 0);
+    const logs = this.db
+      .prepare(
+        `SELECT id, device_id, protocol, level, message, at
+         FROM device_logs WHERE device_id = ? ORDER BY id DESC LIMIT ? OFFSET ?`,
+      )
+      .all(deviceId, limit, offset) as unknown as DeviceLogRow[];
+    return {
+      logs,
+      total,
+      limit,
+      offset,
+      has_more: offset + logs.length < total,
+    };
   }
 
   private isPidAlive(pid: number): boolean {

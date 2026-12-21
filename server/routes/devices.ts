@@ -96,6 +96,15 @@ export interface DeviceRouteDeps {
   refreshHub: () => void;
   publishBundle: (bundleId: number) => void;
   appendAudit: (entry: DeviceAuditEntry) => void;
+  duplicateDeviceRecord?: (source: Device, name?: string) => Device;
+  listDiscoveredDevices?: () => Array<Record<string, unknown>>;
+  listDeviceLogs?: (deviceId: number, opts: { limit: number; offset: number }) => {
+    logs: Array<{ id?: number; device_id: number; protocol: string; level: string; message: string; at: string }>;
+    total: number;
+    limit: number;
+    offset: number;
+    has_more: boolean;
+  };
 }
 
 export function registerDeviceRoutes(app: Express, deps: DeviceRouteDeps): void {
@@ -550,6 +559,46 @@ export function registerDeviceRoutes(app: Express, deps: DeviceRouteDeps): void 
     res.json(list);
   });
 
+  app.get("/api/admin/devices/discovered", (req: Request, res: Response) => {
+    if (!requireAdmin(req, res)) return;
+    try {
+      const items = deps.listDiscoveredDevices ? deps.listDiscoveredDevices() : [];
+      res.json({ discovered: items, total: items.length });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error("[Devices] Abruf erkannter Geräte fehlgeschlagen:", err);
+      res.status(500).json({ detail: `Erkannte Geräte konnten nicht abgerufen werden: ${msg}`, discovered: [], total: 0 });
+    }
+  });
+
+  app.post("/api/admin/devices/:did/duplicate", (req: Request, res: Response) => {
+    const admin = requireAdmin(req, res);
+    if (!admin) return;
+    const did = Number(req.params.did);
+    const src = devices.get(did);
+    if (!src) {
+      res.status(404).json({ detail: "Gerät nicht gefunden." });
+      return;
+    }
+    if (!deps.duplicateDeviceRecord) {
+      res.status(501).json({ detail: "Duplizieren wird aktuell nicht unterstützt." });
+      return;
+    }
+    const rawName = typeof req.body?.name === "string" ? req.body.name.trim().slice(0, 60) : "";
+    const copy = deps.duplicateDeviceRecord(src, rawName || `${src.name} (Kopie)`.slice(0, 60));
+    appendAudit({
+      user_id: admin.id,
+      username: admin.name,
+      action: "device.duplicated",
+      target_type: "device",
+      target_id: String(copy.id),
+      details: { source_device_id: src.id, name: copy.name },
+      ip: req.ip || null,
+    });
+    refreshHub();
+    res.status(201).json({ ok: true, device: deviceFullView(copy) });
+  });
+
   app.get("/api/admin/devices/:did", (req: Request, res: Response) => {
     if (!requireAdmin(req, res)) return;
     const did = Number(req.params.did);
@@ -835,8 +884,22 @@ export function registerDeviceRoutes(app: Express, deps: DeviceRouteDeps): void 
       res.status(404).json({ detail: "Gerät nicht gefunden." });
       return;
     }
+    const limit = Math.max(1, Math.min(100, Number(req.query.limit) || 10));
+    const offset = Math.max(0, Number(req.query.offset) || 0);
+    if (deps.listDeviceLogs) {
+      const page = deps.listDeviceLogs(did, { limit, offset });
+      res.json({ ...page, max_per_device: 100 });
+      return;
+    }
+    const all = comms.logs.filter((l) => l.device_id === did).slice(0, 100);
+    const sliced = all.slice(offset, offset + limit);
     res.json({
-      logs: comms.logs.filter((l) => l.device_id === did).slice(0, 60),
+      logs: sliced,
+      total: all.length,
+      limit,
+      offset,
+      has_more: offset + sliced.length < all.length,
+      max_per_device: 100,
     });
   });
 

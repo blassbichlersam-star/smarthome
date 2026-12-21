@@ -38,6 +38,7 @@ import {
   parseInstalledEsp32CoreVersion,
   pickCompatibleEsp32CoreVersion,
   prepareStudioFirmwareFiles,
+  resolveArduinoBuildCacheDir,
   resolveEsp32Fqbn,
   resolveMacropadFlashTimeouts,
   resolveSafeCompileJobs,
@@ -2700,69 +2701,97 @@ try {
 
           const sketchDir = path.join(tmpDir, "macropad_fw");
           const buildOutDir = path.join(tmpDir, "build");
-          const isolatedBuildPath = path.join(tmpDir, "arduino-build");
-          buildCacheDir = isolatedBuildPath;
+          const persistentBuildPath = resolveArduinoBuildCacheDir(APP_PATHS.dataDir, fqbnInfo.fqbn);
+          buildCacheDir = persistentBuildPath;
           fs.mkdirSync(sketchDir, { recursive: true });
           fs.mkdirSync(buildOutDir, { recursive: true });
-          fs.mkdirSync(isolatedBuildPath, { recursive: true });
+          fs.mkdirSync(persistentBuildPath, { recursive: true });
           fs.writeFileSync(path.join(sketchDir, "macropad_fw.ino"), files.sketchIno, "utf8");
           writeFirmwareCompanionFiles(sketchDir, files.files);
 
           const safeJobs = resolveSafeCompileJobs(os.cpus().length);
           job.stage = "compile";
           job.pct = 20;
-          job.msg = `Kompiliere ESP32-Firmware (${safeJobs} Worker, sauberer Build)...`;
+          job.msg = `Kompiliere ESP32-Firmware (${safeJobs} Worker)...`;
           const compileStartMs = Date.now();
           let compileLog = "";
+          const onCompileOutput = (chunk: string) => {
+            appendJobLog(chunk.trimEnd());
+            if (/compiling sketch|kompiliere sketch|detecting libraries|bibliothek/i.test(chunk)) {
+              job.msg = /detecting libraries|bibliothek/i.test(chunk) ? "Prüfe Bibliotheken..." : "Kompiliere Sketch...";
+              job.pct = Math.max(job.pct, /detecting libraries/i.test(chunk) ? 24 : 28);
+            } else if (/compiling libraries|using library|benutzte bibliothek/i.test(chunk)) {
+              job.msg = "Kompiliere Bibliotheken...";
+              job.pct = Math.max(job.pct, 40);
+            } else if (/compiling core|using core|verwendete plattform/i.test(chunk)) {
+              job.msg = "Kompiliere ESP32-Core...";
+              job.pct = Math.max(job.pct, 50);
+            } else if (/linking everything|verlinke|esptool|elf2bin/i.test(chunk)) {
+              job.msg = "Verlinke Firmware...";
+              job.pct = Math.max(job.pct, 58);
+            } else if (/sketch uses|der sketch verwendet|global variables|globale variablen/i.test(chunk)) {
+              job.msg = "Kompilierung abgeschlossen – bereite Upload vor...";
+              job.pct = Math.max(job.pct, 62);
+            } else if (job.pct < 60) {
+              job.pct = Math.min(60, job.pct + 1);
+            }
+          };
           const compileHeartbeat = setInterval(() => {
             if (abortCtrl.signal.aborted || job.state !== "running" || job.stage !== "compile") return;
             const elapsedSec = Math.max(1, Math.round((Date.now() - compileStartMs) / 1000));
             if (job.pct < 58) job.pct = Math.min(58, job.pct + 1);
-            if (!job.msg.includes("s)")) {
+            if (!/\(\d+\s*s\)$/.test(job.msg)) {
               job.msg = `${job.msg.replace(/…$/, "")} (${elapsedSec} s)`;
             } else {
               job.msg = job.msg.replace(/\(\d+\s*s\)$/, `(${elapsedSec} s)`);
             }
           }, 2500);
           compileHeartbeat.unref?.();
+          const runArduinoCompileAttempt = (useJobsFlag: boolean) => {
+            const args = buildArduinoCompileArgs({
+              fqbn: fqbnInfo.fqbn,
+              outputDir: buildOutDir,
+              sketchDir,
+              buildPath: persistentBuildPath,
+              jobs: safeJobs,
+            });
+            const finalArgs = useJobsFlag
+              ? args
+              : args.filter((a, idx) => a !== "--jobs" && args[idx - 1] !== "--jobs");
+            return runExec(ensured.bin, finalArgs, {
+              cwd: sketchDir,
+              timeout: compileTimeoutMs,
+              timeoutMarker: "FLASH_COMPILE_TIMEOUT",
+              signal: abortCtrl.signal,
+              onOutput: onCompileOutput,
+            });
+          };
           try {
-            compileLog = await runExec(
-              ensured.bin,
-              buildArduinoCompileArgs({
-                fqbn: fqbnInfo.fqbn,
-                outputDir: buildOutDir,
-                sketchDir,
-                buildPath: isolatedBuildPath,
-                jobs: safeJobs,
-              }),
-              {
-                cwd: sketchDir,
-                timeout: compileTimeoutMs,
-                timeoutMarker: "FLASH_COMPILE_TIMEOUT",
-                signal: abortCtrl.signal,
-                onOutput: (chunk) => {
-                  appendJobLog(chunk.trimEnd());
-                  if (/compiling sketch/i.test(chunk)) {
-                    job.msg = "Kompiliere Sketch...";
-                    job.pct = Math.max(job.pct, 28);
-                  } else if (/compiling libraries/i.test(chunk)) {
-                    job.msg = "Kompiliere Bibliotheken...";
-                    job.pct = Math.max(job.pct, 40);
-                  } else if (/compiling core/i.test(chunk)) {
-                    job.msg = "Kompiliere ESP32-Core...";
-                    job.pct = Math.max(job.pct, 50);
-                  } else if (/linking everything/i.test(chunk)) {
-                    job.msg = "Verlinke Firmware...";
-                    job.pct = Math.max(job.pct, 58);
-                  } else if (/sketch uses|global variables/i.test(chunk)) {
-                    job.msg = "Kompilierung abgeschlossen – bereite Upload vor...";
-                    job.pct = Math.max(job.pct, 62);
-                  } else if (job.pct < 60) {
-                    job.pct = Math.min(60, job.pct + 1);
-                  }
-                },
-              },
-            );
+            compileLog = await runArduinoCompileAttempt(true);
+          } catch (compileErr) {
+            if (compileErr instanceof FlashCancelledError || abortCtrl.signal.aborted) {
+              throw compileErr;
+            }
+            const rawCompileErr = compileErr instanceof Error ? compileErr.message : String(compileErr);
+            if (/unknown flag.*--jobs/i.test(rawCompileErr)) {
+              appendJobLog("Hinweis: Älteres arduino-cli erkannt – wiederhole Kompilierung ohne --jobs...");
+              job.msg = "Wiederhole Kompilierung (Kompatibilitätsmodus)...";
+              job.pct = Math.max(job.pct, 22);
+              compileLog = await runArduinoCompileAttempt(false);
+            } else if (shouldResetArduinoBuildCache(rawCompileErr)) {
+              appendJobLog("Hinweis: Build-Cache veraltet/beschädigt – starte sauberen Neu-Build...");
+              job.msg = "Leere Build-Cache & kompiliere neu...";
+              job.pct = Math.max(job.pct, 22);
+              try {
+                fs.rmSync(persistentBuildPath, { recursive: true, force: true });
+                fs.mkdirSync(persistentBuildPath, { recursive: true });
+              } catch {
+                // ignore cache reset errors
+              }
+              compileLog = await runArduinoCompileAttempt(true);
+            } else {
+              throw compileErr;
+            }
           } finally {
             clearInterval(compileHeartbeat);
           }
@@ -2869,10 +2898,17 @@ try {
             // ignore cache reset errors
           }
         }
+        const failedStageLabel =
+          job.stage === "compile"
+            ? "Kompilierung"
+            : job.stage === "upload"
+              ? "USB-Upload"
+              : "Vorbereitung";
         job.state = "error";
         job.stage = "error";
         job.exit_code = 1;
-        job.detail = formatFlashError(raw);
+        const formatted = formatFlashError(raw);
+        job.detail = formatted.startsWith("Fehler") ? formatted : `Fehler bei ${Math.round(job.pct)}% (${failedStageLabel}): ${formatted}`;
         job.msg = job.detail;
         job.log = stripAnsiCodes(raw);
       } finally {
@@ -2927,6 +2963,9 @@ try {
   });
 
   app.get("/api/macropads/flash-jobs/:jobId", (req: Request, res: Response) => {
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+    res.setHeader("Pragma", "no-cache");
+    res.setHeader("Expires", "0");
     const job = studioFlashJobs.get(String(req.params.jobId || ""));
     if (!job) {
       res.status(404).json({ detail: "Flash-Job nicht gefunden." });

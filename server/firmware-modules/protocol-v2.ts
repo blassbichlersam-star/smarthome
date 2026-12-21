@@ -159,7 +159,11 @@ export function generateMacropadSerialInfoCpp(opts: {
   chip: string;
   controllerId: string;
   hasWifi: boolean;
+  pluginEnabled?: boolean;
+  supportsPreferences?: boolean;
 }): string {
+  const hasPlugin = opts.pluginEnabled ?? opts.hasWifi;
+  const hasTokenStore = hasPlugin && opts.supportsPreferences !== false;
   return `String mpSerialLine = "";
 void pollMacropadSerial() {
   while (Serial.available()) {
@@ -174,12 +178,12 @@ void pollMacropadSerial() {
                       CONTROLLER_ID, activeProfile, profiles[activeProfile].name,
                       ${opts.hasWifi ? "(int)WiFi.status()" : "-1"},
                       ${opts.hasWifi ? "WiFi.localIP().toString().c_str()" : '"-"'},
-                      ${opts.hasWifi ? '(wsReady ? "true" : "false")' : '"false"'},
-                      ${opts.hasWifi ? '(wsPendingApproval ? "true" : "false")' : '"false"'},
+                      ${hasPlugin ? '(wsReady ? "true" : "false")' : '"false"'},
+                      ${hasPlugin ? '(wsPendingApproval ? "true" : "false")' : '"false"'},
                       currentHealth, lastErrorMsg.c_str(), (unsigned)ESP.getFreeHeap());
       } else if (mpSerialLine == "CLEAR_TOKEN") {
         ${
-          opts.hasWifi
+          hasTokenStore
             ? `Preferences prefs;
         if (prefs.begin("smarthome", false)) {
           prefs.remove("token");
@@ -188,7 +192,7 @@ void pollMacropadSerial() {
         Serial.println("[CLEAR_TOKEN] Gespeichertes NVS-Token geloescht. Starte neu...");
         delay(200);
         ESP.restart();`
-            : 'Serial.println("[CLEAR_TOKEN] Auf diesem Board ohne WiFi nicht aktiv.");'
+            : 'Serial.println("[CLEAR_TOKEN] Kein SmartHome-Token-Speicher aktiv.");'
         }
       } else if (mpSerialLine == "NEXT_PROFILE") {
         switchProfile(-1);

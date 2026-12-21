@@ -380,7 +380,8 @@ test("flash speed & reliability: isolated verbose compile args and cache-reset d
   const serverTs = fs.readFileSync(path.join(process.cwd(), "macropad-app/server.ts"), "utf8");
   assert.ok(serverTs.includes("buildArduinoCompileArgs"), "arduino-cli compile must use buildArduinoCompileArgs (--verbose)");
   assert.ok(serverTs.includes("resolveSafeCompileJobs"), "arduino-cli compile must cap parallel jobs safely");
-  assert.ok(serverTs.includes("arduino-build"), "arduino-cli compile must use an isolated per-flash build dir");
+  assert.ok(serverTs.includes("resolveArduinoBuildCacheDir"), "arduino-cli compile must reuse persistent per-FQBN build cache");
+  assert.ok(serverTs.includes("shouldResetArduinoBuildCache"), "arduino-cli compile must auto-reset corrupted cache and retry");
   assert.ok(serverTs.includes("verifiedToolchainCache"), "ensureArduinoCliAndEsp32 must cache verified toolchain checks");
 });
 

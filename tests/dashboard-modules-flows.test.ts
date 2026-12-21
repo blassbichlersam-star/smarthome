@@ -410,7 +410,7 @@ test("static frontend checks: macropad tab removed, energy hidden by default, ne
   assert.match(indexHtml, /\/modules-settings\.js/);
   assert.match(indexHtml, /\/flow-editor\.js/);
 
-  assert.match(swJs, /smarthome-shell-v9/);
+  assert.match(swJs, /smarthome-shell-v11/);
   assert.match(swJs, /\/dashboard-hub\.js/);
   assert.match(swJs, /\/modules-settings\.js/);
   assert.match(swJs, /\/flow-editor\.js/);

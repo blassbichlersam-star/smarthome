@@ -65,8 +65,10 @@ import {
 } from "./bundles.js";
 import { DeviceCommsManager, DomainEvent } from "./comms.js";
 import {
+  autoLayoutFlowGraph,
   executeFlowGraph,
   FLOW_NODE_CATALOG,
+  FLOW_TEMPLATES,
   type FlowEdge,
   type FlowNode,
   validateFlowGraph,
@@ -141,6 +143,7 @@ import {
   User,
   verifyPassword,
 } from "./store.js";
+import { DeviceStatusTracker, loadPersistentFlowMaps } from "./flow-state.js";
 
 const rawEnvPort = process.env.SMARTHOME_PORT || process.env.PORT;
 const resolvedPortStr =
@@ -1104,22 +1107,63 @@ const ota = new OtaManager(store);
 
 let automations: AutomationEngine;
 
+const persistentFlow = loadPersistentFlowMaps(store.db, (msg, err) => {
+  console.error(msg, err);
+});
+if (persistentFlow.restoreErrors.length > 0) {
+  console.warn(`[FlowState] ${persistentFlow.restoreErrors.length} Hinweis(e) beim Wiederherstellen.`);
+}
+const deviceStatusTracker = new DeviceStatusTracker(store.db, 3_000, (msg, err) => {
+  console.error(msg, err);
+});
+
 const comms = new DeviceCommsManager(store, deviceSockets, IS_TEST_INSTANCE, {
   publishBundle: (bundleId) => hub.publish(bundleId),
   refreshUi: (uid) => hub.refresh(uid),
+  onDeviceLog: (entry) => {
+    try {
+      store.db.recordDeviceLog({
+        device_id: entry.device_id,
+        protocol: entry.protocol,
+        level: entry.level,
+        message: entry.message,
+        at: entry.at,
+      });
+    } catch (err) {
+      console.error("[DeviceLogs] Speichern in SQLite fehlgeschlagen:", err);
+    }
+  },
   onDomainEvent: (ev) => {
-    automations.handleDomainEvent(ev).catch((err) => {
-      console.error("[Automation] Fehler bei Ereignisverarbeitung:", err);
-    });
-    evaluateFlowsForEvent(ev).catch((err) => {
-      console.error("[Flows] Fehler bei Ereignisverarbeitung:", err);
-    });
+    let isReconnect = false;
+    let shouldEvaluate = true;
+    if ((ev.type === "device.offline" || ev.type === "device.online") && ev.device_id) {
+      const dev = store.devices.get(ev.device_id);
+      const transition = deviceStatusTracker.recordTransition({
+        device_id: ev.device_id,
+        name: dev?.name || `Gerät #${ev.device_id}`,
+        nextStatus: ev.type === "device.online" ? "online" : "offline",
+        protocol: dev?.connection_type || null,
+        reason: ev.message || null,
+      });
+      isReconnect = transition.reconnected;
+      shouldEvaluate = transition.emit;
+    }
+    if (shouldEvaluate) {
+      automations.handleDomainEvent(ev).catch((err) => {
+        console.error("[Automation] Fehler bei Ereignisverarbeitung:", err);
+      });
+      evaluateFlowsForEvent(isReconnect ? ({ ...ev, reconnected: true } as DomainEvent & { reconnected?: boolean }) : ev).catch((err) => {
+        console.error("[Flows] Fehler bei Ereignisverarbeitung:", err);
+      });
+    }
     if (
-      ev.type === "device.offline" ||
-      ev.type === "device.online" ||
-      ev.type === "water_leak" ||
-      ev.type === "alarm" ||
-      ev.type === "ota.error"
+      shouldEvaluate && (
+        ev.type === "device.offline" ||
+        ev.type === "device.online" ||
+        ev.type === "water_leak" ||
+        ev.type === "alarm" ||
+        ev.type === "ota.error"
+      )
     ) {
       const titleMap: Record<string, string> = {
         "device.offline": "Gerät offline",
@@ -2061,6 +2105,49 @@ registerDeviceRoutes(app, {
   refreshHub: () => hub.refresh(),
   publishBundle: (bundleId) => hub.publish(bundleId),
   appendAudit: (entry) => store.db.appendAudit(entry),
+  duplicateDeviceRecord: (source, copyName) => {
+    const targetName = (copyName || `${source.name} (Kopie)`).slice(0, 60);
+    const uid = `dev_${crypto.randomUUID()}`;
+    const copy = store.createDevice({
+      device_uid: uid,
+      canonical_key: `copy:${uid}`,
+      name: targetName,
+      kind: source.kind,
+      device_role: source.device_role,
+      device_type: source.device_type,
+      macropad_user_id: source.macropad_user_id ?? null,
+      studio_legacy_unscoped: false,
+      manufacturer: source.manufacturer,
+      model: source.model,
+      connection_type: source.connection_type,
+      status: "unknown",
+      connectivity_status: "unknown",
+      online: false,
+      error_message: undefined,
+      last_error_details: null,
+      missed_heartbeats: 0,
+      group_id: source.group_id,
+      secondary_group_id: source.secondary_group_id,
+      address: source.address ? `${source.address}-copy` : "",
+      address_type: source.address_type,
+      capabilities: Array.isArray(source.capabilities) ? [...source.capabilities] : [],
+      supported_protocols: Array.isArray(source.supported_protocols) ? [...source.supported_protocols] : [],
+      connection: source.connection ? JSON.parse(JSON.stringify(source.connection)) : {},
+      ...(source.ble ? { ble: JSON.parse(JSON.stringify(source.ble)) } : {}),
+      ...(source.mcu ? { mcu: JSON.parse(JSON.stringify(source.mcu)) } : {}),
+      board_id: source.board_id,
+      variant: source.variant,
+      pins: Array.isArray(source.pins) ? JSON.parse(JSON.stringify(source.pins)) : [],
+      chip: source.chip,
+      fw_version: source.fw_version,
+      token_revoked: false,
+      allow_tokenless: false,
+      ...(source.ble_plugin ? { ble_plugin: source.ble_plugin } : {}),
+    });
+    return copy;
+  },
+  listDiscoveredDevices: () => collectDiscoveredDevices(),
+  listDeviceLogs: (did, opts) => store.db.listDeviceLogs(did, opts),
 });
 
 function createMicrocontrollerRecord(params: {
@@ -6124,6 +6211,64 @@ app.put("/api/admin/weather", (req: Request, res: Response) => {
 const lastKnownPinValues = new Map<string, string>();
 const activeFlowIds = new Set<number>();
 const flowNodeLastRun = new Map<string, number>();
+const flowDebounceByNode = new Map<string, number>();
+
+function normalizeDeviceKey(val: unknown): string {
+  return String(val || "").trim().toLowerCase().replace(/[^a-z0-9:._/-]/g, "");
+}
+
+function collectDiscoveredDevices(): Array<Record<string, unknown>> {
+  const existingKeys = new Set<string>();
+  for (const dev of store.devices.values()) {
+    const conn = (dev.connection || {}) as Record<string, unknown>;
+    for (const candidate of [
+      dev.address,
+      dev.mac,
+      dev.ble_address,
+      dev.device_uid,
+      conn.mqtt_topic,
+      conn.host,
+    ]) {
+      const k = normalizeDeviceKey(candidate);
+      if (k) existingKeys.add(k);
+    }
+  }
+
+  const out: Array<Record<string, unknown>> = [];
+  for (const d of comms.mqtt.discovered.values()) {
+    const devRaw = (d.raw_config?.device && typeof d.raw_config.device === "object"
+      ? (d.raw_config.device as Record<string, unknown>)
+      : {}) as Record<string, unknown>;
+    const address = d.state_topic || d.command_topic || d.unique_id || "";
+    const keys = [address, d.unique_id, d.state_topic, d.command_topic].map(normalizeDeviceKey).filter(Boolean);
+    if (keys.some((k) => existingKeys.has(k))) continue; // already added
+    out.push({
+      id: `mqtt:${d.unique_id || `${d.node_id}:${d.object_id}` || out.length}`,
+      name: d.name || d.object_id || address || "MQTT-Gerät",
+      protocol: "mqtt",
+      address,
+      detail: d.component ? `${d.component} · ${address}` : address,
+      manufacturer: typeof devRaw.manufacturer === "string" ? devRaw.manufacturer : "",
+      model: typeof devRaw.model === "string" ? devRaw.model : "",
+      source: "MQTT Discovery",
+    });
+  }
+  for (const b of store.bleDiscovered.values()) {
+    const addrKey = normalizeDeviceKey(b.address);
+    if (addrKey && existingKeys.has(addrKey)) continue; // already added
+    out.push({
+      id: `ble:${b.address}`,
+      name: b.name || b.address,
+      protocol: "ble",
+      address: b.address,
+      rssi: b.rssi,
+      manufacturer: b.manufacturer || "",
+      plugin: b.plugin_label || b.plugin || "",
+      source: "BLE-Scan",
+    });
+  }
+  return out.slice(0, 30);
+}
 
 function normalizePinValue(raw: unknown): { text: string; numeric: number | null; isHigh: boolean; isAnalog: boolean } {
   if (typeof raw === "boolean") {
@@ -6514,7 +6659,12 @@ function parseFlowRow(row: ReturnType<typeof store.db.getFlowGraph>) {
   };
 }
 
-function buildFlowExecutionContext(triggerType: "manual" | "pin" | "sensor" | "device" | "mqtt" | "schedule", ev?: DomainEvent, dryRun = false) {
+function buildFlowExecutionContext(
+  triggerType: "manual" | "pin" | "sensor" | "device" | "mqtt" | "schedule" | "discovered",
+  ev?: DomainEvent & { reconnected?: boolean; protocol?: string },
+  dryRun = false,
+) {
+  const sunTimes = automations.getSolarInfo?.() || null;
   return {
     triggerType,
     event: ev
@@ -6526,15 +6676,32 @@ function buildFlowExecutionContext(triggerType: "manual" | "pin" | "sensor" | "d
           prev_value: ev.prev_value,
           edge: ev.edge,
           metric: ev.metric,
+          reconnected: ev.reconnected,
+          protocol: ev.protocol,
+          event_name: ev.type,
         }
       : undefined,
     dryRun,
     lastRunByNode: flowNodeLastRun,
+    variables: persistentFlow.variables,
+    counters: persistentFlow.counters,
+    stopwatches: persistentFlow.stopwatches,
+    countdowns: persistentFlow.countdowns,
+    debounceByNode: flowDebounceByNode,
+    ...(sunTimes ? { solarInfo: { sunrise_hhmm: sunTimes.sunrise_hhmm, sunset_hhmm: sunTimes.sunset_hhmm } } : {}),
     readBundleValue: (bundleId: number) => {
       const b = store.bundles.get(bundleId);
       return b ? (b.state as unknown as Record<string, unknown>) : null;
     },
     readDeviceOnline: (deviceId: number) => Boolean(store.devices.get(deviceId)?.online),
+    readDeviceMeta: (deviceId: number) => {
+      const d = store.devices.get(deviceId);
+      if (!d) return null;
+      const conn = (d.connection || {}) as Record<string, unknown>;
+      const devRssi = typeof conn.rssi === "number" ? conn.rssi : null;
+      const devBat = typeof conn.battery === "number" ? conn.battery : null;
+      return { online: Boolean(d.online), rssi: devRssi, battery: devBat };
+    },
     readPinValue: (deviceId: number, pin: number) => {
       const ps = (store.pinStates.get(deviceId) || {}) as Record<string, unknown>;
       return ps[String(pin)] ?? null;
@@ -6571,10 +6738,25 @@ function buildFlowExecutionContext(triggerType: "manual" | "pin" | "sensor" | "d
       const pubRes = await comms.mqtt.publish(topic, safePayload);
       return { ok: pubRes.ok, ...(pubRes.ok ? {} : { error: pubRes.error || "MQTT nicht verbunden" }) };
     },
+    sendNotification: async (opts: { title: string; message: string; channel?: "all" | "push" | "telegram" | "email"; eventType?: string }) => {
+      try {
+        const res = await notifications.dispatch({
+          eventType: opts.eventType || "flow",
+          title: opts.title,
+          message: opts.message,
+          channel: opts.channel || "all",
+          force: true,
+        });
+        const anyFail = res.some((r) => !r.ok);
+        return { ok: !anyFail, message: res.length ? `${res.filter((r) => r.ok).length}/${res.length} Kanäle OK` : "Protokolliert (kein aktiver Kanal)" };
+      } catch (err) {
+        return { ok: false, message: err instanceof Error ? err.message : "Fehler" };
+      }
+    },
   };
 }
 
-async function evaluateFlowsForEvent(ev: DomainEvent) {
+async function evaluateFlowsForEvent(ev: DomainEvent & { reconnected?: boolean; protocol?: string }) {
   const triggerType =
     ev.type === "pin.change" ? "pin" : ev.type === "sensor.reading" ? "sensor" : "device";
   const rows = store.db.listFlowGraphs("automation").filter((r) => Boolean(r.enabled));
@@ -6592,11 +6774,24 @@ async function evaluateFlowsForEvent(ev: DomainEvent) {
       if (ev.type === "pin.change" && n.type === "in_pin") {
         return Number(n.config?.device_id) === ev.device_id && Number(n.config?.pin) === ev.pin;
       }
-      if (ev.type === "sensor.reading" && n.type === "in_sensor") {
-        return Number(n.config?.bundle_id) === ev.bundle_id && (!n.config?.metric || n.config?.metric === ev.metric);
+      if (ev.type === "sensor.reading" && (n.type === "in_sensor" || n.type === "in_sensor_change" || n.type === "in_battery_low" || n.type === "in_contact" || n.type === "in_motion")) {
+        return !n.config?.bundle_id || Number(n.config.bundle_id) === ev.bundle_id;
       }
-      if ((ev.type === "device.online" || ev.type === "device.offline") && n.type === "in_network") {
-        return Number(n.config?.device_id) === ev.device_id;
+      if (ev.type === "device.online") {
+        if (n.type === "in_device_online" && Number(n.config?.device_id) === ev.device_id) {
+          return n.config?.include_reconnect === false ? !ev.reconnected : true;
+        }
+        if (n.type === "in_device_reconnected" && Number(n.config?.device_id) === ev.device_id) {
+          return Boolean(ev.reconnected);
+        }
+        if ((n.type === "in_network" || n.type === "in_wifi_rssi") && Number(n.config?.device_id) === ev.device_id) {
+          return true;
+        }
+      }
+      if (ev.type === "device.offline") {
+        if ((n.type === "in_device_offline" || n.type === "in_network") && Number(n.config?.device_id) === ev.device_id) {
+          return true;
+        }
       }
       return false;
     });
@@ -6619,6 +6814,41 @@ app.get("/api/flows/catalog", (req: Request, res: Response) => {
   res.json({ nodes: FLOW_NODE_CATALOG });
 });
 
+app.get("/api/flows/templates", (req: Request, res: Response) => {
+  if (!requireAuth(req, res)) return;
+  res.json({ templates: FLOW_TEMPLATES });
+});
+
+app.post("/api/flows/import", (req: Request, res: Response) => {
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
+  const payload = req.body && typeof req.body === "object" ? req.body : null;
+  if (!payload) {
+    res.status(400).json({ detail: "Ungültige Importdaten." });
+    return;
+  }
+  const kind = payload.kind === "scene" ? "scene" : "automation";
+  const name = String(payload.name || "Importierter Flow").trim().slice(0, 80) || "Importierter Flow";
+  const validation = validateFlowGraph(payload.nodes ?? [], payload.edges ?? [], {
+    validDeviceIds: new Set(store.devices.keys()),
+    validBundleIds: new Set(store.bundles.keys()),
+    validSceneIds: new Set(store.db.listScenes().map((s) => s.id)),
+    validAutomationIds: new Set(store.db.listAutomations().map((a) => a.id)),
+  });
+  const created = store.db.createFlowGraph({
+    kind,
+    target_id: null,
+    name,
+    enabled: false, // imported flows start paused for safety
+    nodes_json: JSON.stringify(validation.nodes),
+    edges_json: JSON.stringify(validation.edges),
+    viewport_json: JSON.stringify(payload.viewport || { x: 20, y: 20, zoom: 1 }),
+    last_error: validation.ok ? null : validation.issues.filter((i) => i.level === "error").map((i) => i.message).join("; "),
+  });
+  store.db.appendAudit({ user_id: admin.id, username: admin.name, action: "flow.imported", target_type: "flow", target_id: String(created.id), ip: req.ip || null });
+  res.status(201).json({ flow: parseFlowRow(created), validation: { ok: validation.ok, issues: validation.issues } });
+});
+
 app.get("/api/flows", (req: Request, res: Response) => {
   if (!requireAuth(req, res)) return;
   const kind = req.query?.kind === "scene" ? "scene" : req.query?.kind === "automation" ? "automation" : undefined;
@@ -6634,6 +6864,44 @@ app.get("/api/flows/:id", (req: Request, res: Response) => {
     return;
   }
   res.json({ flow: parseFlowRow(row) });
+});
+
+app.post("/api/flows/:id/duplicate", (req: Request, res: Response) => {
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
+  const id = Number(req.params.id);
+  const row = store.db.getFlowGraph(id);
+  if (!row) {
+    res.status(404).json({ detail: "Flow nicht gefunden." });
+    return;
+  }
+  const name = String(req.body?.name || `${row.name} (Kopie)`).trim().slice(0, 80);
+  const created = store.db.createFlowGraph({
+    kind: row.kind,
+    target_id: null,
+    name,
+    enabled: false,
+    nodes_json: row.nodes_json,
+    edges_json: row.edges_json,
+    viewport_json: row.viewport_json,
+    last_error: row.last_error,
+  });
+  store.db.appendAudit({ user_id: admin.id, username: admin.name, action: "flow.duplicated", target_type: "flow", target_id: String(created.id), details: { source_id: id }, ip: req.ip || null });
+  res.status(201).json({ flow: parseFlowRow(created) });
+});
+
+app.post("/api/flows/:id/auto-layout", (req: Request, res: Response) => {
+  if (!requireAdmin(req, res)) return;
+  const id = Number(req.params.id);
+  const row = store.db.getFlowGraph(id);
+  if (!row) {
+    res.status(404).json({ detail: "Flow nicht gefunden." });
+    return;
+  }
+  const nodesRaw = req.body?.nodes ?? JSON.parse(row.nodes_json || "[]");
+  const edgesRaw = req.body?.edges ?? JSON.parse(row.edges_json || "[]");
+  const laidOut = autoLayoutFlowGraph(Array.isArray(nodesRaw) ? nodesRaw : [], Array.isArray(edgesRaw) ? edgesRaw : []);
+  res.json({ nodes: laidOut });
 });
 
 app.post("/api/flows", (req: Request, res: Response) => {
@@ -6849,6 +7117,26 @@ app.post("/api/dashboard/layouts/:id/default", (req: Request, res: Response) => 
   res.json({ layout: updated ? parseDashboardLayoutRow(updated) : null });
 });
 
+app.post("/api/dashboard/layouts/:id/duplicate", (req: Request, res: Response) => {
+  const user = requireAuth(req, res);
+  if (!user) return;
+  const id = Number(req.params.id);
+  const cur = store.db.getDashboardLayout(id);
+  if (!cur || cur.user_id !== user.id) {
+    res.status(404).json({ detail: "Dashboard-Layout nicht gefunden." });
+    return;
+  }
+  const name = String(req.body?.name || `${cur.name} (Kopie)`).trim().slice(0, 80) || `${cur.name} (Kopie)`;
+  const created = store.db.createDashboardLayout({
+    user_id: user.id,
+    name,
+    is_default: false,
+    widgets_json: cur.widgets_json,
+    settings_json: cur.settings_json,
+  });
+  res.status(201).json({ layout: parseDashboardLayoutRow(created) });
+});
+
 app.delete("/api/dashboard/layouts/:id", (req: Request, res: Response) => {
   const user = requireAuth(req, res);
   if (!user) return;
@@ -7047,6 +7335,45 @@ app.get("/api/dashboard/summary", async (req: Request, res: Response) => {
   const localAddrs = getLocalIpv4Addresses();
   const mem = process.memoryUsage();
 
+  const recentNotifs = store.db.listNotificationLogs(10);
+  let discoveredList: Array<Record<string, unknown>> = [];
+  let discoveredError: string | null = null;
+  if (user.role === "admin") {
+    try {
+      discoveredList = collectDiscoveredDevices();
+    } catch (err) {
+      discoveredError = `Erkannte Geräte konnten nicht geladen werden: ${err instanceof Error ? err.message : String(err)}`;
+      console.error("[Dashboard] Fehler bei collectDiscoveredDevices:", err);
+    }
+  }
+  const sensorHistorySeries: Array<{ label: string; metric: string; unit: string; points: Array<{ ts: string; value: number }> }> = [];
+  for (const b of allBundles.slice(0, 6)) {
+    const rows = store.db.querySensorHistory({ bundle_id: b.id, limit: 18 });
+    const numeric = rows.filter((r) => r.value_num !== null);
+    if (numeric.length >= 2) {
+      const first = numeric[0];
+      sensorHistorySeries.push({
+        label: b.name,
+        metric: first.metric,
+        unit: first.unit || (first.metric === "temperature" ? "°C" : first.metric === "humidity" ? "%" : ""),
+        points: numeric.map((r) => ({ ts: r.recorded_at, value: Number(r.value_num) })),
+      });
+    }
+    if (sensorHistorySeries.length >= 4) break;
+  }
+  let energySummary: Record<string, unknown> = { disabled: true };
+  if (modules.energy_management) {
+    const eRows = store.db.queryEnergyReadings({ limit: 40 });
+    const totalPower = eRows.length ? eRows.reduce((s, r) => s + (Number(r.power_w) || 0), 0) / eRows.length : 0;
+    const maxKwh = eRows.reduce((m, r) => Math.max(m, Number(r.energy_kwh) || 0), 0);
+    energySummary = {
+      disabled: false,
+      readings_count: eRows.length,
+      avg_power_w: Math.round(totalPower * 10) / 10,
+      energy_kwh: Math.round(maxKwh * 100) / 100,
+    };
+  }
+
   res.json({
     timestamp: new Date().toISOString(),
     user: { id: user.id, name: user.name, role: user.role },
@@ -7079,6 +7406,12 @@ app.get("/api/dashboard/summary", async (req: Request, res: Response) => {
     },
     microcontrollers,
     activity,
+    notifications: recentNotifs,
+    online_offline_changes: deviceStatusTracker.recentEvents.slice(0, 12),
+    sensor_history: sensorHistorySeries,
+    energy: energySummary,
+    discovered_devices: discoveredList,
+    discovered_devices_error: discoveredError,
     system: {
       hostname: os.hostname(),
       uptime_s: Math.floor(process.uptime()),

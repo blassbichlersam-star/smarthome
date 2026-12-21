@@ -93,6 +93,7 @@ export interface CommsCallbacks {
   publishBundle: (bundleId: number) => void;
   refreshUi: (uid?: number) => void;
   onDomainEvent?: (event: DomainEvent) => void;
+  onDeviceLog?: (entry: CommsLogEntry) => void;
   emitCommandStatus: (payload: {
     command_id: string;
     bundle_id: number;
@@ -643,8 +644,14 @@ export class DeviceCommsManager {
   }
 
   private logEvent(entry: Omit<CommsLogEntry, "at">) {
-    this.logs.unshift({ at: new Date().toISOString(), ...entry });
+    const full: CommsLogEntry = { at: new Date().toISOString(), ...entry };
+    this.logs.unshift(full);
     if (this.logs.length > 300) this.logs.pop();
+    try {
+      this.callbacks.onDeviceLog?.(full);
+    } catch (err) {
+      console.error("[Comms] Geräteprotokoll konnte nicht gespeichert werden:", err);
+    }
   }
 
   public startHealthMonitor() {
