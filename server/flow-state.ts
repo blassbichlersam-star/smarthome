@@ -1,4 +1,27 @@
-export type FlowStateKind = "var" | "counter" | "stopwatch" | "countdown" | "device_status" | "edge_trig";
+export type FlowStateKind =
+  | "var"
+  | "counter"
+  | "stopwatch"
+  | "countdown"
+  | "device_status"
+  | "edge_trig"
+  | "iec_bistable"
+  | "iec_counter"
+  | "iec_timer";
+
+export interface IecCounterState {
+  cv: number;
+  prev_cu: boolean;
+  prev_cd: boolean;
+}
+
+export interface IecTimerState {
+  started_at_ms: number | null;
+  prev_in: boolean;
+  q: boolean;
+  et_ms: number;
+  active_pulse?: boolean;
+}
 
 export interface StopwatchState {
   started_at_ms: number;
@@ -317,6 +340,9 @@ export function loadPersistentFlowMaps(
   stopwatches: PersistentMap<number>;
   countdowns: PersistentMap<CountdownState>;
   edgeStates: PersistentMap<boolean>;
+  iecBistables: PersistentMap<boolean>;
+  iecCounters: PersistentMap<IecCounterState>;
+  iecTimers: PersistentMap<IecTimerState>;
   restoreErrors: string[];
 } {
   const restoreErrors: string[] = [];
@@ -364,6 +390,31 @@ export function loadPersistentFlowMaps(
   });
 
   const edgeInit = loadKind<boolean>("edge_trig", (v) => (typeof v === "boolean" ? v : undefined));
+  const bistableInit = loadKind<boolean>("iec_bistable", (v) => (typeof v === "boolean" ? v : undefined));
+  const iecCounterInit = loadKind<IecCounterState>("iec_counter", (v) => {
+    if (v && typeof v === "object" && typeof (v as IecCounterState).cv === "number") {
+      const c = v as IecCounterState;
+      return {
+        cv: Number.isFinite(c.cv) ? c.cv : 0,
+        prev_cu: Boolean(c.prev_cu),
+        prev_cd: Boolean(c.prev_cd),
+      };
+    }
+    return undefined;
+  });
+  const iecTimerInit = loadKind<IecTimerState>("iec_timer", (v) => {
+    if (v && typeof v === "object" && typeof (v as IecTimerState).q === "boolean") {
+      const t = v as IecTimerState;
+      return {
+        started_at_ms: typeof t.started_at_ms === "number" && Number.isFinite(t.started_at_ms) ? t.started_at_ms : null,
+        prev_in: Boolean(t.prev_in),
+        q: Boolean(t.q),
+        et_ms: typeof t.et_ms === "number" && Number.isFinite(t.et_ms) ? t.et_ms : 0,
+        active_pulse: Boolean(t.active_pulse),
+      };
+    }
+    return undefined;
+  });
 
   return {
     variables: new PersistentMap<unknown>("var", storage, onError, varInit),
@@ -371,6 +422,9 @@ export function loadPersistentFlowMaps(
     stopwatches: new PersistentMap<number>("stopwatch", storage, onError, swInit),
     countdowns: new PersistentMap<CountdownState>("countdown", storage, onError, cdInit),
     edgeStates: new PersistentMap<boolean>("edge_trig", storage, onError, edgeInit),
+    iecBistables: new PersistentMap<boolean>("iec_bistable", storage, onError, bistableInit),
+    iecCounters: new PersistentMap<IecCounterState>("iec_counter", storage, onError, iecCounterInit),
+    iecTimers: new PersistentMap<IecTimerState>("iec_timer", storage, onError, iecTimerInit),
     restoreErrors,
   };
 }

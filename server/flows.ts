@@ -39,7 +39,15 @@ export type FlowNodeType =
   | "logic_debounce"
   | "logic_r_trig"
   | "logic_f_trig"
+  | "logic_sr"
+  | "logic_rs"
+  | "logic_ctu"
+  | "logic_ctd"
+  | "logic_ctud"
   // Zeit
+  | "time_ton"
+  | "time_tof"
+  | "time_tp"
   | "time_timer"
   | "time_delay"
   | "time_interval"
@@ -99,6 +107,7 @@ export interface FlowNodeDef {
   description: string;
   inputs: number;
   outputs: number;
+  inputPorts?: string[];
   outputPorts?: string[];
   defaultConfig: Record<string, unknown>;
 }
@@ -146,8 +155,13 @@ export const FLOW_NODE_CATALOG: FlowNodeDef[] = [
   { type: "logic_nor", category: "logic", label: "NOR (NICHT-ODER)", description: "Wahr, nur wenn kein verbundener Eingang wahr ist.", inputs: 2, outputs: 1, defaultConfig: {} },
   { type: "logic_xor", category: "logic", label: "XOR (Entweder/Oder)", description: "Wahr, wenn genau ein Eingang wahr ist.", inputs: 2, outputs: 1, defaultConfig: {} },
   { type: "logic_xnor", category: "logic", label: "XNOR (Gleichheit)", description: "Wahr, wenn alle Eingänge gleich sind (gerade Anzahl wahr).", inputs: 2, outputs: 1, defaultConfig: {} },
-  { type: "logic_r_trig", category: "logic", label: "R_TRIG (Steigende Flanke)", description: "Wie Beckhoff/IEC 61131-3: Q ist genau einmal WAHR beim Wechsel von CLK von FALSCH auf WAHR.", inputs: 1, outputs: 1, defaultConfig: { init_high: false } },
-  { type: "logic_f_trig", category: "logic", label: "F_TRIG (Fallende Flanke)", description: "Wie Beckhoff/IEC 61131-3: Q ist genau einmal WAHR beim Wechsel von CLK von WAHR auf FALSCH.", inputs: 1, outputs: 1, defaultConfig: { init_high: false } },
+  { type: "logic_r_trig", category: "logic", label: "R_TRIG (Steigende Flanke)", description: "Beckhoff/IEC 61131-3: Q ist genau einmal WAHR beim Wechsel von CLK von 0 auf 1.", inputs: 1, outputs: 1, inputPorts: ["clk"], outputPorts: ["q"], defaultConfig: { init_high: false } },
+  { type: "logic_f_trig", category: "logic", label: "F_TRIG (Fallende Flanke)", description: "Beckhoff/IEC 61131-3: Q ist genau einmal WAHR beim Wechsel von CLK von 1 auf 0.", inputs: 1, outputs: 1, inputPorts: ["clk"], outputPorts: ["q"], defaultConfig: { init_high: false } },
+  { type: "logic_sr", category: "logic", label: "SR (Set-dominant)", description: "Beckhoff/IEC 61131-3 Bistabil: Q1 = SET1 ODER (NICHT RESET UND Q1). Setzen hat Vorrang.", inputs: 2, outputs: 1, inputPorts: ["set1", "reset"], outputPorts: ["q1"], defaultConfig: { init_q: false } },
+  { type: "logic_rs", category: "logic", label: "RS (Reset-dominant)", description: "Beckhoff/IEC 61131-3 Bistabil: Q1 = NICHT RESET1 UND (SET ODER Q1). Zurücksetzen hat Vorrang.", inputs: 2, outputs: 1, inputPorts: ["set", "reset1"], outputPorts: ["q1"], defaultConfig: { init_q: false } },
+  { type: "logic_ctu", category: "logic", label: "CTU (Vorwärtszähler)", description: "Beckhoff/IEC 61131-3: Zählt bei steigender Flanke an CU hoch. RESET setzt CV auf 0. Q = (CV ≥ PV).", inputs: 2, outputs: 1, inputPorts: ["cu", "reset"], outputPorts: ["q"], defaultConfig: { pv: 5 } },
+  { type: "logic_ctd", category: "logic", label: "CTD (Rückwärtszähler)", description: "Beckhoff/IEC 61131-3: Zählt bei steigender Flanke an CD runter. LOAD lädt PV. Q = (CV ≤ 0).", inputs: 2, outputs: 1, inputPorts: ["cd", "load"], outputPorts: ["q"], defaultConfig: { pv: 5 } },
+  { type: "logic_ctud", category: "logic", label: "CTUD (Vor-/Rückwärtszähler)", description: "Beckhoff/IEC 61131-3: Zählt bei CU hoch, bei CD runter. QU = (CV ≥ PV), QD = (CV ≤ 0).", inputs: 4, outputs: 2, inputPorts: ["cu", "cd", "reset", "load"], outputPorts: ["qu", "qd"], defaultConfig: { pv: 5 } },
   { type: "logic_if_else", category: "logic", label: "Wenn / Dann / Sonst", description: "Verzweigt anhand einer Bedingung auf die Ausgänge „Ja“ (true) oder „Nein“ (false).", inputs: 1, outputs: 2, outputPorts: ["true", "false"], defaultConfig: { op: "eq", value: true } },
   { type: "logic_multi_condition", category: "logic", label: "Mehrfachbedingung", description: "Prüft mehrere Regeln (alle/mindestens eine) auf einmal.", inputs: 1, outputs: 1, defaultConfig: { match: "all", rules: [{ bundle_id: null, field: "on", op: "eq", value: true }] } },
   { type: "logic_condition", category: "logic", label: "Bedingung", description: "Prüft einen Bündel-Zustand oder Wert als Gate.", inputs: 1, outputs: 1, defaultConfig: { bundle_id: null, field: "on", op: "eq", value: true } },
@@ -161,6 +175,9 @@ export const FLOW_NODE_CATALOG: FlowNodeDef[] = [
   { type: "logic_debounce", category: "logic", label: "Entprellen / Bündeln", description: "Unterdrückt mehrfache schnelle Ereignisse innerhalb eines Zeitfensters (ms).", inputs: 1, outputs: 1, defaultConfig: { window_ms: 1000 } },
 
   // Zeit
+  { type: "time_ton", category: "time", label: "TON (Einschaltverzögerung)", description: "Beckhoff/IEC 61131-3: Schaltet Q erst auf 1, wenn IN mindestens PT lang ununterbrochen 1 ist.", inputs: 1, outputs: 1, inputPorts: ["in"], outputPorts: ["q"], defaultConfig: { pt_ms: 5000 } },
+  { type: "time_tof", category: "time", label: "TOF (Ausschaltverzögerung)", description: "Beckhoff/IEC 61131-3: Hält Q nach dem Abfallen von IN noch für die Zeit PT auf 1.", inputs: 1, outputs: 1, inputPorts: ["in"], outputPorts: ["q"], defaultConfig: { pt_ms: 5000 } },
+  { type: "time_tp", category: "time", label: "TP (Impuls)", description: "Beckhoff/IEC 61131-3: Erzeugt bei steigender Flanke an IN einen Impuls Q fester Dauer PT.", inputs: 1, outputs: 1, inputPorts: ["in"], outputPorts: ["q"], defaultConfig: { pt_ms: 5000 } },
   { type: "time_timer", category: "time", label: "Timer", description: "Wartet die angegebene Zeit in Sekunden vor dem Weiterschalten.", inputs: 1, outputs: 1, defaultConfig: { seconds: 5 } },
   { type: "time_delay", category: "time", label: "Verzögerung", description: "Verzögert die Ausführung in Millisekunden.", inputs: 1, outputs: 1, defaultConfig: { delay_ms: 2000 } },
   { type: "time_interval", category: "time", label: "Zeitintervall", description: "Mindestabstand (Cooldown) zwischen zwei Auslösungen.", inputs: 1, outputs: 1, defaultConfig: { interval_s: 60 } },
@@ -318,6 +335,22 @@ export function summarizeFlowNode(node: FlowNode, lookup: FlowLookup = {}): stri
       return "Steigende Flanke (CLK: 0→1)";
     case "logic_f_trig":
       return "Fallende Flanke (CLK: 1→0)";
+    case "logic_sr":
+      return "Bistabil · Setzen dominant";
+    case "logic_rs":
+      return "Bistabil · Reset dominant";
+    case "logic_ctu":
+      return `Vorwärtszähler · PV=${String(cfg.pv ?? 5)}`;
+    case "logic_ctd":
+      return `Rückwärtszähler · PV=${String(cfg.pv ?? 5)}`;
+    case "logic_ctud":
+      return `Auf/Ab-Zähler · PV=${String(cfg.pv ?? 5)}`;
+    case "time_ton":
+      return `Einschaltverz. · PT=${String(cfg.pt_ms ?? 5000)} ms`;
+    case "time_tof":
+      return `Ausschaltverz. · PT=${String(cfg.pt_ms ?? 5000)} ms`;
+    case "time_tp":
+      return `Impuls · PT=${String(cfg.pt_ms ?? 5000)} ms`;
     case "time_timer":
       return `Timer: ${String(cfg.seconds ?? 5)} s`;
     case "time_delay":
@@ -780,6 +813,9 @@ export interface FlowExecutionContext {
   countdowns?: Map<string, { ends_at_ms: number; duration_ms: number; started_at_ms: number }>;
   debounceByNode?: Map<string, number>;
   edgeStateByNode?: Map<string, boolean>;
+  iecBistables?: Map<string, boolean>;
+  iecCounters?: Map<string, { cv: number; prev_cu: boolean; prev_cd: boolean }>;
+  iecTimers?: Map<string, { started_at_ms: number | null; prev_in: boolean; q: boolean; et_ms: number; active_pulse?: boolean }>;
   stateKeyPrefix?: string;
   solarInfo?: { sunrise_hhmm?: string; sunset_hhmm?: string };
   readBundleValue: (bundleId: number) => Record<string, unknown> | null;
@@ -889,7 +925,13 @@ export async function executeFlowGraph(
   nodes: FlowNode[],
   edges: FlowEdge[],
   ctx: FlowExecutionContext,
-): Promise<{ ok: boolean; trace: FlowNodeTrace[]; executed_outputs: number; failed_outputs: number }> {
+): Promise<{
+  ok: boolean;
+  trace: FlowNodeTrace[];
+  executed_outputs: number;
+  failed_outputs: number;
+  pending_timers?: Array<{ node_id: string; fire_at_ms: number }>;
+}> {
   const incomingEdges = new Map<string, FlowEdge[]>();
   for (const n of nodes) incomingEdges.set(n.id, []);
   for (const e of edges) {
@@ -899,6 +941,7 @@ export async function executeFlowGraph(
   const ordered = topoSort(nodes, edges);
   const results = new Map<string, { active: boolean; value: unknown; branch?: string; portActive?: Record<string, boolean> }>();
   const trace: FlowNodeTrace[] = [];
+  const pendingTimers: Array<{ node_id: string; fire_at_ms: number }> = [];
   const now = ctx.now || new Date();
   const flowStartMs = Date.now();
   const variables = ctx.variables || new Map<string, unknown>();
@@ -907,6 +950,9 @@ export async function executeFlowGraph(
   const countdowns = ctx.countdowns || new Map<string, { ends_at_ms: number; duration_ms: number; started_at_ms: number }>();
   const debounceByNode = ctx.debounceByNode || new Map<string, number>();
   const edgeStateByNode = ctx.edgeStateByNode || new Map<string, boolean>();
+  const iecBistables = ctx.iecBistables || new Map<string, boolean>();
+  const iecCounters = ctx.iecCounters || new Map<string, { cv: number; prev_cu: boolean; prev_cd: boolean }>();
+  const iecTimers = ctx.iecTimers || new Map<string, { started_at_ms: number | null; prev_in: boolean; q: boolean; et_ms: number; active_pulse?: boolean }>();
   const stateKey = (nodeId: string) => (ctx.stateKeyPrefix ? `${ctx.stateKeyPrefix}${nodeId}` : nodeId);
   let executedOutputs = 0;
   let failedOutputs = 0;
@@ -1222,6 +1268,213 @@ export async function executeFlowGraph(
           value = active;
           edgeStateByNode.set(key, clk);
           message = `F_TRIG · CLK=${clk ? "1" : "0"}, M=${prevM ? "1" : "0"} → Q=${active ? "1" : "0"}`;
+          break;
+        }
+        case "logic_sr": {
+          const portVal = (name: string, idx: number) =>
+            inEdges.some((e, i) => ((e.toPort || "in") === name || ((e.toPort || "in") === "in" && i === idx)) && inStates[i].active);
+          const set1 = portVal("set1", 0);
+          const reset = portVal("reset", 1);
+          const key = stateKey(node.id);
+          const prevQ = iecBistables.has(key) ? Boolean(iecBistables.get(key)) : Boolean(cfg.init_q);
+          const q1 = set1 || (!reset && prevQ);
+          iecBistables.set(key, q1);
+          active = q1;
+          value = q1;
+          message = `SR · SET1=${set1 ? "1" : "0"}, RESET=${reset ? "1" : "0"} → Q1=${q1 ? "1" : "0"}`;
+          break;
+        }
+        case "logic_rs": {
+          const portVal = (name: string, idx: number) =>
+            inEdges.some((e, i) => ((e.toPort || "in") === name || ((e.toPort || "in") === "in" && i === idx)) && inStates[i].active);
+          const set = portVal("set", 0);
+          const reset1 = portVal("reset1", 1);
+          const key = stateKey(node.id);
+          const prevQ = iecBistables.has(key) ? Boolean(iecBistables.get(key)) : Boolean(cfg.init_q);
+          const q1 = !reset1 && (set || prevQ);
+          iecBistables.set(key, q1);
+          active = q1;
+          value = q1;
+          message = `RS · SET=${set ? "1" : "0"}, RESET1=${reset1 ? "1" : "0"} → Q1=${q1 ? "1" : "0"}`;
+          break;
+        }
+        case "logic_ctu": {
+          const portVal = (name: string, idx: number) =>
+            inEdges.some((e, i) => ((e.toPort || "in") === name || ((e.toPort || "in") === "in" && i === idx)) && inStates[i].active);
+          const cu = portVal("cu", 0);
+          const reset = portVal("reset", 1);
+          const pv = Math.trunc(Number(cfg.pv ?? 5));
+          const key = stateKey(node.id);
+          const prev = iecCounters.get(key) || { cv: 0, prev_cu: false, prev_cd: false };
+          let cv = prev.cv;
+          if (reset) cv = 0;
+          else if (cu && !prev.prev_cu) cv += 1;
+          const q = cv >= pv;
+          iecCounters.set(key, { cv, prev_cu: cu, prev_cd: prev.prev_cd });
+          active = q;
+          value = cv;
+          message = `CTU · CV=${cv}/${pv} → Q=${q ? "1" : "0"}`;
+          break;
+        }
+        case "logic_ctd": {
+          const portVal = (name: string, idx: number) =>
+            inEdges.some((e, i) => ((e.toPort || "in") === name || ((e.toPort || "in") === "in" && i === idx)) && inStates[i].active);
+          const cd = portVal("cd", 0);
+          const load = portVal("load", 1);
+          const pv = Math.trunc(Number(cfg.pv ?? 5));
+          const key = stateKey(node.id);
+          const prev = iecCounters.get(key) || { cv: pv, prev_cu: false, prev_cd: false };
+          let cv = prev.cv;
+          if (load) cv = pv;
+          else if (cd && !prev.prev_cd) cv -= 1;
+          const q = cv <= 0;
+          iecCounters.set(key, { cv, prev_cu: prev.prev_cu, prev_cd: cd });
+          active = q;
+          value = cv;
+          message = `CTD · CV=${cv}/${pv} → Q=${q ? "1" : "0"}`;
+          break;
+        }
+        case "logic_ctud": {
+          const portVal = (name: string, idx: number) =>
+            inEdges.some((e, i) => ((e.toPort || "in") === name || ((e.toPort || "in") === "in" && i === idx)) && inStates[i].active);
+          const cu = portVal("cu", 0);
+          const cd = portVal("cd", 1);
+          const reset = portVal("reset", 2);
+          const load = portVal("load", 3);
+          const pv = Math.trunc(Number(cfg.pv ?? 5));
+          const key = stateKey(node.id);
+          const prev = iecCounters.get(key) || { cv: 0, prev_cu: false, prev_cd: false };
+          let cv = prev.cv;
+          if (reset) cv = 0;
+          else if (load) cv = pv;
+          else {
+            if (cu && !prev.prev_cu) cv += 1;
+            if (cd && !prev.prev_cd) cv -= 1;
+          }
+          const qu = cv >= pv;
+          const qd = cv <= 0;
+          iecCounters.set(key, { cv, prev_cu: cu, prev_cd: cd });
+          active = qu || qd;
+          value = cv;
+          portActive = { qu, qd };
+          message = `CTUD · CV=${cv}/${pv} → QU=${qu ? "1" : "0"}, QD=${qd ? "1" : "0"}`;
+          break;
+        }
+        case "time_ton": {
+          const inVal = inStates.some((s) => s.active);
+          const ptMs = Math.max(0, Math.min(86_400_000, Number(cfg.pt_ms ?? 5000)));
+          const nowMs = now.getTime();
+          const key = stateKey(node.id);
+          const prev = iecTimers.get(key) || { started_at_ms: null, prev_in: false, q: false, et_ms: 0 };
+          let started = prev.started_at_ms;
+          let q = prev.q;
+          let et = 0;
+          if (!inVal) {
+            started = null;
+            q = false;
+            et = 0;
+          } else {
+            if (ptMs === 0) {
+              started = null;
+              q = true;
+              et = 0;
+            } else if (q) {
+              started = null;
+              et = ptMs;
+            } else {
+              if (started === null) started = nowMs;
+              et = Math.min(ptMs, Math.max(0, nowMs - started));
+              if (et >= ptMs) {
+                q = true;
+                started = null;
+              } else {
+                q = false;
+                pendingTimers.push({ node_id: node.id, fire_at_ms: started + ptMs });
+              }
+            }
+          }
+          iecTimers.set(key, { started_at_ms: started, prev_in: inVal, q, et_ms: et });
+          active = q;
+          value = et;
+          message = `TON · IN=${inVal ? "1" : "0"}, ET=${et}/${ptMs} ms → Q=${q ? "1" : "0"}`;
+          break;
+        }
+        case "time_tof": {
+          const inVal = inStates.some((s) => s.active);
+          const ptMs = Math.max(0, Math.min(86_400_000, Number(cfg.pt_ms ?? 5000)));
+          const nowMs = now.getTime();
+          const key = stateKey(node.id);
+          const prev = iecTimers.get(key) || { started_at_ms: null, prev_in: false, q: false, et_ms: 0 };
+          let started = prev.started_at_ms;
+          let q = prev.q;
+          let et = 0;
+          if (inVal) {
+            started = null;
+            q = true;
+            et = 0;
+          } else {
+            if (prev.prev_in) {
+              if (ptMs === 0) {
+                started = null;
+                q = false;
+                et = 0;
+              } else {
+                started = nowMs;
+                q = true;
+                et = 0;
+                pendingTimers.push({ node_id: node.id, fire_at_ms: nowMs + ptMs });
+              }
+            } else if (started !== null) {
+              et = Math.min(ptMs, Math.max(0, nowMs - started));
+              if (et >= ptMs) {
+                q = false;
+                started = null;
+              } else {
+                q = true;
+                pendingTimers.push({ node_id: node.id, fire_at_ms: started + ptMs });
+              }
+            } else {
+              q = false;
+              et = 0;
+            }
+          }
+          iecTimers.set(key, { started_at_ms: started, prev_in: inVal, q, et_ms: et });
+          active = q;
+          value = et;
+          message = `TOF · IN=${inVal ? "1" : "0"}, ET=${et}/${ptMs} ms → Q=${q ? "1" : "0"}`;
+          break;
+        }
+        case "time_tp": {
+          const inVal = inStates.some((s) => s.active);
+          const ptMs = Math.max(0, Math.min(86_400_000, Number(cfg.pt_ms ?? 5000)));
+          const nowMs = now.getTime();
+          const key = stateKey(node.id);
+          const prev = iecTimers.get(key) || { started_at_ms: null, prev_in: false, q: false, et_ms: 0, active_pulse: false };
+          let started = prev.started_at_ms;
+          let pulsing = Boolean(prev.active_pulse);
+          let q = false;
+          let et = 0;
+          if (!pulsing && inVal && !prev.prev_in && ptMs > 0) {
+            pulsing = true;
+            started = nowMs;
+            q = true;
+            et = 0;
+            pendingTimers.push({ node_id: node.id, fire_at_ms: nowMs + ptMs });
+          } else if (pulsing && started !== null) {
+            et = Math.min(ptMs, Math.max(0, nowMs - started));
+            if (et >= ptMs) {
+              pulsing = false;
+              started = null;
+              q = false;
+            } else {
+              q = true;
+              pendingTimers.push({ node_id: node.id, fire_at_ms: started + ptMs });
+            }
+          }
+          iecTimers.set(key, { started_at_ms: started, prev_in: inVal, q, et_ms: et, active_pulse: pulsing });
+          active = q;
+          value = et;
+          message = `TP · IN=${inVal ? "1" : "0"}, ET=${et}/${ptMs} ms → Q=${q ? "1" : "0"}`;
           break;
         }
         case "logic_if_else": {
@@ -1941,5 +2194,6 @@ export async function executeFlowGraph(
     trace,
     executed_outputs: executedOutputs,
     failed_outputs: failedOutputs,
+    ...(pendingTimers.length > 0 ? { pending_timers: pendingTimers } : {}),
   };
 }

@@ -134,6 +134,14 @@
       case "logic_debounce": return `Entprellen: ${cfg.window_ms ?? 1000} ms`;
       case "logic_r_trig": return "Steigende Flanke (CLK: 0→1)";
       case "logic_f_trig": return "Fallende Flanke (CLK: 1→0)";
+      case "logic_sr": return "Bistabil · Setzen dominant";
+      case "logic_rs": return "Bistabil · Reset dominant";
+      case "logic_ctu": return `Vorwärtszähler · PV=${cfg.pv ?? 5}`;
+      case "logic_ctd": return `Rückwärtszähler · PV=${cfg.pv ?? 5}`;
+      case "logic_ctud": return `Auf/Ab-Zähler · PV=${cfg.pv ?? 5}`;
+      case "time_ton": return `Einschaltverz. · PT=${cfg.pt_ms ?? 5000} ms`;
+      case "time_tof": return `Ausschaltverz. · PT=${cfg.pt_ms ?? 5000} ms`;
+      case "time_tp": return `Impuls · PT=${cfg.pt_ms ?? 5000} ms`;
       case "time_timer": return `Timer: ${cfg.seconds ?? 5} s`;
       case "time_delay": return `Verzögerung: ${cfg.delay_ms ?? 2000} ms`;
       case "time_interval": return `Abstand: ${cfg.interval_s ?? 60} s`;
@@ -166,6 +174,20 @@
     })();
     return base;
   }
+
+  const BLOCK_PIN_HELP = {
+    logic_r_trig: ["CLK: Eingangssignal", "Q: Kurzer Impuls (1× WAHR) bei Wechsel 0 → 1"],
+    logic_f_trig: ["CLK: Eingangssignal", "Q: Kurzer Impuls (1× WAHR) bei Wechsel 1 → 0"],
+    logic_sr: ["SET1: Setzt Ausgang Q1 auf 1 (hat Vorrang)", "RESET: Setzt Ausgang Q1 auf 0", "Q1: Gespeicherter Zustand"],
+    logic_rs: ["SET: Setzt Ausgang Q1 auf 1", "RESET1: Setzt Ausgang Q1 auf 0 (hat Vorrang)", "Q1: Gespeicherter Zustand"],
+    logic_ctu: ["CU: Zählt bei 0 → 1 um +1 hoch", "RESET: Setzt Zählerstand CV auf 0", "Q: WAHR sobald CV ≥ PV"],
+    logic_ctd: ["CD: Zählt bei 0 → 1 um −1 runter", "LOAD: Lädt Sollwert PV in CV", "Q: WAHR sobald CV ≤ 0"],
+    logic_ctud: ["CU: Hochzählen (+1)", "CD: Runterzählen (−1)", "RESET: CV auf 0", "LOAD: CV auf PV", "QU: CV ≥ PV · QD: CV ≤ 0"],
+    time_ton: ["IN: Startet die Zeit PT solange 1", "Q: Wird erst nach Ablauf von PT auf 1 geschaltet"],
+    time_tof: ["IN: Schaltet Q sofort auf 1", "Q: Bleibt nach 1 → 0 noch für PT lang auf 1"],
+    time_tp: ["IN: Startet bei 0 → 1 einen Impuls", "Q: Bleibt genau PT lang auf 1"],
+    logic_if_else: ["Ja: Ausgang wenn Bedingung erfüllt", "Nein: Ausgang wenn nicht erfüllt"],
+  };
 
   function clientAutoLayout(nodes, edges, catalog) {
     if (!nodes.length) return nodes;
@@ -877,9 +899,10 @@
       if (nodeEl && stageRect && stageRect.width > 0) {
         const selector =
           kind === "in"
-            ? ".fe-port-in"
+            ? `.fe-port-in[data-port="${portName || "in"}"]`
             : `.fe-port-out[data-port="${portName || "out"}"]`;
-        const portEl = nodeEl.querySelector(selector) || (kind === "out" ? nodeEl.querySelector(".fe-port-out") : null);
+        const fallbackSel = kind === "in" ? ".fe-port-in" : ".fe-port-out";
+        const portEl = nodeEl.querySelector(selector) || nodeEl.querySelector(fallbackSel);
         if (portEl) {
           const pr = portEl.getBoundingClientRect();
           if (pr.width > 0 || pr.height > 0) {
@@ -908,10 +931,11 @@
         const to = nodeMap.get(edge.to);
         if (!from || !to) continue;
         const fromDef = nodeDef(from.type);
+        const toDef = nodeDef(to.type);
         const h1 = from.collapsed ? 46 : 86;
         const h2 = to.collapsed ? 46 : 86;
         const p1 = getPortCoords(from, "out", edge.fromPort || "out", fromDef, h1, stageRect, zoom);
-        const p2 = getPortCoords(to, "in", "in", null, h2, stageRect, zoom);
+        const p2 = getPortCoords(to, "in", edge.toPort || "in", toDef, h2, stageRect, zoom);
         const x1 = p1.x;
         const y1 = p1.y;
         const x2 = p2.x;
@@ -1059,7 +1083,10 @@
         const isExpanded = expandedDetailIds.has(node.id);
         const nodeH = node.collapsed ? 46 : 86;
 
+        const inPorts = def?.inputPorts?.length ? def.inputPorts : def && def.inputs > 0 ? ["in"] : [];
         const outPorts = def?.outputPorts?.length ? def.outputPorts : def && def.outputs > 0 ? ["out"] : [];
+        const hasMultiIn = inPorts.length > 1;
+        const hasNamedPorts = inPorts.length > 1 || (outPorts.length > 1 && !outPorts.includes("true"));
 
         const el = h(
           "div",
@@ -1070,6 +1097,8 @@
               (isSel ? " is-selected" : "") +
               (node.locked ? " is-locked" : "") +
               (node.collapsed ? " is-collapsed" : "") +
+              (inPorts.length > 2 ? " has-multi-in" : hasMultiIn ? " has-dual-in" : "") +
+              (hasNamedPorts ? " has-port-labels" : "") +
               (lastTriggeredNodeId === node.id ? " is-last-triggered" : "") +
               (connectFrom?.nodeId === node.id ? " is-connecting" : "") +
               (issue?.level === "error" ? " is-err" : issue?.level === "warning" ? " has-warn" : "") +
@@ -1092,29 +1121,46 @@
               paintInspector();
             },
           },
-          def && def.inputs > 0
-            ? h("button", {
-                type: "button",
-                class: "fe-port fe-port-in",
-                title: "Eingang verbinden",
-                onclick: (e) => {
-                  e.stopPropagation();
-                  if (connectFrom && connectFrom.nodeId !== node.id) {
-                    const exists = activeFlow.edges.some((ed) => ed.from === connectFrom.nodeId && ed.to === node.id && (ed.fromPort || "out") === connectFrom.port);
-                    if (!exists) {
-                      activeFlow.edges.push({
-                        id: `e_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
-                        from: connectFrom.nodeId,
-                        to: node.id,
-                        fromPort: connectFrom.port || "out",
-                        toPort: "in",
-                      });
-                      pushHistory();
-                    }
-                    connectFrom = null;
-                    paintCanvas();
+          inPorts.map((inPortName, inIdx) => {
+            const topPct = Math.round(((inIdx + 1) / (inPorts.length + 1)) * 100);
+            const inLabel = inPortName === "in" ? "" : inPortName.toUpperCase();
+            return h("button", {
+              type: "button",
+              "data-port": inPortName,
+              class: "fe-port fe-port-in",
+              style: inPorts.length > 1 ? `top:${topPct}%` : "",
+              title: inLabel ? `Eingang „${inLabel}“ verbinden` : "Eingang verbinden",
+              onclick: (e) => {
+                e.stopPropagation();
+                if (connectFrom && connectFrom.nodeId !== node.id) {
+                  const targetPort = inPortName || "in";
+                  const exists = activeFlow.edges.some(
+                    (ed) =>
+                      ed.from === connectFrom.nodeId &&
+                      ed.to === node.id &&
+                      (ed.fromPort || "out") === (connectFrom.port || "out") &&
+                      (ed.toPort || "in") === targetPort,
+                  );
+                  if (!exists) {
+                    activeFlow.edges.push({
+                      id: `e_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+                      from: connectFrom.nodeId,
+                      to: node.id,
+                      fromPort: connectFrom.port || "out",
+                      toPort: targetPort,
+                    });
+                    pushHistory();
                   }
-                },
+                  connectFrom = null;
+                  paintCanvas();
+                }
+              },
+            });
+          }),
+          hasMultiIn
+            ? inPorts.map((inPortName, inIdx) => {
+                const topPct = Math.round(((inIdx + 1) / (inPorts.length + 1)) * 100);
+                return h("span", { class: "fe-port-lbl is-in", style: `top:${topPct}%` }, inPortName.toUpperCase());
               })
             : null,
           h(
@@ -1168,7 +1214,18 @@
             : null,
           outPorts.map((portName, portIdx) => {
             const topPct = Math.round(((portIdx + 1) / (outPorts.length + 1)) * 100);
-            const pLabel = portName === "true" ? "Ja" : portName === "false" ? "Nein" : portName === "default" ? "Sonst" : portName.startsWith("case_") ? `F${Number(portName.slice(5)) + 1}` : "";
+            const pLabel =
+              portName === "true"
+                ? "Ja"
+                : portName === "false"
+                  ? "Nein"
+                  : portName === "default"
+                    ? "Sonst"
+                    : portName.startsWith("case_")
+                      ? `F${Number(portName.slice(5)) + 1}`
+                      : portName === "out"
+                        ? ""
+                        : portName.toUpperCase();
             return h("button", {
               type: "button",
               "data-port": portName,
@@ -1186,6 +1243,12 @@
               },
             });
           }),
+          outPorts.length > 1 && !outPorts.includes("true") && !outPorts.includes("default")
+            ? outPorts.map((portName, portIdx) => {
+                const topPct = Math.round(((portIdx + 1) / (outPorts.length + 1)) * 100);
+                return h("span", { class: "fe-port-lbl is-out", style: `top:${topPct}%` }, portName.toUpperCase());
+              })
+            : null,
         );
 
         // Smooth single or multi-block drag (respecting lock + snap-to-grid)
@@ -1444,11 +1507,6 @@
         fields.push(h("label", {}, "Zeitfenster (ms)", h("input", { type: "number", min: 0, value: cfg.window_ms ?? 1000, oninput: (e) => upd("window_ms", Number(e.target.value)) })));
       }
       if (node.type === "logic_r_trig" || node.type === "logic_f_trig") {
-        fields.push(h("p", { class: "small muted" },
-          node.type === "logic_r_trig"
-            ? "Beckhoff R_TRIG: Eingang CLK, Ausgang Q. Q wird genau einmal WAHR, wenn CLK von 0 auf 1 wechselt (Q = CLK UND NICHT M)."
-            : "Beckhoff F_TRIG: Eingang CLK, Ausgang Q. Q wird genau einmal WAHR, wenn CLK von 1 auf 0 wechselt (Q = NICHT CLK UND M).",
-        ));
         fields.push(h("label", { class: "check" },
           h("input", {
             type: "checkbox",
@@ -1457,6 +1515,22 @@
           }),
           "Startwert M (vorheriger CLK) = 1",
         ));
+      }
+      if (node.type === "logic_sr" || node.type === "logic_rs") {
+        fields.push(h("label", { class: "check" },
+          h("input", {
+            type: "checkbox",
+            checked: Boolean(cfg.init_q),
+            onchange: (e) => upd("init_q", e.target.checked ? true : false),
+          }),
+          "Startwert Q1 = 1",
+        ));
+      }
+      if (node.type === "logic_ctu" || node.type === "logic_ctd" || node.type === "logic_ctud") {
+        fields.push(h("label", {}, "Sollwert PV", h("input", { type: "number", step: 1, value: cfg.pv ?? 5, oninput: (e) => upd("pv", Number(e.target.value)) })));
+      }
+      if (node.type === "time_ton" || node.type === "time_tof" || node.type === "time_tp") {
+        fields.push(h("label", {}, "Vorgabezeit PT (ms)", h("input", { type: "number", min: 0, step: 100, value: cfg.pt_ms ?? 5000, oninput: (e) => upd("pt_ms", Math.max(0, Number(e.target.value))) })));
       }
       if (node.type === "in_mqtt" || node.type === "out_mqtt") {
         fields.push(h("label", {}, "MQTT-Topic", h("input", { value: cfg.topic || "", oninput: (e) => upd("topic", e.target.value) })));
@@ -1604,10 +1678,25 @@
           ]
         : [];
 
+      const pinHints = BLOCK_PIN_HELP[node.type] || null;
+      const helpBox = h(
+        "div",
+        { class: "fe-block-help" },
+        h("div", { class: "fe-block-help-title" }, "So funktioniert dieser Block"),
+        h("p", { class: "fe-block-help-desc" }, def?.description || "Kein Hilfetext hinterlegt."),
+        pinHints
+          ? h(
+              "ul",
+              { class: "fe-block-help-pins" },
+              pinHints.map((line) => h("li", {}, line)),
+            )
+          : null,
+      );
+
       setChildren(
         inspectorHost,
         h("h3", {}, def?.label || node.type),
-        h("p", { class: "small muted" }, def?.description || ""),
+        helpBox,
         h("div", { class: "fe-insp-fields" }, fields, advFields),
         h("div", { class: "btns", style: "margin-top:10px;flex-wrap:wrap" },
           h("button", { type: "button", class: "sm", onclick: duplicateSelected }, "Duplizieren"),
@@ -1645,7 +1734,30 @@
     window.__shFlowEditorKeyHandler = onFlowKeydown;
     window.addEventListener("keydown", onFlowKeydown);
 
+    function addNodeFromCatalog(item, x, y) {
+      if (!activeFlow || !item) return;
+      const n = {
+        id: `n_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+        type: item.type,
+        label: item.label,
+        x: Math.max(0, snapCoord(x, snapGrid)),
+        y: Math.max(0, snapCoord(y, snapGrid)),
+        config: JSON.parse(JSON.stringify(item.defaultConfig || {})),
+      };
+      activeFlow.nodes.push(n);
+      selectedIds = new Set([n.id]);
+      selectedEdgeId = null;
+      pushHistory();
+      paintCanvas();
+      paintInspector();
+    }
+
     function paintPalette() {
+      root.querySelectorAll(".fe-cat-filters button[data-cat]").forEach((btn) => {
+        const active = btn.getAttribute("data-cat") === catFilter;
+        btn.classList.toggle("is-active", active);
+        btn.setAttribute("aria-pressed", active ? "true" : "false");
+      });
       const q = searchQuery.trim().toLowerCase();
       const filtered = catalog.filter((c) => {
         if (catFilter !== "all" && c.category !== catFilter) return false;
@@ -1661,23 +1773,23 @@
           items.map((item) =>
             h("button", {
               type: "button",
+              draggable: "true",
               class: `fe-pal-item fe-cat-${cat}`,
-              title: item.description,
+              title: `${item.description} (Ziehen oder klicken zum Hinzufügen)`,
+              ondragstart: (e) => {
+                if (e.dataTransfer) {
+                  e.dataTransfer.setData("application/x-sh-flow-node", item.type);
+                  e.dataTransfer.setData("text/plain", item.type);
+                  e.dataTransfer.effectAllowed = "copy";
+                }
+              },
               onclick: () => {
                 if (!activeFlow) return;
-                const n = {
-                  id: `n_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
-                  type: item.type,
-                  label: item.label,
-                  x: snapCoord(60 + (activeFlow.nodes.length % 4) * 60, snapGrid),
-                  y: snapCoord(60 + (activeFlow.nodes.length % 5) * 50, snapGrid),
-                  config: JSON.parse(JSON.stringify(item.defaultConfig || {})),
-                };
-                activeFlow.nodes.push(n);
-                selectedIds = new Set([n.id]);
-                pushHistory();
-                paintCanvas();
-                paintInspector();
+                addNodeFromCatalog(
+                  item,
+                  60 + (activeFlow.nodes.length % 4) * 60,
+                  60 + (activeFlow.nodes.length % 5) * 50,
+                );
               },
             }, item.label),
           ),
@@ -1702,6 +1814,39 @@
         canvasStage,
       );
       viewportHostEl = canvasViewport;
+
+      // Drag & drop blocks from side menu onto the canvas
+      canvasViewport.addEventListener("dragover", (ev) => {
+        if (!activeFlow) return;
+        const dt = ev.dataTransfer;
+        const hasType =
+          dt &&
+          (Array.from(dt.types || []).includes("application/x-sh-flow-node") ||
+            Array.from(dt.types || []).includes("text/plain"));
+        if (!hasType) return;
+        ev.preventDefault();
+        dt.dropEffect = "copy";
+        canvasViewport.classList.add("is-drop-target");
+      });
+      canvasViewport.addEventListener("dragleave", (ev) => {
+        if (!canvasViewport.contains(ev.relatedTarget)) {
+          canvasViewport.classList.remove("is-drop-target");
+        }
+      });
+      canvasViewport.addEventListener("drop", (ev) => {
+        canvasViewport.classList.remove("is-drop-target");
+        if (!activeFlow) return;
+        const dt = ev.dataTransfer;
+        const nodeType = dt ? dt.getData("application/x-sh-flow-node") || dt.getData("text/plain") : "";
+        const item = catalog.find((c) => c.type === nodeType);
+        if (!item) return;
+        ev.preventDefault();
+        const stageRect = canvasStage.getBoundingClientRect();
+        const zoom = viewport.zoom || 1;
+        const x = (ev.clientX - stageRect.left) / zoom - NODE_W / 2;
+        const y = (ev.clientY - stageRect.top) / zoom - 36;
+        addNodeFromCatalog(item, x, y);
+      });
 
       // Mouse wheel zoom
       canvasViewport.addEventListener("wheel", (ev) => {
@@ -1852,6 +1997,8 @@
                 [["all", "Alle"], ["input", "Ein"], ["logic", "Logik"], ["time", "Zeit"], ["output", "Aus"]].map(([id, lbl]) =>
                   h("button", {
                     type: "button",
+                    "data-cat": id,
+                    "aria-pressed": catFilter === id ? "true" : "false",
                     class: "sm ghost" + (catFilter === id ? " is-active" : ""),
                     onclick: () => { catFilter = id; paintPalette(); },
                   }, lbl),

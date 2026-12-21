@@ -6229,6 +6229,7 @@ const lastKnownPinValues = new Map<string, string>();
 const activeFlowIds = new Set<number>();
 const flowNodeLastRun = new Map<string, number>();
 const flowDebounceByNode = new Map<string, number>();
+const flowScheduledTimers = new Map<string, NodeJS.Timeout>();
 
 function normalizeDeviceKey(val: unknown): string {
   return String(val || "").trim().toLowerCase().replace(/[^a-z0-9:._/-]/g, "");
@@ -6707,6 +6708,9 @@ function buildFlowExecutionContext(
     countdowns: persistentFlow.countdowns,
     debounceByNode: flowDebounceByNode,
     edgeStateByNode: dryRun ? new Map(persistentFlow.edgeStates) : persistentFlow.edgeStates,
+    iecBistables: dryRun ? new Map(persistentFlow.iecBistables) : persistentFlow.iecBistables,
+    iecCounters: dryRun ? new Map(persistentFlow.iecCounters) : persistentFlow.iecCounters,
+    iecTimers: dryRun ? new Map(persistentFlow.iecTimers) : persistentFlow.iecTimers,
     ...(flowId ? { stateKeyPrefix: `${flowId}:` } : {}),
     ...(sunTimes ? { solarInfo: { sunrise_hhmm: sunTimes.sunrise_hhmm, sunset_hhmm: sunTimes.sunset_hhmm } } : {}),
     readBundleValue: (bundleId: number) => {
@@ -6776,6 +6780,47 @@ function buildFlowExecutionContext(
   };
 }
 
+function schedulePendingFlowTimers(
+  flowId: number,
+  pendingTimers: Array<{ node_id: string; fire_at_ms: number }> | undefined,
+  triggerType: "manual" | "pin" | "sensor" | "device" | "mqtt" | "schedule" | "discovered",
+  ev?: DomainEvent & { reconnected?: boolean; protocol?: string },
+) {
+  if (!pendingTimers || !pendingTimers.length) return;
+  for (const pt of pendingTimers) {
+    const key = `${flowId}:${pt.node_id}`;
+    const existing = flowScheduledTimers.get(key);
+    if (existing) clearTimeout(existing);
+    const delayMs = Math.max(50, Math.min(86_400_000, pt.fire_at_ms - Date.now()));
+    const timer = setTimeout(async () => {
+      flowScheduledTimers.delete(key);
+      if (activeFlowIds.has(flowId)) return;
+      const row = store.db.getFlowGraph(flowId);
+      if (!row || !row.enabled) return;
+      let nodes: FlowNode[] = [];
+      let edges: FlowEdge[] = [];
+      try {
+        nodes = JSON.parse(row.nodes_json || "[]");
+        edges = JSON.parse(row.edges_json || "[]");
+      } catch {
+        return;
+      }
+      activeFlowIds.add(flowId);
+      try {
+        const res = await executeFlowGraph(nodes, edges, buildFlowExecutionContext(triggerType, ev, false, flowId));
+        store.db.updateFlowGraph(flowId, { last_error: res.ok ? null : `${res.failed_outputs} Ausgang/Ausgänge fehlgeschlagen` });
+        schedulePendingFlowTimers(flowId, res.pending_timers, triggerType, ev);
+      } catch (err) {
+        store.db.updateFlowGraph(flowId, { last_error: err instanceof Error ? err.message : String(err) });
+      } finally {
+        activeFlowIds.delete(flowId);
+      }
+    }, delayMs);
+    timer.unref?.();
+    flowScheduledTimers.set(key, timer);
+  }
+}
+
 async function evaluateFlowsForEvent(ev: DomainEvent & { reconnected?: boolean; protocol?: string }) {
   const triggerType =
     ev.type === "pin.change" ? "pin" : ev.type === "sensor.reading" ? "sensor" : "device";
@@ -6821,6 +6866,7 @@ async function evaluateFlowsForEvent(ev: DomainEvent & { reconnected?: boolean; 
     try {
       const res = await executeFlowGraph(nodes, edges, buildFlowExecutionContext(triggerType, ev, false, row.id));
       store.db.updateFlowGraph(row.id, { last_error: res.ok ? null : `${res.failed_outputs} Ausgang/Ausgänge fehlgeschlagen` });
+      schedulePendingFlowTimers(row.id, res.pending_timers, triggerType, ev);
     } catch (err) {
       store.db.updateFlowGraph(row.id, { last_error: err instanceof Error ? err.message : String(err) });
     } finally {
@@ -7028,6 +7074,9 @@ app.post("/api/flows/:id/run", async (req: Request, res: Response) => {
   activeFlowIds.add(id);
   try {
     const result = await executeFlowGraph(nodes, edges, buildFlowExecutionContext("manual", undefined, dryRun, id));
+    if (!dryRun) {
+      schedulePendingFlowTimers(id, result.pending_timers, "manual");
+    }
     res.json({ ...result, dry_run: dryRun });
   } finally {
     activeFlowIds.delete(id);

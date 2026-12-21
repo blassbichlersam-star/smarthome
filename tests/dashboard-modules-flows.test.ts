@@ -647,3 +647,206 @@ test("flows negation & triggers: frontend editor and stylesheet wiring", () => {
   assert.doesNotMatch(styleCss, /\.fe-mini-badge\.is-negated/);
 });
 
+test("flows Beckhoff standard blocks: SR, RS, CTU, CTD, CTUD, TON, TOF, TP and SQLite persistence", async () => {
+  for (const t of [
+    "logic_sr",
+    "logic_rs",
+    "logic_ctu",
+    "logic_ctd",
+    "logic_ctud",
+    "time_ton",
+    "time_tof",
+    "time_tp",
+  ]) {
+    assert.ok(FLOW_NODE_CATALOG.some((d) => d.type === t), `${t} must exist in catalog`);
+  }
+
+  // SR (set-dominant) vs RS (reset-dominant)
+  const bistables = new Map<string, boolean>();
+  const runBistable = async (type: "logic_sr" | "logic_rs", p1: boolean, p2: boolean) => {
+    const names = type === "logic_sr" ? ["set1", "reset"] : ["set", "reset1"];
+    const res = await executeFlowGraph(
+      [
+        { id: "a", type: "in_device_online", x: 0, y: 0, config: { device_id: 1 } },
+        { id: "b", type: "in_device_online", x: 0, y: 100, config: { device_id: 2 } },
+        { id: "ff", type, x: 220, y: 50, config: {} },
+      ],
+      [
+        { id: "e1", from: "a", to: "ff", toPort: names[0] },
+        { id: "e2", from: "b", to: "ff", toPort: names[1] },
+      ],
+      makeDryRunCtx({
+        iecBistables: bistables,
+        stateKeyPrefix: `${type}:`,
+        readDeviceOnline: (id) => (id === 1 ? p1 : p2),
+      }),
+    );
+    return Boolean(res.trace.find((t) => t.node_id === "ff")?.active);
+  };
+  assert.equal(await runBistable("logic_sr", true, false), true);
+  assert.equal(await runBistable("logic_sr", false, false), true, "SR holds Q1");
+  assert.equal(await runBistable("logic_sr", true, true), true, "SR is set-dominant");
+  assert.equal(await runBistable("logic_sr", false, true), false);
+
+  assert.equal(await runBistable("logic_rs", true, false), true);
+  assert.equal(await runBistable("logic_rs", false, false), true, "RS holds Q1");
+  assert.equal(await runBistable("logic_rs", true, true), false, "RS is reset-dominant");
+
+  // CTU & CTD & CTUD
+  const iecCounters = new Map<string, { cv: number; prev_cu: boolean; prev_cd: boolean }>();
+  const runCtu = async (cu: boolean, rst: boolean) => {
+    const res = await executeFlowGraph(
+      [
+        { id: "cu", type: "in_device_online", x: 0, y: 0, config: { device_id: 1 } },
+        { id: "rst", type: "in_device_online", x: 0, y: 100, config: { device_id: 2 } },
+        { id: "c", type: "logic_ctu", x: 220, y: 50, config: { pv: 2 } },
+      ],
+      [
+        { id: "e1", from: "cu", to: "c", toPort: "cu" },
+        { id: "e2", from: "rst", to: "c", toPort: "reset" },
+      ],
+      makeDryRunCtx({ iecCounters, readDeviceOnline: (id) => (id === 1 ? cu : rst) }),
+    );
+    return res.trace.find((t) => t.node_id === "c")!;
+  };
+  assert.equal((await runCtu(true, false)).value, 1);
+  assert.equal((await runCtu(true, false)).value, 1, "CTU counts rising edges only");
+  assert.equal((await runCtu(false, false)).value, 1);
+  const ctuHit = await runCtu(true, false);
+  assert.equal(ctuHit.value, 2);
+  assert.equal(ctuHit.active, true, "CTU Q=true when CV >= PV");
+  assert.equal((await runCtu(false, true)).value, 0, "CTU resets on RESET");
+
+  const runCtud = async (cu: boolean, cd: boolean, rst: boolean, load: boolean) => {
+    const res = await executeFlowGraph(
+      [
+        { id: "cu", type: "in_device_online", x: 0, y: 0, config: { device_id: 1 } },
+        { id: "cd", type: "in_device_online", x: 0, y: 60, config: { device_id: 2 } },
+        { id: "rst", type: "in_device_online", x: 0, y: 120, config: { device_id: 3 } },
+        { id: "ld", type: "in_device_online", x: 0, y: 180, config: { device_id: 4 } },
+        { id: "ud", type: "logic_ctud", x: 220, y: 80, config: { pv: 3 } },
+        { id: "oQu", type: "out_device_on", x: 440, y: 40, config: { bundle_id: 1 } },
+        { id: "oQd", type: "out_device_on", x: 440, y: 120, config: { bundle_id: 2 } },
+      ],
+      [
+        { id: "e1", from: "cu", to: "ud", toPort: "cu" },
+        { id: "e2", from: "cd", to: "ud", toPort: "cd" },
+        { id: "e3", from: "rst", to: "ud", toPort: "reset" },
+        { id: "e4", from: "ld", to: "ud", toPort: "load" },
+        { id: "e5", from: "ud", fromPort: "qu", to: "oQu" },
+        { id: "e6", from: "ud", fromPort: "qd", to: "oQd" },
+      ],
+      makeDryRunCtx({
+        iecCounters,
+        stateKeyPrefix: "ud:",
+        readDeviceOnline: (id) => (id === 1 ? cu : id === 2 ? cd : id === 3 ? rst : load),
+      }),
+    );
+    return {
+      cv: res.trace.find((t) => t.node_id === "ud")?.value,
+      qu: res.trace.find((t) => t.node_id === "oQu")?.active,
+      qd: res.trace.find((t) => t.node_id === "oQd")?.active,
+    };
+  };
+  assert.deepEqual(await runCtud(false, false, false, true), { cv: 3, qu: true, qd: false });
+  assert.deepEqual(await runCtud(false, true, false, false), { cv: 2, qu: false, qd: false });
+  assert.deepEqual(await runCtud(false, false, true, false), { cv: 0, qu: false, qd: true });
+
+  // CTD
+  const runCtd = async (cd: boolean, load: boolean) => {
+    const res = await executeFlowGraph(
+      [
+        { id: "cd", type: "in_device_online", x: 0, y: 0, config: { device_id: 1 } },
+        { id: "ld", type: "in_device_online", x: 0, y: 60, config: { device_id: 2 } },
+        { id: "d", type: "logic_ctd", x: 220, y: 30, config: { pv: 1 } },
+      ],
+      [
+        { id: "e1", from: "cd", to: "d", toPort: "cd" },
+        { id: "e2", from: "ld", to: "d", toPort: "load" },
+      ],
+      makeDryRunCtx({ iecCounters, stateKeyPrefix: "ctd:", readDeviceOnline: (id) => (id === 1 ? cd : load) }),
+    );
+    return res.trace.find((t) => t.node_id === "d")!;
+  };
+  assert.equal((await runCtd(false, true)).value, 1);
+  const ctdZero = await runCtd(true, false);
+  assert.equal(ctdZero.value, 0);
+  assert.equal(ctdZero.active, true, "CTD Q=true when CV <= 0");
+
+  // TON, TOF, TP
+  const iecTimers = new Map<string, { started_at_ms: number | null; prev_in: boolean; q: boolean; et_ms: number; active_pulse?: boolean }>();
+  const runTimer = async (type: "time_ton" | "time_tof" | "time_tp", inVal: boolean, nowMs: number) => {
+    const res = await executeFlowGraph(
+      [
+        { id: "in", type: "in_device_online", x: 0, y: 0, config: { device_id: 1 } },
+        { id: "tm", type, x: 220, y: 0, config: { pt_ms: 1000 } },
+      ],
+      [{ id: "e1", from: "in", to: "tm" }],
+      makeDryRunCtx({ iecTimers, stateKeyPrefix: `${type}:`, now: new Date(nowMs), readDeviceOnline: () => inVal }),
+    );
+    return { q: res.trace.find((t) => t.node_id === "tm")?.active, pending: res.pending_timers || [] };
+  };
+
+  // TON: off -> on (still false, pending scheduled) -> +1000ms (true!) -> off (false)
+  assert.equal((await runTimer("time_ton", true, 1000)).q, false);
+  assert.equal((await runTimer("time_ton", true, 1500)).pending.length, 1);
+  assert.equal((await runTimer("time_ton", true, 2000)).q, true);
+  assert.equal((await runTimer("time_ton", false, 2100)).q, false);
+
+  // TOF: on (true) -> off (still true, pending!) -> +1000ms (false!)
+  assert.equal((await runTimer("time_tof", true, 1000)).q, true);
+  const tofStart = await runTimer("time_tof", false, 2000);
+  assert.equal(tofStart.q, true);
+  assert.equal(tofStart.pending.length, 1);
+  assert.equal((await runTimer("time_tof", false, 2500)).q, true);
+  assert.equal((await runTimer("time_tof", false, 3000)).q, false);
+
+  // TP: rising edge starts pulse -> holds even when IN drops -> ends at PT
+  assert.equal((await runTimer("time_tp", true, 1000)).q, true);
+  assert.equal((await runTimer("time_tp", false, 1500)).q, true);
+  assert.equal((await runTimer("time_tp", false, 2000)).q, false);
+
+  // SQLite persistence check for iec_bistable, iec_counter, iec_timer
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sh-iec-"));
+  const dbPath = path.join(dir, "smarthome.sqlite");
+  try {
+    let db = new SmarthomeDatabase(dbPath);
+    const m1 = loadPersistentFlowMaps(db);
+    m1.iecBistables.set("1:sr", true);
+    m1.iecCounters.set("1:ctu", { cv: 3, prev_cu: true, prev_cd: false });
+    m1.iecTimers.set("1:ton", { started_at_ms: 1000, prev_in: true, q: false, et_ms: 200 });
+    db.close();
+
+    db = new SmarthomeDatabase(dbPath);
+    const m2 = loadPersistentFlowMaps(db);
+    assert.equal(m2.iecBistables.get("1:sr"), true);
+    assert.deepEqual(m2.iecCounters.get("1:ctu"), { cv: 3, prev_cu: true, prev_cd: false });
+    assert.deepEqual(m2.iecTimers.get("1:ton"), { started_at_ms: 1000, prev_in: true, q: false, et_ms: 200, active_pulse: false });
+    db.close();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+
+  // Frontend filter active box & multi-port checks
+  const editorJs = fs.readFileSync("public/flow-editor.js", "utf8");
+  const styleCss = fs.readFileSync("public/style.css", "utf8");
+  assert.match(editorJs, /\.fe-cat-filters button\[data-cat\]/);
+  assert.match(editorJs, /classList\.toggle\("is-active"/);
+  assert.match(editorJs, /fe-port-lbl/);
+  assert.match(editorJs, /logic_sr/);
+  assert.match(editorJs, /time_ton/);
+  assert.match(styleCss, /\.fe-port-lbl/);
+  assert.match(styleCss, /\.fe-cat-filters button\.is-active/);
+
+  // Drag-and-drop from side menu and block explanation box checks
+  assert.match(editorJs, /draggable:\s*"true"/);
+  assert.match(editorJs, /application\/x-sh-flow-node/);
+  assert.match(editorJs, /addNodeFromCatalog/);
+  assert.match(editorJs, /is-drop-target/);
+  assert.match(editorJs, /fe-block-help/);
+  assert.match(editorJs, /So funktioniert dieser Block/);
+  assert.match(editorJs, /BLOCK_PIN_HELP/);
+  assert.match(styleCss, /\.fe-block-help/);
+  assert.match(styleCss, /\.fe-viewport\.is-drop-target/);
+  assert.match(styleCss, /\.fe-pal-item/);
+});

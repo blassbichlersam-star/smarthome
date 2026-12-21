@@ -4274,6 +4274,68 @@ body.is-grid-dragging {
 .fe-port-in { left: -11px; }
 .fe-port-out { right: -8px; }
 
+.fe-node.has-dual-in { min-height: 82px; }
+.fe-node.has-multi-in { min-height: 118px; }
+.fe-node.has-port-labels { padding-left: 44px; padding-right: 28px; }
+
+.fe-port-lbl {
+  position: absolute;
+  transform: translateY(-50%);
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  color: var(--ink);
+  opacity: 0.78;
+  pointer-events: none;
+  line-height: 1;
+}
+.fe-port-lbl.is-in { left: 9px; }
+.fe-port-lbl.is-out { right: 9px; }
+
+.fe-pal-item {
+  cursor: grab;
+}
+.fe-pal-item:active {
+  cursor: grabbing;
+}
+
+.fe-viewport.is-drop-target {
+  outline: 2px dashed var(--acc);
+  outline-offset: -3px;
+}
+
+.fe-block-help {
+  margin: 6px 0 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--acc) 7%, var(--surf));
+}
+
+.fe-block-help-title {
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--acc);
+  margin-bottom: 3px;
+}
+
+.fe-block-help-desc {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--ink);
+}
+
+.fe-block-help-pins {
+  margin: 6px 0 0;
+  padding-left: 16px;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--mute);
+}
+
 .fe-insp-fields { display: flex; flex-direction: column; gap: 8px; }
 
 @media (max-width: 1080px) {
