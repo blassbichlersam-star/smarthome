@@ -257,7 +257,18 @@ export function formatStudioFlashError(rawInput: string): string {
     return "Kompilier-/Flash-Vorgang durch Benutzer abgebrochen (Exit-Code 0).";
   }
   if (/FLASH_COMPILE_TIMEOUT/i.test(raw)) {
-    return "Zeitüberschreitung beim Kompilieren der ESP32-Firmware (Kompilierungs-Limit überschritten). Falls ein Virenscanner (z. B. Windows Defender) die Dateien in AppData\\Roaming\\MacropadStudio prüft, bitte kurz warten oder Limit über MACROPAD_FLASH_COMPILE_TIMEOUT_MS erhöhen.";
+    const tailLine = raw
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(
+        (l) =>
+          l.length > 0 &&
+          !/FLASH_COMPILE_TIMEOUT/i.test(l) &&
+          !/(WIFI_PASS|DEVICE_TOKEN|SERVICE_AUTH_KEY|Authorization|Bearer|Plugin-Key|password|secret)/i.test(l),
+      )
+      .pop();
+    const detailHint = tailLine ? ` Letzter Schritt: ${tailLine.slice(0, 180)}` : "";
+    return `Zeitüberschreitung beim Kompilieren der ESP32-Firmware (Kompilierungs-Limit überschritten). Falls ein Virenscanner (z. B. Windows Defender) die Dateien in AppData\\Roaming\\MacropadStudio prüft, bitte kurz warten oder Limit über MACROPAD_FLASH_COMPILE_TIMEOUT_MS erhöhen.${detailHint}`;
   }
   if (/FLASH_UPLOAD_TIMEOUT/i.test(raw)) {
     return "Zeitüberschreitung beim Übertragen auf den ESP32 (Kompilierung war erfolgreich, Upload auf den USB-Port hing). Halte am ESP32 beim Starten kurz die BOOT-Taste gedrückt, schließe andere Programme (Serial Monitor / Arduino IDE / Browser-WebSerial) oder stecke das USB-Kabel kurz neu an.";

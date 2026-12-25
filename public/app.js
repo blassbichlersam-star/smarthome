@@ -661,9 +661,16 @@ $("#loginForm").addEventListener("submit", async (e) => {
 });
 
 function modOn(id) {
-  if (!me?.modules) return id !== "energy_management";
+  if (!me?.modules) return id !== "energy_management" && id !== "ui_compact_views";
   if (id in me.modules) return Boolean(me.modules[id]);
-  return id !== "energy_management";
+  return id !== "energy_management" && id !== "ui_compact_views";
+}
+
+function applyUiModuleFlags() {
+  if (!document.body) return;
+  document.body.classList.toggle("is-compact-ui", modOn("ui_compact_views"));
+  document.body.classList.toggle("no-extra-animations", !modOn("ui_extra_animations"));
+  document.body.classList.toggle("no-extra-status-badges", !modOn("ui_extra_status_badges"));
 }
 
 function initialRouteForUser() {
@@ -1446,6 +1453,7 @@ function toggleNavCollapse() {
 }
 
 function renderNav() {
+  applyUiModuleFlags();
   const shell = $(".shell-body");
   if (shell) shell.classList.toggle("nav-collapsed", navCollapsed);
   const pendingCount = me?.role === "admin" ? pendingPairings.length : 0;
@@ -4273,16 +4281,26 @@ const loadDevicesView = act(async () => {
     return;
   }
 
-  let [devices, ov, profiles] = await Promise.all([
+  const canDiscover = modOn("network_discovery") && modOn("device_discovery_notifications");
+  let discoveredError = null;
+  let [devices, ov, profiles, discoveredRes] = await Promise.all([
     api("/api/admin/devices"),
     api("/api/admin/overview"),
     api("/api/hardware/profiles"),
+    canDiscover
+      ? api("/api/admin/devices/discovered").catch((err) => {
+          discoveredError = err?.detail || err?.message || "Neu erkannte Geräte konnten nicht geladen werden.";
+          return { discovered: [] };
+        })
+      : Promise.resolve({ discovered: [] }),
   ]);
+  let discoveredDevices = Array.isArray(discoveredRes?.discovered) ? discoveredRes.discovered : [];
   let groups = ov.groups || [];
   let users = ov.users || [];
   let addMenuOpen = false;
   let devSearch = "";
   let devFilter = "all"; // all | online | offline | warn | ble | mcu | macropad
+  let devRoomFilter = "all";
   let devSort = "name";  // name | status | group
   let refreshPartialInfo = null;
 
@@ -4371,10 +4389,22 @@ const loadDevicesView = act(async () => {
   }
 
   async function refreshDevices() {
-    const [latestDevs, ovNow] = await Promise.all([api("/api/admin/devices"), api("/api/admin/overview")]);
+    let nextDiscError = null;
+    const [latestDevs, ovNow, discNow] = await Promise.all([
+      api("/api/admin/devices"),
+      api("/api/admin/overview"),
+      canDiscover
+        ? api("/api/admin/devices/discovered").catch((err) => {
+            nextDiscError = err?.detail || err?.message || "Neu erkannte Geräte konnten nicht geladen werden.";
+            return { discovered: [] };
+          })
+        : Promise.resolve({ discovered: [] }),
+    ]);
     devices = latestDevs;
     groups = ovNow.groups || groups;
     users = ovNow.users || users;
+    discoveredError = nextDiscError;
+    discoveredDevices = Array.isArray(discNow?.discovered) ? discNow.discovered : [];
     renderDevicesBox();
   }
 
@@ -4436,6 +4466,24 @@ const loadDevicesView = act(async () => {
           : "Kein Benutzer zugewiesen"
         : null;
 
+      const lastSeenRaw = d.last_seen_at || d.last_heartbeat_at || d.updated_at;
+      let lastSeenLabel = "";
+      if (lastSeenRaw) {
+        try {
+          lastSeenLabel = new Date(lastSeenRaw).toLocaleString("de-DE", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+        } catch {
+          lastSeenLabel = "";
+        }
+      }
+      const missedHb = Number(d.missed_heartbeats) || 0;
+      const metaBadges = [];
+      if (lastSeenLabel) metaBadges.push(h("span", { class: "dt-meta-badge tabular" }, `Kontakt: ${lastSeenLabel}`));
+      if (missedHb > 0) metaBadges.push(h("span", { class: `dt-meta-badge ${missedHb >= 3 ? "is-err" : "is-warn"} tabular` }, `${missedHb} verpasste HB`));
+      else if (d.online) metaBadges.push(h("span", { class: "dt-meta-badge is-ok" }, "Signal stabil"));
+      if (d.status === "error" && d.error_message) {
+        metaBadges.push(h("span", { class: "dt-meta-badge is-err", title: d.error_message }, "Fehlerdetail prüfen"));
+      }
+
       return h(
         "div",
         {
@@ -4461,6 +4509,7 @@ const loadDevicesView = act(async () => {
         ),
         h("div", { class: "dt-row2" }, roleSummary ? `${roleSummary} · Gruppe: ${grpText}` : `Gruppe: ${grpText}`),
         h("div", { class: "dt-row3" }, formatAddr(d)),
+        metaBadges.length ? h("div", { class: "dt-meta-row" }, metaBadges) : null,
       );
     };
 
@@ -4479,6 +4528,10 @@ const loadDevicesView = act(async () => {
         if (devFilter === "ble" && d.kind !== "ble") return false;
         if (devFilter === "mcu" && d.kind === "ble") return false;
         if (devFilter === "macropad" && !isMacropad) return false;
+        if (devRoomFilter !== "all") {
+          const rid = Number(devRoomFilter);
+          if (d.group_id !== rid && d.secondary_group_id !== rid) return false;
+        }
         if (q) {
           const hay = [d.name, d.group_name, d.secondary_group_name, d.address, d.mac, d.chip, d.macropad_user_name]
             .filter(Boolean)
@@ -4501,7 +4554,7 @@ const loadDevicesView = act(async () => {
 
     const bleDevices = filtered.filter((d) => d.kind === "ble");
     const mcuDevices = filtered.filter((d) => d.kind !== "ble");
-    const hasFilter = devFilter !== "all" || Boolean(q);
+    const hasFilter = devFilter !== "all" || devRoomFilter !== "all" || Boolean(q);
 
     const searchInput = h("input", {
       type: "search",
@@ -4640,7 +4693,80 @@ const loadDevicesView = act(async () => {
                 ),
               ),
             ),
+            h(
+              "select",
+              {
+                "aria-label": "Nach Raum filtern",
+                onchange: (e) => {
+                  devRoomFilter = e.target.value;
+                  renderDevicesBox();
+                },
+              },
+              [
+                h("option", { value: "all", selected: devRoomFilter === "all" }, "Alle Räume"),
+                ...groups.map((g) => h("option", { value: String(g.id), selected: String(devRoomFilter) === String(g.id) }, g.name)),
+              ],
+            ),
             sortSel,
+          )
+        : null,
+      canDiscover && (discoveredError || discoveredDevices.length)
+        ? h(
+            "section",
+            { class: "devices-split-section dev-discovery-box", "aria-label": "Neu erkannte Geräte" },
+            h(
+              "div",
+              { class: "devices-section-head" },
+              h(
+                "h3",
+                {},
+                svgIcon("bell", 16),
+                discoveredError ? "Neu erkannte Geräte (Fehler beim Abruf)" : `Neu erkannte Geräte (${discoveredDevices.length})`,
+              ),
+              h(
+                "button",
+                {
+                  type: "button",
+                  class: "sm",
+                  onclick: act(async () => {
+                    await refreshDevices();
+                  }),
+                },
+                "Erneut prüfen",
+              ),
+            ),
+            discoveredError
+              ? h("div", { class: "dh-error-notice", role: "alert" }, `Abruf fehlgeschlagen: ${discoveredError}`)
+              : h(
+                  "div",
+                  { class: "dev-discovery-list" },
+                  discoveredDevices.slice(0, 8).map((item) =>
+                    h(
+                      "div",
+                      { class: "dev-discovery-row" },
+                      h(
+                        "div",
+                        {},
+                        h(
+                          "strong",
+                          { class: "small" },
+                          h("span", { class: "dh-proto-tag" }, String(item.source || "Netzwerk").toUpperCase()),
+                          item.name || item.identifier || "Unbekanntes Gerät",
+                        ),
+                        h("div", { class: "small muted" }, item.detail || item.address || "Einrichtung möglich"),
+                      ),
+                      h(
+                        "button",
+                        {
+                          type: "button",
+                          class: "sm primary",
+                          onclick: () => (String(item.source || "").toLowerCase() === "ble" ? openAddBlePopup() : openAddMcuPopup()),
+                        },
+                        "Einrichten",
+                      ),
+                    ),
+                  ),
+                ),
           )
         : null,
       pendingPairings.length
@@ -6271,16 +6397,24 @@ const loadDevicesView = act(async () => {
     dlg.className = "dlg-wide";
     const msgCenter = createModalMessageCenter();
     msgCenter.bindAsActiveSink();
+    let devLogsError = null;
     const [detail, ovNow, logRes] = await Promise.all([
       api(`/api/admin/devices/${did}`),
       api("/api/admin/overview"),
-      api(`/api/admin/devices/${did}/logs`).catch(() => ({ logs: [] })),
+      api(`/api/admin/devices/${did}/logs?limit=10&offset=0`).catch((err) => {
+        devLogsError = err?.detail || err?.message || "Gerätehistorie konnte nicht geladen werden.";
+        return { logs: [], total: 0, has_more: false, max_per_device: 100 };
+      }),
     ]);
     groups = ovNow.groups || groups;
     users = ovNow.users || users;
     const dev = detail.device;
     const devBundles = detail.bundles || [];
-    const devLogs = logRes.logs || [];
+    let devLogs = Array.isArray(logRes?.logs) ? logRes.logs.slice() : [];
+    let devLogsTotal = Number.isFinite(Number(logRes?.total)) ? Number(logRes.total) : devLogs.length;
+    let devLogsHasMore = Boolean(logRes?.has_more);
+    const devLogsMax = Number.isFinite(Number(logRes?.max_per_device)) ? Number(logRes.max_per_device) : 100;
+    let devLogsLoading = false;
 
     if (dev.last_error_details) {
       msgCenter.add(dev.online ? "warning" : "error", dev.last_error_details.cause || dev.error_message, dev.last_error_details);
@@ -6439,7 +6573,11 @@ const loadDevicesView = act(async () => {
           "div",
           { class: "cfg-section" },
           h("h3", {}, "Allgemein, Gerätetyp & Gruppen"),
-          h("div", { class: "small muted" }, `${dev.manufacturer} · ${dev.model} · Typ: ${dev.device_type} · UID: ${dev.device_uid} · Verpasste Heartbeats: ${dev.missed_heartbeats || 0}`),
+          h(
+            "div",
+            { class: "small muted" },
+            `${dev.manufacturer} · ${dev.model} · Typ: ${dev.device_type} · UID: ${dev.device_uid} · Verpasste Heartbeats: ${dev.missed_heartbeats || 0}${dev.last_seen_at ? ` · Letzter Kontakt: ${new Date(dev.last_seen_at).toLocaleString("de-DE")}` : ""}`,
+          ),
           h("div", { class: "cfg-grid" }, field("Gerätename", nameIn), field("Primäre Gruppe (Pflicht)", grpSel), field("Sekundäre Gruppe (optional)", secSel)),
           roleSel ? h("div", { class: "cfg-grid" }, field("Gerätetyp", roleSel), mpUserFieldWrap) : null,
           roleNoticeEl,
@@ -6690,46 +6828,121 @@ const loadDevicesView = act(async () => {
                 );
               })(),
             ),
-        devLogs.length
-          ? h(
-              "details",
-              { class: "cfg-section" },
-              h("summary", { style: "cursor:pointer;font-weight:600;font-size:13.5px" }, `Kommunikationsprotokoll (${devLogs.length} Einträge)`),
-              h(
-                "div",
-                { class: "modal-msg-center" },
-                devLogs.slice(0, 10).map((l) =>
-                  h("div", { class: `modal-msg-item ${l.level === "ok" ? "success" : l.level === "warn" ? "warning" : l.level === "error" ? "error" : "info"}` }, `${l.at.slice(11, 19)} · ${l.protocol.toUpperCase()} · ${l.message}`),
-                ),
-              ),
-            )
-          : null,
+        (() => {
+          if (!devLogs.length && !devLogsError) return null;
+          const logsSummaryEl = h("summary", { style: "cursor:pointer;font-weight:600;font-size:13.5px" }, "");
+          const logsListBox = h("div", { class: "dev-logs-box" });
+          const renderDevLogs = () => {
+            logsSummaryEl.textContent = devLogsError
+              ? "Kommunikationsprotokoll (Fehler beim Laden)"
+              : `Kommunikationsprotokoll (${devLogs.length} von ${devLogsTotal} Einträgen)`;
+            if (devLogsError) {
+              setChildren(
+                logsListBox,
+                h("div", { class: "dh-error-notice", role: "alert" }, `Protokoll konnte nicht geladen werden: ${devLogsError}`),
+              );
+              return;
+            }
+            const items = h(
+              "div",
+              { class: "modal-msg-center" },
+              devLogs.map((l) => {
+                const ts = String(l.at || "");
+                const hhmmss = ts.length >= 19 ? ts.slice(11, 19) : ts;
+                return h(
+                  "div",
+                  { class: `modal-msg-item ${l.level === "ok" ? "success" : l.level === "warn" ? "warning" : l.level === "error" ? "error" : "info"}` },
+                  `${hhmmss} · ${String(l.protocol || "SYS").toUpperCase()} · ${l.message || ""}`,
+                );
+              }),
+            );
+            const metaRow = h(
+              "div",
+              { class: "dev-logs-meta" },
+              h("span", { class: "small muted" }, `${devLogs.length} von ${devLogsTotal} · max. ${devLogsMax} Einträge gespeichert`),
+              devLogsHasMore
+                ? h(
+                    "button",
+                    {
+                      type: "button",
+                      class: "sm",
+                      disabled: devLogsLoading ? true : undefined,
+                      onclick: async () => {
+                        if (devLogsLoading) return;
+                        devLogsLoading = true;
+                        renderDevLogs();
+                        try {
+                          const next = await api(`/api/admin/devices/${did}/logs?limit=20&offset=${devLogs.length}`);
+                          const extra = Array.isArray(next?.logs) ? next.logs : [];
+                          devLogs = devLogs.concat(extra);
+                          devLogsTotal = Number.isFinite(Number(next?.total)) ? Number(next.total) : devLogs.length;
+                          devLogsHasMore = Boolean(next?.has_more);
+                        } catch (err) {
+                          devLogsError = err?.detail || err?.message || "Ältere Einträge konnten nicht geladen werden.";
+                        } finally {
+                          devLogsLoading = false;
+                          renderDevLogs();
+                        }
+                      },
+                    },
+                    devLogsLoading ? "Lade…" : "Ältere Einträge laden",
+                  )
+                : null,
+            );
+            setChildren(logsListBox, items, metaRow);
+          };
+          renderDevLogs();
+          return h(
+            "details",
+            { class: "cfg-section", open: modOn("device_extended_history") || Boolean(devLogsError) ? undefined : null },
+            logsSummaryEl,
+            logsListBox,
+          );
+        })(),
         h(
           "div",
-          { class: "btns", style: "justify-content:space-between" },
+          { class: "btns", style: "justify-content:space-between;flex-wrap:wrap" },
           h(
-            "button",
-            {
-              type: "button",
-              class: "danger",
-              onclick: act(async () => {
-                const bundleWarn = devBundles.length
-                  ? ` ${devBundles.length} verknüpfte Bündel werden dabei ebenfalls unwiderruflich entfernt.`
-                  : " Diese Aktion kann nicht rückgängig gemacht werden.";
-                const ok = await confirmDialog(
-                  `Gerät „${dev.name}“ löschen?`,
-                  `Das Gerät wird dauerhaft aus SmartHome entfernt.${bundleWarn}`,
-                  "Gerät löschen",
-                  true,
-                );
-                if (!ok) return;
-                await api(`/api/admin/devices/${did}`, "DELETE");
-                dlg.close();
-                toast("Gerät gelöscht.");
-                await refreshDevices();
-              }),
-            },
-            "Gerät löschen",
+            "div",
+            { class: "btns" },
+            h(
+              "button",
+              {
+                type: "button",
+                onclick: act(async () => {
+                  const res = await api(`/api/admin/devices/${did}/duplicate`, "POST");
+                  dlg.close();
+                  toast(`Gerät als „${res?.device?.name || "Kopie"}“ dupliziert.`, "success");
+                  await refreshDevices();
+                }),
+              },
+              svgIcon("copy", 14),
+              "Duplizieren",
+            ),
+            h(
+              "button",
+              {
+                type: "button",
+                class: "danger",
+                onclick: act(async () => {
+                  const bundleWarn = devBundles.length
+                    ? ` ${devBundles.length} verknüpfte Bündel werden dabei ebenfalls unwiderruflich entfernt.`
+                    : " Diese Aktion kann nicht rückgängig gemacht werden.";
+                  const ok = await confirmDialog(
+                    `Gerät „${dev.name}“ löschen?`,
+                    `Das Gerät wird dauerhaft aus SmartHome entfernt.${bundleWarn}`,
+                    "Gerät löschen",
+                    true,
+                  );
+                  if (!ok) return;
+                  await api(`/api/admin/devices/${did}`, "DELETE");
+                  dlg.close();
+                  toast("Gerät gelöscht.");
+                  await refreshDevices();
+                }),
+              },
+              "Gerät löschen",
+            ),
           ),
           h(
             "div",
@@ -6834,6 +7047,7 @@ const loadFlowEditorView = act(async () => {
     svgIcon,
     toast,
     kindDefault: view.flowKind || "automation",
+    modules: me.modules || {},
   });
   renderOptionsDock();
 });

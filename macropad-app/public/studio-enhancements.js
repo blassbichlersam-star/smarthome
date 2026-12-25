@@ -210,6 +210,12 @@
   let svcBridgeSupported = false;
   let svcBridgePort = "";
   let svcBridgeError = "";
+  let svcBridgeAuthenticated = false;
+  let svcBridgeAuthRequired = false;
+  let svcBridgeAuthAttempts = 0;
+  let svcBridgeLinesSeen = 0;
+  let svcBridgeLastEvent = "";
+  let svcBridgePollTimer = null;
   let svcLastRawText = "";
   let svcStatusLoaded = false;
 
@@ -1245,12 +1251,14 @@
       dialog.setAttribute("aria-modal", "true");
       dialog.innerHTML = `
         <div class="mp-picker-head"><h3>${currentLocale === "en" ? "Background service required" : "Hintergrundservice benötigt"}</h3></div>
-        <p class="meta-line" style="margin:8px 0 16px;line-height:1.5;">${reasonText || "Diese Funktion benötigt den Laptop-Hintergrundservice."}</p>
+        <p class="meta-line" data-svc-reason="1" style="margin:8px 0 16px;line-height:1.5;"></p>
         <div class="row-inline" style="justify-content:flex-end; gap:8px;">
           <button type="button" class="ghost" data-svc-decline="1">${currentLocale === "en" ? "Decline" : "Ablehnen"}</button>
           <button type="button" class="primary" data-svc-accept="1">${currentLocale === "en" ? "Enable service" : "Hintergrundservice aktivieren"}</button>
         </div>
       `;
+      const reasonEl = dialog.querySelector("[data-svc-reason]");
+      if (reasonEl) reasonEl.textContent = String(reasonText || "Diese Funktion benötigt den Laptop-Hintergrundservice.");
       const cleanup = (ok) => {
         root.remove();
         resolve(ok);
@@ -1290,7 +1298,20 @@
     svcBridgeSupported = Boolean(st.bridge_supported);
     svcBridgePort = String(st.bridge_port || "");
     svcBridgeError = String(st.bridge_error || "");
+    svcBridgeAuthenticated = Boolean(st.bridge_authenticated);
+    svcBridgeAuthRequired = Boolean(st.bridge_auth_required);
+    svcBridgeAuthAttempts = Number(st.bridge_auth_attempts || 0);
+    svcBridgeLinesSeen = Number(st.bridge_lines_seen || 0);
+    svcBridgeLastEvent = String(st.bridge_last_event || "");
     if (st.last_event) svcLastRawText = String(st.last_event);
+    if (svcBridgeRunning && svcBridgeAuthRequired && !svcBridgeAuthenticated) {
+      if (!svcBridgePollTimer) {
+        svcBridgePollTimer = setInterval(refreshServiceStatus, 2000);
+      }
+    } else if (svcBridgePollTimer) {
+      clearInterval(svcBridgePollTimer);
+      svcBridgePollTimer = null;
+    }
     updateModeBarServiceReadout();
   }
 
@@ -1339,10 +1360,32 @@
       const wantsRaw = execMode === "raw_events" || getEffectiveProfileMode(activeProf) === "raw_events";
       if (svcBridgeSupported && wantsRaw) {
         bridgeBtn.hidden = false;
-        bridgeBtn.textContent = svcBridgeRunning
-          ? `USB aktiv (${svcBridgePort})`
-          : isEn ? "Connect USB bridge" : "USB-Brücke verbinden";
-        bridgeBtn.title = svcBridgeError || "";
+        if (svcBridgeRunning) {
+          if (svcBridgeAuthRequired && !svcBridgeAuthenticated) {
+            if (svcBridgeAuthAttempts > 0) {
+              bridgeBtn.textContent = isEn
+                ? `USB auth rejected (${svcBridgePort})`
+                : `USB Auth abgelehnt (${svcBridgePort})`;
+            } else if (svcBridgeLinesSeen > 0) {
+              bridgeBtn.textContent = isEn
+                ? `USB missing auth (${svcBridgePort})`
+                : `USB ohne Auth-Handshake (${svcBridgePort})`;
+            } else {
+              bridgeBtn.textContent = isEn
+                ? `USB waiting for auth (${svcBridgePort})`
+                : `USB wartet auf Auth (${svcBridgePort})`;
+            }
+          } else if (svcBridgeAuthRequired && svcBridgeAuthenticated) {
+            bridgeBtn.textContent = isEn
+              ? `USB authenticated (${svcBridgePort})`
+              : `USB authentifiziert (${svcBridgePort})`;
+          } else {
+            bridgeBtn.textContent = `USB aktiv (${svcBridgePort})`;
+          }
+        } else {
+          bridgeBtn.textContent = isEn ? "Connect USB bridge" : "USB-Brücke verbinden";
+        }
+        bridgeBtn.title = svcBridgeError || svcBridgeLastEvent || "";
       } else {
         bridgeBtn.hidden = true;
       }
@@ -1509,6 +1552,7 @@
           body: JSON.stringify({
             port: chosen,
             smarthome_url: project?.smarthome_url || "",
+            plugin_key: project?.smarthome_plugin_key || "",
           }),
         });
         const sData = await sRes.json().catch(() => ({}));

@@ -1,4 +1,4 @@
-const CACHE_NAME = "smarthome-shell-v9";
+const CACHE_NAME = "smarthome-shell-v11";
 const SHELL_ASSETS = [
   "/",
   "/index.html",

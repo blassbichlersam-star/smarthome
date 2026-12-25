@@ -252,3 +252,50 @@ test("website & server: Macropad & Service admin menu and server transfer guards
   assert.match(svcJs, /svcServerTransferToggle/);
   assert.match(svcJs, /settings_updated/);
 });
+
+test("flash 20% fix: standalone HTTP firmware omits undeclared WS/Preferences symbols and polling disables caching", async () => {
+  const { loadBoards } = await import("../server/boards.js");
+  const { buildModularMacropadFirmware } = await import("../server/firmware-modules/builder.js");
+  const { normalizeMacropadController } = await import("../server/macropad.js");
+
+  const boards = loadBoards(path.resolve("boards"));
+  const board = boards["esp32s3-devkitc-1"];
+  assert.ok(board, "esp32s3-devkitc-1 board must exist");
+
+  const ctrl = normalizeMacropadController(
+    {
+      id: "mp_http_only",
+      name: "HTTP Test",
+      board_id: "esp32s3-devkitc-1",
+      plugin_connected: false,
+      direct_targets: [
+        { id: "t1", name: "WLED", transport: "http_json", http_url: "http://192.168.1.50/json/state" },
+      ],
+    },
+    "mp_http_only",
+  );
+  const fw = buildModularMacropadFirmware(ctrl, { board, wifiSsid: "W", wifiPass: "P" });
+  assert.equal(fw.pluginEnabled, false);
+  assert.equal(fw.useDirectHttp, true);
+  assert.equal(fw.useDirectBle, false);
+
+  const serialStart = fw.sketchIno.indexOf("void pollMacropadSerial()");
+  const serialEnd = fw.sketchIno.indexOf("template <typename T>", serialStart);
+  assert.ok(serialStart >= 0 && serialEnd > serialStart);
+  const serialBlock = fw.sketchIno.slice(serialStart, serialEnd);
+  assert.equal(/\bwsReady\s*\?/.test(serialBlock), false, "standalone HTTP firmware must not reference undeclared wsReady");
+  assert.equal(/\bwsPendingApproval\s*\?/.test(serialBlock), false, "standalone HTTP firmware must not reference undeclared wsPendingApproval");
+  assert.equal(/\bPreferences\s+\w+;/.test(serialBlock), false, "standalone HTTP firmware must not reference unincluded Preferences");
+
+  const serverTs = fs.readFileSync(path.resolve("macropad-app/server.ts"), "utf8");
+  assert.match(serverTs, /resolveArduinoBuildCacheDir\(/, "arduino-cli compile must reuse persistent per-FQBN build cache");
+  assert.match(serverTs, /unknown flag\.\*--jobs/i, "arduino-cli compile must retry without --jobs on older CLI versions");
+  assert.match(serverTs, /Cache-Control",\s*"no-store/, "flash-jobs GET endpoint must disable caching");
+
+  const appJs = fs.readFileSync(path.resolve("macropad-app/public/app.js"), "utf8");
+  const noStorePolls = appJs.match(/\/api\/macropads\/flash-jobs\/[^\n]+cache:\s*"no-store"/g) || [];
+  assert.equal(noStorePolls.length, 2, "both Flash modal and Setup Wizard modal must poll flash-jobs with cache: no-store");
+  const progressBars = appJs.match(/data-flash-pct/g) || [];
+  assert.ok(progressBars.length >= 4, "both Flash modal and Setup Wizard modal must render and update [data-flash-pct]");
+});
+

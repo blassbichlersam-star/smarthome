@@ -19,10 +19,48 @@
     { type: "active_timers", title: "Aktive Timer & Läufe", defaultW: 4, defaultH: 2, module: "custom_dashboard" },
     { type: "network_health", title: "Lokales Netzwerk", defaultW: 6, defaultH: 2, module: "network_overview" },
     { type: "system_health", title: "Systemgesundheit", defaultW: 6, defaultH: 2, module: "system_info" },
+    { type: "sensor_history", title: "Sensorverläufe", defaultW: 6, defaultH: 3, module: "dashboard_extended_widgets" },
+    { type: "notifications_center", title: "Benachrichtigungen", defaultW: 4, defaultH: 3, module: "dashboard_extended_widgets" },
+    { type: "online_offline_changes", title: "Online-/Offline-Wechsel", defaultW: 4, defaultH: 3, module: "dashboard_extended_widgets" },
+    { type: "failed_automations", title: "Fehlgeschlagene Automationen", defaultW: 4, defaultH: 2, module: "dashboard_extended_widgets" },
+    { type: "discovered_devices", title: "Neu erkannte Geräte", defaultW: 6, defaultH: 2, module: "dashboard_extended_widgets" },
+    { type: "energy_overview", title: "Energieübersicht", defaultW: 4, defaultH: 2, module: "energy_management" },
   ];
+
+  const SIZE_PRESETS = [
+    ["S", 3],
+    ["M", 6],
+    ["L", 9],
+    ["Voll", 12],
+  ];
+
+  const LIST_WIDGET_TYPES = new Set([
+    "automations_status",
+    "quick_scenes",
+    "favorites",
+    "activity_feed",
+    "microcontrollers",
+    "recent_devices",
+    "schedule_calendar",
+    "sensor_history",
+    "notifications_center",
+    "online_offline_changes",
+    "failed_automations",
+    "discovered_devices",
+  ]);
 
   function widgetTitle(type) {
     return WIDGET_CATALOG.find((w) => w.type === type)?.title || type;
+  }
+
+  function widgetDisplayTitle(w) {
+    const custom = typeof w?.config?.custom_title === "string" ? w.config.custom_title.trim() : "";
+    return custom || widgetTitle(w.type);
+  }
+
+  function widgetMaxItems(w, fallback) {
+    const n = Number(w?.config?.max_items);
+    return Number.isFinite(n) && n >= 1 && n <= 30 ? Math.floor(n) : fallback;
   }
 
   function formatUptime(sec) {
@@ -33,6 +71,15 @@
     if (d > 0) return `${d} T ${hr} Std`;
     if (hr > 0) return `${hr} Std ${m} Min`;
     return `${m} Min`;
+  }
+
+  function formatShortTime(ts) {
+    if (!ts) return "—";
+    try {
+      return new Date(ts).toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit" });
+    } catch {
+      return "—";
+    }
   }
 
   function weatherLabel(code) {
@@ -46,7 +93,7 @@
     return "Wetter";
   }
 
-  function buildSparklineSvg(points, h) {
+  function buildSparklineSvg(points, h, unit = "°C") {
     if (!Array.isArray(points) || points.length < 2) return null;
     const vals = points.map((p) => Number(p.value)).filter((v) => Number.isFinite(v));
     if (vals.length < 2) return null;
@@ -74,7 +121,38 @@
     poly.setAttribute("stroke-linejoin", "round");
     poly.setAttribute("points", coords);
     svg.appendChild(poly);
-    return h("div", { class: "dh-spark-wrap" }, svg, h("span", { class: "small muted tabular" }, `${min.toFixed(1)}–${max.toFixed(1)} °C`));
+    const suffix = unit ? ` ${unit}` : "";
+    return h("div", { class: "dh-spark-wrap" }, svg, h("span", { class: "small muted tabular" }, `${min.toFixed(1)}–${max.toFixed(1)}${suffix}`));
+  }
+
+  function autoAlignWidgets(widgets) {
+    const arr = Array.isArray(widgets) ? widgets : [];
+    let col = 0;
+    let rowY = 0;
+    let rowMaxH = 0;
+    const out = arr.map((w) => {
+      const width = Math.max(3, Math.min(12, Number(w.w) || 4));
+      const height = Math.max(2, Math.min(8, Number(w.h) || 2));
+      const snappedW = width <= 3 ? 3 : width <= 4 ? 4 : width <= 6 ? 6 : width <= 8 ? 8 : width <= 9 ? 9 : 12;
+      if (w.visible === false) {
+        return { ...w, w: snappedW, h: height };
+      }
+      if (col > 0 && col + snappedW > 12) {
+        rowY += rowMaxH || 2;
+        col = 0;
+        rowMaxH = 0;
+      }
+      const next = { ...w, x: col, y: rowY, w: snappedW, h: height };
+      col += snappedW;
+      rowMaxH = Math.max(rowMaxH, height);
+      if (col >= 12) {
+        rowY += rowMaxH;
+        col = 0;
+        rowMaxH = 0;
+      }
+      return next;
+    });
+    return out;
   }
 
   async function renderDashboardHub(ctx) {
@@ -87,8 +165,9 @@
     let dragState = null;
 
     function modEnabled(id) {
-      if (!modules) return true;
-      return modules[id] !== false;
+      if (!modules) return id !== "energy_management";
+      if (id in modules) return modules[id] !== false;
+      return id !== "energy_management";
     }
 
     async function loadAll() {
@@ -120,6 +199,45 @@
       if (!silent) toast("Dashboard-Layout gespeichert.", "success");
     }
 
+    function openTextDialog(title, label, initialValue, submitLabel, onSubmit) {
+      const dlg = document.querySelector("#dlg");
+      if (!dlg) return;
+      dlg.className = "";
+      const input = h("input", { type: "text", value: initialValue || "", maxlength: 60, required: true });
+      setChildren(
+        dlg,
+        h(
+          "form",
+          {
+            class: "dlg-body",
+            style: "display:grid;gap:12px",
+            onsubmit: async (e) => {
+              e.preventDefault();
+              const val = input.value.trim();
+              if (!val) return;
+              try {
+                await onSubmit(val);
+                dlg.close();
+              } catch (err) {
+                toast(err.message || "Speichern fehlgeschlagen.", "error");
+              }
+            },
+          },
+          h("div", { class: "dlg-head" }, h("h2", {}, title), h("button", { type: "button", class: "ghost sm", onclick: () => dlg.close() }, svgIcon("close", 16))),
+          h("label", { class: "field" }, h("span", { class: "small muted" }, label), input),
+          h(
+            "div",
+            { class: "btns", style: "justify-content:flex-end" },
+            h("button", { type: "button", onclick: () => dlg.close() }, "Abbrechen"),
+            h("button", { type: "submit", class: "primary" }, submitLabel),
+          ),
+        ),
+      );
+      dlg.showModal();
+      input.focus();
+      input.select();
+    }
+
     function openAddWidgetDialog() {
       const available = WIDGET_CATALOG.filter((wc) => modEnabled(wc.module));
       const dlg = document.querySelector("#dlg");
@@ -140,7 +258,7 @@
                 const widgets = Array.isArray(activeLayout.widgets) ? [...activeLayout.widgets] : [];
                 const maxY = widgets.reduce((m, w) => Math.max(m, (Number(w.y) || 0) + (Number(w.h) || 2)), 0);
                 widgets.push({
-                  id: `w_${Date.now().toString(36)}`,
+                  id: `w_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
                   type: wc.type,
                   x: 0,
                   y: maxY,
@@ -171,18 +289,122 @@
       dlg.showModal();
     }
 
-    async function createNewLayout() {
-      const name = window.prompt("Name für neues Dashboard-Layout:", `Dashboard ${layouts.length + 1}`);
-      if (!name || !name.trim()) return;
-      const res = await api("/api/dashboard/layouts", "POST", {
-        name: name.trim(),
-        widgets: activeLayout ? JSON.parse(JSON.stringify(activeLayout.widgets)) : [],
+    function openWidgetConfigDialog(w) {
+      const dlg = document.querySelector("#dlg");
+      if (!dlg) return;
+      dlg.className = "";
+      const titleIn = h("input", {
+        type: "text",
+        value: w.config?.custom_title || "",
+        placeholder: widgetTitle(w.type),
+        maxlength: 60,
       });
-      if (res.layout) {
-        layouts.push(res.layout);
-        activeLayout = res.layout;
-        toast(`Layout „${res.layout.name}“ angelegt.`, "success");
+      const maxIn = LIST_WIDGET_TYPES.has(w.type)
+        ? h("input", {
+            type: "number",
+            min: 1,
+            max: 30,
+            value: w.config?.max_items ?? "",
+            placeholder: "Standard",
+          })
+        : null;
+      const compactChk = h("input", {
+        type: "checkbox",
+        checked: Boolean(w.config?.compact),
+      });
+      const widthSel = h(
+        "select",
+        {},
+        [
+          ["3", "S (3/12 – Viertel)"],
+          ["4", "Kompakt (4/12 – Drittel)"],
+          ["6", "M (6/12 – Halb)"],
+          ["8", "Breit (8/12 – Zweidrittel)"],
+          ["9", "L (9/12 – Dreiviertel)"],
+          ["12", "Voll (12/12 – Ganze Breite)"],
+        ].map(([val, lbl]) => h("option", { value: val, selected: String(w.w) === val }, lbl)),
+      );
+      setChildren(
+        dlg,
+        h(
+          "form",
+          {
+            class: "dlg-body",
+            style: "display:grid;gap:12px",
+            onsubmit: async (e) => {
+              e.preventDefault();
+              const nextCfg = { ...(w.config || {}) };
+              const tVal = titleIn.value.trim();
+              if (tVal) nextCfg.custom_title = tVal;
+              else delete nextCfg.custom_title;
+              if (maxIn) {
+                const n = Number(maxIn.value);
+                if (Number.isFinite(n) && n >= 1 && n <= 30) nextCfg.max_items = Math.floor(n);
+                else delete nextCfg.max_items;
+              }
+              nextCfg.compact = compactChk.checked;
+              w.config = nextCfg;
+              w.w = Math.max(3, Math.min(12, Number(widthSel.value) || w.w || 4));
+              await saveActiveLayout(false);
+              dlg.close();
+              paint();
+            },
+          },
+          h("div", { class: "dlg-head" }, h("h2", {}, "Widget konfigurieren"), h("button", { type: "button", class: "ghost sm", onclick: () => dlg.close() }, svgIcon("close", 16))),
+          h("div", { class: "small muted" }, `Typ: ${widgetTitle(w.type)}`),
+          h("label", { class: "field" }, h("span", { class: "small muted" }, "Eigener Titel (optional)"), titleIn),
+          h("label", { class: "field" }, h("span", { class: "small muted" }, "Größenstufe"), widthSel),
+          maxIn ? h("label", { class: "field" }, h("span", { class: "small muted" }, "Max. Einträge"), maxIn) : null,
+          h("label", { class: "check" }, compactChk, "Kompakte Widget-Darstellung"),
+          h(
+            "div",
+            { class: "btns", style: "justify-content:flex-end" },
+            h("button", { type: "button", onclick: () => dlg.close() }, "Abbrechen"),
+            h("button", { type: "submit", class: "primary" }, "Speichern"),
+          ),
+        ),
+      );
+      dlg.showModal();
+    }
+
+    function createNewLayout() {
+      openTextDialog("Neues Dashboard-Layout", "Layoutname", `Dashboard ${layouts.length + 1}`, "Anlegen", async (name) => {
+        const res = await api("/api/dashboard/layouts", "POST", {
+          name,
+          widgets: activeLayout ? JSON.parse(JSON.stringify(activeLayout.widgets)) : [],
+        });
+        if (res.layout) {
+          layouts.push(res.layout);
+          activeLayout = res.layout;
+          toast(`Layout „${res.layout.name}“ angelegt.`, "success");
+          paint();
+        }
+      });
+    }
+
+    function renameActiveLayout() {
+      if (!activeLayout) return;
+      openTextDialog("Layout umbenennen", "Neuer Name", activeLayout.name, "Umbenennen", async (name) => {
+        activeLayout.name = name;
+        await saveActiveLayout(false);
         paint();
+      });
+    }
+
+    async function duplicateActiveLayout() {
+      if (!activeLayout) return;
+      try {
+        const res = await api(`/api/dashboard/layouts/${activeLayout.id}/duplicate`, "POST", {
+          name: `${activeLayout.name} (Kopie)`,
+        });
+        if (res.layout) {
+          layouts.push(res.layout);
+          activeLayout = res.layout;
+          toast(`Layout „${res.layout.name}“ dupliziert.`, "success");
+          paint();
+        }
+      } catch (err) {
+        toast(err.message || "Layout konnte nicht dupliziert werden.", "error");
       }
     }
 
@@ -347,7 +569,7 @@
                       ),
                     )
                   : null,
-                buildSparklineSvg(t.history, h),
+                buildSparklineSvg(t.history, h, "°C"),
               ),
             ),
             sensors.slice(0, 4).map((s) =>
@@ -360,13 +582,14 @@
                   h("div", {}, h("strong", {}, s.name), h("div", { class: "small muted" }, `${s.group_name || "Sensor"} · ${s.online ? "Online" : "Offline"}`)),
                   h("span", { class: "tabular small" }, `${s.temperature != null ? `${s.temperature.toFixed(1)} °C` : "—"}${s.humidity != null ? ` · ${Math.round(s.humidity)} %` : ""}`),
                 ),
-                buildSparklineSvg(s.history, h),
+                buildSparklineSvg(s.history, h, "°C"),
               ),
             ),
           );
         }
         case "automations_status": {
           const a = summary.automations;
+          const limit = widgetMaxItems(w, 4);
           return h(
             "div",
             { class: "dh-list" },
@@ -377,7 +600,7 @@
               h("div", { class: "dh-kpi" }, h("span", { class: "small muted" }, "Laufend"), h("strong", { class: "tabular" }, String(a.running.length))),
               h("div", { class: "dh-kpi" }, h("span", { class: "small muted" }, "Fehler"), h("strong", { class: "tabular" + (a.failed_runs.length ? " meta-warn" : "") }, String(a.failed_runs.length))),
             ),
-            a.list.slice(0, 4).map((rule) =>
+            a.list.slice(0, limit).map((rule) =>
               h(
                 "div",
                 { class: "dh-row" },
@@ -421,11 +644,12 @@
         }
         case "quick_scenes": {
           const scenes = summary.scenes || [];
+          const limit = widgetMaxItems(w, 8);
           if (!scenes.length) return h("p", { class: "small muted" }, "Noch keine Szenen erstellt.");
           return h(
             "div",
             { class: "dh-scene-grid" },
-            scenes.slice(0, 8).map((s) =>
+            scenes.slice(0, limit).map((s) =>
               h(
                 "button",
                 {
@@ -444,11 +668,12 @@
         }
         case "favorites": {
           const favs = summary.favorites || [];
+          const limit = widgetMaxItems(w, 8);
           if (!favs.length) return h("p", { class: "small muted" }, "Noch keine Favoriten markiert.");
           return h(
             "div",
             { class: "dh-list" },
-            favs.slice(0, 8).map((f) =>
+            favs.slice(0, limit).map((f) =>
               h(
                 "div",
                 { class: "dh-row" },
@@ -497,27 +722,29 @@
         }
         case "activity_feed": {
           const feed = summary.activity || [];
+          const limit = widgetMaxItems(w, 12);
           if (!feed.length) return h("p", { class: "small muted" }, "Noch keine Ereignisse protokolliert.");
           return h(
             "div",
             { class: "dh-list dh-scroll" },
-            feed.map((e) =>
+            feed.slice(0, limit).map((e) =>
               h(
                 "div",
                 { class: "dh-row" },
                 h("div", {}, h("strong", { class: "small" }, e.title), h("div", { class: "small muted" }, e.detail)),
-                h("span", { class: "small muted tabular" }, e.ts ? new Date(e.ts).toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit" }) : "—"),
+                h("span", { class: "small muted tabular" }, formatShortTime(e.ts)),
               ),
             ),
           );
         }
         case "microcontrollers": {
           const mcus = summary.microcontrollers || [];
+          const limit = widgetMaxItems(w, 8);
           if (!mcus.length) return h("p", { class: "small muted" }, "Keine Microcontroller verbunden.");
           return h(
             "div",
             { class: "dh-list" },
-            mcus.map((m) =>
+            mcus.slice(0, limit).map((m) =>
               h(
                 "div",
                 { class: "dh-row" },
@@ -534,22 +761,24 @@
         }
         case "recent_devices": {
           const list = summary.recent_devices || [];
+          const limit = widgetMaxItems(w, 6);
           if (!list.length) return h("p", { class: "small muted" }, "Noch keine Gerätebefehle vorhanden.");
           return h(
             "div",
             { class: "dh-list" },
-            list.map((r) =>
-              h("div", { class: "dh-row" }, h("span", { class: "small" }, r.name), h("span", { class: "small muted tabular" }, new Date(r.ts).toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit" }))),
+            list.slice(0, limit).map((r) =>
+              h("div", { class: "dh-row" }, h("span", { class: "small" }, r.name), h("span", { class: "small muted tabular" }, formatShortTime(r.ts))),
             ),
           );
         }
         case "schedule_calendar": {
           const scheds = summary.automations.schedules || [];
+          const limit = widgetMaxItems(w, 8);
           if (!scheds.length) return h("p", { class: "small muted" }, "Keine Zeitpläne aktiv.");
           return h(
             "div",
             { class: "dh-list" },
-            scheds.map((s) =>
+            scheds.slice(0, limit).map((s) =>
               h(
                 "div",
                 { class: "dh-row" },
@@ -568,7 +797,7 @@
             running.length
               ? running.map((r) => h("div", { class: "dh-row" }, h("strong", { class: "small" }, r.name), h("span", { class: "small meta-ok" }, "Läuft")))
               : h("p", { class: "small muted" }, "Aktuell keine laufenden Timer oder Automationen."),
-            recent.slice(0, 3).map((r) => h("div", { class: "dh-row" }, h("span", { class: "small muted" }, r.summary || r.status), h("span", { class: "small muted tabular" }, new Date(r.ts).toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit" })))),
+            recent.slice(0, 3).map((r) => h("div", { class: "dh-row" }, h("span", { class: "small muted" }, r.summary || r.status), h("span", { class: "small muted tabular" }, formatShortTime(r.ts)))),
           );
         }
         case "network_health": {
@@ -596,6 +825,165 @@
             h("div", { class: "dh-kpi" }, h("span", { class: "small muted" }, "Laufzeit"), h("strong", { class: "tabular" }, formatUptime(sys.uptime_s))),
             h("div", { class: "dh-kpi" }, h("span", { class: "small muted" }, "Speicher"), h("strong", { class: "tabular" }, `${sys.mem_rss_mb} MB`)),
             h("div", { class: "dh-kpi" }, h("span", { class: "small muted" }, "Datenbank"), h("strong", { class: "small" }, sys.db_mode)),
+          );
+        }
+        case "sensor_history": {
+          const series = Array.isArray(summary.sensor_history) ? summary.sensor_history : [];
+          const limit = widgetMaxItems(w, 4);
+          if (!series.length) return h("p", { class: "small muted" }, "Noch keine historischen Messreihen gespeichert.");
+          return h(
+            "div",
+            { class: "dh-list" },
+            series.slice(0, limit).map((s) => {
+              const latest = s.points?.[s.points.length - 1];
+              return h(
+                "div",
+                { class: "dh-history-row" },
+                h(
+                  "div",
+                  { class: "dh-climate-top" },
+                  h("div", {}, h("strong", { class: "small" }, s.label), h("div", { class: "small muted" }, s.metric || "Messwert")),
+                  h("strong", { class: "small tabular" }, latest ? `${Number(latest.value).toFixed(1)} ${s.unit || ""}`.trim() : "—"),
+                ),
+                buildSparklineSvg(s.points, h, s.unit || ""),
+              );
+            }),
+          );
+        }
+        case "notifications_center": {
+          const logs = Array.isArray(summary.notifications) ? summary.notifications : [];
+          const limit = widgetMaxItems(w, 6);
+          if (!logs.length) return h("p", { class: "small muted" }, "Keine aktuellen Benachrichtigungen.");
+          return h(
+            "div",
+            { class: "dh-list dh-scroll" },
+            logs.slice(0, limit).map((n) =>
+              h(
+                "div",
+                { class: "dh-row" },
+                h(
+                  "div",
+                  {},
+                  h("strong", { class: "small" }, n.title || n.channel || "Meldung"),
+                  h("div", { class: "small muted" }, n.message || n.body || n.status || ""),
+                ),
+                h("span", { class: "small muted tabular" }, formatShortTime(n.created_at || n.ts)),
+              ),
+            ),
+          );
+        }
+        case "online_offline_changes": {
+          const events = Array.isArray(summary.online_offline_changes) ? summary.online_offline_changes : [];
+          const limit = widgetMaxItems(w, 6);
+          if (!events.length) return h("p", { class: "small muted" }, "Keine Statuswechsel seit Serverstart.");
+          return h(
+            "div",
+            { class: "dh-list dh-scroll" },
+            events.slice(0, limit).map((ev) => {
+              const cls = ev.status === "reconnected" ? "meta-amber" : ev.status === "online" ? "meta-ok" : "meta-warn";
+              const label = ev.status === "reconnected" ? "Wiederverbunden" : ev.status === "online" ? "Online" : "Offline";
+              return h(
+                "div",
+                { class: "dh-row" },
+                h(
+                  "div",
+                  {},
+                  h("strong", { class: "small" }, ev.name || `Gerät #${ev.device_id}`),
+                  h("div", { class: "small muted" }, ev.protocol ? `${String(ev.protocol).toUpperCase()} · ${ev.reason || label}` : ev.reason || label),
+                ),
+                h(
+                  "div",
+                  { style: "text-align:right" },
+                  h("div", { class: `small ${cls}` }, label),
+                  h("div", { class: "small muted tabular" }, formatShortTime(ev.at || ev.ts)),
+                ),
+              );
+            }),
+          );
+        }
+        case "failed_automations": {
+          const failed = summary.automations?.failed_runs || [];
+          const limit = widgetMaxItems(w, 5);
+          if (!failed.length) return h("p", { class: "small meta-ok" }, "Keine fehlgeschlagenen Automationen.");
+          return h(
+            "div",
+            { class: "dh-list" },
+            failed.slice(0, limit).map((r) =>
+              h(
+                "div",
+                { class: "dh-row" },
+                h(
+                  "div",
+                  {},
+                  h("strong", { class: "small meta-warn" }, r.automation_name || r.name || `Automation #${r.automation_id || "?"}`),
+                  h("div", { class: "small muted" }, r.error || r.summary || "Ausführung fehlgeschlagen"),
+                ),
+                h("span", { class: "small muted tabular" }, formatShortTime(r.ts || r.created_at)),
+              ),
+            ),
+          );
+        }
+        case "discovered_devices": {
+          const found = Array.isArray(summary.discovered_devices) ? summary.discovered_devices : [];
+          const discErr = summary.discovered_devices_error ? String(summary.discovered_devices_error) : null;
+          const limit = widgetMaxItems(w, 5);
+          if (!isAdmin) return h("p", { class: "small muted" }, "Nur für Administratoren sichtbar.");
+          if (discErr) {
+            return h(
+              "div",
+              { class: "dh-empty-inline" },
+              h("div", { class: "dh-error-notice", role: "alert" }, `Erkennung fehlgeschlagen: ${discErr}`),
+              h("div", { class: "btns" },
+                h("button", { type: "button", class: "sm", onclick: () => loadAll().catch(() => {}) }, "Erneut prüfen"),
+                h("button", { type: "button", class: "sm", onclick: () => go?.({ type: "devices" }) }, "Geräteverwaltung öffnen"),
+              ),
+            );
+          }
+          if (!found.length) {
+            return h(
+              "div",
+              { class: "dh-empty-inline" },
+              h("p", { class: "small muted" }, "Derzeit keine unbestätigten neuen Geräte erkannt."),
+              h("div", { class: "btns" },
+                h("button", { type: "button", class: "sm", onclick: () => loadAll().catch(() => {}) }, "Erneut prüfen"),
+                h("button", { type: "button", class: "sm", onclick: () => go?.({ type: "devices" }) }, "Geräteverwaltung öffnen"),
+              ),
+            );
+          }
+          return h(
+            "div",
+            { class: "dh-list" },
+            found.slice(0, limit).map((d) =>
+              h(
+                "div",
+                { class: "dh-discovered-row" },
+                h(
+                  "div",
+                  {},
+                  h(
+                    "strong",
+                    { class: "small" },
+                    h("span", { class: "dh-proto-tag" }, String(d.source || "Netzwerk").toUpperCase()),
+                    d.name || d.identifier || "Unbekanntes Gerät",
+                  ),
+                  h("div", { class: "small muted" }, d.detail || d.address || "Einrichtung ausstehend"),
+                ),
+                h("button", { type: "button", class: "sm primary", onclick: () => go?.({ type: "devices" }) }, "Einrichten"),
+              ),
+            ),
+          );
+        }
+        case "energy_overview": {
+          const e = summary.energy || {};
+          if (e.disabled) {
+            return h("p", { class: "small muted" }, "Energiemanagement ist unter Module und Funktionen deaktiviert.");
+          }
+          return h(
+            "div",
+            { class: "dh-kpi-grid", style: "grid-template-columns:repeat(3,1fr)" },
+            h("div", { class: "dh-kpi" }, h("span", { class: "small muted" }, "Ø Leistung"), h("strong", { class: "tabular" }, `${e.avg_power_w ?? 0} W`)),
+            h("div", { class: "dh-kpi" }, h("span", { class: "small muted" }, "Gesamt"), h("strong", { class: "tabular" }, `${e.energy_kwh ?? 0} kWh`)),
+            h("div", { class: "dh-kpi" }, h("span", { class: "small muted" }, "Messpunkte"), h("strong", { class: "tabular" }, String(e.readings_count ?? 0))),
           );
         }
         default:
@@ -634,8 +1022,8 @@
           const card = h(
             "section",
             {
-              class: "dh-card" + (w.visible === false ? " is-hidden-widget" : ""),
-              style: `grid-column: span ${Math.max(2, Math.min(12, Number(w.w) || 4))};`,
+              class: "dh-card" + (w.visible === false ? " is-hidden-widget" : "") + (w.config?.compact ? " is-compact" : ""),
+              style: `grid-column: span ${Math.max(3, Math.min(12, Number(w.w) || 4))};`,
               draggable: editMode ? "true" : null,
               ondragstart: editMode
                 ? (e) => {
@@ -676,11 +1064,31 @@
             h(
               "header",
               { class: "dh-card-head" },
-              h("h2", {}, widgetTitle(w.type)),
+              h("h2", {}, widgetDisplayTitle(w)),
               editMode
                 ? h(
                     "div",
                     { class: "dh-card-tools" },
+                    h(
+                      "div",
+                      { class: "dh-size-presets", role: "group", "aria-label": "Größenpreset" },
+                      SIZE_PRESETS.map(([lbl, val]) =>
+                        h(
+                          "button",
+                          {
+                            type: "button",
+                            class: "ghost sm" + (Number(w.w) === val ? " is-active" : ""),
+                            title: `Breite ${val}/12`,
+                            onclick: async () => {
+                              w.w = val;
+                              await saveActiveLayout(true);
+                              paint();
+                            },
+                          },
+                          lbl,
+                        ),
+                      ),
+                    ),
                     h("button", {
                       type: "button",
                       class: "ghost sm",
@@ -702,6 +1110,27 @@
                         paint();
                       },
                     }, "+"),
+                    h("button", {
+                      type: "button",
+                      class: "ghost sm",
+                      title: "Konfigurieren",
+                      onclick: () => openWidgetConfigDialog(w),
+                    }, svgIcon("sliders", 14)),
+                    h("button", {
+                      type: "button",
+                      class: "ghost sm",
+                      title: "Duplizieren",
+                      onclick: async () => {
+                        const copy = {
+                          ...JSON.parse(JSON.stringify(w)),
+                          id: `w_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+                        };
+                        const idx = activeLayout.widgets.findIndex((x) => x.id === w.id);
+                        activeLayout.widgets.splice(idx + 1, 0, copy);
+                        await saveActiveLayout(false);
+                        paint();
+                      },
+                    }, svgIcon("copy", 14)),
                     h("button", {
                       type: "button",
                       class: "ghost sm",
@@ -754,7 +1183,22 @@
                 },
               }, svgIcon("sliders", 14), editMode ? "Fertig" : "Anpassen"),
               editMode ? h("button", { type: "button", class: "sm", onclick: openAddWidgetDialog }, svgIcon("plus", 14), "Widget") : null,
+              editMode
+                ? h("button", {
+                    type: "button",
+                    class: "sm",
+                    title: "Widgets automatisch im 12-Spalten-Raster ausrichten",
+                    onclick: async () => {
+                      if (!activeLayout) return;
+                      activeLayout.widgets = autoAlignWidgets(activeLayout.widgets);
+                      await saveActiveLayout(false);
+                      paint();
+                    },
+                  }, "Ausrichten")
+                : null,
               editMode ? h("button", { type: "button", class: "sm", onclick: createNewLayout }, "Neues Layout") : null,
+              editMode && activeLayout ? h("button", { type: "button", class: "sm", onclick: renameActiveLayout }, "Umbenennen") : null,
+              editMode && activeLayout ? h("button", { type: "button", class: "sm", onclick: duplicateActiveLayout }, "Duplizieren") : null,
               editMode && activeLayout && !activeLayout.is_default
                 ? h("button", {
                     type: "button",
@@ -788,5 +1232,5 @@
     await loadAll();
   }
 
-  window.SHDashboardHub = { renderDashboardHub, WIDGET_CATALOG };
+  window.SHDashboardHub = { renderDashboardHub, WIDGET_CATALOG, autoAlignWidgets };
 })();

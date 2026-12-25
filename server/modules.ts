@@ -281,6 +281,93 @@ export const MODULE_CATALOG: ModuleDefinition[] = [
     defaultEnabled: true,
     localOnly: true,
   },
+  // Optionale Komfort- und Oberflächen-Module (Verbesserungsrunde 1)
+  {
+    id: "flow_advanced_tools",
+    category: "smarthome",
+    label: "Erweiterte Flow-Editor-Werkzeuge",
+    description: "Gruppierungen, Sperren, Kommentare, Farb-Kategorien, Mehrfachauswahl, Vorlagen sowie Import/Export im visuellen Flow-Editor.",
+    defaultEnabled: true,
+    requires: ["visual_flow_editor"],
+    localOnly: true,
+  },
+  {
+    id: "flow_node_summaries",
+    category: "smarthome",
+    label: "Block-Konfigurationsübersicht",
+    description: "Zeigt die aktuelle Konfiguration (z. B. Temperatur > 24 °C, Pin 4 rising, MQTT-Topic) direkt auf jedem Flow-Block an.",
+    defaultEnabled: true,
+    requires: ["visual_flow_editor"],
+    localOnly: true,
+  },
+  {
+    id: "flow_auto_layout",
+    category: "smarthome",
+    label: "Automatisches Flow-Layout",
+    description: "Ermöglicht das automatische Ausrichten und Sortieren von Flow-Blöcken nach Signalfluss sowie Zoom-to-Fit.",
+    defaultEnabled: true,
+    requires: ["visual_flow_editor"],
+    localOnly: true,
+  },
+  {
+    id: "flow_custom_group_colors",
+    category: "smarthome",
+    label: "Freie Gruppenfarben im Flow-Editor",
+    description: "Erlaubt neben den Farb-Presets eine freie Hex-Farbauswahl für Flow-Gruppen mit automatischem Kontrast.",
+    defaultEnabled: true,
+    requires: ["flow_advanced_tools"],
+    localOnly: true,
+  },
+  {
+    id: "dashboard_extended_widgets",
+    category: "dashboard",
+    label: "Erweiterte Dashboard-Widgets",
+    description: "Zusätzliche Widgets für Sensorverläufe, Benachrichtigungen, Online/Offline-Wechsel, fehlgeschlagene Automationen und gefundene Geräte.",
+    defaultEnabled: true,
+    requires: ["custom_dashboard"],
+    localOnly: true,
+  },
+  {
+    id: "ui_compact_views",
+    category: "dashboard",
+    label: "Kompakte Ansichten",
+    description: "Verringert Abstände und Kartenhöhen für mehr Information pro Bildschirm auf Desktop und Tablet.",
+    defaultEnabled: false,
+    localOnly: true,
+  },
+  {
+    id: "ui_extra_animations",
+    category: "dashboard",
+    label: "Zusätzliche Animationen",
+    description: "Sanfte Übergänge, Hervorhebung zuletzt ausgelöster Flow-Blöcke und dezente Status-Übergänge.",
+    defaultEnabled: true,
+    localOnly: true,
+  },
+  {
+    id: "ui_extra_status_badges",
+    category: "dashboard",
+    label: "Zusätzliche Statusanzeigen",
+    description: "Zeigt erweiterte Qualitäts-, Reconnect-, Kontaktzeit- und Konfigurations-Badges in Listen und Karten an.",
+    defaultEnabled: true,
+    localOnly: true,
+  },
+  {
+    id: "device_discovery_notifications",
+    category: "devices",
+    label: "Entdeckungs-Benachrichtigungen",
+    description: "Informiert über neu erkannte, noch nicht bestätigte Geräte im Netzwerk oder per MQTT/BLE.",
+    defaultEnabled: true,
+    requires: ["network_discovery"],
+    localOnly: true,
+  },
+  {
+    id: "device_extended_history",
+    category: "devices",
+    label: "Erweiterter Geräteverlauf",
+    description: "Zeigt ausführlichere Verbindungs-, Befehls- und Pin-Verläufe in den Gerätedetails an.",
+    defaultEnabled: true,
+    localOnly: true,
+  },
 ];
 
 const MODULE_MAP = new Map<string, ModuleDefinition>(MODULE_CATALOG.map((m) => [m.id, m]));
@@ -350,8 +437,8 @@ export function validateModuleUpdates(
       if (next[mod.id] && mod.requires) {
         for (const reqId of mod.requires) {
           if (!next[reqId]) {
-            // If the user explicitly turned off reqId in this patch, cascade disable mod
-            if (Object.prototype.hasOwnProperty.call(patch, reqId) && patch[reqId] === false) {
+            // If the user explicitly turned off reqId in this patch (or it was already cascade-disabled), cascade disable mod
+            if ((Object.prototype.hasOwnProperty.call(patch, reqId) && patch[reqId] === false) || autoDisabled.includes(reqId)) {
               next[mod.id] = false;
               if (!autoDisabled.includes(mod.id)) autoDisabled.push(mod.id);
               changed = true;

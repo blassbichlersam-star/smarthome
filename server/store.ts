@@ -866,7 +866,7 @@ export class Store {
 
   approveDeviceConnection(
     deviceId: number,
-    opts?: { adminName?: string; mac?: string; issueIfMissing?: boolean },
+    opts?: { adminName?: string; mac?: string; issueIfMissing?: boolean; forceIssue?: boolean },
   ): string | undefined {
     const dev = this.devices.get(deviceId);
     if (!dev) throw new Error("Gerät nicht gefunden.");
@@ -877,7 +877,7 @@ export class Store {
     if (opts?.adminName) dev.approved_by = opts.adminName;
     if (opts?.mac && !dev.mac) dev.mac = opts.mac;
     let issued: string | undefined;
-    if (opts?.issueIfMissing !== false && (!dev.token_hash || hadRevoked)) {
+    if (opts?.forceIssue || (opts?.issueIfMissing !== false && (!dev.token_hash || hadRevoked))) {
       const secret = crypto.randomBytes(24).toString("base64url");
       dev.token_hash = sha256(secret);
       issued = `${dev.id}.${secret}`;

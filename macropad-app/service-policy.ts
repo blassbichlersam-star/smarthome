@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import type {
   EncoderFunctionKind,
   MacropadBinding,
@@ -355,13 +356,27 @@ export function buildWindowsTrayScript(opts: WindowsTrayScriptOptions = {}): str
 }
 
 /**
+ * Verifies a service auth key sent by a plugged-in macropad using constant-time
+ * comparison. Returns false for empty, whitespace-only, or mismatched keys.
+ */
+export function verifyServiceAuthKey(provided: unknown, expected: unknown): boolean {
+  const p = String(provided ?? "").trim();
+  const e = String(expected ?? "").trim();
+  if (!p || !e) return false;
+  const pBuf = Buffer.from(p, "utf8");
+  const eBuf = Buffer.from(e, "utf8");
+  if (pBuf.length !== eBuf.length) return false;
+  return crypto.timingSafeEqual(pBuf, eBuf);
+}
+
+/**
  * Generates a Windows PowerShell 5.1-compatible USB-Serial bridge script.
  * Strictly avoids PowerShell 7+ operators (like `??` or `?.`) so it runs
  * reliably on stock Windows 10 and Windows 11.
  */
 export function buildWindowsSerialBridgeScript(): string {
   return `
-param([string]$PortName, [string]$SmartHomeUrl = "", [string]$PluginKey = "")
+param([string]$PortName, [string]$SmartHomeUrl = "", [string]$PluginKey = "", [string]$RequireAuth = "0", [string]$DtrMode = "auto")
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 Add-Type -AssemblyName System.Windows.Forms
@@ -443,27 +458,132 @@ function Send-PlainText([string]$txt) {
   [System.Windows.Forms.SendKeys]::SendWait($escaped)
 }
 
+function Test-NativeUsbCdcPort([string]$port) {
+  try {
+    $escaped = $port.Replace("'", "''")
+    $devs = Get-CimInstance -ClassName Win32_PnPEntity -Filter ("Name LIKE '%(" + $escaped + ")%'") -ErrorAction SilentlyContinue
+    foreach ($d in $devs) {
+      $pnp = [string]$d.PNPDeviceID
+      if ($pnp -match 'VID_303A') { return $true }
+    }
+  } catch {}
+  return $false
+}
+
+function Emit-BridgeDiag([int]$lines, [bool]$dtr, [int]$authSeen) {
+  $dtrVal = "0"
+  if ($dtr) { $dtrVal = "1" }
+  Write-Output ("BRIDGE_DIAG:lines=" + $lines + ";dtr=" + $dtrVal + ";auth_seen=" + $authSeen)
+  [Console]::Out.Flush()
+}
+
+$authRequired = ($RequireAuth -eq "1")
+$authVerified = -not $authRequired
+$stdinTask = $null
+try {
+  $stdinTask = [Console]::In.ReadLineAsync()
+} catch {
+  $stdinTask = $null
+}
+
+$enableDtr = $false
+if ($DtrMode -eq "on") {
+  $enableDtr = $true
+} elseif ($DtrMode -eq "off") {
+  $enableDtr = $false
+} else {
+  $enableDtr = Test-NativeUsbCdcPort $PortName
+}
+
 $sp = New-Object System.IO.Ports.SerialPort($PortName, 115200, [System.IO.Ports.Parity]::None, 8, [System.IO.Ports.StopBits]::One)
-$sp.DtrEnable = $false
+$sp.DtrEnable = $enableDtr
 $sp.RtsEnable = $false
-$sp.ReadTimeout = 300
+$sp.ReadTimeout = 200
 $sp.NewLine = "\`n"
 $sp.Open()
-Write-Output ("BRIDGE_READY:" + $PortName)
+$dtrFlag = "0"
+if ($sp.DtrEnable) { $dtrFlag = "1" }
+Write-Output ("BRIDGE_READY:" + $PortName + "|dtr=" + $dtrFlag)
 [Console]::Out.Flush()
+
+$linesSeen = 0
+$authSeen = 0
+$dtrRetried = $false
+$startedAt = [DateTime]::UtcNow
+$lastDiagAt = $startedAt
 
 try {
   while ($sp.IsOpen) {
+    if ($null -ne $stdinTask -and $stdinTask.IsCompleted) {
+      $cmdLine = $null
+      try {
+        $cmdLine = $stdinTask.Result
+      } catch {
+        $cmdLine = $null
+      }
+      if ($null -ne $cmdLine) {
+        $cmdTrim = $cmdLine.Trim()
+        if ($cmdTrim -eq "SERVICE_AUTH_OK") {
+          $authVerified = $true
+          try { $sp.WriteLine("SERVICE_AUTH_OK") } catch {}
+        } elseif ($cmdTrim -eq "SERVICE_AUTH_FAIL") {
+          $authVerified = $false
+          try { $sp.WriteLine("SERVICE_AUTH_FAIL") } catch {}
+        } elseif ($cmdTrim -eq "SERVICE_AUTH_RESET") {
+          $authVerified = -not $authRequired
+          try { $sp.WriteLine("SERVICE_AUTH_RESET") } catch {}
+        }
+        try {
+          $stdinTask = [Console]::In.ReadLineAsync()
+        } catch {
+          $stdinTask = $null
+        }
+      } else {
+        $stdinTask = $null
+      }
+    }
+    $nowUtc = [DateTime]::UtcNow
+    if ($authRequired -and -not $authVerified) {
+      if ($linesSeen -eq 0 -and -not $dtrRetried -and -not $sp.DtrEnable -and (($nowUtc - $startedAt).TotalSeconds -ge 4)) {
+        try {
+          $sp.DtrEnable = $true
+          $dtrRetried = $true
+          Emit-BridgeDiag $linesSeen $sp.DtrEnable $authSeen
+          $lastDiagAt = $nowUtc
+        } catch {}
+      } elseif (($nowUtc - $lastDiagAt).TotalSeconds -ge 3) {
+        Emit-BridgeDiag $linesSeen $sp.DtrEnable $authSeen
+        $lastDiagAt = $nowUtc
+      }
+    }
     try {
-      $line = $sp.ReadLine().Trim()
-      if ($line.StartsWith("{")) {
+      $rawLine = $sp.ReadLine()
+      if ($null -eq $rawLine) { continue }
+      $line = $rawLine.Trim()
+      if ($line.Length -eq 0) { continue }
+      $linesSeen++
+      $jsonIdx = $line.IndexOf('{"t":')
+      if ($jsonIdx -lt 0) { $jsonIdx = $line.IndexOf("{") }
+      if ($jsonIdx -ge 0) {
+        $jsonText = $line.Substring($jsonIdx)
         $obj = $null
         try {
-          $obj = $line | ConvertFrom-Json
+          $obj = $jsonText | ConvertFrom-Json
         } catch {
           continue
         }
         if ($null -eq $obj) { continue }
+        if ($obj.t -eq "service_auth") {
+          $authSeen++
+          Emit-BridgeDiag $linesSeen $sp.DtrEnable $authSeen
+          $lastDiagAt = [DateTime]::UtcNow
+          Write-Output ("SERVICE_AUTH_REQ:" + ($obj | ConvertTo-Json -Compress))
+          [Console]::Out.Flush()
+          continue
+        }
+        if ($authRequired -and -not $authVerified) {
+          continue
+        }
         if ($obj.t -eq "macro") {
           if ($obj.kind -eq "hotkey") { Send-HotkeyCombo ([string]$obj.payload) }
           elseif ($obj.kind -eq "media") { Send-Media ([string]$obj.payload) }

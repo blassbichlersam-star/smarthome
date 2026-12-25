@@ -26,8 +26,10 @@ import {
   needsServicePromptForProfile,
   requiresBackgroundServiceForAction,
   resolveEffectiveProfileExecutionMode,
+  verifyServiceAuthKey,
 } from "../macropad-app/service-policy.js";
 import {
+  formatStudioFlashError,
   resolveArduinoBuildCacheDir,
   shouldResetArduinoBuildCache,
 } from "../macropad-app/firmware-helper.js";
@@ -380,7 +382,8 @@ test("flash speed & reliability: isolated verbose compile args and cache-reset d
   const serverTs = fs.readFileSync(path.join(process.cwd(), "macropad-app/server.ts"), "utf8");
   assert.ok(serverTs.includes("buildArduinoCompileArgs"), "arduino-cli compile must use buildArduinoCompileArgs (--verbose)");
   assert.ok(serverTs.includes("resolveSafeCompileJobs"), "arduino-cli compile must cap parallel jobs safely");
-  assert.ok(serverTs.includes("arduino-build"), "arduino-cli compile must use an isolated per-flash build dir");
+  assert.ok(serverTs.includes("resolveArduinoBuildCacheDir"), "arduino-cli compile must reuse persistent per-FQBN build cache");
+  assert.ok(serverTs.includes("shouldResetArduinoBuildCache"), "arduino-cli compile must auto-reset corrupted cache and retry");
   assert.ok(serverTs.includes("verifiedToolchainCache"), "ensureArduinoCliAndEsp32 must cache verified toolchain checks");
 });
 
@@ -404,4 +407,125 @@ test("packaged exe safety: /service and /tokens.css avoid bare sendFile and buil
   const buildExeTs = fs.readFileSync(path.join(process.cwd(), "macropad-app/build-exe.ts"), "utf8");
   assert.equal(buildExeTs.includes('".stage"'), false);
   assert.ok(buildExeTs.includes('"stage"'));
+});
+
+test("compile timeout diagnostics: preserves last non-secret build step and strips secret lines", () => {
+  const errWithStep = formatStudioFlashError(
+    "FLASH_COMPILE_TIMEOUT\nCompiling core...\n/tmp/build/BLEDevice.cpp.o",
+  );
+  assert.ok(errWithStep.includes("Letzter Schritt: /tmp/build/BLEDevice.cpp.o"));
+
+  const errWithSecret = formatStudioFlashError(
+    "FLASH_COMPILE_TIMEOUT\nCompiling sketch...\nconst char* SERVICE_AUTH_KEY = \"super-secret-value\";",
+  );
+  assert.equal(errWithSecret.includes("super-secret-value"), false);
+  assert.ok(errWithSecret.includes("Letzter Schritt: Compiling sketch..."));
+});
+
+test("service auth handshake: timing-safe verify, PS 5.1 bridge gating, and firmware retry loop", () => {
+  assert.equal(verifyServiceAuthKey("abc1234567890abcdef", "abc1234567890abcdef"), true);
+  assert.equal(verifyServiceAuthKey("abc1234567890abcdee", "abc1234567890abcdef"), false);
+  assert.equal(verifyServiceAuthKey("short", "abc1234567890abcdef"), false);
+  assert.equal(verifyServiceAuthKey("", "abc1234567890abcdef"), false);
+  assert.equal(verifyServiceAuthKey("   ", ""), false);
+
+  const ps = buildWindowsSerialBridgeScript();
+  assert.equal(ps.includes("??"), false);
+  assert.equal(ps.includes("?."), false);
+  assert.ok(ps.includes("SERVICE_AUTH_REQ:"));
+  assert.ok(ps.includes("SERVICE_AUTH_OK"));
+  assert.ok(ps.includes("SERVICE_AUTH_FAIL"));
+  assert.ok(ps.includes("SERVICE_AUTH_RESET"));
+  assert.ok(ps.includes("-RequireAuth") || ps.includes("$RequireAuth"));
+
+  const ctrl = normalizeMacropadController({
+    ...createStandard8KeyEncoderPreset("esp32s3-devkitc-1"),
+    execution_mode: "mcu_local",
+    profiles: [
+      { id: "p0", index: 0, name: "Lokal", mode: "led", color: "#0284c7", led_slot: 0, execution_mode: "mcu_local" },
+      { id: "p1", index: 1, name: "Service", mode: "macro", color: "#10b981", led_slot: 1, execution_mode: "raw_events" },
+    ],
+  });
+  const testKey = "0123456789abcdef0123456789abcdef";
+  const fw = buildMacropadFirmwareFiles(ctrl, { serviceAuthKey: testKey });
+  assert.ok(fw.sketchIno.includes("#define SERVICE_AUTH_ENABLED 1"));
+  assert.ok(fw.sketchIno.includes("void sendServiceAuthFrame(uint32_t now)"));
+  assert.ok(fw.sketchIno.includes("void maintainServiceAuth(uint32_t now)"));
+  assert.ok(
+    fw.sketchIno.indexOf("const size_t PROFILE_COUNT") < fw.sketchIno.indexOf("void sendServiceAuthFrame"),
+    "PROFILE_COUNT must be declared before sendServiceAuthFrame",
+  );
+  assert.ok(
+    fw.sketchIno.indexOf("uint8_t activeProfile =") < fw.sketchIno.indexOf("void sendServiceAuthFrame"),
+    "activeProfile must be declared before sendServiceAuthFrame",
+  );
+  assert.ok(fw.sketchIno.includes("SERVICE_AUTH_OK"));
+  assert.ok(fw.sketchIno.includes("SERVICE_AUTH_FAIL"));
+  assert.ok(fw.sketchIno.includes("bool isRawMode;"));
+  assert.ok(fw.sketchIno.includes('profiles[profileBeforeTrigger].isRawMode'));
+  assert.ok(fw.files["protocol_v2.h"].includes("svcAuth=%s"));
+  assert.equal(fw.files["protocol_v2.h"].includes(testKey), false, "DEBUG_STATUS / protocol_v2 must never embed raw auth key");
+});
+
+test("global raw_events mode skips heavy unused BLE/HTTP/HID modules to speed up compilation", () => {
+  const ctrl = normalizeMacropadController({
+    ...createStandard8KeyEncoderPreset("esp32s3-devkitc-1"),
+    execution_mode: "raw_events",
+    plugin_connected: false,
+    direct_targets: [
+      { id: "t1", name: "Govee Strip", transport: "ble_gatt", ble_mac: "E6:55:85:86:1F:79", ble_protocol: "govee_h617a" },
+      { id: "t2", name: "WLED", transport: "http_json", http_url: "http://192.168.1.50/json/state" },
+    ],
+  });
+  const fw = buildMacropadFirmwareFiles(ctrl);
+  assert.ok(fw.sketchIno.includes("#define EXECUTION_MODE_RAW_EVENTS 1"));
+  assert.equal(fw.useDirectBle, false);
+  assert.equal(fw.useDirectHttp, false);
+  assert.equal(fw.sketchIno.includes("<BLEDevice.h>"), false);
+  assert.equal(fw.sketchIno.includes("<HTTPClient.h>"), false);
+  assert.equal(fw.sketchIno.includes("USBHIDKeyboard"), false);
+});
+
+test("Windows USB-CDC bridge handles native ESP32-S3 DTR, boot prefixes, and auth failure states", () => {
+  const ps = buildWindowsSerialBridgeScript();
+  assert.equal(ps.includes("??"), false, "PowerShell 5.1 script must not contain ??");
+  assert.equal(ps.includes("?."), false, "PowerShell 5.1 script must not contain ?.");
+  assert.ok(ps.includes("VID_303A"), "Bridge must detect native Espressif USB-CDC ports");
+  assert.ok(ps.includes("DtrEnable = $enableDtr"), "Bridge must enable DTR for native USB-CDC ports");
+  assert.ok(ps.includes("BRIDGE_DIAG:"), "Bridge must emit non-secret diagnostic counts");
+  assert.ok(ps.includes("IndexOf('{\"t\":')"), "Bridge must extract JSON frames after any boot prefix");
+  assert.ok(ps.includes("BRIDGE_READY:\" + $PortName + \"|dtr="), "Bridge must report effective DTR state");
+
+  const enhJs = fs.readFileSync(path.join(process.cwd(), "macropad-app/public/studio-enhancements.js"), "utf8");
+  assert.ok(enhJs.includes("USB Auth abgelehnt"), "UI must distinguish rejected auth from waiting");
+  assert.ok(enhJs.includes("USB ohne Auth-Handshake"), "UI must distinguish old firmware from silence");
+  assert.ok(enhJs.includes("svcBridgePollTimer"), "UI must poll bridge status while waiting for auth");
+
+  const serverTs = fs.readFileSync(path.join(process.cwd(), "macropad-app/server.ts"), "utf8");
+  assert.ok(serverTs.includes("lastBridgeSmartHomeUrl"), "Auth-key rotate must preserve bridge SmartHome URL");
+  assert.ok(serverTs.includes("BRIDGE_DIAG:"), "Server must parse safe bridge diagnostics");
+});
+
+test("SmartHome token mismatch loop fixes: NVS flashed_tok, rejection stop, and admin forceIssue", () => {
+  const ctrl = normalizeMacropadController({
+    ...createStandard8KeyEncoderPreset("esp32s3-devkitc-1"),
+    plugin_connected: true,
+    smarthome_url: "http://192.168.1.10:3000",
+  });
+  const fw = buildMacropadFirmwareFiles(ctrl, {
+    serviceAuthKey: "0123456789abcdef0123456789abcdef",
+    deviceToken: "7.newvalidtoken1234567890",
+  });
+  assert.ok(fw.sketchIno.includes('shPrefs.getString("flashed_tok", "")'), "Firmware must track last flashed DEVICE_TOKEN");
+  assert.ok(fw.sketchIno.includes('prefs.remove("flashed_tok")'), "CLEAR_TOKEN must clear both token and flashed_tok");
+  assert.ok(fw.sketchIno.includes('Serial.printf("\\n{\\"t\\":\\"service_auth\\"'), "service_auth frame must start on a fresh line");
+  assert.ok(fw.sketchIno.includes("wsRejectedByServer = true;"), "Rejected WS must pause tight reconnects");
+  assert.ok(fw.sketchIno.includes("if (WiFi.status() == WL_CONNECTED && !wsRejectedByServer)"), "loop() must respect wsRejectedByServer");
+
+  const indexTs = fs.readFileSync(path.join(process.cwd(), "server/index.ts"), "utf8");
+  assert.ok(indexTs.includes("forceIssue: needsFreshToken"), "Approving a mismatched token must issue a fresh device token");
+  assert.ok(indexTs.includes("last_notified_at"), "Duplicate pairing reconnects must throttle admin notifications");
+
+  const storeTs = fs.readFileSync(path.join(process.cwd(), "server/store.ts"), "utf8");
+  assert.ok(storeTs.includes("forceIssue?: boolean"), "approveDeviceConnection must support forceIssue");
 });

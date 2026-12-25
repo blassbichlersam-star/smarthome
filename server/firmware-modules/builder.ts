@@ -40,6 +40,7 @@ export interface MacropadFirmwareBuildOptions {
   serverPort?: number;
   useTls?: boolean;
   deviceToken?: string;
+  serviceAuthKey?: string;
   autoReconnectByTarget?: boolean[];
 }
 
@@ -172,13 +173,16 @@ export function buildModularMacropadFirmware(
   const serverPort = opts.serverPort || 3000;
   const serverUseTls = Boolean(opts.useTls ?? (controller.smarthome_url?.trim().toLowerCase().startsWith("https://") || serverPort === 443));
   const deviceToken = opts.deviceToken || controller.device_token || "";
+  const serviceAuthKey = String(opts.serviceAuthKey || "").trim();
+  const serviceAuthEnabled = serviceAuthKey.length > 0;
+  const globalRawOnly = controller.execution_mode === "raw_events";
   const pluginEnabled = Boolean(controller.plugin_connected && isNetworked);
 
   const directTargets = controller.direct_targets || [];
-  const bleTargets = directTargets.filter((t) => t.transport === "ble_gatt");
-  const httpTargets = directTargets.filter((t) => t.transport === "http_json");
-  const pwmTargets = directTargets.filter((t) => t.transport === "gpio_pwm");
-  const neoTargets = directTargets.filter((t) => t.transport === "neopixel");
+  const bleTargets = globalRawOnly ? [] : directTargets.filter((t) => t.transport === "ble_gatt");
+  const httpTargets = globalRawOnly ? [] : directTargets.filter((t) => t.transport === "http_json");
+  const pwmTargets = globalRawOnly ? [] : directTargets.filter((t) => t.transport === "gpio_pwm");
+  const neoTargets = globalRawOnly ? [] : directTargets.filter((t) => t.transport === "neopixel");
 
   const usedBleProtos = new Set(bleTargets.map((t) => t.ble_protocol || "govee_h617a"));
   const hasGoveeBle = supportsBle && usedBleProtos.has("govee_h617a");
@@ -187,8 +191,8 @@ export function buildModularMacropadFirmware(
   const hasSwitchbotBle = supportsBle && usedBleProtos.has("switchbot_relay");
   const hasGenericBle = supportsBle && usedBleProtos.has("generic_gatt");
 
-  const useDirectBle = Boolean(bleTargets.length > 0 && supportsBle);
-  const useDirectHttp = Boolean(httpTargets.length > 0 && isNetworked);
+  const useDirectBle = Boolean(!globalRawOnly && bleTargets.length > 0 && supportsBle);
+  const useDirectHttp = Boolean(!globalRawOnly && httpTargets.length > 0 && isNetworked);
   const useWifi = pluginEnabled || useDirectHttp;
 
   const sled = controller.status_leds || fallbackStatusLeds(controller.status_led_pin ?? null);
@@ -203,7 +207,8 @@ export function buildModularMacropadFirmware(
   const profileStructs = profiles.map((p) => {
     const [r, g, b] = hexToRgbTuple(p.color || "#0284c7");
     const modeCode = p.mode === "macro" ? "PMODE_MACRO" : p.mode === "mixed" ? "PMODE_MIXED" : "PMODE_LED";
-    return `{ "${cEscape(p.id)}", "${cEscape(p.name)}", ${modeCode}, ${p.led_slot}, ${r}, ${g}, ${b} }`;
+    const isRawProf = globalRawOnly || p.execution_mode === "raw_events";
+    return `{ "${cEscape(p.id)}", "${cEscape(p.name)}", ${modeCode}, ${p.led_slot}, ${r}, ${g}, ${b}, ${isRawProf ? "true" : "false"} }`;
   });
 
   const profileSwitchRules: string[] = [];
@@ -560,10 +565,10 @@ export function buildModularMacropadFirmware(
     }
   }
 
-  const hasAnyHidAction = hasHidKeyboardMacros || hasHidMediaMacros || localMacroRules.length > 0;
-  const useUsbKeyboard = supportsUsbHid && (hasHidKeyboardMacros || localMacroRules.length > 0);
-  const useUsbConsumer = supportsUsbHid && hasHidMediaMacros;
-  const wantsBleHid = supportsBle && !supportsUsbHid && hasAnyHidAction;
+  const hasAnyHidAction = !globalRawOnly && (hasHidKeyboardMacros || hasHidMediaMacros || localMacroRules.length > 0);
+  const useUsbKeyboard = !globalRawOnly && supportsUsbHid && (hasHidKeyboardMacros || localMacroRules.length > 0);
+  const useUsbConsumer = !globalRawOnly && supportsUsbHid && hasHidMediaMacros;
+  const wantsBleHid = !globalRawOnly && supportsBle && !supportsUsbHid && hasAnyHidAction;
   const useBleDevice = useDirectBle || wantsBleHid;
 
   const autoReconnectByTarget =
@@ -637,7 +642,10 @@ export function buildModularMacropadFirmware(
 #define DOUBLE_CLICK_MS ${Math.max(120, Math.min(1000, Math.round(globalTiming.double_click_ms || 400)))}
 #define LONG_PRESS_MS ${Math.max(150, Math.min(5000, Math.round(globalTiming.long_press_ms || 650)))}
 #define ALL_TARGETS_ONLY_CONNECTED ${controller.all_targets_mode === "connected" ? "1" : "0"}
-#define EXECUTION_MODE_RAW_EVENTS ${controller.execution_mode === "raw_events" ? "1" : "0"}`;
+#define EXECUTION_MODE_RAW_EVENTS ${controller.execution_mode === "raw_events" ? "1" : "0"}
+#define SERVICE_AUTH_ENABLED ${serviceAuthEnabled ? "1" : "0"}
+#define SERVICE_AUTH_KEY "${cEscape(serviceAuthKey)}"
+#define SERVICE_AUTH_RETRY_MS 1500UL`;
 
   const bleHidModule = wantsBleHid ? generateBleHidSupportCpp() : "";
   const bleClientModule = generateBleClientConnectHelperCpp({
@@ -665,6 +673,9 @@ export function buildModularMacropadFirmware(
     chip: cEscape(chip),
     controllerId: cEscape(controller.id),
     hasWifi: useWifi,
+    pluginEnabled,
+    supportsPreferences: supportsPrefs,
+    serviceAuthEnabled,
   });
 
   const rawBody = `${useWifi ? "#include <WiFi.h>" : ""}
@@ -710,6 +721,7 @@ struct MacropadProfileCfg {
   uint8_t r;
   uint8_t g;
   uint8_t b;
+  bool isRawMode;
 };
 
 MacropadProfileCfg profiles[] = {
@@ -717,6 +729,32 @@ MacropadProfileCfg profiles[] = {
 };
 const size_t PROFILE_COUNT = sizeof(profiles) / sizeof(profiles[0]);
 uint8_t activeProfile = ${Math.min(profiles.length - 1, controller.active_profile || 0)};
+
+bool serviceAuthConnected = ${serviceAuthEnabled ? "false" : "true"};
+uint32_t lastServiceAuthSendMs = 0;
+uint32_t serviceAuthAttempts = 0;
+
+void sendServiceAuthFrame(uint32_t now) {
+#if SERVICE_AUTH_ENABLED
+  lastServiceAuthSendMs = now;
+  serviceAuthAttempts++;
+  const char* activeMode = (EXECUTION_MODE_RAW_EVENTS || (activeProfile < PROFILE_COUNT && profiles[activeProfile].isRawMode)) ? "raw" : "mcu";
+  Serial.printf("\\n{\\"t\\":\\"service_auth\\",\\"proto\\":${SMARTHOME_PROTOCOL_VERSION},\\"controller_id\\":\\"%s\\",\\"key\\":\\"%s\\",\\"mode\\":\\"%s\\",\\"attempt\\":%lu}\\n",
+                CONTROLLER_ID, SERVICE_AUTH_KEY, activeMode, (unsigned long)serviceAuthAttempts);
+#else
+  (void)now;
+#endif
+}
+
+void maintainServiceAuth(uint32_t now) {
+#if SERVICE_AUTH_ENABLED
+  if (!serviceAuthConnected && (lastServiceAuthSendMs == 0 || (uint32_t)(now - lastServiceAuthSendMs) >= SERVICE_AUTH_RETRY_MS)) {
+    sendServiceAuthFrame(now);
+  }
+#else
+  (void)now;
+#endif
+}
 
 ${
   pluginEnabled
@@ -729,6 +767,7 @@ const char* DEVICE_TOKEN = "${cEscape(deviceToken)}"; // Optional – ohne guelt
 WebSocketsClient ws;
 bool wsReady = false;
 bool wsPendingApproval = false;
+bool wsRejectedByServer = false;
 String wsActiveToken = "";
 String wsAuthHeader = "";
 uint32_t lastWifiRetryMs = 0;
@@ -1515,34 +1554,35 @@ ${useUsbConsumer ? `    else if (strcmp(localMacroRules[i].kind, "media") == 0) 
 
 void emitMacropadTrigger(const char* controlId, const char* trigger, int steps = 1, uint8_t clickCount = 1, uint32_t durationMs = 0) {
   uint8_t profileBeforeTrigger = activeProfile;
+  bool activeProfileRaw = EXECUTION_MODE_RAW_EVENTS || (profileBeforeTrigger < PROFILE_COUNT && profiles[profileBeforeTrigger].isRawMode);
   Serial.printf("{\\"t\\":\\"macropad_event\\",\\"proto\\":${SMARTHOME_PROTOCOL_VERSION},\\"mode\\":\\"%s\\",\\"controller_id\\":\\"%s\\",\\"profile\\":%u,\\"control_id\\":\\"%s\\",\\"trigger\\":\\"%s\\",\\"steps\\":%d,\\"click_count\\":%u,\\"duration_ms\\":%lu}\\n",
-                EXECUTION_MODE_RAW_EVENTS ? "raw" : "mcu", CONTROLLER_ID, profileBeforeTrigger, controlId, trigger, steps, (unsigned)clickCount, (unsigned long)durationMs);
+                activeProfileRaw ? "raw" : "mcu", CONTROLLER_ID, profileBeforeTrigger, controlId, trigger, steps, (unsigned)clickCount, (unsigned long)durationMs);
 
-#if EXECUTION_MODE_RAW_EVENTS
-  // Option 2: Microcontroller forwards only raw input info (control, clicks, duration, steps).
-  // All logic runs on the laptop background service / server.
+  if (activeProfileRaw) {
+    // Option 2: Microcontroller forwards only raw input info (control, clicks, duration, steps).
+    // All logic runs on the laptop background service / server.
 #if SMARTHOME_PLUGIN_ENABLED
-  if (wsReady) {
-    JsonDocument doc;
-    doc["t"] = "macropad_event";
-    doc["proto"] = ${SMARTHOME_PROTOCOL_VERSION};
-    doc["mode"] = "raw";
-    doc["controller_id"] = CONTROLLER_ID;
-    doc["control_id"] = controlId;
-    doc["trigger"] = trigger;
-    doc["steps"] = steps;
-    doc["click_count"] = clickCount;
-    doc["duration_ms"] = durationMs;
-    doc["profile_index"] = profileBeforeTrigger;
-    String out;
-    serializeJson(doc, out);
-    Serial.printf("[SmartHome-WS TX] %s\\n", out.c_str());
-    ws.sendTXT(out);
+    if (wsReady) {
+      JsonDocument doc;
+      doc["t"] = "macropad_event";
+      doc["proto"] = ${SMARTHOME_PROTOCOL_VERSION};
+      doc["mode"] = "raw";
+      doc["controller_id"] = CONTROLLER_ID;
+      doc["control_id"] = controlId;
+      doc["trigger"] = trigger;
+      doc["steps"] = steps;
+      doc["click_count"] = clickCount;
+      doc["duration_ms"] = durationMs;
+      doc["profile_index"] = profileBeforeTrigger;
+      String out;
+      serializeJson(doc, out);
+      Serial.printf("[SmartHome-WS TX] %s\\n", out.c_str());
+      ws.sendTXT(out);
+    }
+#endif
+    setLedHealth(LED_TX_OK);
+    return;
   }
-#endif
-  setLedHealth(LED_TX_OK);
-  return;
-#endif
 
   if (strcmp(trigger, "release") == 0 || strcmp(trigger, "enc_release") == 0) {
     cancelScheduledTasksForControl(controlId);
@@ -1726,6 +1766,9 @@ void updateButtonState(T& b, bool pressedNow, uint32_t now) {
 
 void setup() {
   Serial.begin(115200);
+#if SERVICE_AUTH_ENABLED
+  sendServiceAuthFrame(millis());
+#endif
 #if defined(STATUS_LED_MODE_TRIPLE_WS2812)
   if (STATUS_WS2812_PIN >= 0) {
     statusStrip.begin();
@@ -1817,21 +1860,30 @@ ${
 }
 #if SMARTHOME_PLUGIN_ENABLED
   {
-    String initialToken = String(DEVICE_TOKEN);
-    initialToken.trim();
-    if (initialToken == "DEVICE_ID.SECRET_HIER_EINSETZEN") initialToken = "";
-    const char* tokSrc = initialToken.length() > 0 ? "DEVICE_TOKEN" : "kein";
+    String compiledToken = String(DEVICE_TOKEN);
+    compiledToken.trim();
+    if (compiledToken == "DEVICE_ID.SECRET_HIER_EINSETZEN") compiledToken = "";
+    String initialToken = compiledToken;
+    const char* tokSrc = compiledToken.length() > 0 ? "DEVICE_TOKEN" : "kein";
 ${
   supportsPrefs
     ? `    Preferences shPrefs;
-    if (shPrefs.begin("smarthome", true)) {
+    if (shPrefs.begin("smarthome", false)) {
       String savedTok = shPrefs.getString("token", "");
-      shPrefs.end();
+      String savedFlashedTok = shPrefs.getString("flashed_tok", "");
       savedTok.trim();
-      if (savedTok.length() > 0) {
+      savedFlashedTok.trim();
+      if (compiledToken.length() > 0 && compiledToken != savedFlashedTok) {
+        // Firmware was explicitly flashed with a new DEVICE_TOKEN -> replace any stale NVS token
+        initialToken = compiledToken;
+        shPrefs.putString("token", compiledToken);
+        shPrefs.putString("flashed_tok", compiledToken);
+        tokSrc = savedTok.length() > 0 ? "DEVICE_TOKEN (altes NVS-Token aktualisiert)" : "DEVICE_TOKEN";
+      } else if (savedTok.length() > 0) {
         initialToken = savedTok;
         tokSrc = "NVS-Preferences (Befehl CLEAR_TOKEN zum Loeschen)";
       }
+      shPrefs.end();
     }`
     : ""
 }
@@ -1870,12 +1922,13 @@ ${
     : ""
 }
 #if SMARTHOME_PLUGIN_ENABLED
-  if (WiFi.status() == WL_CONNECTED) {
+  if (WiFi.status() == WL_CONNECTED && !wsRejectedByServer) {
     ws.loop();
     maintainSmartHomeWs(now);
   }
 #endif
   pollMacropadSerial();
+  maintainServiceAuth(now);
   processScheduledTasks(now);
   refreshStatusLeds(now);
 ${useBleDevice ? "  maintainBleConnections(now);" : ""}
